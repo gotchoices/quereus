@@ -36,6 +36,9 @@ Consequences measured from lamina's parity tests against the memory module (tabl
 - With an index on `x` (a `unique (x, z)` constraint), `where x = :p` bound to NaN returns no rows, and on a `real primary key` column `k = :p` returns no rows where the comparison says every row: the BTree binary search stops wherever `compareNumbers` first answers 0.
 - A NaN stored in a `real primary key` sorts first in that table's key order (`select v from rp` on keys NaN, 1.5, 2.5 returned the NaN row first).
 - The planner treats an equality on a unique column as yielding at most one row, while the comparison lets a NaN equality match every row.
+- The ORDER BY consequences of that, and of treating an equality-bound column as constant, measured 2026-11-18 on 5.5.0 (lamina review of `bug-typed-real-nan-parameter-seek-throws`). Table `dq (a integer, x real, z integer, v text)`, rows `(1, 1.5, 1, 'a')`, `(1, 2.5, 1, 'b')`, `(1, 2.5, 2, 'c')`, `(1, 3.5, 1, 'd')`, `(2, 1.5, 1, 'e')`, p bound to NaN:
+  - With `primary key (a, x desc, z)` (lamina module), `where a = 1 and x = :p and z = 1 order by v` returns `d, b, a`: the Sort is dropped because the whole key is bound by equalities, so at most one row is assumed. With `limit 2` the query returns `d, b` where the sorted answer is `a, b`, so the LIMIT keeps the wrong rows.
+  - With `v text primary key` (memory module, a scan), `where a = 1 and x = :p order by a, x desc, z` returns `a, b, d, c`, sorted by `z` alone: `a` and `x` were dropped from the sort keys as constants, so the result is not in `x desc` order.
 
 So one query gives different rows depending on the access path, and `delete from t where x = :p` bound to NaN deletes every non-null row on a scan but at most one through an index.
 
