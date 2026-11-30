@@ -278,6 +278,32 @@ describe('runtime FK RESTRICT pre-check', () => {
 		);
 	});
 
+	// The walker skips itself when the schema shows no reachable RESTRICT, and memoizes
+	// that answer. A stale `false` after DDL adds a RESTRICT below a cascade would drop
+	// enforcement silently; the direct call isolates the walker from the nested
+	// cascade DML's own checks, so only the memo reset makes this throw.
+	it('transitive walker sees a RESTRICT added after it memoized "none reachable"', async () => {
+		await db.exec(`
+			create table ma (id integer primary key);
+			create table mb (id integer primary key,
+				foreign key (id) references ma(id) on delete cascade);
+			insert into ma values (1);
+			insert into mb values (1);
+		`);
+		const parentSchema = db.schemaManager.getTable('main', 'ma');
+		void expect(parentSchema, 'ma schema').to.exist;
+		await assertTransitiveRestrictsForParentMutation(db, parentSchema!, 'delete', [1]);
+
+		await db.exec(`
+			create table mc (b_id integer primary key, foreign key (b_id) references mb(id));
+			insert into mc values (1);
+		`);
+		await expectThrows(
+			() => assertTransitiveRestrictsForParentMutation(db, parentSchema!, 'delete', [1]),
+			"violates RESTRICT from 'mc'",
+		);
+	});
+
 	// Direct call against the lens RESTRICT pre-check — the logical dual of
 	// assertNoRestrictedChildrenForParentMutation, keyed off the *logical* FK action.
 	// Mirrors the assertNoRestrictedChildrenForParentMutation direct-call test above, but for
