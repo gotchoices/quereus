@@ -658,6 +658,46 @@ describe('materialized views `using store` (end-to-end)', () => {
 	});
 });
 
+describe('a store maintained table keeps its secondary indexes current', () => {
+	// Reproduction for store-backing-host-skips-secondary-indexes: the backing host's
+	// derivation writes must maintain every index store (explicit and the hidden `_uc_*`
+	// behind a declared UNIQUE), so an index seek on a table that is STILL maintained sees
+	// the derived rows. Every index here is full (no predicate), so each index store must
+	// hold exactly one entry per data row.
+	function expectIndexStoresMatchData(provider: TestProvider, indexNames: string[]): void {
+		const dataCount = provider.stores.get('main.mt')?.size ?? 0;
+		for (const name of indexNames) {
+			expect(provider.stores.get(`main.mt_idx_${name}`)?.size ?? 0, `index store ${name}`).to.equal(dataCount);
+		}
+	}
+
+	it('create-fill, row-time maintenance and refresh keep explicit and UNIQUE index stores in step', async () => {
+		const db = new Database();
+		const provider = createProvider();
+		db.registerModule('store', new StoreModule(provider));
+		try {
+			await db.exec('create table src (id integer primary key, tag text) using store');
+			await db.exec("insert into src values (1, 'x')");                 // create-fill (replaceContents)
+			await db.exec('create table mt (id integer primary key, tag text unique, k text) using store maintained as select id, tag, tag as k from src');
+			expectIndexStoresMatchData(provider, ['_uc_tag']);
+			await db.exec('create index mt_k on mt (k)');
+			await db.exec("insert into src values (2, 'y')");                 // row-time upsert (insert)
+			expect(await rows(db, "select id from mt where k = 'y'")).to.deep.equal([{ id: 2 }]);
+			await db.exec("update src set tag = 'z' where id = 1");          // row-time upsert (update)
+			expect(await rows(db, "select id from mt where k = 'x'")).to.deep.equal([]);
+			expect(await rows(db, "select id from mt where k = 'z'")).to.deep.equal([{ id: 1 }]);
+			await db.exec('delete from src where id = 2');                    // row-time delete
+			expect(await rows(db, "select id from mt where k = 'y'")).to.deep.equal([]);
+			await db.exec('refresh materialized view mt');                    // replace-all reconcile
+			expectIndexStoresMatchData(provider, ['_uc_tag', 'mt_k']);
+			expect(await rows(db, "select id from mt where k = 'z'")).to.deep.equal([{ id: 1 }]);
+		} finally {
+			await db.close();
+			await provider.closeAll();
+		}
+	});
+});
+
 describe('detaching a store maintained table rebuilds its secondary indexes', () => {
 	// The backing host writes the data store only, so the derived rows are absent from the
 	// table's index stores until `drop maintained` rebuilds them. Plain StoreModule: the
