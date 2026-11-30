@@ -7361,6 +7361,43 @@ describe('IsolationModule — two-phase merged UNIQUE check (index seek)', () =>
 		const rows = await asyncIterableToArray(db.eval(`select id, u, v from g order by id`));
 		expect(rows.map(r => [r.id, r.u, r.v])).to.deep.equal([[1, 10, 'a!'], [2, 20, 'b'], [3, 30, 'c']]);
 	});
+
+	it('a gated update colliding with a row staged before another connection committed its value resolves through the merged check', async () => {
+		// dbA stages row 5 → u = 10; dbB then commits row 2 with u = 10. dbA's update of an
+		// unrelated column of row 2 skips the merged check (u unchanged), so only the
+		// overlay's own UNIQUE sees the collision. It must not resolve it there: an overlay
+		// REPLACE deletes staged row 5, resurrecting committed row 5 (u = 5).
+		for (const onConflict of [ConflictResolution.REPLACE, undefined]) {
+			const iso = new IsolationModule({ underlying: new MemoryTableModule() });
+			const dbA = new Database();
+			const dbB = new Database();
+			try {
+				dbA.registerModule('isolated', iso);
+				await dbA.exec(`create table t (id integer primary key, u integer unique, v text) using isolated`);
+				await dbA.exec(`insert into t values (5, 5, 'five')`);
+				const connect = async (forDb: Database) =>
+					await iso.connect(forDb, undefined, 'isolated', 'main', 't', {} as BaseModuleConfig) as IsolatedTable;
+				const ta = await connect(dbA);
+				const tb = await connect(dbB);
+				await ta.begin();
+				await ta.update({ operation: 'update', values: [5, 10, 'five'], oldKeyValues: [5] });
+				await tb.begin();
+				await tb.update({ operation: 'insert', values: [2, 10, 'B'] });
+				await iso.commitConnectionOverlays(dbB);
+
+				const res = await ta.update({ operation: 'update', values: [2, 10, 'x'], oldKeyValues: [2], onConflict });
+				const merged = (await asyncIterableToArray(ta.query(makeFullScanFilterInfo()))).map(r => [...r]);
+				if (onConflict === ConflictResolution.REPLACE) {
+					expect(merged, 'REPLACE deletes row 5 rather than reviving its committed version').to.deep.equal([[2, 10, 'x']]);
+				} else {
+					expect(res.status === 'constraint' && res.message).to.equal('UNIQUE constraint failed: t (u)');
+				}
+			} finally {
+				await dbA.close();
+				await dbB.close();
+			}
+		}
+	});
 });
 
 describe('IsolationModule — cross-connection isolation (read-your-own-writes; not snapshot isolation)', () => {

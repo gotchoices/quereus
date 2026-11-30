@@ -894,7 +894,13 @@ deleted overlay row keeps may since have been claimed by another row. The gate's
 one visible effect: because the flush writes trusted, two connections can each
 commit one side of a duplicate; a later ungated update of an unrelated column of
 one of those rows would have reported it, the gated update does not — the same
-behaviour as the backends' own same-key gates.
+behaviour as the backends' own same-key gates. A gated committed-only row still
+enters the overlay, whose own UNIQUE enforcement compares it with the rows this
+transaction staged; a collision there (a value staged here, then committed on this
+row by another connection) is not resolved by the overlay — its REPLACE would delete
+the staged row outright and revive a committed row that row shadowed — so the write
+runs under ABORT and a UNIQUE violation falls back to the full merged check
+(`writeUncheckedCommittedRow`).
 
 The check always receives the **statement's** OR clause, so each constraint
 resolves statement OR > its own `on conflict` default > ABORT. It never receives

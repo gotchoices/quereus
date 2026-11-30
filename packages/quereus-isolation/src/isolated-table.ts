@@ -1467,7 +1467,8 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 
 					// A PK change relocates the row and always owes the merged check; a same-PK
 					// update is gated like the staged-row arm above (see committedRowOwesUniqueCheck).
-					if (pkChanged || await this.committedRowOwesUniqueCheck(targetPK, coercedValues!)) {
+					const checked = pkChanged || await this.committedRowOwesUniqueCheck(targetPK, coercedValues!);
+					if (checked) {
 						const selfPks: SqlValue[][] = pkChanged ? [targetPK, newPK] : [targetPK];
 						const ucResult = await this.checkMergedUniqueConstraints(overlay, coercedValues!, selfPks, tombstoneIndex, args.onConflict, evicted);
 						if (ucResult !== null) return ucResult;
@@ -1484,7 +1485,9 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// helper's insert path matches the prior behavior.
 					const result = pkChanged
 						? await this.writeRelocatedRow(overlay, newPK, overlayRow, tombstoneIndex, effectiveOR, args.preCoerced)
-						: await overlay.update({ operation: 'insert', values: overlayRow, onConflict: effectiveOR, preCoerced: args.preCoerced });
+						: checked
+							? await overlay.update({ operation: 'insert', values: overlayRow, onConflict: effectiveOR, preCoerced: args.preCoerced })
+							: await this.writeUncheckedCommittedRow(overlay, overlayRow, coercedValues!, targetPK, tombstoneIndex, args, effectiveOR, evicted);
 					const stripped = this.stripTombstoneFromResult(result, tombstoneIndex);
 					return this.attachEvicted(this.attachReplacedUnderlying(stripped, replacedUnderlyingRow), evicted, tombstoneIndex);
 				}
@@ -1666,6 +1669,9 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * per constraint, an overlay scan and a committed-side lookup. A missing committed
 	 * row owes the check.
 	 *
+	 * A skipped row still meets the overlay's own UNIQUE enforcement on its way in, and a
+	 * row this transaction staged can collide with it — see {@link writeUncheckedCommittedRow}.
+	 *
 	 * NOTE: accepted consequence — the commit flush writes trusted, so two connections can
 	 * each commit one side of a duplicate. An ungated update of an unrelated column of one
 	 * of those rows would have reported the duplicate; the gated one does not, exactly as
@@ -1676,6 +1682,35 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		if (!this.tableSchema?.uniqueConstraints?.length) return false;
 		const committed = await this.getUnderlyingRow(pk);
 		return committed === undefined || this.uniqueColumnsChanged(committed, newRow);
+	}
+
+	/**
+	 * Stages a same-PK update of a committed-only row whose merged UNIQUE check the gate
+	 * skipped. Entering the overlay still runs the overlay's own UNIQUE enforcement against
+	 * the rows this transaction staged, and one can collide: this transaction staged a
+	 * value, then another connection committed this row with the same value. The overlay
+	 * must not resolve that itself — its REPLACE physically deletes the staged row, so a
+	 * committed row that row shadowed reappears instead of being deleted, and its ABORT
+	 * names the internal overlay table. So the write first runs under ABORT; a UNIQUE
+	 * violation sends the row through the full merged check (which reports, ignores or
+	 * tombstones under the statement's OR) and the write is retried.
+	 */
+	private async writeUncheckedCommittedRow(
+		overlay: VirtualTable,
+		overlayRow: Row,
+		newRow: Row,
+		pk: SqlValue[],
+		tombstoneIndex: number,
+		args: UpdateArgs,
+		effectiveOR: ConflictResolution | undefined,
+		evicted: Row[],
+	): Promise<UpdateResult> {
+		const insert = (onConflict: ConflictResolution | undefined) =>
+			overlay.update({ operation: 'insert', values: overlayRow, onConflict, preCoerced: args.preCoerced });
+		const first = await insert(ConflictResolution.ABORT);
+		if (first.status !== 'constraint' || first.constraint !== 'unique') return first;
+		const ucResult = await this.checkMergedUniqueConstraints(overlay, newRow, [pk], tombstoneIndex, args.onConflict, evicted);
+		return ucResult ?? await insert(effectiveOR);
 	}
 
 	/**
