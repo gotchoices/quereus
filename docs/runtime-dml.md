@@ -220,7 +220,8 @@ recursion gap.
 
 **Internal statement cache.** The per-row FK/DDL enforcement statements — the RESTRICT
 existence probe (`assertNoRestrictedChildrenForParentMutation` and its lens dual), the
-transitive cascade pre-walk child scan, the cascade DML (`executeSingleFKAction`'s and
+transitive cascade pre-walk child scan (only when a RESTRICT key is reachable; see
+[Batched RESTRICT](#batched-restrict)), the cascade DML (`executeSingleFKAction`'s and
 `issueLensFkAction`'s `DELETE`/`UPDATE`), and the drop-referencing check
 (`SchemaManager.assertNoReferencingChildrenForDrop`) — run through a per-`Database` LRU pool
 of compiled statements keyed by exact SQL text (`InternalStatementCache`) rather than a fresh
@@ -264,7 +265,19 @@ not lens-routed, its effective conflict resolution is default/ABORT or ROLLBACK,
   is an ABORT, which undoes those rows.
 - **Any cascading / set-null / set-default inbound FK** forces the per-row transitive
   pre-walk, which must interleave with cascade execution (a cascade could delete a
-  RESTRICT child's rows mid-statement).
+  RESTRICT child's rows mid-statement). The pre-walk reads nothing, though, when the schema
+  shows no `restrict` key (or `no action`, which parses to it) reachable from the written
+  table through the propagating keys: `restrictReachable` (`schema/fk-propagation.ts`)
+  walks the graph of `(table, operation)` pairs — `on delete cascade` carries a delete to
+  the child, every other propagating action an update — and the pre-walk returns at entry
+  when it answers false, and skips each propagating key whose child branch reaches no
+  `restrict`. The walk over-reports on purpose (it ignores the UPDATE unchanged-column
+  short-circuit and follows `set default`, where the pre-walk stops), so it can only leave
+  a pre-walk running, never skip a needed one. Basis-direct writes only: a lens-routed
+  write adds logical RESTRICT checks the basis graph does not see, so it always runs the
+  full pre-walk. The answer is memoized per `schema.table|operation` on `SchemaManager`
+  and reset together with the reverse FK index (`invalidateReverseFkIndex`), on every
+  catalog change that can add, drop or retarget a key.
 - **A self-referential FK**'s check outcome depends on which rows of the same table the
   statement has already deleted, so it stays per-row.
 

@@ -343,6 +343,15 @@ export class SchemaManager {
 	private reverseFkIndex: Map<string, ReferencingForeignKey[]> | null = null;
 
 	/**
+	 * Memo of `fk-propagation.ts`'s `restrictReachable`, keyed `schema.table|op`
+	 * (lowercased). Derived from the same catalog state as {@link reverseFkIndex} and
+	 * nulled with it in {@link invalidateReverseFkIndex}, so it can never outlive the
+	 * catalog it was computed from — a stale `false` would silently skip RESTRICT
+	 * enforcement.
+	 */
+	private restrictReachableMemo: Map<string, boolean> | null = null;
+
+	/**
 	 * Lens basis-FK gate: the set of basis `schema.table` keys (lowercased) that
 	 * back ≥1 logical parent slot referenced by ≥1 logical FK — the logical-FK
 	 * analogue of {@link reverseFkIndex}. `null` ⇒ rebuild from the live catalog on
@@ -1531,6 +1540,16 @@ export class SchemaManager {
 	 */
 	private invalidateReverseFkIndex(): void {
 		this.reverseFkIndex = null;
+		this.restrictReachableMemo = null;
+	}
+
+	/**
+	 * The live `restrictReachable` memo (see {@link restrictReachableMemo}), created on
+	 * first access after an invalidation. Internal: read and written only by
+	 * `schema/fk-propagation.ts`.
+	 */
+	_fkRestrictReachableMemo(): Map<string, boolean> {
+		return this.restrictReachableMemo ??= new Map();
 	}
 
 	/**

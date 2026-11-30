@@ -2,6 +2,7 @@ import type { Database } from '../core/database.js';
 import type { TableSchema, ForeignKeyConstraintSchema } from '../schema/table.js';
 import type { ColumnSchema } from '../schema/column.js';
 import { resolveReferencedColumnsForEnforcement } from '../schema/table.js';
+import { propagatedOperation, restrictReachable } from '../schema/fk-propagation.js';
 import type { ForeignKeyAction } from '../parser/ast.js';
 import type { Row, SqlValue } from '../common/types.js';
 import { QuereusError } from '../common/errors.js';
@@ -460,6 +461,10 @@ export async function executeForeignKeyActionsAndLens(
  *   3. Cycle detection via a `visited` set keyed by
  *      `${schemaName}.${tableName}` (matches the existing walker's key).
  *
+ * For a basis-direct write the walk reads nothing when the schema shows no RESTRICT
+ * key reachable through the propagating keys (`restrictReachable`,
+ * `schema/fk-propagation.ts`), and step 2 skips each key whose branch reaches none.
+ *
  * `lensRouted` gates the two *logical* FK steps: the lens RESTRICT pre-check (step 1b)
  * and the divergent-basis-FK suppression (in step 1 and step 2). It is `true` only for a
  * write routed through a lens view, and is carried UNCHANGED into the recursion: the
@@ -485,6 +490,10 @@ export async function assertTransitiveRestrictsForParentMutation(
 	// so the receiver skips it (gating cascade-action propagation is intentionally NOT here).
 	if (db._isFkRestrictSuppressed()) return;
 	if (!db.options.getBooleanOption('foreign_keys')) return;
+	// The schema shows no RESTRICT anywhere along the propagation chain, so every read
+	// below would be wasted. Basis graph only: a lens-routed write adds the logical
+	// RESTRICT pre-check and divergent-key suppression, which that graph does not see.
+	if (!lensRouted && !restrictReachable(db.schemaManager, parentTable, operation)) return;
 
 	const visitedSet = visited ?? new Set<string>();
 	const parentKey = `${parentTable.schemaName}.${parentTable.name}`.toLowerCase();
@@ -531,11 +540,15 @@ export async function assertTransitiveRestrictsForParentMutation(
 		// out; the per-FK body below is unchanged.
 		for (const { childTable, fk } of db.schemaManager.getReferencingForeignKeys(parentTable.schemaName, parentTable.name)) {
 			const action = operation === 'delete' ? fk.onDelete : fk.onUpdate;
-			if (action !== 'cascade' && action !== 'setNull' && action !== 'setDefault') continue;
+			const childOp = propagatedOperation(operation, action);
+			if (childOp === undefined) continue;
 
 			// Suppressed: the logical action replaces this basis cascade, so the
 			// physical cascade it would walk never runs — do not recurse through it.
 			if (suppressed.has(fk)) continue;
+
+			// Prunes a cascade-only branch when a RESTRICT sits on some other branch.
+			if (!lensRouted && !restrictReachable(db.schemaManager, childTable, childOp)) continue;
 
 			// Raises on a column-count mismatch, as every other enforcement site does.
 			const parentColIndices = resolveReferencedColumnsForEnforcement(fk, parentTable, childTable);
@@ -569,20 +582,16 @@ export async function assertTransitiveRestrictsForParentMutation(
 			// cursor. See InternalStatementCache.iterate.
 			for await (const childOldRow of db._internalStatementCache.iterate(sql, oldParentValues)) {
 				let childNewRow: Row | undefined;
-				let childOp: 'delete' | 'update';
 
 				if (action === 'cascade' && operation === 'delete') {
-					childOp = 'delete';
 					childNewRow = undefined;
 				} else if (action === 'cascade' && operation === 'update' && newParentValues) {
-					childOp = 'update';
 					const next = [...(childOldRow as Row)] as SqlValue[];
 					for (let i = 0; i < fk.columns.length; i++) {
 						next[fk.columns[i]] = newParentValues[i];
 					}
 					childNewRow = next as Row;
 				} else if (action === 'setNull') {
-					childOp = 'update';
 					const next = [...(childOldRow as Row)] as SqlValue[];
 					for (let i = 0; i < fk.columns.length; i++) {
 						next[fk.columns[i]] = null;
@@ -596,7 +605,6 @@ export async function assertTransitiveRestrictsForParentMutation(
 					// RESTRICT enforcement for non-rowid-chained backends. This
 					// matches the coverage gap SET DEFAULT already has in
 					// rowid-chained backends — no regression beyond status quo.
-					childOp = 'update';
 					childNewRow = childOldRow as Row;
 				} else {
 					continue;

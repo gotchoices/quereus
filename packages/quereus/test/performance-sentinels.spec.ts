@@ -554,14 +554,15 @@ describe('Performance sentinels', function () {
 		this.timeout(60_000);
 
 		it('cascade-deletes 500 parents each with a child, reusing cached statements', async () => {
-			// Every deleted parent row fires two per-row internal statements — the
-			// transitive pre-walk `select * from child where parent_id = ?` and the
-			// cascade `delete from child where parent_id = ?`. Without the internal
-			// statement cache each is a fresh parse + plan + emit per parent row
-			// (~1000 compiles for 500 parents); the cache compiles each shape once
-			// and rebinds. The hit-ratio assertion is the real sentinel here (a cache
-			// bypass makes misses scale with row count); the timing bound is generous
-			// CI headroom that only trips on a catastrophic regression.
+			// Every deleted parent row fires one per-row internal statement, the
+			// cascade `delete from child where parent_id = ?`. The transitive
+			// RESTRICT pre-walk (`select * from child where parent_id = ?`) is skipped
+			// because no RESTRICT key is reachable — pinned by the execution count.
+			// Without the internal statement cache each execution is a fresh parse +
+			// plan + emit per parent row; the cache compiles each shape once and
+			// rebinds. The miss bound is the cache sentinel (a cache bypass makes
+			// misses scale with row count); the timing bound is generous CI headroom
+			// that only trips on a catastrophic regression.
 			const db = new Database();
 			try {
 				await db.exec(`
@@ -596,7 +597,9 @@ describe('Performance sentinels', function () {
 				const missDelta = after.misses - before.misses;
 				const hitDelta = after.hits - before.hits;
 				expect(missDelta, `only a couple of shapes compiled (saw ${missDelta} misses)`).to.be.below(10);
-				expect(hitDelta, 'the vast majority of per-row executions were cache hits').to.be.greaterThan(N);
+				const executions = hitDelta + missDelta;
+				expect(executions, `one cascade statement per parent, no pre-walk read (saw ${executions})`)
+					.to.be.at.least(N).and.below(N + 10);
 				expect(elapsed).to.be.below(5000,
 					`cascade delete of ${N} parent+child pairs took ${elapsed.toFixed(1)} ms`);
 			} finally {
