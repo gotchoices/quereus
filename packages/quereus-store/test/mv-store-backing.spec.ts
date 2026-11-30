@@ -657,3 +657,29 @@ describe('materialized views `using store` (end-to-end)', () => {
 		});
 	});
 });
+
+describe('detaching a store maintained table rebuilds its secondary indexes', () => {
+	// The backing host writes the data store only, so the derived rows are absent from the
+	// table's index stores until `drop maintained` rebuilds them. Plain StoreModule: the
+	// store-mode logic tests run behind the isolation layer and never reach this module's
+	// own enforcement seek.
+	it('the declared UNIQUE rejects a duplicate of a derived row, and an explicit index finds it', async () => {
+		const db = new Database();
+		const provider = createProvider();
+		db.registerModule('store', new StoreModule(provider));
+		try {
+			await db.exec('create table src (id integer primary key, tag text) using store');
+			await db.exec("insert into src values (1, 'x')");                 // written by the create-fill
+			await db.exec('create table mt (id integer primary key, tag text unique, k text) using store maintained as select id, tag, tag as k from src');
+			await db.exec('create index mt_k on mt (k)');
+			await db.exec("insert into src values (2, 'y')");                 // written by row-time maintenance
+			await db.exec('alter table mt drop maintained');
+
+			await expectThrows(() => db.exec("insert into mt values (10, 'x', 'z')"), /UNIQUE constraint failed/i);
+			expect(await rows(db, "select id from mt where k = 'y'")).to.deep.equal([{ id: 2 }]);
+		} finally {
+			await db.close();
+			await provider.closeAll();
+		}
+	});
+});

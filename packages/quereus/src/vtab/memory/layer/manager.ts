@@ -372,6 +372,25 @@ export class MemoryTableManager {
 		return this.implicitCoveringStructures.get(indexName);
 	}
 
+	/**
+	 * The `tableSchema.indexes` entry for the secondary index enforcing `uc`, for the
+	 * isolation layer's committed-side duplicate check (`VirtualTable.getUniqueConstraintIndex`
+	 * states the contract). Resolved through {@link findIndexForConstraint}, the same
+	 * resolver this table's own enforcement uses, with `allowMvCovering = false`: a
+	 * covering materialized view is another table and cannot be seeked through this
+	 * table's `query()`.
+	 *
+	 * Returns the schema entry itself, under its exact-case name — the scan path resolves
+	 * a seek's index name case-sensitively and raises INTERNAL for one it lacks.
+	 */
+	getUniqueConstraintIndex(uc: UniqueConstraintSchema): IndexSchema | undefined {
+		const covering = this.findIndexForConstraint(this._currentCommittedLayer, uc, false);
+		if (covering?.kind !== 'memory-index') return undefined;
+		const name = covering.index.name;
+		if (name === undefined) return undefined;
+		return this.tableSchema.indexes?.find(idx => idx.name === name);
+	}
+
 	/** Conventional auto-index name for an unnamed UNIQUE constraint, over the LIVE columns. */
 	private implicitIndexNameFor(uc: UniqueConstraintSchema): string {
 		return implicitIndexNameOver(uc, this.tableSchema.columns);

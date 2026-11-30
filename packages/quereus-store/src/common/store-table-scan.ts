@@ -421,15 +421,24 @@ export abstract class StoreTableScan extends StoreTableBase {
 	 * rule-select-access-path.ts). Decoding goes through the engine's shared
 	 * `decodeIdxStr`, so the store, the in-memory vtab, and the isolation overlay all
 	 * read one format. Returns null for the PK/scan sentinels (`_primary_`, `fullscan`,
-	 * `empty`), an idxStr that names no index, or a name absent from `schema.indexes` —
+	 * `empty`), an idxStr that names no index, or a name absent from the index set —
 	 * every one of which routes back to a PK/full-scan arm.
+	 *
+	 * Resolves against the MATERIALIZED schema, so a seek naming a hidden `_uc_*` (handed
+	 * out by `getUniqueConstraintIndex` for the isolation layer's duplicate check) reads
+	 * that index rather than degrading to a filtered data-store scan. The materialized
+	 * list is the engine-facing list plus the hidden indexes, and
+	 * `withImplicitUniqueIndexes` never adds a name already present, so every name the
+	 * planner can emit resolves exactly as it would against `tableSchema`. The planner
+	 * itself (`store-module-access-plan.ts`) keeps reading the engine-facing list, so it
+	 * never chooses a hidden index for a user query.
 	 */
 	protected resolveIndexFromIdxStr(idxStr: string | null): TableIndexSchema | null {
 		const spec = decodeIdxStr(idxStr);
 		if (!spec) return null;
 		const name = spec.indexName;
 		if (!name || name === '_primary_') return null;
-		const indexes = this.tableSchema?.indexes ?? [];
+		const indexes = this.materializedSchema.indexes ?? [];
 		return indexes.find(i => i.name.toLowerCase() === name.toLowerCase()) ?? null;
 	}
 

@@ -1465,9 +1465,13 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 						replacedUnderlyingRow = pkOutcome.replacedUnderlyingRow;
 					}
 
-					const selfPks: SqlValue[][] = pkChanged ? [targetPK, newPK] : [targetPK];
-					const ucResult = await this.checkMergedUniqueConstraints(overlay, coercedValues!, selfPks, tombstoneIndex, args.onConflict, evicted);
-					if (ucResult !== null) return ucResult;
+					// A PK change relocates the row and always owes the merged check; a same-PK
+					// update is gated like the staged-row arm above (see committedRowOwesUniqueCheck).
+					if (pkChanged || await this.committedRowOwesUniqueCheck(targetPK, coercedValues!)) {
+						const selfPks: SqlValue[][] = pkChanged ? [targetPK, newPK] : [targetPK];
+						const ucResult = await this.checkMergedUniqueConstraints(overlay, coercedValues!, selfPks, tombstoneIndex, args.onConflict, evicted);
+						if (ucResult !== null) return ucResult;
+					}
 
 					// For PK-change updates, tombstone the old PK so the underlying row is deleted at flush
 					if (pkChanged) {
@@ -1651,6 +1655,27 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	/** Same-PK UPDATE gate — the engine's shared `uniqueColumnsChanged`, fed the memoized predicates. */
 	private uniqueColumnsChanged(oldRow: Row, newRow: Row): boolean {
 		return uniqueColumnsChanged(this.tableSchema!.uniqueConstraints, oldRow, newRow, uc => this.compileFor(uc)?.referencedColumns);
+	}
+
+	/**
+	 * Same-PK UPDATE gate for a row with no overlay entry: true when the merged UNIQUE
+	 * check is owed. Such a row is in the merged view with exactly its committed values,
+	 * so an update leaving every UNIQUE-relevant column unchanged cannot add a duplicate
+	 * the merged view does not already hold — the staged-row arm's gate and the store's
+	 * own write path rest on the same argument. Costs one primary-key lookup and saves,
+	 * per constraint, an overlay scan and a committed-side lookup. A missing committed
+	 * row owes the check.
+	 *
+	 * NOTE: accepted consequence — the commit flush writes trusted, so two connections can
+	 * each commit one side of a duplicate. An ungated update of an unrelated column of one
+	 * of those rows would have reported the duplicate; the gated one does not, exactly as
+	 * the backends' own same-key gates behave. The gate does not create the duplicate, it
+	 * only stops an update that leaves the constrained columns alone from noticing it.
+	 */
+	private async committedRowOwesUniqueCheck(pk: SqlValue[], newRow: Row): Promise<boolean> {
+		if (!this.tableSchema?.uniqueConstraints?.length) return false;
+		const committed = await this.getUnderlyingRow(pk);
+		return committed === undefined || this.uniqueColumnsChanged(committed, newRow);
 	}
 
 	/**
@@ -1925,12 +1950,18 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	/**
 	 * The secondary index Phase 2 may seek for `uc`, or null to fall back to a full scan.
 	 *
-	 * Seek only when the constraint was synthesized from a `CREATE UNIQUE INDEX`
-	 * (`derivedFromIndex` names a live entry in `tableSchema.indexes`) AND every key
-	 * column's index bytes are keyed under the collation this check ENFORCES under. A
-	 * table-level `unique(a, b)` still falls back to the full scan: it has no index in the
-	 * engine-facing schema at all (the store's `_uc_*` is enforcement-only and invisible
-	 * here), so there is nothing to name in the seek.
+	 * Which index:
+	 *  - a constraint synthesized from a `CREATE UNIQUE INDEX` → that index, when
+	 *    `derivedFromIndex` still names a live entry in `tableSchema.indexes`;
+	 *  - any other (`u integer unique`, table-level `unique (a, b)`) → whatever the
+	 *    underlying module answers through `getUniqueConstraintIndex`. Its enforcing index
+	 *    is usually absent from the engine-facing schema (the store's and memory's hidden
+	 *    `_uc_*`), and only the module knows whether it built one or reused a user index,
+	 *    so the isolation layer never derives the name itself. A module without the hook
+	 *    gets the full scan.
+	 *
+	 * Either way the index must also cover exactly `uc.columns`, and every key column's
+	 * index bytes must be keyed under the collation this check ENFORCES under.
 	 *
 	 * The collation half of the gate is what makes the seek sound rather than merely fast:
 	 * the seek REPLACES the full scan, so a window narrower than the enforcement-equal set
@@ -1957,11 +1988,13 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * nothing else), so a custom equality-only collation is fine.
 	 */
 	private canSeekForConstraint(uc: UniqueConstraintSchema): IndexSchema | null {
-		if (!uc.derivedFromIndex) return null;
-		const index = this.tableSchema?.indexes?.find(i => i.name === uc.derivedFromIndex);
-		if (!index) return null; // DROP INDEX may have retired it before a stale UC object is retired
-		// Enforcement collation per constrained column, positionally aligned with the
-		// index key columns (appendIndexToTableSchema guarantees the alignment).
+		const index = uc.derivedFromIndex
+			// DROP INDEX may have retired it before a stale UC object is retired.
+			? this.tableSchema?.indexes?.find(i => i.name === uc.derivedFromIndex)
+			: this.underlyingTable.getUniqueConstraintIndex?.(uc);
+		if (!index || !indexCoversExactly(index, uc.columns)) return null;
+		// Enforcement collation per constrained column — the collation the module promised
+		// the index honours (for an index-derived UNIQUE it IS the index's COLLATE).
 		const enforcement = uniqueEnforcementCollations(this.tableSchema!, uc);
 		const seekable = uc.columns.every((colIdx, i) => {
 			const column = this.tableSchema!.columns[colIdx];
@@ -2290,6 +2323,17 @@ function satisfiesBound(cmp: number, op: IndexConstraintOp): boolean {
 		case IndexConstraintOp.LE: return cmp <= 0;
 		default: return true;
 	}
+}
+
+/**
+ * True when `index`'s key columns are exactly `columns`, in any order. An index over
+ * any other column set cannot answer a UNIQUE probe: the seek would bind the wrong
+ * columns and miss committed duplicates.
+ */
+function indexCoversExactly(index: IndexSchema, columns: ReadonlyArray<number>): boolean {
+	return index.columns.length === columns.length
+		&& columns.every(col => index.columns.some(c => c.index === col))
+		&& index.columns.every(c => columns.includes(c.index));
 }
 
 /**

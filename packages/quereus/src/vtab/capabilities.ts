@@ -1,5 +1,5 @@
 import type { SqlValue, Row, CompareFn } from '../common/types.js';
-import type { TableSchema } from '../schema/table.js';
+import type { IndexSchema, TableSchema, UniqueConstraintSchema } from '../schema/table.js';
 
 /**
  * How a module's DDL (schema-change) statements behave with respect to the
@@ -260,6 +260,13 @@ export interface IsolationCapableTable {
 	 * @returns Array of per-column comparators, or undefined if index doesn't exist
 	 */
 	getIndexComparator?(indexName: string): CompareFn[] | undefined;
+
+	/**
+	 * The secondary index this table maintains that enforces `uc`, or undefined when
+	 * there is none it can vouch for. See `VirtualTable.getUniqueConstraintIndex` for
+	 * the contract a returned index must meet.
+	 */
+	getUniqueConstraintIndex?(uc: UniqueConstraintSchema): IndexSchema | undefined;
 
 	/**
 	 * Get the primary key column indices in the row.

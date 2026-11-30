@@ -419,6 +419,8 @@ Index maintenance occurs during `update()`:
 - DELETE: Remove index entries for old row from each index store
 - UPDATE: Remove old entries, add new entries
 
+A maintained table's derivation writes go through the backing host (`backing-host.ts`), which writes the data store only, so its index stores lack the derived rows while it is maintained (an index read misses them — tracked in `store-backing-host-skips-secondary-indexes`). `alter table … drop maintained` rebuilds every index store of the table (`StoreModule.retireBackingForAttach`, DDL-committing) before the table becomes user-writable, so UNIQUE enforcement and the isolation layer's duplicate check seek complete indexes.
+
 The module's `getBestAccessPlan()` considers available indexes when evaluating filter constraints.
 
 ## Query Planning

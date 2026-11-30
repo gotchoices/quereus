@@ -2,7 +2,7 @@ import { VirtualTable } from '../table.js';
 import type { AnyVirtualTableModule, EffectiveRowSource, IssuerRowSources, SchemaChangeInfo } from '../module.js';
 import type { Database } from '../../core/database.js';
 import type { Row, SqlValue, CompareFn, UpdateResult } from '../../common/types.js';
-import { type IndexSchema, type TableSchema } from '../../schema/table.js';
+import { type IndexSchema, type TableSchema, type UniqueConstraintSchema } from '../../schema/table.js';
 import { MemoryTableManager } from './layer/manager.js';
 import type { MemoryTableConnection } from './layer/connection.js';
 import { QuereusError } from '../../common/errors.js';
@@ -495,6 +495,11 @@ export class MemoryTable extends VirtualTable {
 			}
 			return typedComparator;
 		});
+	}
+
+	/** The secondary index enforcing `uc` — see `MemoryTableManager.getUniqueConstraintIndex`. */
+	getUniqueConstraintIndex(uc: UniqueConstraintSchema): IndexSchema | undefined {
+		return this.manager.getUniqueConstraintIndex(uc);
 	}
 	// --- End Isolation Layer Support ---
 }

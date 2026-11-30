@@ -64,10 +64,15 @@
  * writes the data store only. A `create table … maintained as` backing DOES
  * carry its declared constraints: CHECK / FK are validated engine-side, and
  * declared secondary UNIQUEs are enforced here, post-batch, via
- * {@link StoreTable.enforceSecondaryUniqueForMaintenance} (the store keeps no
- * index store for UNIQUE anyway — enforcement is the same effective scan its
- * DML path uses). See the engine's `vtab/backing-host.ts` § Constraint
- * validation.
+ * {@link StoreTable.enforceSecondaryUniqueForMaintenance}, which scans the data
+ * store rather than seeking an index. See the engine's `vtab/backing-host.ts`
+ * § Constraint validation.
+ *
+ * The host writes the data store only, so a maintained table's secondary index
+ * stores (an explicit index, or the hidden `_uc_*` behind a declared UNIQUE) do not
+ * hold the derived rows. `StoreModule.retireBackingForAttach` rebuilds them at
+ * detach, before the table becomes user-writable; index reads while the table is
+ * still maintained are tracked in `store-backing-host-skips-secondary-indexes`.
  */
 
 import {

@@ -333,6 +333,17 @@ export abstract class StoreTableConstraints extends StoreTableScan {
 	}
 
 	/**
+	 * The secondary index enforcing `uc`, for the isolation layer's committed-side
+	 * duplicate check (`VirtualTable.getUniqueConstraintIndex` states the contract) — the
+	 * same index this table's own UNIQUE enforcement seeks. The isolation layer names it
+	 * in a FilterInfo, which {@link resolveIndexFromIdxStr} resolves against the
+	 * materialized schema, so a hidden `_uc_*` is read through its own index store.
+	 */
+	getUniqueConstraintIndex(uc: UniqueConstraintSchema): TableIndexSchema | undefined {
+		return this.findIndexForUniqueConstraint(uc);
+	}
+
+	/**
 	 * The `schema.indexes` entry whose physical index store can serve `uc`'s
 	 * conflict search as a point seek, or undefined when none can.
 	 *

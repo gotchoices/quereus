@@ -7237,17 +7237,20 @@ describe('IsolationModule — two-phase merged UNIQUE check (index seek)', () =>
 		expect(ev.map(r => [...r])).to.deep.equal([[1, 5, 5]]);
 	});
 
-	it('an index-derived UNIQUE seeks O(matches) underlying rows — collated or not; a table-level unique scans', async () => {
+	it('a UNIQUE seeks O(matches) underlying rows — index-derived or declared, collated or not; a module without the hook scans', async () => {
 		type UnderlyingTable = Awaited<ReturnType<MemoryTableModule['create']>>;
 		// Counts every row the underlying yields from query(). The overlay is served by a
 		// SEPARATE (default) MemoryTableModule, so Phase 1's overlay scan is not counted —
-		// only the underlying PK lookup and Phase 2's seek/scan are.
+		// only the underlying PK lookup and Phase 2's seek/scan are. `withoutHook` hides
+		// `getUniqueConstraintIndex`, standing in for a module that does not offer it.
 		class CountingMemoryModule extends MemoryTableModule {
 			rowsYielded = 0;
+			constructor(private readonly withoutHook = false) { super(); }
 			private wrap(table: UnderlyingTable): UnderlyingTable {
 				const self = this;
 				return new Proxy(table, {
 					get(target, prop) {
+						if (prop === 'getUniqueConstraintIndex' && self.withoutHook) return undefined;
 						if (prop === 'query') {
 							return async function* (filterInfo: FilterInfo) {
 								for await (const row of target.query!(filterInfo)) {
@@ -7299,20 +7302,64 @@ describe('IsolationModule — two-phase merged UNIQUE check (index seek)', () =>
 			const nocaseCount = counting.rowsYielded;
 			expect(nocaseCount, `a collated index-derived UNIQUE must seek too (yielded ${nocaseCount} of 100)`).to.be.at.most(5);
 
-			// --- Scan arm: a table-level `unique(email)` has no index in the engine-facing
-			// schema at all, so there is nothing to name in a seek and Phase 2 full-scans.
-			// This is the negative control that proves the seek arm is what bounds the count.
-			await cdb.exec(`create table scan_t (id integer primary key, email text, unique(email)) using isolated`);
-			for (let i = 0; i < 100; i++) await cdb.exec(`insert into scan_t values (${i}, 'g${i}@x')`);
+			// --- Seek arm 3: a UNIQUE declared in the table definition. Its enforcing index
+			// (`_uc_Email`) is absent from the engine-facing schema; the module names it through
+			// getUniqueConstraintIndex, under its exact-case name (memory resolves a seek's
+			// index name case-sensitively and raises INTERNAL for one it lacks).
+			await cdb.exec(`create table decl_t (id integer primary key, Email text unique) using isolated`);
+			for (let i = 0; i < 100; i++) await cdb.exec(`insert into decl_t values (${i}, 'g${i}@x')`);
 
-			const tc = await ciso.connect(cdb, undefined, 'isolated', 'main', 'scan_t', {} as BaseModuleConfig) as IsolatedTable;
+			const td = await ciso.connect(cdb, undefined, 'isolated', 'main', 'decl_t', {} as BaseModuleConfig) as IsolatedTable;
 			counting.rowsYielded = 0;
-			await tc.update({ operation: 'insert', values: [1000, 'fresh3@x'] });   // no collision
-			const scanCount = counting.rowsYielded;
-			expect(scanCount, `a non-index-derived UNIQUE must decline the seek and full-scan (yielded ${scanCount})`).to.be.at.least(100);
+			await td.update({ operation: 'insert', values: [1000, 'fresh3@x'] });   // no collision
+			const declCount = counting.rowsYielded;
+			expect(declCount, `a declared UNIQUE must seek its module-named index (yielded ${declCount} of 100)`).to.be.at.most(5);
+			// The seek still finds a committed duplicate.
+			const dup = await td.update({ operation: 'insert', values: [1001, 'g5@x'] });
+			expect(dup.status, 'a committed duplicate must be found through the seek').to.equal('constraint');
+
+			// --- Scan arm: the same declared UNIQUE under a module without the hook must
+			// full-scan. The negative control proving the hook is what bounds the count.
+			const hidden = new CountingMemoryModule(true);
+			const hiso = new IsolationModule({ underlying: hidden });
+			cdb.registerModule('isolated_nohook', hiso);
+			await cdb.exec(`create table scan_t (id integer primary key, Email text unique) using isolated_nohook`);
+			for (let i = 0; i < 100; i++) await cdb.exec(`insert into scan_t values (${i}, 'h${i}@x')`);
+
+			const tc = await hiso.connect(cdb, undefined, 'isolated_nohook', 'main', 'scan_t', {} as BaseModuleConfig) as IsolatedTable;
+			hidden.rowsYielded = 0;
+			await tc.update({ operation: 'insert', values: [1000, 'fresh4@x'] });   // no collision
+			const scanCount = hidden.rowsYielded;
+			expect(scanCount, `a module without getUniqueConstraintIndex must full-scan (yielded ${scanCount})`).to.be.at.least(100);
 		} finally {
 			await cdb.close();
 		}
+	});
+
+	it('the same-key update gate on committed-only rows: unrelated columns pass, a changed UNIQUE or predicate column is still checked', async () => {
+		// Every UPDATE below targets a row with no overlay entry yet, so each one runs the
+		// committed-only arm's gate against the committed row.
+		await db.exec(`create table g (id integer primary key, u integer unique, v text) using isolated`);
+		await db.exec(`insert into g values (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')`);
+		await db.exec(`create table p (id integer primary key, u integer, active integer) using isolated`);
+		await db.exec(`create unique index pu on p(u) where active = 1`);
+		await db.exec(`insert into p values (1, 10, 1), (2, 10, 0)`);
+
+		const failure = async (sql: string): Promise<string> => {
+			try { await db.exec(sql); } catch (e) { return (e as Error).message; }
+			return '';
+		};
+
+		await db.exec('begin');
+		await db.exec(`update g set v = v || '!' where id = 1`);   // unconstrained column only
+		expect(await failure(`update g set u = 20 where id = 3`), 'moving u onto a committed value')
+			.to.match(/UNIQUE constraint failed/i);
+		expect(await failure(`update p set active = 1 where id = 2`), 'moving into a partial UNIQUE\'s scope')
+			.to.match(/UNIQUE constraint failed/i);
+		await db.exec('commit');
+
+		const rows = await asyncIterableToArray(db.eval(`select id, u, v from g order by id`));
+		expect(rows.map(r => [r.id, r.u, r.v])).to.deep.equal([[1, 10, 'a!'], [2, 20, 'b'], [3, 30, 'c']]);
 	});
 });
 

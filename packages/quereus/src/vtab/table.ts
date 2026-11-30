@@ -2,7 +2,7 @@ import type { AnyVirtualTableModule, EffectiveRowSource, IssuerRowSources, Schem
 import type { Database } from '../core/database.js';
 import type { TableSchema } from '../schema/table.js';
 import type { MaybePromise, Row, SqlValue, CompareFn, UpdateResult } from '../common/types.js';
-import type { IndexSchema } from '../schema/table.js';
+import type { IndexSchema, UniqueConstraintSchema } from '../schema/table.js';
 import type { FilterInfo } from './filter-info.js';
 import type { RowOp } from '../common/types.js';
 import type { ConflictResolution } from '../common/constants.js';
@@ -389,4 +389,23 @@ export abstract class VirtualTable {
 	 * @returns Array of per-column comparators, or undefined if index doesn't exist
 	 */
 	getIndexComparator?(indexName: string): CompareFn[] | undefined;
+
+	/**
+	 * The secondary index this table maintains that enforces `uc`, for the isolation
+	 * layer's committed-side duplicate check — or undefined when there is none it can
+	 * vouch for. Answered from the module's own index set, which may hold indexes the
+	 * engine-facing {@link tableSchema} does not list (a hidden per-constraint index).
+	 *
+	 * A returned index must satisfy all of:
+	 *  - its key columns are exactly `uc.columns` (any order; the seek binds each by column);
+	 *  - it holds an entry for every stored row inside `uc`'s scope (an unfiltered index,
+	 *    or one filtered by `uc`'s own predicate);
+	 *  - an equality seek on it returns every stored row equal to the probe under the
+	 *    collation `uc` is enforced under (`uniqueEnforcementCollations`);
+	 *  - `query()` resolves its `name` when a FilterInfo names it in `idx=<name>(…)`, even
+	 *    if the name is absent from the engine-facing `tableSchema.indexes`.
+	 *
+	 * The method's presence is the capability: a module without it gets a full scan.
+	 */
+	getUniqueConstraintIndex?(uc: UniqueConstraintSchema): IndexSchema | undefined;
 }

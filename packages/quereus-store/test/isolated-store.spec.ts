@@ -20,6 +20,7 @@ import {
 	InMemoryKVStore,
 	type KVStoreProvider,
 } from '../src/index.js';
+import { CountingKVStore, createCountingProvider } from '../src/testing/kv-counting-store.js';
 
 /**
  * Creates an in-memory KVStoreProvider for testing.
@@ -1444,6 +1445,50 @@ describe('Isolated Store Module', () => {
 			const row = await db.get(`SELECT val FROM t_upu WHERE id = 1`);
 			expect(row?.val).to.equal('updated');
 		});
+	});
+
+	describe('committed-side UNIQUE check seeks the enforcing index', () => {
+		// The isolation layer's Phase 2 asks the store which index enforces each rule
+		// (`getUniqueConstraintIndex`) and seeks it. Counted on the DATA store: a seek walks
+		// the (uncounted) index store and resolves its few entries by point reads, so
+		// data-store iteration stays near zero; a seek that silently degrades to the
+		// filtered full scan — the store resolving the hidden `_uc_*` name against the
+		// engine-facing schema, which does not list it — iterates every committed row.
+		const ROWS = 200;
+		const arms = [
+			{ label: 'a column-level UNIQUE', ddl: [`create table t (id integer primary key, a integer unique, b integer) using store`] },
+			{ label: 'a table-level unique (a, b)', ddl: [`create table t (id integer primary key, a integer, b integer, unique (a, b)) using store`] },
+			{ label: 'a CREATE UNIQUE INDEX', ddl: [`create table t (id integer primary key, a integer, b integer) using store`, `create unique index t_a on t (a)`] },
+		];
+
+		for (const arm of arms) {
+			it(`${arm.label}: one insert reads O(matches) committed rows, and a duplicate is still rejected`, async () => {
+				const dataStores = new Map<string, CountingKVStore>();
+				const cprovider = createCountingProvider(dataStores);
+				const cdb = new Database();
+				const cmod = createIsolatedStoreModule({ provider: cprovider });
+				cdb.registerModule('store', cmod);
+				try {
+					for (const ddl of arm.ddl) await cdb.exec(ddl);
+					await cdb.exec(`insert into t values ${
+						Array.from({ length: ROWS }, (_, i) => `(${i}, ${i}, ${i})`).join(', ')}`);
+
+					const data = dataStores.get('main.t')!;
+					await cdb.exec('begin');
+					data.reset();
+					await cdb.exec(`insert into t values (${ROWS + 1}, ${ROWS + 1}, ${ROWS + 1})`);   // no collision
+					expect(data.iterateEntryCount, `committed rows iterated (of ${ROWS})`).to.be.at.most(5);
+
+					let err: Error | null = null;
+					try { await cdb.exec(`insert into t values (${ROWS + 2}, 5, 5)`); } catch (e) { err = e as Error; }
+					expect(err?.message ?? '', 'a committed duplicate is found through the seek').to.match(/UNIQUE constraint failed/i);
+					await cdb.exec('rollback');
+				} finally {
+					await cmod.closeAll();
+					await cprovider.closeAll();
+				}
+			});
+		}
 	});
 
 	describe('INSERT OR REPLACE co-occurrence: PK collision AND secondary-UNIQUE collision', () => {
