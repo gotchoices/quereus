@@ -476,7 +476,7 @@ export async function withFkCascadeReentry<T>(db: Database, fn: () => Promise<T>
 export type FkChildWrite = 'delete' | 'setNull' | 'setDefault';
 
 function fkChildTarget(childTable: TableSchema): string {
-	return `"${childTable.schemaName}"."${childTable.name}"`;
+	return `${quoteIdentifier(childTable.schemaName)}.${quoteIdentifier(childTable.name)}`;
 }
 
 /**
@@ -492,7 +492,7 @@ export function fkChildWriteHead(childTable: TableSchema, fk: ForeignKeyConstrai
 		case 'delete':
 			return `DELETE FROM ${qualifiedChildTable}`;
 		case 'setNull': {
-			const setClauses = fk.columns.map(idx => `"${childTable.columns[idx].name}" = NULL`).join(', ');
+			const setClauses = fk.columns.map(idx => `${quoteIdentifier(childTable.columns[idx].name)} = NULL`).join(', ');
 			return `UPDATE ${qualifiedChildTable} SET ${setClauses}`;
 		}
 		case 'setDefault': {
@@ -500,10 +500,10 @@ export function fkChildWriteHead(childTable: TableSchema, fk: ForeignKeyConstrai
 				const col = childTable.columns[idx];
 				const defaultVal = col.defaultValue;
 				if (defaultVal === null || defaultVal === undefined) {
-					return `"${col.name}" = NULL`;
+					return `${quoteIdentifier(col.name)} = NULL`;
 				}
 				// defaultValue is always an AST Expression — stringify it
-				return `"${col.name}" = (${expressionToString(defaultVal)})`;
+				return `${quoteIdentifier(col.name)} = (${expressionToString(defaultVal)})`;
 			}).join(', ');
 			return `UPDATE ${qualifiedChildTable} SET ${setClauses}`;
 		}
@@ -541,7 +541,7 @@ export function fkCascadeUpdateHead(
 	matches: readonly FkColumnMatch[],
 	moves: readonly FkKeyMove[],
 ): { head: string; params: SqlValue[] } {
-	const columns = fk.columns.map(idx => `"${childTable.columns[idx].name}"`);
+	const columns = fk.columns.map(idx => quoteIdentifier(childTable.columns[idx].name));
 	const { set, params } = moves.length === 1
 		? directCascadeSet(columns, moves[0])
 		: columns.length === 1
