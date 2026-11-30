@@ -959,7 +959,9 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/**
 	 * @internal Runs `body`, then finalizes the implicit transaction once it ends. The
 	 * row source unwinds first. An early `return()` skips the `catch`, so stopping a
-	 * statement early commits it. A failing commit or rollback replaces any error
+	 * statement early commits it — unless closing the row source throws (a DML
+	 * statement's end-of-statement work failing), which lands in the `catch` and rolls
+	 * back. A failing commit or rollback replaces any error
 	 * `body` threw. Caller holds the execution mutex.
 	 *
 	 * NOTE: a separate generator so the nested trace path can share it, which costs one

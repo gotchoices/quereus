@@ -983,7 +983,8 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 	 * FK actions + events).
 	 *
 	 * - `statement` (ABORT default / IGNORE / REPLACE / ROLLBACK): one
-	 *   statement-scope savepoint, released after the loop completes and
+	 *   statement-scope savepoint, released after the loop completes (or the
+	 *   consumer stops pulling, which keeps the rows processed so far) and
 	 *   rolled-back-and-released on ANY throw escaping the loop — whether from
 	 *   the source iterator (e.g. a ConstraintCheckNode above the executor
 	 *   raising NOT NULL / CHECK before a row is yielded) or from `processRow`
@@ -1033,10 +1034,53 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 			await ctx.db._createSavepointBroadcast(stmtSavepointName);
 		}
 
+		// End-of-statement boundary. First the batched parent-side RESTRICT
+		// probe (fail fast — skip wasted MV work on a violation), then the
+		// deferred maintenance (residual key batch + full-rebuild set), after every
+		// row has been applied (so each recompute/rebuild reads all this statement's
+		// writes). Both run BEFORE the statement savepoint releases, so a failure
+		// rolls the whole statement back when there is one. A no-op when nothing
+		// deferred.
+		//
+		// This also runs when a failure kept the earlier rows. Those rows must still
+		// pass the batched RESTRICT probe, which is their only enforcement, and their
+		// deferred residual/full-rebuild MVs must not lag the surviving source rows
+		// (read(MV) != evaluate(body)). The failing row's own per-row savepoint
+		// already reverted its writes, so the flush recomputes over exactly the
+		// surviving rows (a reverted row's accumulated key is harmless — its
+		// recompute is value-identical and suppressed). A flush failure there is a
+		// genuine error and supersedes the conflict error, matching "a maintenance
+		// error fails the source write".
+		//
+		// And it runs when the consumer stops pulling (`return()` at the yield): the
+		// rows processed so far are complete and stay, so they get the same
+		// enforcement and maintenance; a failure here surfaces from `return()`.
+		const finishStatement = async (): Promise<void> => {
+			try {
+				if (flushFkBatch) {
+					await flushFkBatch();
+				}
+				if (deferredRebuilds.size > 0 || residualBatch.size > 0) {
+					await ctx.db._flushDeferredMaintenance(deferredRebuilds, residualBatch, backingConnCache);
+				}
+				if (stmtSavepointName) {
+					await ctx.db._releaseSavepointBroadcast(stmtSavepointName);
+				}
+			} catch (e) {
+				if (stmtSavepointName) {
+					await ctx.db._rollbackAndReleaseSavepointBroadcast(stmtSavepointName);
+				}
+				throw e;
+			}
+		};
+
 		try {
 			// Set when a failure stops the loop but keeps the rows before it: the
 			// statement still finishes normally, then raises this.
 			let keptRowsFailure: { error: unknown } | undefined;
+			// Set once the loop has run out or thrown; still false in the inner `finally`
+			// only when the generator was closed at its yield.
+			let loopSettled = false;
 			const deferredQueue = ctx.db.getDeferredConstraints();
 			// Re-read after each row is done (yield included), so the window holds the next
 			// pull's checks and nothing that row's own write or its consumer queued.
@@ -1100,7 +1144,9 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 					}
 					queuedBeforePull = deferredQueue.lastQueuedSeq();
 				}
+				loopSettled = true;
 			} catch (e) {
+				loopSettled = true;
 				if (!keepsEarlierRows(savepointMode, e)) {
 					if (stmtSavepointName) {
 						await ctx.db._rollbackAndReleaseSavepointBroadcast(stmtSavepointName);
@@ -1108,41 +1154,14 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 					throw e;
 				}
 				keptRowsFailure = { error: e };
+			} finally {
+				// Closed early: the for-await has already closed the source.
+				if (!loopSettled) {
+					await finishStatement();
+				}
 			}
 
-			// End-of-statement boundary. First the batched parent-side RESTRICT
-			// probe (fail fast — skip wasted MV work on a violation), then the
-			// deferred maintenance (residual key batch + full-rebuild set), after every
-			// row has been applied (so each recompute/rebuild reads all this statement's
-			// writes). Both run BEFORE the statement savepoint releases, so a failure
-			// rolls the whole statement back when there is one. A no-op when nothing
-			// deferred.
-			//
-			// This also runs when a failure kept the earlier rows. Those rows must still
-			// pass the batched RESTRICT probe, which is their only enforcement, and their
-			// deferred residual/full-rebuild MVs must not lag the surviving source rows
-			// (read(MV) != evaluate(body)). The failing row's own per-row savepoint
-			// already reverted its writes, so the flush recomputes over exactly the
-			// surviving rows (a reverted row's accumulated key is harmless — its
-			// recompute is value-identical and suppressed). A flush failure there is a
-			// genuine error and supersedes the conflict error, matching "a maintenance
-			// error fails the source write".
-			try {
-				if (flushFkBatch) {
-					await flushFkBatch();
-				}
-				if (deferredRebuilds.size > 0 || residualBatch.size > 0) {
-					await ctx.db._flushDeferredMaintenance(deferredRebuilds, residualBatch, backingConnCache);
-				}
-				if (stmtSavepointName) {
-					await ctx.db._releaseSavepointBroadcast(stmtSavepointName);
-				}
-			} catch (e) {
-				if (stmtSavepointName) {
-					await ctx.db._rollbackAndReleaseSavepointBroadcast(stmtSavepointName);
-				}
-				throw e;
-			}
+			await finishStatement();
 
 			if (keptRowsFailure) {
 				throw keptRowsFailure.error;

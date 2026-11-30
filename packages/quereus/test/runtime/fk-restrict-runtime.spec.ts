@@ -371,6 +371,29 @@ describe('runtime FK RESTRICT pre-check', () => {
 		void expect(rows).to.deep.equal([{ id: 1 }, { id: 2 }]);
 	});
 
+	it('batched path: a RETURNING consumer that stops early still gets the statement-end probe', async () => {
+		await db.exec(`
+			create table ap (id integer primary key);
+			create table ac (id integer primary key, pid integer references ap(id) on delete restrict);
+			insert into ap values (1), (2), (3);
+			insert into ac values (10, 1), (20, 2), (30, 3);
+		`);
+
+		// Breaking out closes the DML generator at its first yield. Parent 1 is already
+		// deleted by then; the probe must still run over it and void the statement
+		// instead of the implicit transaction committing an orphaned child.
+		await expectThrows(async () => {
+			for await (const _row of db.eval('delete from ap returning id')) break;
+		}, "violates RESTRICT from 'ac'");
+
+		const parents: Record<string, unknown>[] = [];
+		for await (const r of db.eval('select id from ap order by id')) parents.push(r);
+		void expect(parents).to.deep.equal([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		const children: Record<string, unknown>[] = [];
+		for await (const r of db.eval('select id, pid from ac order by id')) children.push(r);
+		void expect(children).to.deep.equal([{ id: 10, pid: 1 }, { id: 20, pid: 2 }, { id: 30, pid: 3 }]);
+	});
+
 	it('batched path: a violation past the first 500-key probe chunk still fires and rolls back', async () => {
 		// The flush probes accumulated keys in RESTRICT_BATCH_CHUNK (500)-key
 		// slices. With >500 deleted parents the loop runs a second probe; a child

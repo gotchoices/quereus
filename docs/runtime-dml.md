@@ -25,7 +25,8 @@ operation-specific body. It runs in one of three modes (`DmlSavepointMode`):
 
 - **`statement`** (ABORT default / IGNORE / REPLACE / ROLLBACK): a single
   statement-scope savepoint (`__stmt_atomic_N`) is opened before the row loop,
-  released after it completes, and rolled-back-and-released on **any** throw
+  released after it completes (or the consumer stops reading — see below), and
+  rolled-back-and-released on **any** throw
   escaping the loop — whether from the source iterator (a `ConstraintCheckNode`
   above the executor raising NOT NULL / CHECK / parent-side FK RESTRICT before a
   row is yielded) or from `processRow` (a vtab-returned constraint, or the
@@ -60,12 +61,13 @@ written. A row adds its keys to the batched RESTRICT probe only after it complet
 the probe does not report children of a parent key the row failed to move.
 
 At the **end-of-statement boundary** — after the row loop completes and **before**
-any statement savepoint releases — the generator drains its
-per-statement *deferred full-rebuild set* via `Database._flushDeferredRebuilds`.
-Only the full-rebuild materialized-view arm is deferred there (the bounded-delta
-arms apply per row inside `processRow`); each source row that touched a
-full-rebuild MV marked it dirty, and the flush rebuilds each such MV exactly once.
-Inside the statement savepoint, a failed rebuild rolls the whole statement back, and
+any statement savepoint releases — the generator runs the batched RESTRICT probe
+(see [Batched RESTRICT](#batched-restrict)), then drains its per-statement deferred
+materialized-view work (the residual key batch and the full-rebuild set) via
+`Database._flushDeferredMaintenance`. The `'inverse-projection'` arm applies per row
+inside `processRow`; each source row that touched a deferred MV recorded its keys or
+marked it dirty, and the flush maintains each such MV once.
+Inside the statement savepoint, a failed flush rolls the whole statement back, and
 a statement that aborts mid-loop never reaches the flush (so a dirtied-then-aborted
 MV leaves its backing untouched). FAIL mode still runs the flush after the loop, but
 having no statement savepoint, a flush failure there does not unwind the
@@ -75,6 +77,17 @@ error, so an MV does not lag the surviving rows. `statementAndRow` still has its
 statement savepoint at that point, so a flush failure there rolls the whole statement
 back and supersedes the FAIL. See `docs/incremental-maintenance.md` § end-of-statement
 flush.
+
+**An abandoned statement keeps the rows it processed.** When the consumer of a
+`… returning` statement stops reading (a `for await` that `break`s calls the
+generator's `return()`), every row yielded so far is complete: `processRow` has
+returned and its per-row savepoint, if any, is released. The generator then runs the
+same end-of-statement work over those rows — RESTRICT probe, deferred maintenance,
+statement savepoint release — before it finishes. If that work fails, the statement
+savepoint rolls back and the error surfaces from `return()`, so the consumer's `break`
+raises it and an autocommit statement's implicit transaction rolls back. Without this,
+the implicit transaction would commit rows that skipped their RESTRICT probe and leave
+deferred materialized views lagging their sources.
 
 The savepoint helpers used are always the broadcast variants
 (`_createSavepointBroadcast` / `_releaseSavepointBroadcast` /
@@ -293,3 +306,5 @@ as a per-row abort. The REPLACE-eviction path (`processEvictions`) always stays 
 The one observable divergence: a consumer streaming `RETURNING` rows sees **all** rows
 yielded before the violation aborts the statement, instead of only the rows preceding the
 violating one — transient output before an error that voids the statement either way.
+A consumer that stops reading early still gets the probe, over the rows processed before
+it stopped (see [Statement-Level Atomicity](#statement-level-atomicity)).
