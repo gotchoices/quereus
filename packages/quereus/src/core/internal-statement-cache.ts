@@ -6,11 +6,16 @@ import type { Statement } from './statement.js';
 const log = createLogger('core:internal-stmt-cache');
 
 /**
- * Default LRU capacity. The working set is one or two statement shapes per FK
- * edge (one probe + one cascade DML), so 64 comfortably covers a wide FK graph
+ * Default LRU capacity. The per-row working set is one or two statement shapes per
+ * FK edge (one probe + one cascade DML), so 64 comfortably covers a wide FK graph
  * before any eviction. Kept modest so a pathological schema cannot pin an
  * unbounded number of compiled statements.
  */
+// NOTE: the per-statement action batch (`runtime/fk-statement-batch.ts`) adds up to ten
+// shapes per propagating key (key lists padded to 1, 2, 4, …, 512). A table with several
+// such keys deleted in varied batch sizes can fill the cap and evict; an eviction only
+// costs a recompile. If `stats.evictions` climbs in a real workload, raise the cap or
+// pad to powers of four.
 const DEFAULT_CACHE_CAP = 64;
 
 /**

@@ -553,16 +553,15 @@ describe('Performance sentinels', function () {
 	describe('FK cascade bulk parent delete', function () {
 		this.timeout(60_000);
 
-		it('cascade-deletes 500 parents each with a child, reusing cached statements', async () => {
-			// Every deleted parent row fires one per-row internal statement, the
-			// cascade `delete from child where parent_id = ?`. The transitive
-			// RESTRICT pre-walk (`select * from child where parent_id = ?`) is skipped
-			// because no RESTRICT key is reachable — pinned by the execution count.
-			// Without the internal statement cache each execution is a fresh parse +
-			// plan + emit per parent row; the cache compiles each shape once and
-			// rebinds. The miss bound is the cache sentinel (a cache bypass makes
-			// misses scale with row count); the timing bound is generous CI headroom
-			// that only trips on a catastrophic regression.
+		it('cascade-deletes 600 parents each with a child in one child statement per chunk of keys', async () => {
+			// The cascade runs once for the whole statement: `delete from cchild where
+			// parent_id in (…)` over every deleted parent key, in chunks of at most 512
+			// keys (each padded to a power of two), so N = 600 is two child statements —
+			// not one per parent row. The transitive RESTRICT pre-walk is skipped because
+			// no RESTRICT key is reachable, and the nested child DELETE has no inbound keys
+			// of its own, so the count is exactly the chunk count. Busy fallbacks are
+			// counted too: they are statements compiled outside the cache. The timing
+			// bound is generous CI headroom that only trips on a catastrophic regression.
 			const db = new Database();
 			try {
 				await db.exec(`
@@ -571,8 +570,8 @@ describe('Performance sentinels', function () {
 					create table cchild (id integer primary key, parent_id integer,
 						foreign key (parent_id) references cparent(id) on delete cascade);
 				`);
-				const N = 500;
-				const BATCH = 250;
+				const N = 600;
+				const BATCH = 200;
 				for (let i = 0; i < N; i += BATCH) {
 					const parents = Array.from({ length: BATCH }, (_, j) => `(${i + j + 1}, 'p${i + j + 1}')`).join(', ');
 					await db.exec(`insert into cparent values ${parents}`);
@@ -592,14 +591,10 @@ describe('Performance sentinels', function () {
 				expect(parentRows[0].cnt).to.equal(0);
 				expect(childRows[0].cnt, 'every child cascaded away').to.equal(0);
 
-				// Each per-row shape compiled ONCE and was then reused across all rows:
-				// the miss delta is a small constant (a couple of shapes), not O(N).
-				const missDelta = after.misses - before.misses;
-				const hitDelta = after.hits - before.hits;
-				expect(missDelta, `only a couple of shapes compiled (saw ${missDelta} misses)`).to.be.below(10);
-				const executions = hitDelta + missDelta;
-				expect(executions, `one cascade statement per parent, no pre-walk read (saw ${executions})`)
-					.to.be.at.least(N).and.below(N + 10);
+				const executions = (after.hits - before.hits) + (after.misses - before.misses)
+					+ (after.busyFallbacks - before.busyFallbacks);
+				expect(executions, `one cascade statement per chunk of 512 keys, no pre-walk read (saw ${executions})`)
+					.to.equal(Math.ceil(N / 512));
 				expect(elapsed).to.be.below(5000,
 					`cascade delete of ${N} parent+child pairs took ${elapsed.toFixed(1)} ms`);
 			} finally {

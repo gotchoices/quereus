@@ -21,7 +21,17 @@ import { withAsyncRowContext } from '../context-helpers.js';
 import { REPR_STRICT } from '../strict-flags.js';
 import { assertRowConforms } from '../strict-representation.js';
 import type { RowDescriptor } from '../../planner/nodes/plan-node.js';
-import { executeForeignKeyActionsAndLens, assertTransitiveRestrictsForParentMutation, createParentRestrictBatch, accumulateParentRestrictKeys, flushParentRestrictBatch, type ParentRestrictBatch } from '../foreign-key-actions.js';
+import { executeForeignKeyActionsAndLens, assertTransitiveRestrictsForParentMutation } from '../foreign-key-actions.js';
+import {
+	createParentRestrictBatch,
+	createFkActionBatch,
+	accumulateFkBatchKeys,
+	flushParentRestrictBatch,
+	flushFkActionBatch,
+	getBatchableFkActions,
+	type ParentRestrictBatch,
+	type FkActionBatch,
+} from '../fk-statement-batch.js';
 import { getBatchableRestrictFks } from '../../planner/building/foreign-key-builder.js';
 import { composeCombinedDescriptor } from '../descriptor-helpers.js';
 import { RowOpFlag, tableDeclaresFailConflict } from '../../schema/table.js';
@@ -66,6 +76,20 @@ type DmlSavepointMode = 'statement' | 'row' | 'statementAndRow';
 function selectSavepointMode(onConflict: ConflictResolution | undefined, tableSchema: TableSchema): DmlSavepointMode {
 	if (onConflict === ConflictResolution.FAIL) return 'row';
 	return onConflict === undefined && tableDeclaresFailConflict(tableSchema) ? 'statementAndRow' : 'statement';
+}
+
+/**
+ * A DELETE/UPDATE execution's per-statement foreign-key key batches and their
+ * end-of-statement flush (docs/runtime-dml.md § Batched RESTRICT, § Batched FK actions).
+ * Built per execution, never on the emit closure, so a re-run prepared statement starts empty.
+ */
+interface StatementFkBatches {
+	/** Set when every inbound key is a batchable RESTRICT; replaces the per-row pre-walk. */
+	readonly restrict?: ParentRestrictBatch;
+	/** Set when the inbound propagating keys run once per statement; replaces the per-row actions. */
+	readonly actions?: FkActionBatch;
+	/** The RESTRICT flush, then the action flush; undefined when the statement batches nothing. */
+	readonly flush?: () => Promise<void>;
 }
 
 /** Whether the rows applied before `error` survive it. */
@@ -1016,11 +1040,11 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		deferredRebuilds: Set<string>,
 		residualBatch: ResidualKeyBatch,
 		backingConnCache: BackingConnectionCache,
-		// Set only when the statement uses batched parent-side RESTRICT
-		// enforcement (see getBatchableRestrictFks): flushes the accumulated
-		// key batch at the end-of-statement boundary. The gate excludes OR FAIL,
-		// so a non-null flush always runs under the statement savepoint.
-		flushFkBatch?: () => Promise<void>,
+		// Set only when the statement batches parent-side FK work (see
+		// StatementFkBatches): flushes the accumulated key batches at the
+		// end-of-statement boundary. Both gates exclude OR FAIL, so a non-null
+		// flush always runs under the statement savepoint.
+		flushFkBatches?: () => Promise<void>,
 	): AsyncIterable<Row> {
 		// Wrap the whole statement so a mid-statement failure unwinds partial writes
 		// from earlier rows; `row` mode keeps prior rows, so it relies on the per-row
@@ -1035,15 +1059,17 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		}
 
 		// End-of-statement boundary. First the batched parent-side RESTRICT
-		// probe (fail fast — skip wasted MV work on a violation), then the
-		// deferred maintenance (residual key batch + full-rebuild set), after every
-		// row has been applied (so each recompute/rebuild reads all this statement's
-		// writes). Both run BEFORE the statement savepoint releases, so a failure
-		// rolls the whole statement back when there is one. A no-op when nothing
-		// deferred.
+		// probe (fail fast — skip wasted MV work on a violation), then the batched
+		// FK actions, then the deferred maintenance (residual key batch +
+		// full-rebuild set), after every row and every cascade has been applied (so
+		// each recompute/rebuild reads all this statement's writes, and a full-rebuild
+		// view over parent and child rebuilds once, against the post-cascade state).
+		// All run BEFORE the statement savepoint releases, so a failure rolls the
+		// whole statement back when there is one. A no-op when nothing deferred.
 		//
 		// This also runs when a failure kept the earlier rows. Those rows must still
-		// pass the batched RESTRICT probe, which is their only enforcement, and their
+		// pass the batched RESTRICT probe, which is their only enforcement, get the
+		// cascades the action batch deferred for them, and their
 		// deferred residual/full-rebuild MVs must not lag the surviving source rows
 		// (read(MV) != evaluate(body)). The failing row's own per-row savepoint
 		// already reverted its writes, so the flush recomputes over exactly the
@@ -1057,8 +1083,8 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		// enforcement and maintenance; a failure here surfaces from `return()`.
 		const finishStatement = async (): Promise<void> => {
 			try {
-				if (flushFkBatch) {
-					await flushFkBatch();
+				if (flushFkBatches) {
+					await flushFkBatches();
 				}
 				if (deferredRebuilds.size > 0 || residualBatch.size > 0) {
 					await ctx.db._flushDeferredMaintenance(deferredRebuilds, residualBatch, backingConnCache);
@@ -1509,6 +1535,31 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		}
 	}
 
+	/**
+	 * Builds one DELETE/UPDATE execution's {@link StatementFkBatches}. The RESTRICT gate's
+	 * decision was also made on the plan side, which skipped the per-row `NOT EXISTS`
+	 * checks; the action gate is runtime-only. The two never both admit a statement today,
+	 * but the flush order (RESTRICT, then actions) holds regardless.
+	 */
+	function createStatementFkBatches(ctx: RuntimeContext, operation: 'delete' | 'update'): StatementFkBatches {
+		const restrictFks = getBatchableRestrictFks(ctx.db, tableSchema, operation, plan.onConflict, plan.lensRouted);
+		const restrict = restrictFks ? createParentRestrictBatch(tableSchema, restrictFks) : undefined;
+		const actionFks = getBatchableFkActions(ctx.db, tableSchema, operation, plan.onConflict, plan.lensRouted);
+		const actions = actionFks?.length ? createFkActionBatch(tableSchema, actionFks) : undefined;
+		if (!restrict && !actions) return {};
+		const flush = async (): Promise<void> => {
+			if (restrict) await flushParentRestrictBatch(ctx.db, tableSchema, operation, restrict);
+			// NOTE: accepted tradeoff — the actions run under the statement savepoint, so a
+			// failing child write (a FailConflictError from a child that declares `on conflict
+			// fail` included) undoes every row of the statement, where per-row actions on a
+			// parent that declares FAIL kept the rows before the failing one. One statement per
+			// key weighed over per-row FAIL granularity for cascades; revisit if a caller needs
+			// a cascaded FAIL to keep the parent's earlier rows.
+			if (actions) await flushFkActionBatch(ctx.db, tableSchema, operation, actions, ctx.signal);
+		};
+		return { restrict, actions, flush };
+	}
+
 	// UPDATE ----------------------------------------------------
 	async function* runUpdate(ctx: RuntimeContext, rows: AsyncIterable<Row>, ...contextEvaluators: Array<(ctx: RuntimeContext) => OutputValue>): AsyncIterable<Row> {
 		// A no-op today: both plan runners (Database._executeSingleStatement and
@@ -1527,15 +1578,10 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		const deferredRebuilds = new Set<string>();
 		const residualBatch: ResidualKeyBatch = new Map();
 
-		// Batched parent-side RESTRICT enforcement (per-execution state, never on
-		// the emit closure — a re-run prepared statement must start empty). When
-		// the gate admits the statement, the per-row transitive pre-walk is
-		// replaced by key accumulation + one chunked probe per FK at the
-		// end-of-statement boundary. The plan side made the same gate decision
-		// and skipped the per-row NOT EXISTS checks.
-		const batchableFks = getBatchableRestrictFks(
-			ctx.db, tableSchema, 'update', plan.onConflict, plan.lensRouted);
-		const fkRestrictBatch = batchableFks ? createParentRestrictBatch(tableSchema, batchableFks) : undefined;
+		// Batched parent-side FK work: when a gate admits the statement, the per-row
+		// transitive pre-walk (RESTRICT) or the per-row actions are replaced by key
+		// accumulation and one chunked statement per key at the end-of-statement boundary.
+		const fkBatches = createStatementFkBatches(ctx, 'update');
 
 		// Physical Halloween avoidance: unless the target module guarantees per-scan
 		// snapshot isolation, fully drain the source match set (closing the scan
@@ -1547,15 +1593,15 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		// anyway); memory tables set scanSnapshotIsolation and keep streaming.
 		yield* runWithStatementSavepoints(
 			ctx, vtab, resolveDmlRowSource(ctx, rows, savepointMode, !moduleHasScanSnapshotIsolation(ctx, tableSchema)),
-			(flatRow, checks) => processUpdateRow(ctx, vtab, needsAutoEvents, flatRow, checks, contextRow, writeScope, backingConnCache, deferredRebuilds, residualBatch, fkRestrictBatch),
+			(flatRow, checks) => processUpdateRow(ctx, vtab, needsAutoEvents, flatRow, checks, contextRow, writeScope, backingConnCache, deferredRebuilds, residualBatch, fkBatches),
 			deferredRebuilds, residualBatch, backingConnCache,
-			fkRestrictBatch ? () => flushParentRestrictBatch(ctx.db, tableSchema, 'update', fkRestrictBatch) : undefined,
+			fkBatches.flush,
 		);
 	}
 
 	/**
 	 * Performs a single row's UPDATE side-effects (RESTRICT pre-check +
-	 * vtab.update + REPLACE eviction + bookkeeping + FK actions + events).
+	 * vtab.update + REPLACE eviction + bookkeeping + FK actions, or their batch keys, + events).
 	 * Returns the row to yield downstream, or undefined if the row was not
 	 * updated (row not found). Throws ConstraintError on violations the executor
 	 * cannot recover from; the caller (runWithStatementSavepoints) translates it
@@ -1572,7 +1618,7 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		backingConnCache: BackingConnectionCache,
 		deferredRebuilds: Set<string>,
 		residualBatch: ResidualKeyBatch,
-		fkRestrictBatch: ParentRestrictBatch | undefined,
+		fkBatches: StatementFkBatches,
 	): Promise<Row | undefined> {
 		const oldRow = extractOldRowFromFlat(flatRow, tableSchema.columns.length);
 		const newRow = extractNewRowFromFlat(flatRow, tableSchema.columns.length);
@@ -1600,7 +1646,7 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		// fire BEFORE vtab.update — needed for rowid-mode backends (lamina) where
 		// post-mutation OLD-value scans dereference through the just-mutated parent
 		// and find zero rows.
-		if (!fkRestrictBatch) {
+		if (!fkBatches.restrict) {
 			await assertTransitiveRestrictsForParentMutation(ctx.db, tableSchema, 'update', oldRow, newRow, plan.lensRouted);
 		}
 
@@ -1682,8 +1728,11 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		await maintainRowTimeStructures(ctx, tableKey,
 			{ op: 'update', oldRow, newRow: storedRow }, backingConnCache, deferredRebuilds, residualBatch);
 
-		// Execute FK cascading actions (CASCADE, SET NULL, SET DEFAULT)
-		await executeForeignKeyActionsAndLens(ctx.db, tableSchema, 'update', oldRow, storedRow, plan.lensRouted);
+		// Execute FK cascading actions (CASCADE, SET NULL, SET DEFAULT), unless the
+		// statement batches them (see the accumulation at the end of this function).
+		if (!fkBatches.actions) {
+			await executeForeignKeyActionsAndLens(ctx.db, tableSchema, 'update', oldRow, storedRow, plan.lensRouted);
+		}
 
 		// Emit auto event(s) for modules without native event support. NOT keyed by
 		// `keyValues` — that is the vtab's `oldKeyValues` and stays pointed at the OLD row;
@@ -1695,9 +1744,12 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 
 		// Only now, so a row a declared FAIL reverts leaves no key behind: its parent
 		// key is still in place, and the end-of-statement probe must not report the
-		// children that still reference it.
-		if (fkRestrictBatch) {
-			accumulateParentRestrictKeys(ctx.db, fkRestrictBatch, 'update', oldRow, newRow);
+		// children that still reference it, nor the actions rewrite them.
+		if (fkBatches.restrict) {
+			accumulateFkBatchKeys(ctx.db, fkBatches.restrict, 'update', oldRow, newRow);
+		}
+		if (fkBatches.actions) {
+			accumulateFkBatchKeys(ctx.db, fkBatches.actions, 'update', oldRow, storedRow);
 		}
 
 		return withStoredNewSection(flatRow, storedRow, newRow, numCols);
@@ -1721,12 +1773,8 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		const deferredRebuilds = new Set<string>();
 		const residualBatch: ResidualKeyBatch = new Map();
 
-		// Batched parent-side RESTRICT enforcement — see the matching note in
-		// runUpdate (per-execution state; one chunked probe per FK at the
-		// end-of-statement boundary when the gate admits the statement).
-		const batchableFks = getBatchableRestrictFks(
-			ctx.db, tableSchema, 'delete', plan.onConflict, plan.lensRouted);
-		const fkRestrictBatch = batchableFks ? createParentRestrictBatch(tableSchema, batchableFks) : undefined;
+		// Batched parent-side FK work — see the matching note in runUpdate.
+		const fkBatches = createStatementFkBatches(ctx, 'delete');
 
 		// Physical Halloween avoidance — see the matching note in runUpdate. Unless
 		// the target module guarantees per-scan snapshot isolation, drain the source
@@ -1734,15 +1782,15 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		// first delete cannot invalidate the cursor path the scan is still walking.
 		yield* runWithStatementSavepoints(
 			ctx, vtab, resolveDmlRowSource(ctx, rows, savepointMode, !moduleHasScanSnapshotIsolation(ctx, tableSchema)),
-			(flatRow) => processDeleteRow(ctx, vtab, needsAutoEvents, flatRow, contextRow, writeScope, backingConnCache, deferredRebuilds, residualBatch, fkRestrictBatch),
+			(flatRow) => processDeleteRow(ctx, vtab, needsAutoEvents, flatRow, contextRow, writeScope, backingConnCache, deferredRebuilds, residualBatch, fkBatches),
 			deferredRebuilds, residualBatch, backingConnCache,
-			fkRestrictBatch ? () => flushParentRestrictBatch(ctx.db, tableSchema, 'delete', fkRestrictBatch) : undefined,
+			fkBatches.flush,
 		);
 	}
 
 	/**
 	 * Performs a single row's DELETE side-effects (RESTRICT pre-check +
-	 * vtab.update + bookkeeping + FK actions + events). Returns the row to yield
+	 * vtab.update + bookkeeping + FK actions, or their batch keys, + events). Returns the row to yield
 	 * downstream, or undefined if the row was not deleted (row not found).
 	 * Throws ConstraintError / RESTRICT errors; the caller
 	 * (runWithStatementSavepoints) translates constraint violations for
@@ -1758,7 +1806,7 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		backingConnCache: BackingConnectionCache,
 		deferredRebuilds: Set<string>,
 		residualBatch: ResidualKeyBatch,
-		fkRestrictBatch: ParentRestrictBatch | undefined,
+		fkBatches: StatementFkBatches,
 	): Promise<Row | undefined> {
 		const oldRow = extractOldRowFromFlat(flatRow, tableSchema.columns.length);
 		const tableKey = `${tableSchema.schemaName}.${tableSchema.name}`;
@@ -1778,7 +1826,7 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 
 		// Parent-side RESTRICT enforcement: the per-row defense-in-depth pre-walk, or
 		// batched key accumulation at the end of this function — see the UPDATE path.
-		if (!fkRestrictBatch) {
+		if (!fkBatches.restrict) {
 			await assertTransitiveRestrictsForParentMutation(ctx.db, tableSchema, 'delete', oldRow, undefined, plan.lensRouted);
 		}
 
@@ -1816,16 +1864,22 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		await maintainRowTimeStructures(ctx, tableKey,
 			{ op: 'delete', oldRow }, backingConnCache, deferredRebuilds, residualBatch);
 
-		// Execute FK cascading actions (CASCADE, SET NULL, SET DEFAULT)
-		await executeForeignKeyActionsAndLens(ctx.db, tableSchema, 'delete', oldRow, undefined, plan.lensRouted);
+		// Execute FK cascading actions (CASCADE, SET NULL, SET DEFAULT), unless the
+		// statement batches them — see the UPDATE path.
+		if (!fkBatches.actions) {
+			await executeForeignKeyActionsAndLens(ctx.db, tableSchema, 'delete', oldRow, undefined, plan.lensRouted);
+		}
 
 		// Emit auto event for modules without native event support
 		if (needsAutoEvents) {
 			emitAutoDataEvent(ctx, tableSchema, 'delete', keyValues, [...oldRow]);
 		}
 
-		if (fkRestrictBatch) {
-			accumulateParentRestrictKeys(ctx.db, fkRestrictBatch, 'delete', oldRow);
+		if (fkBatches.restrict) {
+			accumulateFkBatchKeys(ctx.db, fkBatches.restrict, 'delete', oldRow);
+		}
+		if (fkBatches.actions) {
+			accumulateFkBatchKeys(ctx.db, fkBatches.actions, 'delete', oldRow);
 		}
 
 		return flatRow;

@@ -5,7 +5,7 @@
 What the DML executor (`runtime/emit/dml-executor.ts`) does around each row of an `INSERT`,
 `UPDATE` or `DELETE`: statement-level atomicity and its savepoint modes, the read/write
 separation that avoids the physical Halloween hazard, the per-row post-write pipeline, and
-batched parent-side RESTRICT. The flat OLD/NEW row these sections refer to is defined in
+batched parent-side RESTRICT and foreign-key actions. The flat OLD/NEW row these sections refer to is defined in
 [Mutation Operations](runtime.md#mutation-operations-always-present-oldnew-model). A satellite of
 [Quereus Runtime](runtime.md).
 
@@ -57,12 +57,14 @@ A row undone by a FAIL must leave nothing for later checks to find. The source q
 a row's deferred checks as the row is pulled, before its savepoint opens, so in
 `statementAndRow` mode `RowScopedDeferredChecks` sets them aside and queues them once
 the savepoint is open; otherwise COMMIT would evaluate a check for a row that was never
-written. A row adds its keys to the batched RESTRICT probe only after it completes, so
-the probe does not report children of a parent key the row failed to move.
+written. A row adds its keys to the batched RESTRICT probe and the batched FK actions only
+after it completes, so the probe does not report, and the actions do not rewrite, children of
+a parent key the row failed to move.
 
 At the **end-of-statement boundary** — after the row loop completes and **before**
 any statement savepoint releases — the generator runs the batched RESTRICT probe
-(see [Batched RESTRICT](#batched-restrict)), then drains its per-statement deferred
+(see [Batched RESTRICT](#batched-restrict)), then the batched FK actions (see [Batched FK
+actions](#batched-fk-actions)), then drains its per-statement deferred
 materialized-view work (the residual key batch and the full-rebuild set) via
 `Database._flushDeferredMaintenance`. The `'inverse-projection'` arm applies per row
 inside `processRow`; each source row that touched a deferred MV recorded its keys or
@@ -82,12 +84,12 @@ flush.
 `… returning` statement stops reading (a `for await` that `break`s calls the
 generator's `return()`), every row yielded so far is complete: `processRow` has
 returned and its per-row savepoint, if any, is released. The generator then runs the
-same end-of-statement work over those rows — RESTRICT probe, deferred maintenance,
-statement savepoint release — before it finishes. If that work fails, the statement
+same end-of-statement work over those rows — RESTRICT probe, FK actions, deferred
+maintenance, statement savepoint release — before it finishes. If that work fails, the statement
 savepoint rolls back and the error surfaces from `return()`, so the consumer's `break`
 raises it and an autocommit statement's implicit transaction rolls back. Without this,
-the implicit transaction would commit rows that skipped their RESTRICT probe and leave
-deferred materialized views lagging their sources.
+the implicit transaction would commit rows that skipped their RESTRICT probe or their
+cascades and leave deferred materialized views lagging their sources.
 
 The savepoint helpers used are always the broadcast variants
 (`_createSavepointBroadcast` / `_releaseSavepointBroadcast` /
@@ -149,6 +151,17 @@ the `DeltaExecutor`), row-time materialized-view backing maintenance
 (`executeForeignKeyActions`), and — for modules without native event support — a
 data-change auto-event. This pipeline has exactly one home; substrates do not drive
 any of it themselves.
+
+The FK actions are the one step that may leave the row: when the statement batches them
+([Batched FK actions](#batched-fk-actions)), the row only adds its parent keys to the batch,
+and the child statements run once the statement's own rows are done. The order of observable
+effects is then: every parent row's change tracking, row-time MV maintenance and auto-event,
+in row order; then, key by key, the child statements, each with its own pipeline for the child
+rows. A parent row's own maintenance still runs before any cascade touches its children, as it
+does per row, so a view joining parent and child sees the same deltas either way; only the
+child rows' tracking, events and maintenance move from between the parent rows to after them.
+Per row the cascade ran before the parent's own auto-event, so a listener used to see the
+child events first; batched, it sees every parent event first.
 
 **Raw flows down, stored flows back up.** Coercion to the declared logical type
 happens *inside* `vtab.update()` (`coerceRowToSchema` in the memory manager and the
@@ -222,7 +235,7 @@ recursion gap.
 existence probe (`assertNoRestrictedChildrenForParentMutation` and its lens dual), the
 transitive cascade pre-walk child scan (only when a RESTRICT key is reachable; see
 [Batched RESTRICT](#batched-restrict)), the cascade DML (`executeSingleFKAction`'s and
-`issueLensFkAction`'s `DELETE`/`UPDATE`), and the drop-referencing check
+`issueLensFkAction`'s `DELETE`/`UPDATE`, and the batched actions' chunked form), and the drop-referencing check
 (`SchemaManager.assertNoReferencingChildrenForDrop`) — run through a per-`Database` LRU pool
 of compiled statements keyed by exact SQL text (`InternalStatementCache`) rather than a fresh
 `prepare`/`finalize` per affected row (the engine has no plan cache, so each fresh prepare
@@ -235,7 +248,11 @@ rather than sharing a live cursor. Internal probes are prepared type-agnosticall
 loose-affinity FK column binding an integer key on one row and a text key on another under
 one SQL shape is neither rejected nor served a first-use-frozen plan. Deliberately internal —
 not a public statement-cache feature. The batched RESTRICT flush is a handful of compiles per
-statement, not per row, so it stays on the plain `prepare` path.
+statement, not per row, so it stays on the plain `prepare` path. The batched actions use the
+cache because their statements run once per statement: a workload of single-row DELETEs would
+otherwise compile a child statement per DELETE. Their key lists are padded to a power of two
+(1, 2, 4, …, 512 keys), so each key has at most ten shapes and a run of single-row statements
+rebinds one compiled statement, as the per-row action did.
 
 ## Batched RESTRICT
 
@@ -264,8 +281,12 @@ not lens-routed, its effective conflict resolution is default/ABORT or ROLLBACK,
   row loop, so the rows that FAIL would keep cannot skip the probe. A violation found there
   is an ABORT, which undoes those rows.
 - **Any cascading / set-null / set-default inbound FK** forces the per-row transitive
-  pre-walk, which must interleave with cascade execution (a cascade could delete a
-  RESTRICT child's rows mid-statement). The pre-walk reads nothing, though, when the schema
+  pre-walk: a cascade could delete a RESTRICT child's rows, so the probe cannot be a plain
+  key check on the parent's direct children. When the statement batches its actions too
+  ([Batched FK actions](#batched-fk-actions)), each row's pre-walk runs before any cascade of
+  the statement, so it may see rows an earlier row's cascade would remove by the end.
+  Batching the pre-walk itself is parked as `feat-fk-batched-transitive-restrict-prewalk`.
+  The pre-walk reads nothing, though, when the schema
   shows no `restrict` key (or `no action`, which parses to it) reachable from the written
   table through the propagating keys: `restrictReachable` (`schema/fk-propagation.ts`)
   walks the graph of `(table, operation)` pairs — `on delete cascade` carries a delete to
@@ -292,7 +313,7 @@ pragma check in front of it.
 
 During the row loop the executor accumulates each affected row's OLD referenced-key tuple
 into per-execution, per-FK state (`createParentRestrictBatch` /
-`accumulateParentRestrictKeys`, `runtime/foreign-key-actions.ts`) — deduplicated on an
+`accumulateFkBatchKeys`, `runtime/fk-statement-batch.ts`) — deduplicated on an
 injective serialization, skipping tuples containing NULL (MATCH SIMPLE) and UPDATE rows
 that change no referenced column. "Change" means the value the column will actually
 **store** differs, not that the UPDATE text differs: both rows arrive in stored form (the DML
@@ -306,8 +327,8 @@ The same test (`referencedKeyValueChanged`) backs the per-row pre-walk, the casc
 the lens pre-check and the plan-time `NOT EXISTS` skip in `runtime/row-constraints.ts`, so
 every enforcement site agrees. The state is per execution (never on the emit
 closure), so a re-run prepared statement starts empty. `flushParentRestrictBatch` fires in
-`runWithStatementSavepoints` after the row loop, **before** the deferred-maintenance flush
-(fail fast — skip wasted MV work) and before the statement savepoint releases, probing
+`runWithStatementSavepoints` after the row loop, **before** the batched FK actions and the
+deferred-maintenance flush (fail fast — skip wasted MV work) and before the statement savepoint releases, probing
 each FK's child table in ~500-key chunks (`fkcol in (?, …)`, or OR-of-conjunctions for a
 composite FK — plain SQL `=`/`IN` against the child column, plus an explicit `collate` when
 the key's collation differs from the child column's own, since a bound parameter carries
@@ -321,3 +342,101 @@ yielded before the violation aborts the statement, instead of only the rows prec
 violating one — transient output before an error that voids the statement either way.
 A consumer that stops reading early still gets the probe, over the rows processed before
 it stopped (see [Statement-Level Atomicity](#statement-level-atomicity)).
+
+## Batched FK actions
+
+A parent `DELETE`/`UPDATE` normally runs each inbound `cascade` / `set null` / `set default`
+key's child statement once per parent row (`executeForeignKeyActions`): a 500-row delete on a
+table with six such keys issues 3,000 child statements. For the statement shapes the action
+gate admits, each key's action instead runs **once per statement**, over every parent key the
+statement removed or re-keyed. Code: `runtime/fk-statement-batch.ts`, wired in
+`runtime/emit/dml-executor.ts` beside the RESTRICT batch.
+
+**Statement-level semantics.** A batched statement first applies every row it matched, then
+runs each key's action over the collected parent keys — the SQL standard's ordering, where
+referential actions follow the statement's own row effects. The set of rows changed is the
+same as per row; see [Constraints § 7.6 FOREIGN KEY](sql-constraints.md#76-foreign-key-constraint)
+for what a user can observe.
+
+**The gate**, `getBatchableFkActions`, is runtime-only: the plan builds nothing per row for
+actions, so there is no plan side to agree with. It returns the propagating keys to batch,
+an empty list when there are none, or `undefined` to keep **every** action of the statement on
+the per-row path. All or nothing per statement, like the RESTRICT gate. It answers `undefined`
+when:
+
+- `pragma foreign_keys` is off;
+- the write is lens-routed — the lens walker and the divergent-key suppression decide per row
+  (a tripwire `NOTE:` at the gate covers batching the lens walker if bulk lens deletes show up
+  as slow);
+- the statement's conflict resolution is not default/ABORT/ROLLBACK (shared with the RESTRICT
+  gate, `conflictAdmitsStatementEndFkWork`; UPDATE and DELETE have no `or` clause today, so
+  this guards lowered or future shapes);
+- **UPDATE only**, an inbound key is `on update cascade` — its child write binds each parent's
+  new key, which this batch does not carry (follow-up `fk-on-update-cascade-batch-mapping`);
+- **UPDATE only**, the table declares `on conflict replace` on its primary key, a column or a
+  UNIQUE constraint (`tableDeclaresReplaceConflict`): a REPLACE eviction runs its delete cascade
+  per row immediately (`processEvictions`, the `replacedRow` arm), and two rows of one
+  statement colliding could then interleave with the deferred update actions differently;
+- **UPDATE only**, the propagating keys lead back to the table itself (`propagationReaches`,
+  `schema/fk-propagation.ts`) — a self-referencing `on update set null`, or two tables
+  referencing each other. A deferred action could rewrite a row the statement already wrote,
+  where per row the statement's own write lands last.
+
+DELETE batches self-referencing and cyclic keys: a row the statement deleted is simply gone, so
+no deferred action can contradict it. The gate resolves each key's referenced columns, so a
+malformed key (column-count mismatch) raises even for a statement that matches no rows, as the
+RESTRICT gate does.
+
+**Collection.** The RESTRICT batch's accumulator (`accumulateFkBatchKeys`) serves both
+batches: per key, OLD referenced-key tuples deduplicated by an injective serialization, tuples
+containing NULL skipped (MATCH SIMPLE), and on UPDATE rows that change no referenced column
+skipped. The executor accumulates after the row's own bookkeeping, so a row a declared FAIL
+reverts leaves no key behind, and it skips the row's per-row action call
+(`executeForeignKeyActionsAndLens`) — the gate guarantees there are no lens actions and, for
+UPDATE, no evictions. The upsert `do update` arm, `processEvictions` and the `replacedRow`
+arms keep their per-row calls, as do the parent-side actions materialized-view maintenance and
+external-change ingestion fire.
+
+**Flush.** `flushFkActionBatch` runs in `runWithStatementSavepoints` after the RESTRICT flush
+and before the deferred-maintenance flush and the statement savepoint release — maintenance
+last, so a full-rebuild view over parent and child rebuilds once, against the post-cascade
+state. It re-checks `foreign_keys`, then for each key with collected keys, in the order
+`getReferencingForeignKeys` lists them, issues the statement the per-row action issues
+(`fkChildWriteHead`: `DELETE FROM child`, `UPDATE child SET fk = NULL`, or `SET fk =
+(<default>)`) with the per-row `where` replaced by the RESTRICT probe's batched one —
+`<child operand> in (?, …)` for a one-column key, an OR of `(a = ? and b = ?)` for a composite
+key, the operand carrying `collate` when the key's collation differs from the child column's.
+Keys go in chunks of at most 512, each padded to a power of two by repeating its last key (see
+the internal statement cache above), every statement wrapped in `withFkCascadeReentry`, with a
+cancellation check between chunks and the statement's signal passed to the child statements.
+
+Each child statement is itself a multi-row DELETE/UPDATE and batches its own keys, so depth
+costs one statement per chunk per key per level, and a self-referencing tree ends when a level
+matches no rows. A self-referencing cascade re-enters the same SQL text while the outer level's
+statement is still running; the cache's busy-guard gives that level a one-shot statement.
+
+**Accepted divergences from the per-row path.**
+
+- *Self-referencing DELETE credits every matched row.* Per row, a matched row that an earlier
+  row's cascade already removed is found missing when the statement reaches it, so it is absent
+  from `returning` and from the change count. Batched, the statement deletes and reports every
+  row its `where` matched, and the cascade removes the rest.
+- *RESTRICT below a cascade is order-independent and can only be stricter.* When a RESTRICT key
+  is reachable, the per-row pre-walk still runs per row, before any of the statement's
+  cascades, so it sees child rows that an earlier row's cascade would by then have removed. Per
+  row the outcome depended on row order; batched it rejects. It never accepts a write the
+  per-row path rejects.
+- *A cascade failure undoes the whole statement.* The flush runs under the statement savepoint,
+  so a child's constraint error — a `FailConflictError` from a child that declares `on conflict
+  fail` included — rolls back every row. Per row, on a parent that declares FAIL
+  (`statementAndRow` mode), a FAIL raised inside a cascade kept the earlier parent rows. An
+  accepted-tradeoff `NOTE:` sits at the flush call.
+- *Order of observable effects* — see [the post-write pipeline](#per-row-post-write-pipeline-and-internal-evictions).
+- *Streaming `RETURNING`.* A consumer sees every parent row before any cascade runs; one that
+  stops reading early still gets the cascades for the rows processed so far
+  ([Statement-Level Atomicity](#statement-level-atomicity)).
+
+The two batches never both apply to one statement today — the RESTRICT gate needs every inbound
+key to be RESTRICT, the action gate at least one propagating key — but the flush order
+(RESTRICT, then actions) is fixed regardless. The sync apply path's RESTRICT suppression
+(`_isFkRestrictSuppressed`) does not touch actions; they still run, batched.

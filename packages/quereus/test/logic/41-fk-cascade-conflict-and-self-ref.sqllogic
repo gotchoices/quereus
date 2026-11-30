@@ -202,6 +202,20 @@ delete from sr_tree where id = 1;
 select count(*) as cnt from sr_tree;
 → [{"cnt":0}]
 
+-- One statement deleting a node and one of its descendants. The cascade runs once the
+-- statement's own rows are deleted, so the statement deletes — and returns — every row
+-- its where clause matched (4 is not first removed by 2's cascade), and the cascade
+-- removes the rest of the subtree (5).
+insert into sr_tree values (1, null);
+insert into sr_tree values (2, 1), (3, 1);
+insert into sr_tree values (4, 2), (5, 2), (6, 3);
+
+delete from sr_tree where id in (2, 4) returning id;
+→ [{"id":2},{"id":4}]
+
+select id from sr_tree order by id;
+→ [{"id":1},{"id":3},{"id":6}]
+
 drop table sr_tree;
 
 -- ===================================

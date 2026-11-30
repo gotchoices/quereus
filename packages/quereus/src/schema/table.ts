@@ -1575,12 +1575,32 @@ export function resolvePkDefaultConflict(schema: TableSchema): ConflictResolutio
  * the DML executor brackets the statement with savepoints.
  */
 export function tableDeclaresFailConflict(schema: TableSchema): boolean {
-	const declaresFail = (c: { defaultConflict?: ConflictResolution }): boolean => c.defaultConflict === ConflictResolution.FAIL;
-	return schema.primaryKeyDefaultConflict === ConflictResolution.FAIL
-		|| schema.columns.some(declaresFail)
-		|| (schema.checkConstraints ?? []).some(declaresFail)
-		|| (schema.uniqueConstraints ?? []).some(declaresFail)
-		|| (schema.foreignKeys ?? []).some(declaresFail);
+	const fail = ConflictResolution.FAIL;
+	return schema.primaryKeyDefaultConflict === fail
+		|| anyDeclaresConflict(schema.columns, fail)
+		|| anyDeclaresConflict(schema.checkConstraints, fail)
+		|| anyDeclaresConflict(schema.uniqueConstraints, fail)
+		|| anyDeclaresConflict(schema.foreignKeys, fail);
+}
+
+/**
+ * Whether the primary key, a column or a UNIQUE constraint declares `ON CONFLICT REPLACE`:
+ * the declarations under which a write with no OR clause can displace another row. A
+ * column's action also covers its NOT NULL, whose REPLACE substitutes the default and
+ * displaces nothing; it counts anyway, since the column carries one action for both.
+ */
+export function tableDeclaresReplaceConflict(schema: TableSchema): boolean {
+	const replace = ConflictResolution.REPLACE;
+	return schema.primaryKeyDefaultConflict === replace
+		|| anyDeclaresConflict(schema.columns, replace)
+		|| anyDeclaresConflict(schema.uniqueConstraints, replace);
+}
+
+function anyDeclaresConflict(
+	constraints: readonly { defaultConflict?: ConflictResolution }[] | undefined,
+	action: ConflictResolution,
+): boolean {
+	return (constraints ?? []).some(c => c.defaultConflict === action);
 }
 
 /**

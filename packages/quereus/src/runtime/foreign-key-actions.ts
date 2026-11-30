@@ -1,6 +1,5 @@
 import type { Database } from '../core/database.js';
 import type { TableSchema, ForeignKeyConstraintSchema } from '../schema/table.js';
-import type { ColumnSchema } from '../schema/column.js';
 import { resolveReferencedColumnsForEnforcement } from '../schema/table.js';
 import { propagatedOperation, restrictReachable } from '../schema/fk-propagation.js';
 import type { ForeignKeyAction } from '../parser/ast.js';
@@ -9,7 +8,6 @@ import { QuereusError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
 import { createLogger } from '../common/logger.js';
 import { expressionToString, quoteIdentifier } from '../emit/ast-stringify.js';
-import { sqlValueIdentical } from '../util/comparison.js';
 import type { LensSlot } from '../schema/lens.js';
 import { resolveSlotBasisSource } from '../schema/lens-prover.js';
 import {
@@ -20,58 +18,15 @@ import {
 	raiseUnenforceableLogicalParentFk,
 	type LogicalParentFkRef,
 } from '../schema/lens-fk-discovery.js';
-import type { BatchableRestrictFk } from '../planner/building/foreign-key-builder.js';
-import { foreignKeyColumnComparison } from '../planner/analysis/comparison-collation.js';
-import type { CollationResolver } from '../types/logical-type.js';
+import {
+	type FkColumnMatch,
+	fkColumnMatch,
+	physicalFkColumnMatches,
+	fkMatchWhere,
+	anyReferencedColumnChanged,
+} from './fk-column-match.js';
 
 const log = createLogger('runtime:fk-actions');
-
-// ---------------------------------------------------------------------------
-// FK column matching.
-//
-// Every statement this module builds binds the parent's key as a parameter
-// (`<child col> = ?`), and a parameter carries no collation — so the bare form
-// compares under the CHILD column's collation alone. The FK's equality resolves
-// over BOTH columns (`foreignKeyColumnComparison`), which is what the child-side
-// check used to admit the child row: a declared NOCASE parent key vs a defaulted
-// child column admits child `'ALICE'` for parent `'alice'`. A bare probe would miss
-// that child and orphan it, so the operand spells the FK collation out whenever it
-// differs from the child's own. The common case (matching or defaulted collations)
-// keeps the bare column — byte-identical SQL, child index still usable.
-// ---------------------------------------------------------------------------
-
-/** How a runtime-built parent-side statement matches one FK column. */
-interface FkColumnMatch {
-	/** The child column as the left operand of `= ?` / `in (?, …)`, `collate` included when needed. */
-	readonly childOperand: string;
-	/** Collation two parent key values must be equal under to be the same key for this FK; `undefined` ⇒ value identity. */
-	readonly keyEquality: string | undefined;
-}
-
-// NOTE: under the store module a plain `text primary key` parent reconciles to NOCASE at
-// default rank, so an ordinary text FK there resolves NOCASE and these operands carry
-// `collate nocase` — a default (BINARY) index on the child column cannot serve the probe.
-// If parent-side DELETE/UPDATE on store shows up slow against large child tables, index the
-// child column under the FK's collation (or have the store reconcile child FK columns too).
-function fkColumnMatch(childCol: ColumnSchema, parentCol: ColumnSchema): FkColumnMatch {
-	const cmp = foreignKeyColumnComparison(childCol, parentCol);
-	const quoted = quoteIdentifier(childCol.name);
-	return {
-		childOperand: cmp.childNeedsCollate ? `${quoted} collate ${quoteIdentifier(cmp.collation.toLowerCase())}` : quoted,
-		keyEquality: cmp.keyEquality,
-	};
-}
-
-/** {@link fkColumnMatch} for each column of a physical FK, aligned with `fk.columns`. */
-function physicalFkColumnMatches(
-	childTable: TableSchema,
-	fk: ForeignKeyConstraintSchema,
-	parentTable: TableSchema,
-	parentColIndices: readonly number[],
-): FkColumnMatch[] {
-	return fk.columns.map((childIdx, i) =>
-		fkColumnMatch(childTable.columns[childIdx], parentTable.columns[parentColIndices[i]]));
-}
 
 /**
  * {@link fkColumnMatch} for each column of a logical (lens) FK: the logical child
@@ -91,231 +46,6 @@ function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkC
 		}
 		return fkColumnMatch(childCol, parentCol);
 	});
-}
-
-/** `<child col> = ? and …` over the FK columns, parameters in FK column order. */
-function fkMatchWhere(matches: readonly FkColumnMatch[]): string {
-	return matches.map(m => `${m.childOperand} = ?`).join(' and ');
-}
-
-// ---------------------------------------------------------------------------
-// Batched parent-side RESTRICT enforcement.
-//
-// For the statement shapes the batchability gate (`getBatchableRestrictFks`,
-// planner/building/foreign-key-builder.ts) admits — non-lens-routed
-// DELETE/UPDATE under ABORT/ROLLBACK where EVERY inbound FK is a non-self-ref
-// RESTRICT — both per-row probes (the plan-time `NOT EXISTS` and the runtime
-// pre-walk) are replaced by ONE chunked probe per FK at end of statement. The
-// DML executor accumulates each affected row's OLD referenced-key tuple here
-// during the row loop and flushes before the statement savepoint releases, so
-// a violation still rolls the whole statement back exactly like a per-row
-// abort under ABORT/ROLLBACK. See docs/runtime-dml.md § Batched RESTRICT.
-// ---------------------------------------------------------------------------
-
-/** Per-FK accumulation state for one statement execution. */
-export interface ParentRestrictBatchEntry extends BatchableRestrictFk {
-	/** Per FK column: the probe operand and the UPDATE short-circuit's key equality. */
-	readonly matches: readonly FkColumnMatch[];
-	/** Deduplicated OLD referenced-key tuples, keyed by an injective serialization. */
-	readonly keys: Map<string, SqlValue[]>;
-}
-
-export type ParentRestrictBatch = ParentRestrictBatchEntry[];
-
-/** Keys probed per child-table query — a handful of compiles per statement, not one per row. */
-const RESTRICT_BATCH_CHUNK = 500;
-
-/**
- * Allocate the per-statement-execution accumulation state for the batchable
- * inbound RESTRICT FKs. Must be called once per execution (never cached on the
- * emit closure) so a re-run prepared statement starts empty.
- */
-export function createParentRestrictBatch(
-	parentTable: TableSchema,
-	fks: readonly BatchableRestrictFk[],
-): ParentRestrictBatch {
-	return fks.map(fk => ({
-		...fk,
-		matches: physicalFkColumnMatches(fk.childTable, fk.fk, parentTable, fk.parentColIndices),
-		keys: new Map<string, SqlValue[]>(),
-	}));
-}
-
-/**
- * Injective serialization of a referenced-key tuple for dedup. Each segment is
- * type-tagged and (for variable-length payloads) length-prefixed, so two
- * distinct tuples can never collide — a collision would silently drop a probe.
- * BINARY by design: two keys equal only under the FK collation (`'alice'` /
- * `'ALICE'`) stay two entries, which costs one redundant probe, never a missed one.
- */
-function serializeKeyTuple(values: SqlValue[]): string {
-	let out = '';
-	for (const v of values) {
-		if (typeof v === 'number') out += `n${v};`;
-		else if (typeof v === 'bigint') out += `i${v};`;
-		else if (typeof v === 'string') out += `s${v.length}:${v};`;
-		else if (v instanceof Uint8Array) out += `b${v.length}:${Array.from(v).join(',')};`;
-		else out += `x${String(v)};`;
-	}
-	return out;
-}
-
-/**
- * True when one referenced parent column's OLD and NEW values are a different key
- * for the FK — value identity, widened by the FK's key equality (see
- * `ForeignKeyColumnComparison.keyEquality`) for two strings. Under a NOCASE FK a
- * case-only re-key (`'alice'` → `'ALICE'`) is NOT a change: every child that matched
- * the old key still matches the new one, so RESTRICT must not reject it and the
- * propagating actions have nothing to propagate. Shared with the plan-time parent-side
- * check's skip (`runtime/row-constraints.ts`) so the two routes agree.
- *
- * `resolveCollation` is consulted only when the values differ and a key equality is set.
- */
-export function referencedKeyValueChanged(
-	oldVal: SqlValue,
-	newVal: SqlValue,
-	keyEquality: string | undefined,
-	resolveCollation: CollationResolver,
-): boolean {
-	if (sqlValueIdentical(oldVal, newVal)) return false;
-	if (keyEquality === undefined || typeof oldVal !== 'string' || typeof newVal !== 'string') return true;
-	return resolveCollation(keyEquality)(oldVal, newVal) !== 0;
-}
-
-/**
- * The shared UPDATE short-circuit behind every parent-side RESTRICT / cascade site:
- * true when at least one of `colIndices` (aligned with `matches`) changed to a
- * different key for the FK ({@link referencedKeyValueChanged}).
- *
- * Both rows arrive in declared (stored) form: `oldRow` comes from the source scan,
- * and `newRow` was converted to declared column types by the DML emitters before
- * the executor's pre-vtab checks run (ticket `json-coerce-once-at-dml-source` —
- * this used to re-convert `newRow` per cell because it arrived raw). So the base
- * test is plain value identity.
- *
- * NOTE: every caller today supplies declared-form rows (the DML executor's converted
- * NEW row; materialized-view maintenance passes the changes `applyMaintenance`
- * reports, i.e. what the backing actually stored). A future caller that hands in a
- * RAW proposed row would see spurious "changed" on any cell conversion normalizes —
- * harmless on the cascade path, but a spurious RESTRICT error on the assert path. If
- * one appears, convert at that caller rather than re-introducing a per-cell coercion
- * here.
- */
-function anyReferencedColumnChanged(
-	db: Database,
-	colIndices: readonly number[],
-	matches: readonly FkColumnMatch[],
-	oldRow: Row,
-	newRow: Row,
-): boolean {
-	const resolveCollation = db.getCollationResolver();
-	for (let i = 0; i < colIndices.length; i++) {
-		const idx = colIndices[i];
-		if (referencedKeyValueChanged(oldRow[idx] as SqlValue, newRow[idx] as SqlValue, matches[i].keyEquality, resolveCollation)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-/**
- * Accumulate one mutated parent row's OLD referenced-key tuples into the batch
- * — the batched replacement for the per-row RESTRICT probes, applying the same
- * skip rules: MATCH SIMPLE (a tuple containing NULL is unreferenceable) and,
- * for UPDATE, the referenced-column-change short-circuit.
- */
-export function accumulateParentRestrictKeys(
-	db: Database,
-	batch: ParentRestrictBatch,
-	operation: 'delete' | 'update',
-	oldRow: Row,
-	newRow?: Row,
-): void {
-	for (const entry of batch) {
-		// UPDATE: only rows that actually re-key a referenced column contribute.
-		if (operation === 'update' && newRow !== undefined) {
-			if (!anyReferencedColumnChanged(db, entry.parentColIndices, entry.matches, oldRow, newRow)) continue;
-		}
-
-		// MATCH SIMPLE: NULL parent values cannot be referenced.
-		const values = entry.parentColIndices.map(idx => oldRow[idx]) as SqlValue[];
-		if (values.some(v => v === null || v === undefined)) continue;
-
-		const key = serializeKeyTuple(values);
-		if (!entry.keys.has(key)) entry.keys.set(key, values);
-	}
-}
-
-/**
- * End-of-statement flush: one chunked probe per inbound RESTRICT FK over the
- * accumulated key tuples. Fired by `runWithStatementSavepoints` after the row
- * loop and BEFORE the deferred-maintenance flush and the statement savepoint
- * release, so a hit throws the existing RESTRICT error shape and rolls the
- * whole statement back. Re-checks the `foreign_keys` pragma and the
- * trust-the-origin suppression at flush time, mirroring the per-row pre-check.
- *
- * The probe selects the FK columns (not `select 1`) so the violating key stays
- * available for a future richer message; the message itself is unchanged and
- * matcher-compatible (`/constraint|foreign|fk/i`). Comparison rides plain SQL
- * `=` / `IN` against the child column under the FK's resolved collation
- * ({@link FkColumnMatch}) — the same comparison as the per-row `NOT EXISTS`.
- */
-export async function flushParentRestrictBatch(
-	db: Database,
-	parentTable: TableSchema,
-	operation: 'delete' | 'update',
-	batch: ParentRestrictBatch,
-): Promise<void> {
-	if (db._isFkRestrictSuppressed()) return;
-	if (!db.options.getBooleanOption('foreign_keys')) return;
-
-	for (const entry of batch) {
-		if (entry.keys.size === 0) continue;
-		const { childTable } = entry;
-		const childColQuoted = entry.fk.columns.map(idx => quoteIdentifier(childTable.columns[idx].name));
-		const schemaPrefix = childTable.schemaName.toLowerCase() !== 'main'
-			? `${quoteIdentifier(childTable.schemaName)}.`
-			: '';
-		const from = `${schemaPrefix}${quoteIdentifier(childTable.name)}`;
-
-		const tuples = [...entry.keys.values()];
-		for (let i = 0; i < tuples.length; i += RESTRICT_BATCH_CHUNK) {
-			const chunk = tuples.slice(i, i + RESTRICT_BATCH_CHUNK);
-			let whereClause: string;
-			let params: SqlValue[];
-			if (entry.matches.length === 1) {
-				whereClause = `${entry.matches[0].childOperand} in (${chunk.map(() => '?').join(', ')})`;
-				params = chunk.map(t => t[0]);
-			} else {
-				whereClause = chunk
-					.map(() => `(${fkMatchWhere(entry.matches)})`)
-					.join(' or ');
-				params = chunk.flat();
-			}
-			const sql = `select ${childColQuoted.join(', ')} from ${from} where ${whereClause} limit 1`;
-
-			log('RESTRICT batch check (%s): child=%s keys=%d', operation, childTable.name, chunk.length);
-
-			const stmt = db.prepare(sql);
-			try {
-				stmt.bindAll(params);
-				let referenced = false;
-				for await (const _row of stmt._iterateRowsRaw()) {
-					referenced = true;
-					break;
-				}
-				if (referenced) {
-					const opName = operation === 'delete' ? 'DELETE' : 'UPDATE';
-					throw new QuereusError(
-						`FOREIGN KEY constraint failed: ${opName} on '${parentTable.name}' violates RESTRICT from '${childTable.name}'`,
-						StatusCode.CONSTRAINT,
-					);
-				}
-			} finally {
-				await stmt.finalize();
-			}
-		}
-	}
 }
 
 /**
@@ -733,12 +463,46 @@ export async function assertNoRestrictedChildrenForParentMutation(
 // cascade path, so if Quereus ever runs concurrent statements on one Database a flag set by
 // one cascade could be observed by an unrelated statement's write during that await gap —
 // scope it to the executing statement/connection then.
-async function withFkCascadeReentry<T>(db: Database, fn: () => Promise<T>): Promise<T> {
+export async function withFkCascadeReentry<T>(db: Database, fn: () => Promise<T>): Promise<T> {
 	const prior = db._setFkCascadeReentry(true);
 	try {
 		return await fn();
 	} finally {
 		db._setFkCascadeReentry(prior);
+	}
+}
+
+/** What a propagating action does to the matched child rows, short of a cascade UPDATE (whose SET binds the parent's new key). */
+export type FkChildWrite = 'delete' | 'setNull' | 'setDefault';
+
+/**
+ * The child-table statement a propagating action issues, up to its `WHERE`: `DELETE FROM child`
+ * for a delete cascade, or `UPDATE child SET <fk cols> = NULL` / `= (<column default>)`. Shared
+ * by the per-row action ({@link executeSingleFKAction}) and the per-statement batch
+ * (`flushFkActionBatch`, `fk-statement-batch.ts`), so both issue the same statements and differ
+ * only in how the `WHERE` matches the parent keys.
+ */
+export function fkChildWriteHead(childTable: TableSchema, fk: ForeignKeyConstraintSchema, write: FkChildWrite): string {
+	const qualifiedChildTable = `"${childTable.schemaName}"."${childTable.name}"`;
+	switch (write) {
+		case 'delete':
+			return `DELETE FROM ${qualifiedChildTable}`;
+		case 'setNull': {
+			const setClauses = fk.columns.map(idx => `"${childTable.columns[idx].name}" = NULL`).join(', ');
+			return `UPDATE ${qualifiedChildTable} SET ${setClauses}`;
+		}
+		case 'setDefault': {
+			const setClauses = fk.columns.map(idx => {
+				const col = childTable.columns[idx];
+				const defaultVal = col.defaultValue;
+				if (defaultVal === null || defaultVal === undefined) {
+					return `"${col.name}" = NULL`;
+				}
+				// defaultValue is always an AST Expression — stringify it
+				return `"${col.name}" = (${expressionToString(defaultVal)})`;
+			}).join(', ');
+			return `UPDATE ${qualifiedChildTable} SET ${setClauses}`;
+		}
 	}
 }
 
@@ -752,58 +516,29 @@ async function executeSingleFKAction(
 	oldParentValues: SqlValue[],
 	newRow: Row | undefined,
 ): Promise<void> {
-	const childColNames = fk.columns.map(idx => childTable.columns[idx].name);
 	const whereClause = fkMatchWhere(matches);
-	const qualifiedChildTable = `"${childTable.schemaName}"."${childTable.name}"`;
 
-	switch (action) {
-		case 'cascade': {
-			// NOTE: this branches purely on `newRow === undefined` to tell cascade DELETE
-			// from cascade UPDATE. Every current caller passes operation === 'update' with
-			// a defined `newRow` (see the three UPDATE sites in emit/dml-executor.ts) — if a
-			// future caller ever invoked executeForeignKeyActions with operation: 'update'
-			// and no newRow, this would silently issue a child DELETE instead.
-			if (newRow === undefined) {
-				// CASCADE DELETE: delete matching child rows
-				const sql = `DELETE FROM ${qualifiedChildTable} WHERE ${whereClause}`;
-				log('CASCADE DELETE: %s with params %o', sql, oldParentValues);
-				await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, oldParentValues));
-			} else {
-				// CASCADE UPDATE: update child FK columns to new parent values
-				const newParentValues = parentColIndices.map(idx => newRow[idx]);
-				const setClauses = childColNames
-					.map(name => `"${name}" = ?`)
-					.join(', ');
-				const sql = `UPDATE ${qualifiedChildTable} SET ${setClauses} WHERE ${whereClause}`;
-				const params = [...newParentValues, ...oldParentValues];
-				log('CASCADE UPDATE: %s with params %o', sql, params);
-				await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, params));
-			}
-			break;
-		}
-		case 'setNull': {
-			const setClauses = childColNames.map(name => `"${name}" = NULL`).join(', ');
-			const sql = `UPDATE ${qualifiedChildTable} SET ${setClauses} WHERE ${whereClause}`;
-			log('SET NULL: %s with params %o', sql, oldParentValues);
-			await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, oldParentValues));
-			break;
-		}
-		case 'setDefault': {
-			const setClauses = childColNames.map((name, i) => {
-				const col = childTable.columns[fk.columns[i]];
-				const defaultVal = col.defaultValue;
-				if (defaultVal === null || defaultVal === undefined) {
-					return `"${name}" = NULL`;
-				}
-				// defaultValue is always an AST Expression — stringify it
-				return `"${name}" = (${expressionToString(defaultVal)})`;
-			}).join(', ');
-			const sql = `UPDATE ${qualifiedChildTable} SET ${setClauses} WHERE ${whereClause}`;
-			log('SET DEFAULT: %s with params %o', sql, oldParentValues);
-			await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, oldParentValues));
-			break;
-		}
+	// NOTE: a cascade branches purely on `newRow === undefined` to tell cascade DELETE
+	// from cascade UPDATE. Every current caller passes operation === 'update' with
+	// a defined `newRow` (see the three UPDATE sites in emit/dml-executor.ts) — if a
+	// future caller ever invoked executeForeignKeyActions with operation: 'update'
+	// and no newRow, this would silently issue a child DELETE instead.
+	if (action === 'cascade' && newRow !== undefined) {
+		// CASCADE UPDATE: update child FK columns to new parent values
+		const newParentValues = parentColIndices.map(idx => newRow[idx]);
+		const setClauses = fk.columns
+			.map(idx => `"${childTable.columns[idx].name}" = ?`)
+			.join(', ');
+		const sql = `UPDATE "${childTable.schemaName}"."${childTable.name}" SET ${setClauses} WHERE ${whereClause}`;
+		const params = [...newParentValues, ...oldParentValues];
+		log('CASCADE UPDATE: %s with params %o', sql, params);
+		await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, params));
+		return;
 	}
+
+	const sql = `${fkChildWriteHead(childTable, fk, action === 'cascade' ? 'delete' : action)} WHERE ${whereClause}`;
+	log('%s: %s with params %o', action, sql, oldParentValues);
+	await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, oldParentValues));
 }
 
 // ---------------------------------------------------------------------------

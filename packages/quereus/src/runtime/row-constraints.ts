@@ -8,7 +8,7 @@ import { RowOpFlag } from '../schema/table.js';
 import { ConflictResolution } from '../common/constants.js';
 import { expressionToString } from '../emit/ast-stringify.js';
 import { isTruthy } from '../util/comparison.js';
-import { referencedKeyValueChanged } from './foreign-key-actions.js';
+import { referencedKeyValueChanged } from './fk-column-match.js';
 import { newSectionRowIdentity, type DeferredRowIdentity } from './deferred-constraint-queue.js';
 
 /**

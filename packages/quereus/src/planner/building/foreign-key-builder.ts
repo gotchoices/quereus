@@ -481,13 +481,27 @@ export function buildParentSideFKChecks(
 /**
  * One inbound RESTRICT FK eligible for statement-end batched enforcement —
  * discovery output of {@link getBatchableRestrictFks}, consumed by the runtime
- * batch machinery (`runtime/foreign-key-actions.ts`).
+ * batch machinery (`runtime/fk-statement-batch.ts`).
  */
 export interface BatchableRestrictFk {
 	readonly childTable: TableSchema;
 	readonly fk: ForeignKeyConstraintSchema;
 	/** Referenced-column indices into the PARENT table's row, aligned with `fk.columns`. */
 	readonly parentColIndices: number[];
+}
+
+/**
+ * Whether a statement under `onConflict` may move parent-side foreign-key work to the end
+ * of the statement. Default/ABORT and ROLLBACK undo every row on any failure, so work done
+ * once at the end reaches the same outcome as work done per row. FAIL and IGNORE have
+ * per-row keep/skip semantics an end-of-statement step cannot honor, and REPLACE resolves
+ * per row. Shared by the RESTRICT gate below and the action gate
+ * (`getBatchableFkActions`, runtime/fk-statement-batch.ts).
+ */
+export function conflictAdmitsStatementEndFkWork(onConflict: ConflictResolution | undefined): boolean {
+	return onConflict === undefined
+		|| onConflict === ConflictResolution.ABORT
+		|| onConflict === ConflictResolution.ROLLBACK;
 }
 
 /**
@@ -538,11 +552,7 @@ export function getBatchableRestrictFks(
 ): BatchableRestrictFk[] | undefined {
 	if (!db.options.getBooleanOption('foreign_keys')) return undefined;
 	if (lensRouted) return undefined;
-	if (onConflict !== undefined
-		&& onConflict !== ConflictResolution.ABORT
-		&& onConflict !== ConflictResolution.ROLLBACK) {
-		return undefined;
-	}
+	if (!conflictAdmitsStatementEndFkWork(onConflict)) return undefined;
 
 	const batchable: BatchableRestrictFk[] = [];
 	for (const { childTable, fk } of db.schemaManager.getReferencingForeignKeys(tableSchema.schemaName, tableSchema.name)) {

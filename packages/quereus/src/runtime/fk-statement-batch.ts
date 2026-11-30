@@ -1,0 +1,342 @@
+import type { Database } from '../core/database.js';
+import type { TableSchema } from '../schema/table.js';
+import { resolveReferencedColumnsForEnforcement, tableDeclaresReplaceConflict } from '../schema/table.js';
+import { propagationReaches } from '../schema/fk-propagation.js';
+import type { ConflictResolution } from '../common/constants.js';
+import type { Row, SqlValue } from '../common/types.js';
+import { StatusCode } from '../common/types.js';
+import { QuereusError, throwIfAborted } from '../common/errors.js';
+import { createLogger } from '../common/logger.js';
+import { quoteIdentifier } from '../emit/ast-stringify.js';
+import { conflictAdmitsStatementEndFkWork, type BatchableRestrictFk } from '../planner/building/foreign-key-builder.js';
+import { type FkColumnMatch, physicalFkColumnMatches, fkMatchWhere, anyReferencedColumnChanged } from './fk-column-match.js';
+import { fkChildWriteHead, withFkCascadeReentry, type FkChildWrite } from './foreign-key-actions.js';
+
+const log = createLogger('runtime:fk-batch');
+
+// ---------------------------------------------------------------------------
+// Per-statement parent-side foreign-key work.
+//
+// A parent DELETE/UPDATE that clears a gate collects each affected row's OLD
+// referenced-key tuple per inbound key during the row loop, and at the end of the
+// statement (before its savepoint releases) does each key's work once over the
+// whole collection instead of once per row:
+//
+// - RESTRICT (`getBatchableRestrictFks`, planner/building/foreign-key-builder.ts):
+//   one chunked existence probe per key. See docs/runtime-dml.md § Batched RESTRICT.
+// - cascade / set null / set default ({@link getBatchableFkActions}): one chunked
+//   child DELETE/UPDATE per key. See docs/runtime-dml.md § Batched FK actions.
+//
+// The two gates never both admit one statement today (the RESTRICT gate needs every
+// inbound key to be RESTRICT, the action gate at least one propagating key), but the
+// end-of-statement order is fixed anyway: RESTRICT flush, then action flush.
+// ---------------------------------------------------------------------------
+
+/** One inbound key's per-statement-execution collection of OLD referenced-key tuples. */
+export interface FkKeyBatchEntry extends BatchableRestrictFk {
+	/** Per FK column: the match operand and the UPDATE short-circuit's key equality. */
+	readonly matches: readonly FkColumnMatch[];
+	/** Deduplicated OLD referenced-key tuples, keyed by an injective serialization. */
+	readonly keys: Map<string, SqlValue[]>;
+}
+
+export type ParentRestrictBatch = FkKeyBatchEntry[];
+
+/** A propagating action the statement batch carries out. */
+export type BatchedFkAction = 'cascade' | 'setNull' | 'setDefault';
+
+/** One inbound propagating key eligible for the per-statement action batch — output of {@link getBatchableFkActions}. */
+export interface BatchableFkAction extends BatchableRestrictFk {
+	readonly action: BatchedFkAction;
+}
+
+export interface FkActionBatchEntry extends FkKeyBatchEntry {
+	readonly action: BatchedFkAction;
+}
+
+export type FkActionBatch = FkActionBatchEntry[];
+
+/** Keys probed per RESTRICT child-table query — a handful of compiles per statement, not one per row. */
+const RESTRICT_BATCH_CHUNK = 500;
+
+/** Most keys one batched action statement carries; chunk sizes are the powers of two up to it. */
+const ACTION_BATCH_CHUNK_MAX = 512;
+
+function newKeyBatchEntry<T extends BatchableRestrictFk>(parentTable: TableSchema, fk: T): T & FkKeyBatchEntry {
+	return {
+		...fk,
+		matches: physicalFkColumnMatches(fk.childTable, fk.fk, parentTable, fk.parentColIndices),
+		keys: new Map<string, SqlValue[]>(),
+	};
+}
+
+/**
+ * Allocate the per-statement-execution accumulation state for the batchable
+ * inbound RESTRICT FKs. Must be called once per execution (never cached on the
+ * emit closure) so a re-run prepared statement starts empty.
+ */
+export function createParentRestrictBatch(
+	parentTable: TableSchema,
+	fks: readonly BatchableRestrictFk[],
+): ParentRestrictBatch {
+	return fks.map(fk => newKeyBatchEntry(parentTable, fk));
+}
+
+/**
+ * Allocate the per-statement-execution accumulation state for the batchable inbound
+ * propagating keys. Once per execution, as {@link createParentRestrictBatch}.
+ */
+export function createFkActionBatch(
+	parentTable: TableSchema,
+	fks: readonly BatchableFkAction[],
+): FkActionBatch {
+	return fks.map(fk => newKeyBatchEntry(parentTable, fk));
+}
+
+/**
+ * The action gate: which inbound propagating keys (`cascade`, `set null`, `set default`)
+ * of a DELETE/UPDATE on `tableSchema` run once per statement over the collected parent
+ * keys instead of once per row. Returns those keys (empty when there are none), or
+ * `undefined` to keep every action of the statement on the per-row path — all or
+ * nothing per statement, like the RESTRICT gate. Runtime-only: unlike RESTRICT, the plan
+ * builds nothing per row for actions, so there is no plan side to agree with.
+ *
+ * `undefined` when:
+ * - `foreign_keys` is off;
+ * - the write is lens-routed;
+ * - the statement's conflict resolution is not default/ABORT/ROLLBACK;
+ * - UPDATE: an inbound key is `on update cascade` (its child write binds each parent's
+ *   new key, which this batch does not carry);
+ * - UPDATE: the table declares `on conflict replace` — a REPLACE eviction runs its delete
+ *   cascade per row immediately, which could interleave with the deferred update actions
+ *   differently from today;
+ * - UPDATE: the propagating keys lead back to the table itself — a deferred action could
+ *   rewrite a row the statement already wrote, where per row the statement's own write
+ *   lands last. DELETE batches self-referencing and cyclic keys: a row the statement
+ *   deleted is simply gone.
+ *
+ * Resolves each key's referenced columns here, so a malformed key (column-count mismatch)
+ * raises even for a statement that matches no rows, as the RESTRICT gate does.
+ */
+// NOTE: lens-routed writes keep per-row actions (the lens walker and the divergent-key
+// suppression decide per row), so a bulk delete through a lens view still pays one child
+// statement per row per key. If that shows up as slow, batch `executeLensForeignKeyActions`
+// the same way.
+export function getBatchableFkActions(
+	db: Database,
+	tableSchema: TableSchema,
+	operation: 'delete' | 'update',
+	onConflict: ConflictResolution | undefined,
+	lensRouted: boolean,
+): BatchableFkAction[] | undefined {
+	if (!db.options.getBooleanOption('foreign_keys')) return undefined;
+	if (lensRouted) return undefined;
+	if (!conflictAdmitsStatementEndFkWork(onConflict)) return undefined;
+
+	const batchable: BatchableFkAction[] = [];
+	for (const { childTable, fk } of db.schemaManager.getReferencingForeignKeys(tableSchema.schemaName, tableSchema.name)) {
+		const action = operation === 'delete' ? fk.onDelete : fk.onUpdate;
+		if (action === 'restrict') continue;
+		if (operation === 'update' && action === 'cascade') return undefined;
+		const parentColIndices = resolveReferencedColumnsForEnforcement(fk, tableSchema, childTable);
+		batchable.push({ childTable, fk, parentColIndices, action });
+	}
+	if (operation === 'update' && batchable.length > 0) {
+		if (tableDeclaresReplaceConflict(tableSchema)) return undefined;
+		if (propagationReaches(db.schemaManager, tableSchema, 'update', tableSchema)) return undefined;
+	}
+	return batchable;
+}
+
+/**
+ * Injective serialization of a referenced-key tuple for dedup. Each segment is
+ * type-tagged and (for variable-length payloads) length-prefixed, so two
+ * distinct tuples can never collide — a collision would silently drop a key.
+ * BINARY by design: two keys equal only under the FK collation (`'alice'` /
+ * `'ALICE'`) stay two entries, which costs one redundant match, never a missed one.
+ */
+function serializeKeyTuple(values: SqlValue[]): string {
+	let out = '';
+	for (const v of values) {
+		if (typeof v === 'number') out += `n${v};`;
+		else if (typeof v === 'bigint') out += `i${v};`;
+		else if (typeof v === 'string') out += `s${v.length}:${v};`;
+		else if (v instanceof Uint8Array) out += `b${v.length}:${Array.from(v).join(',')};`;
+		else out += `x${String(v)};`;
+	}
+	return out;
+}
+
+/**
+ * Accumulate one mutated parent row's OLD referenced-key tuples into a key batch
+ * (RESTRICT or action) — the batched replacement for the per-row work, applying the
+ * same skip rules: MATCH SIMPLE (a tuple containing NULL is unreferenceable) and, for
+ * UPDATE, the referenced-column-change short-circuit.
+ */
+export function accumulateFkBatchKeys(
+	db: Database,
+	batch: readonly FkKeyBatchEntry[],
+	operation: 'delete' | 'update',
+	oldRow: Row,
+	newRow?: Row,
+): void {
+	for (const entry of batch) {
+		// UPDATE: only rows that actually re-key a referenced column contribute.
+		if (operation === 'update' && newRow !== undefined) {
+			if (!anyReferencedColumnChanged(db, entry.parentColIndices, entry.matches, oldRow, newRow)) continue;
+		}
+
+		// MATCH SIMPLE: NULL parent values cannot be referenced.
+		const values = entry.parentColIndices.map(idx => oldRow[idx]) as SqlValue[];
+		if (values.some(v => v === null || v === undefined)) continue;
+
+		const key = serializeKeyTuple(values);
+		if (!entry.keys.has(key)) entry.keys.set(key, values);
+	}
+}
+
+/**
+ * The `WHERE` matching child rows that reference any of `tuples`, with its parameters in
+ * textual order: `<op> in (?, …)` for a one-column key, an OR of `(<a op> = ? and <b op> = ?)`
+ * for a composite one. Each operand compares under the key's collation
+ * ({@link FkColumnMatch.childOperand}), exactly as the per-row `<op> = ?` does.
+ */
+function batchedKeyMatch(matches: readonly FkColumnMatch[], tuples: readonly SqlValue[][]): { where: string; params: SqlValue[] } {
+	if (matches.length === 1) {
+		return {
+			where: `${matches[0].childOperand} in (${tuples.map(() => '?').join(', ')})`,
+			params: tuples.map(t => t[0]),
+		};
+	}
+	return {
+		where: tuples.map(() => `(${fkMatchWhere(matches)})`).join(' or '),
+		params: tuples.flat(),
+	};
+}
+
+/**
+ * End-of-statement flush: one chunked probe per inbound RESTRICT FK over the
+ * accumulated key tuples. Fired by `runWithStatementSavepoints` after the row
+ * loop and BEFORE the action flush, the deferred-maintenance flush and the statement
+ * savepoint release, so a hit throws the existing RESTRICT error shape and rolls the
+ * whole statement back. Re-checks the `foreign_keys` pragma and the
+ * trust-the-origin suppression at flush time, mirroring the per-row pre-check.
+ *
+ * The probe selects the FK columns (not `select 1`) so the violating key stays
+ * available for a future richer message; the message itself is unchanged and
+ * matcher-compatible (`/constraint|foreign|fk/i`). Comparison rides plain SQL
+ * `=` / `IN` against the child column under the FK's resolved collation
+ * ({@link FkColumnMatch}) — the same comparison as the per-row `NOT EXISTS`.
+ */
+export async function flushParentRestrictBatch(
+	db: Database,
+	parentTable: TableSchema,
+	operation: 'delete' | 'update',
+	batch: ParentRestrictBatch,
+): Promise<void> {
+	if (db._isFkRestrictSuppressed()) return;
+	if (!db.options.getBooleanOption('foreign_keys')) return;
+
+	for (const entry of batch) {
+		if (entry.keys.size === 0) continue;
+		const { childTable } = entry;
+		const childColQuoted = entry.fk.columns.map(idx => quoteIdentifier(childTable.columns[idx].name));
+		const schemaPrefix = childTable.schemaName.toLowerCase() !== 'main'
+			? `${quoteIdentifier(childTable.schemaName)}.`
+			: '';
+		const from = `${schemaPrefix}${quoteIdentifier(childTable.name)}`;
+
+		const tuples = [...entry.keys.values()];
+		for (let i = 0; i < tuples.length; i += RESTRICT_BATCH_CHUNK) {
+			const chunk = tuples.slice(i, i + RESTRICT_BATCH_CHUNK);
+			const { where, params } = batchedKeyMatch(entry.matches, chunk);
+			const sql = `select ${childColQuoted.join(', ')} from ${from} where ${where} limit 1`;
+
+			log('RESTRICT batch check (%s): child=%s keys=%d', operation, childTable.name, chunk.length);
+
+			const stmt = db.prepare(sql);
+			try {
+				stmt.bindAll(params);
+				let referenced = false;
+				for await (const _row of stmt._iterateRowsRaw()) {
+					referenced = true;
+					break;
+				}
+				if (referenced) {
+					const opName = operation === 'delete' ? 'DELETE' : 'UPDATE';
+					throw new QuereusError(
+						`FOREIGN KEY constraint failed: ${opName} on '${parentTable.name}' violates RESTRICT from '${childTable.name}'`,
+						StatusCode.CONSTRAINT,
+					);
+				}
+			} finally {
+				await stmt.finalize();
+			}
+		}
+	}
+}
+
+/**
+ * End-of-statement flush of the propagating actions: for each inbound key with collected
+ * parent keys, in the order `getReferencingForeignKeys` lists them, the child statement the
+ * per-row action issues ({@link fkChildWriteHead}) with a `WHERE` matching every collected
+ * key ({@link batchedKeyMatch}). Fired by `runWithStatementSavepoints` after the RESTRICT
+ * flush and before the deferred-maintenance flush and the statement savepoint release, so
+ * a failing child write rolls the whole statement back. Re-checks `foreign_keys` at flush
+ * time, as the per-row action does at call time.
+ *
+ * Each child statement is a multi-row DELETE/UPDATE of its own and batches its own keys,
+ * so a cascade costs one statement per chunk per key per level, and a self-referencing or
+ * cyclic cascade ends when a level matches no rows.
+ */
+export async function flushFkActionBatch(
+	db: Database,
+	parentTable: TableSchema,
+	operation: 'delete' | 'update',
+	batch: FkActionBatch,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (!db.options.getBooleanOption('foreign_keys')) return;
+
+	for (const entry of batch) {
+		if (entry.keys.size === 0) continue;
+		const head = fkChildWriteHead(entry.childTable, entry.fk, batchedChildWrite(operation, entry.action));
+		for (const chunk of powerOfTwoChunks([...entry.keys.values()])) {
+			throwIfAborted(signal);
+			const { where, params } = batchedKeyMatch(entry.matches, chunk);
+			const sql = `${head} WHERE ${where}`;
+			log('%s %s batch on %s: child=%s keys=%d', operation, entry.action, parentTable.name, entry.childTable.name, chunk.length);
+			await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, params, signal));
+		}
+	}
+}
+
+function batchedChildWrite(operation: 'delete' | 'update', action: BatchedFkAction): FkChildWrite {
+	if (action !== 'cascade') return action;
+	if (operation === 'delete') return 'delete';
+	// The action gate refuses `on update cascade`, so no such entry is ever built.
+	throw new QuereusError('Internal: an ON UPDATE CASCADE key reached the statement action batch', StatusCode.INTERNAL);
+}
+
+/**
+ * Splits `tuples` into chunks of at most {@link ACTION_BATCH_CHUNK_MAX}, padding each to a
+ * power of two by repeating its last tuple (a repeated key matches nothing new). Each key
+ * then has at most ten statement shapes (1, 2, 4, …, 512 keys), so the internal statement
+ * cache reuses compiled statements across statements and rows: a run of single-row
+ * DELETEs binds the same one-key statement each time.
+ */
+function* powerOfTwoChunks(tuples: readonly SqlValue[][]): Generator<SqlValue[][]> {
+	for (let i = 0; i < tuples.length; i += ACTION_BATCH_CHUNK_MAX) {
+		const chunk = tuples.slice(i, i + ACTION_BATCH_CHUNK_MAX);
+		const size = nextPowerOfTwo(chunk.length);
+		const last = chunk[chunk.length - 1];
+		while (chunk.length < size) chunk.push(last);
+		yield chunk;
+	}
+}
+
+function nextPowerOfTwo(n: number): number {
+	let p = 1;
+	while (p < n) p *= 2;
+	return p;
+}

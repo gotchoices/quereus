@@ -16,7 +16,7 @@ on their own live in the topic documents below.
 
 | Document | Covers | Written for |
 | --- | --- | --- |
-| [Runtime DML Execution](runtime-dml.md) | Statement-level atomicity and savepoint modes, read/write phase separation (physical Halloween), the per-row post-write pipeline and internal evictions, batched RESTRICT. | An engine developer touching the DML executor. |
+| [Runtime DML Execution](runtime-dml.md) | Statement-level atomicity and savepoint modes, read/write phase separation (physical Halloween), the per-row post-write pipeline and internal evictions, batched RESTRICT and FK actions. | An engine developer touching the DML executor. |
 | [Runtime Caching](runtime-caching.md) | Per-execution caches on the `RuntimeContext`: inner-scan connection reuse, `CacheNode` row caches, shared-CTE materialization. | An engine developer touching a per-execution cache. |
 | [Parallel Runtime](runtime-parallel.md) | The `ParallelDriver` primitive, the fork and connection-lock contracts, and the `EagerPrefetch` / `AsyncGather` / `FanOutLookupJoin` plan nodes. | An engine developer working on the `parallel-*` track. |
 | [Runtime Work Counters](runtime-work-counters.md) | Machine-independent per-instruction and per-table execution counts: `Statement.getWorkCounters()`, `Statement.getPlanShape()`, key structure, and the engine-to-module boundary they measure. | An engine developer reading or extending the counter surface. |
@@ -1025,7 +1025,7 @@ handling. They are preserved across savepoints as part of the queued row data.
 ## DML Execution
 
 Moved to [Runtime DML Execution](runtime-dml.md): statement-level atomicity, read/write phase
-separation, the per-row post-write pipeline and internal evictions, and batched RESTRICT.
+separation, the per-row post-write pipeline and internal evictions, batched RESTRICT, and batched FK actions.
 
 ## Determinism Validation
 
