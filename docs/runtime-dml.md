@@ -407,7 +407,9 @@ state. It re-checks `foreign_keys`, then for each key with collected keys, in th
 (`fkChildWriteHead`: `DELETE FROM child`, `UPDATE child SET fk = NULL`, or `SET fk =
 (<default>)`) with the per-row `where` replaced by the RESTRICT probe's batched one —
 `<child operand> in (?, …)` for a one-column key, an OR of `(a = ? and b = ?)` for a composite
-key, the operand carrying `collate` when the key's collation differs from the child column's.
+key, the operand carrying `collate` when the key's collation differs from the child column's
+and each `?` spelled `cast(? as <parent type>)` when the two columns' types differ
+(`FkColumnMatch` in `runtime/fk-column-match.ts`; see sql-constraints.md § 7.6 *Column types*).
 A one-column key's keys go in chunks of at most 512, each padded to a power of two by repeating
 its last key (see the internal statement cache above). A composite key's go one per statement
 (`actionKeysPerStatement`): the planner serves the OR form with a full scan of the child that

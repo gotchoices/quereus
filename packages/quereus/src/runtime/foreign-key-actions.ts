@@ -32,7 +32,7 @@ const log = createLogger('runtime:fk-actions');
  * {@link fkColumnMatch} for each column of a logical (lens) FK: the logical child
  * column against the logical parent column it references — the pair the lens
  * child-side check compares. A column that does not resolve falls back to the bare
- * logical name under value identity.
+ * logical name and a bare parameter under value identity.
  */
 function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkColumnMatch[] {
 	const childTable = ref.childSlot.logicalTable;
@@ -42,7 +42,7 @@ function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkC
 		const parentIdx = parentTable.columnIndexMap.get(ref.parentLogicalColumns[i].toLowerCase());
 		const parentCol = parentIdx === undefined ? undefined : parentTable.columns[parentIdx];
 		if (!childCol || !parentCol) {
-			return { childOperand: quoteIdentifier(ref.childLogicalColumns[i]), keyEquality: undefined };
+			return { childOperand: quoteIdentifier(ref.childLogicalColumns[i]), keyParam: '?', keyEquality: undefined };
 		}
 		return fkColumnMatch(childCol, parentCol);
 	});
@@ -557,10 +557,12 @@ function directCascadeSet(columns: readonly string[], move: FkKeyMove): CascadeS
 /**
  * The simple CASE compares its base with each `when` exactly as `<op> = ?` does (collation and
  * type routing included, `buildCaseMatcher` in runtime/emit/case.ts), and measured about four
- * times cheaper per branch tried than the searched form.
+ * times cheaper per branch tried than the searched form. Each `when` binds an old parent key, so
+ * it carries the key's type ({@link FkColumnMatch.keyParam}); each `then` binds a new one, which
+ * the UPDATE converts to the child column's type on assignment.
  */
 function simpleCaseCascadeSet(column: string, match: FkColumnMatch, moves: readonly FkKeyMove[]): CascadeSet {
-	const branches = moves.map(() => 'when ? then ?').join(' ');
+	const branches = moves.map(() => `when ${match.keyParam} then ?`).join(' ');
 	return {
 		set: `${column} = case ${match.childOperand} ${branches} else ${column} end`,
 		params: moves.flatMap(move => [move.oldKey[0], move.newKey[0]]),

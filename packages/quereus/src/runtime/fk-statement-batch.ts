@@ -217,8 +217,8 @@ export function accumulateFkBatchKeys(
 /**
  * The `WHERE` matching child rows that reference any of `tuples`, with its parameters in
  * textual order: `<op> in (?, …)` for a one-column key, an OR of `(<a op> = ? and <b op> = ?)`
- * for a composite one. Each operand compares under the key's collation
- * ({@link FkColumnMatch.childOperand}), exactly as the per-row `<op> = ?` does.
+ * for a composite one. Each operand compares under the key's collation and each parameter
+ * carries the key's type ({@link FkColumnMatch}), exactly as the per-row `<op> = ?` does.
  */
 // NOTE: the planner serves neither multi-key form with index seeks over a composite index:
 // the OR of conjunctions scans the whole child table and tests every term per row, and a
@@ -230,7 +230,7 @@ export function accumulateFkBatchKeys(
 function batchedKeyMatch(matches: readonly FkColumnMatch[], tuples: readonly (readonly SqlValue[])[]): { where: string; params: SqlValue[] } {
 	if (matches.length === 1) {
 		return {
-			where: `${matches[0].childOperand} in (${tuples.map(() => '?').join(', ')})`,
+			where: `${matches[0].childOperand} in (${tuples.map(() => matches[0].keyParam).join(', ')})`,
 			params: tuples.map(t => t[0]),
 		};
 	}

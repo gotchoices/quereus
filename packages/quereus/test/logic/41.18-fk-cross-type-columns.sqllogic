@@ -1,0 +1,326 @@
+-- 41.18 Parent-side foreign key work when the child column's type differs from the
+-- parent column's. The child-side check compares `parent.k = NEW.ref` with both
+-- columns typed, so the comparison routes across types (a text child against an
+-- integer parent compares numerically) and admits child '1' for parent 1. Every
+-- parent-side check and action must find that same child: RESTRICT rejects, ON
+-- DELETE CASCADE removes it, ON UPDATE CASCADE moves it (storing the new key in the
+-- child's own type), SET NULL / SET DEFAULT reach it.
+--
+-- Each section is one type pair and runs the same steps against one parent table,
+-- covering both routes parent-side work takes: the statement-end batch (a plain
+-- multi-row DELETE / UPDATE) and the per-row route (a REPLACE eviction through the
+-- unique `tag` deletes a parent; the upsert DO UPDATE arm re-keys one).
+--   - RESTRICT child `r`: batched delete and re-key, then per-row eviction and re-key.
+--   - Children `cc` / `cn` / `cd` (cascade / set null / set default on both events):
+--     a two-row batched re-key (ON UPDATE CASCADE maps both moves in one CASE), a
+--     per-row re-key and eviction, then a two-row batched delete. Between steps the
+--     SET NULL / SET DEFAULT children are re-pointed at live parents. `typeof` on the
+--     cascaded child shows the new key stored in the child column's type.
+-- The last section is a same-type control. Ticket fk-actions-miss-cross-type-children.
+
+pragma foreign_keys = true;
+
+-- =============================================================================
+-- 1. text child → integer parent
+-- =============================================================================
+
+create table p (id integer primary key, tag text null unique);
+insert into p values (1, 'a'), (2, 'b'), (3, 'c');
+
+create table r (id integer primary key, x text references p(id));
+insert into r values (1, '1');
+delete from p;
+-- error: violates RESTRICT from 'r'
+update p set id = id + 10;
+-- error: violates RESTRICT from 'r'
+insert or replace into p values (9, 'a');
+-- error: violates RESTRICT from 'r'
+insert into p values (1, null) on conflict (id) do update set id = 9;
+-- error: violates RESTRICT from 'r'
+drop table r;
+
+create table cc (id integer primary key, x text null references p(id) on delete cascade on update cascade);
+create table cn (id integer primary key, x text null references p(id) on delete set null on update set null);
+create table cd (id integer primary key, x text null default '3' references p(id) on delete set default on update set default);
+insert into cc values (1, '1'), (2, '2');
+insert into cn values (1, '1'), (2, '2');
+insert into cd values (1, '1'), (2, '2');
+
+update p set id = id + 10 where id in (1, 2);
+select x, typeof(x) as t from cc order by id;
+→ [{"x":"11","t":"text"},{"x":"12","t":"text"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"3"},{"x":"3"}]
+
+update cn set x = case id when 1 then '11' else '12' end;
+update cd set x = case id when 1 then '11' else '12' end;
+insert into p values (11, null) on conflict (id) do update set id = 21;
+insert or replace into p values (9, 'b');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":"21","t":"text"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"3"},{"x":"3"}]
+
+insert into cc values (2, '9');
+update cn set x = case id when 1 then '21' else '9' end;
+update cd set x = case id when 1 then '21' else '9' end;
+delete from p where id in (21, 9);
+select count(*) as n from cc;
+→ [{"n":0}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"3"},{"x":"3"}]
+
+drop table cc;
+drop table cn;
+drop table cd;
+drop table p;
+
+-- =============================================================================
+-- 2. integer child → text parent
+-- =============================================================================
+
+create table p (id text primary key, tag text null unique);
+insert into p values ('1', 'a'), ('2', 'b'), ('3', 'c');
+
+create table r (id integer primary key, x integer references p(id));
+insert into r values (1, 1);
+delete from p;
+-- error: violates RESTRICT from 'r'
+update p set id = id || '0';
+-- error: violates RESTRICT from 'r'
+insert or replace into p values ('9', 'a');
+-- error: violates RESTRICT from 'r'
+insert into p values ('1', null) on conflict (id) do update set id = '9';
+-- error: violates RESTRICT from 'r'
+drop table r;
+
+create table cc (id integer primary key, x integer null references p(id) on delete cascade on update cascade);
+create table cn (id integer primary key, x integer null references p(id) on delete set null on update set null);
+create table cd (id integer primary key, x integer null default 3 references p(id) on delete set default on update set default);
+insert into cc values (1, 1), (2, 2);
+insert into cn values (1, 1), (2, 2);
+insert into cd values (1, 1), (2, 2);
+
+update p set id = id || '0' where id in ('1', '2');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":10,"t":"integer"},{"x":20,"t":"integer"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":3},{"x":3}]
+
+update cn set x = case id when 1 then 10 else 20 end;
+update cd set x = case id when 1 then 10 else 20 end;
+insert into p values ('10', null) on conflict (id) do update set id = '21';
+insert or replace into p values ('9', 'b');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":21,"t":"integer"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":3},{"x":3}]
+
+insert into cc values (2, 9);
+update cn set x = case id when 1 then 21 else 9 end;
+update cd set x = case id when 1 then 21 else 9 end;
+delete from p where id in ('21', '9');
+select count(*) as n from cc;
+→ [{"n":0}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":3},{"x":3}]
+
+drop table cc;
+drop table cn;
+drop table cd;
+drop table p;
+
+-- =============================================================================
+-- 3. text child → real parent
+-- =============================================================================
+
+create table p (id real primary key, tag text null unique);
+insert into p values (1.5, 'a'), (2.5, 'b'), (3.5, 'c');
+
+create table r (id integer primary key, x text references p(id));
+insert into r values (1, '1.5');
+delete from p;
+-- error: violates RESTRICT from 'r'
+update p set id = id + 10;
+-- error: violates RESTRICT from 'r'
+insert or replace into p values (9.5, 'a');
+-- error: violates RESTRICT from 'r'
+insert into p values (1.5, null) on conflict (id) do update set id = 9.5;
+-- error: violates RESTRICT from 'r'
+drop table r;
+
+create table cc (id integer primary key, x text null references p(id) on delete cascade on update cascade);
+create table cn (id integer primary key, x text null references p(id) on delete set null on update set null);
+create table cd (id integer primary key, x text null default '3.5' references p(id) on delete set default on update set default);
+insert into cc values (1, '1.5'), (2, '2.5');
+insert into cn values (1, '1.5'), (2, '2.5');
+insert into cd values (1, '1.5'), (2, '2.5');
+
+update p set id = id + 10 where id in (1.5, 2.5);
+select x, typeof(x) as t from cc order by id;
+→ [{"x":"11.5","t":"text"},{"x":"12.5","t":"text"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"3.5"},{"x":"3.5"}]
+
+update cn set x = case id when 1 then '11.5' else '12.5' end;
+update cd set x = case id when 1 then '11.5' else '12.5' end;
+insert into p values (11.5, null) on conflict (id) do update set id = 21.5;
+insert or replace into p values (9.5, 'b');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":"21.5","t":"text"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"3.5"},{"x":"3.5"}]
+
+insert into cc values (2, '9.5');
+update cn set x = case id when 1 then '21.5' else '9.5' end;
+update cd set x = case id when 1 then '21.5' else '9.5' end;
+delete from p where id in (21.5, 9.5);
+select count(*) as n from cc;
+→ [{"n":0}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"3.5"},{"x":"3.5"}]
+
+drop table cc;
+drop table cn;
+drop table cd;
+drop table p;
+
+-- =============================================================================
+-- 4. real child → text parent
+-- =============================================================================
+
+create table p (id text primary key, tag text null unique);
+insert into p values ('1.5', 'a'), ('2.5', 'b'), ('3.5', 'c');
+
+create table r (id integer primary key, x real references p(id));
+insert into r values (1, 1.5);
+delete from p;
+-- error: violates RESTRICT from 'r'
+update p set id = id || '1';
+-- error: violates RESTRICT from 'r'
+insert or replace into p values ('9.5', 'a');
+-- error: violates RESTRICT from 'r'
+insert into p values ('1.5', null) on conflict (id) do update set id = '9.5';
+-- error: violates RESTRICT from 'r'
+drop table r;
+
+create table cc (id integer primary key, x real null references p(id) on delete cascade on update cascade);
+create table cn (id integer primary key, x real null references p(id) on delete set null on update set null);
+create table cd (id integer primary key, x real null default 3.5 references p(id) on delete set default on update set default);
+insert into cc values (1, 1.5), (2, 2.5);
+insert into cn values (1, 1.5), (2, 2.5);
+insert into cd values (1, 1.5), (2, 2.5);
+
+update p set id = id || '1' where id in ('1.5', '2.5');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":1.51,"t":"real"},{"x":2.51,"t":"real"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":3.5},{"x":3.5}]
+
+update cn set x = case id when 1 then 1.51 else 2.51 end;
+update cd set x = case id when 1 then 1.51 else 2.51 end;
+insert into p values ('1.51', null) on conflict (id) do update set id = '21.5';
+insert or replace into p values ('9.5', 'b');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":21.5,"t":"real"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":3.5},{"x":3.5}]
+
+insert into cc values (2, 9.5);
+update cn set x = case id when 1 then 21.5 else 9.5 end;
+update cd set x = case id when 1 then 21.5 else 9.5 end;
+delete from p where id in ('21.5', '9.5');
+select count(*) as n from cc;
+→ [{"n":0}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":3.5},{"x":3.5}]
+
+drop table cc;
+drop table cn;
+drop table cd;
+drop table p;
+
+-- =============================================================================
+-- 5. text child → text parent (same type: the bare-parameter control)
+-- =============================================================================
+
+create table p (id text primary key, tag text null unique);
+insert into p values ('k1', 'a'), ('k2', 'b'), ('k3', 'c');
+
+create table r (id integer primary key, x text references p(id));
+insert into r values (1, 'k1');
+delete from p;
+-- error: violates RESTRICT from 'r'
+update p set id = id || 'x';
+-- error: violates RESTRICT from 'r'
+insert or replace into p values ('k9', 'a');
+-- error: violates RESTRICT from 'r'
+insert into p values ('k1', null) on conflict (id) do update set id = 'k9';
+-- error: violates RESTRICT from 'r'
+drop table r;
+
+create table cc (id integer primary key, x text null references p(id) on delete cascade on update cascade);
+create table cn (id integer primary key, x text null references p(id) on delete set null on update set null);
+create table cd (id integer primary key, x text null default 'k3' references p(id) on delete set default on update set default);
+insert into cc values (1, 'k1'), (2, 'k2');
+insert into cn values (1, 'k1'), (2, 'k2');
+insert into cd values (1, 'k1'), (2, 'k2');
+
+update p set id = id || 'x' where id in ('k1', 'k2');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":"k1x","t":"text"},{"x":"k2x","t":"text"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"k3"},{"x":"k3"}]
+
+update cn set x = case id when 1 then 'k1x' else 'k2x' end;
+update cd set x = case id when 1 then 'k1x' else 'k2x' end;
+insert into p values ('k1x', null) on conflict (id) do update set id = 'k21';
+insert or replace into p values ('k9', 'b');
+select x, typeof(x) as t from cc order by id;
+→ [{"x":"k21","t":"text"}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"k3"},{"x":"k3"}]
+
+insert into cc values (2, 'k9');
+update cn set x = case id when 1 then 'k21' else 'k9' end;
+update cd set x = case id when 1 then 'k21' else 'k9' end;
+delete from p where id in ('k21', 'k9');
+select count(*) as n from cc;
+→ [{"n":0}]
+select x from cn order by id;
+→ [{"x":null},{"x":null}]
+select x from cd order by id;
+→ [{"x":"k3"},{"x":"k3"}]
+
+drop table cc;
+drop table cn;
+drop table cd;
+drop table p;

@@ -13,20 +13,35 @@ import type { CollationResolver } from '../types/logical-type.js';
 // (`fk-statement-batch.ts`).
 //
 // Every statement those sites build binds the parent's key as a parameter
-// (`<child col> = ?`), and a parameter carries no collation — so the bare form
-// compares under the CHILD column's collation alone. The FK's equality resolves
-// over BOTH columns (`foreignKeyColumnComparison`), which is what the child-side
-// check used to admit the child row: a declared NOCASE parent key vs a defaulted
-// child column admits child `'ALICE'` for parent `'alice'`. A bare probe would miss
-// that child and orphan it, so the operand spells the FK collation out whenever it
-// differs from the child's own. The common case (matching or defaulted collations)
-// keeps the bare column — byte-identical SQL, child index still usable.
+// (`<child col> = ?`), and the child-side check that admitted the child row compared
+// `parent.k = NEW.ref` with both columns in play. A bare parameter carries neither
+// column's collation nor its type, so each match spells out what the comparison
+// would otherwise lose:
+//
+// - **Collation.** The bare form compares under the CHILD column's collation alone,
+//   while the FK's equality resolves over BOTH columns (`foreignKeyColumnComparison`):
+//   a declared NOCASE parent key vs a defaulted child column admits child `'ALICE'`
+//   for parent `'alice'`. So the child operand carries the FK collation whenever it
+//   differs from the child's own.
+// - **Type.** The internal statement cache prepares without parameter types, so a
+//   bare `?` plans untyped, and the plan-time cross-type routing (`crossTypeCoercion`,
+//   types/comparison-coercion.ts) cannot see that a text child is being compared with
+//   an integer parent key: `'1' = 1` compares by storage class and misses. So the
+//   parameter is cast to the parent column's type whenever the two columns' types
+//   differ, and the comparison routes exactly as `parent.k = NEW.ref` does.
+//
+// Either miss would leave a child the insert-time check admitted out of reach of
+// RESTRICT and of every propagating action. The common case (matching types,
+// matching or defaulted collations) keeps the bare column and the bare `?` —
+// byte-identical SQL, child index still usable.
 // ---------------------------------------------------------------------------
 
 /** How a runtime-built parent-side statement matches one FK column. */
 export interface FkColumnMatch {
-	/** The child column as the left operand of `= ?` / `in (?, …)`, `collate` included when needed. */
+	/** The child column as the left operand of a parent-key comparison, `collate` included when needed. */
 	readonly childOperand: string;
+	/** The right operand binding one parent key value: `?`, or `cast(? as <parent type>)` when the column types differ. */
+	readonly keyParam: string;
 	/** Collation two parent key values must be equal under to be the same key for this FK; `undefined` ⇒ value identity. */
 	readonly keyEquality: string | undefined;
 }
@@ -41,8 +56,28 @@ export function fkColumnMatch(childCol: ColumnSchema, parentCol: ColumnSchema): 
 	const quoted = quoteIdentifier(childCol.name);
 	return {
 		childOperand: cmp.childNeedsCollate ? `${quoted} collate ${quoteIdentifier(cmp.collation.toLowerCase())}` : quoted,
+		keyParam: parentKeyParam(childCol, parentCol),
 		keyEquality: cmp.keyEquality,
 	};
+}
+
+/**
+ * The parameter a parent key value binds to: bare when the child and parent columns share a
+ * logical type, else cast to the parent's, so the plan-time cross-type routing sees both
+ * types. The value bound is already in the parent's stored form, so the cast only types it.
+ * Compared by NAME: a schema round-tripped through persistence may hold a non-singleton type.
+ * The name is spelled bare, as DDL requires of a declared type name; the `cast` target takes
+ * no quoted form (the quotes stay part of the name).
+ */
+// NOTE: when the routing converts the CHILD side (a text child of a numeric, temporal or JSON
+// parent), the child column is wrapped in a conversion and an index on it cannot serve the
+// match, so each such statement scans the child table (`query_plan` of
+// `x = cast(? as integer)` over an indexed text `x` shows a full scan; the reverse pair still
+// seeks). If parent-side DELETE/UPDATE against large mismatched-type children shows up slow,
+// declare the child column with the parent's type.
+function parentKeyParam(childCol: ColumnSchema, parentCol: ColumnSchema): string {
+	const parentType = parentCol.logicalType.name;
+	return childCol.logicalType.name === parentType ? '?' : `cast(? as ${parentType.toLowerCase()})`;
 }
 
 /** {@link fkColumnMatch} for each column of a physical FK, aligned with `fk.columns`. */
@@ -58,7 +93,7 @@ export function physicalFkColumnMatches(
 
 /** `<child col> = ? and …` over the FK columns, parameters in FK column order. */
 export function fkMatchWhere(matches: readonly FkColumnMatch[]): string {
-	return matches.map(m => `${m.childOperand} = ?`).join(' and ');
+	return matches.map(m => `${m.childOperand} = ${m.keyParam}`).join(' and ');
 }
 
 /**

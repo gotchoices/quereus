@@ -77,7 +77,9 @@ not extended. A parameter the map does not name stays ANY however it is later bo
 values are not validated against it. That is a deliberate surface — the internal foreign-key
 statement cache (`core/internal-statement-cache.ts`) prepares with an *empty* map to get an
 affinity-neutral plan with no bind-time validation, so one cached probe can be rebound to an
-integer key on one row and a text key on the next.
+integer key on one row and a text key on the next. The cost is that such a `?` gives a
+cross-type comparison nothing to route on, so those statements spell the type in the SQL
+text instead — `x = cast(? as integer)` when a text child column references an integer parent.
 
 `db.eval(sql, params)` and `db.get(sql, params)` both plan with the types of `params`, so every entry
 point answers a cross-type comparison (`where text_col = ?` bound to a number) the same way.

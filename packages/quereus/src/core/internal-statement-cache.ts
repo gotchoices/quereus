@@ -79,7 +79,13 @@ interface Lease {
  * is built affinity-neutral and a later call binding a differently-typed value
  * for the same SQL text (a loose-affinity child column can hold an integer key on
  * one row and text on another) is neither rejected by bind-time validation nor
- * served a plan whose param affinity was frozen on first use.
+ * served a plan whose param affinity was frozen on first use. The cost: an untyped
+ * `?` gives the plan-time cross-type routing (`types/comparison-coercion.ts`) nothing
+ * to route on, so `text_col = ?` bound to `1` compares by storage class and misses
+ * `'1'`. A caller that needs a cross-type comparison spells the parameter's type in
+ * the SQL text (`cast(? as integer)`), as the FK sites do through
+ * `FkColumnMatch.keyParam` (`runtime/fk-column-match.ts`) — the type then belongs to
+ * the shape, one plan per shape.
  *
  * NOTE: this cache adds no new concurrency surface — the {@link Database} exec
  * mutex serializes top-level statements today, and the FK enforcement all runs
