@@ -902,7 +902,8 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 		// key sets alike, because the scan layer's multi-seek (`orderSeekKeys`, `tree.get`)
 		// assumes whole keys. `a = 1 and b in (1, 2)` over `(a, b, c)` could still seek
 		// `a = 1` and leave the `IN` as a filter. If per-group `IN` lookups show up as slow,
-		// teach the multi-seek to walk each key as a prefix group.
+		// teach the multi-seek to walk each key as a prefix group. Tripped: the per-statement FK
+		// action batch emits `fk in (…)` against such indexes — ticket `fk-batch-multi-key-match-seeks`.
 		if (equalityMatches.matchCount > 0 && !equalityMatches.isMultiSeek) {
 			const seekCols = indexCols.slice(0, equalityMatches.matchCount).map(c => c.index);
 			return AccessPlanBuilder

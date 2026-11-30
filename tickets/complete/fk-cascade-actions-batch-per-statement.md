@@ -1,8 +1,9 @@
-description: When a statement deletes or updates many parent rows, the engine used to run a separate child-table statement for every row and every cascading foreign key. Each key's cascade (delete, set null, set default) now runs once per statement over all the affected parent keys; review the change, its accepted behaviour differences, and its tests.
+description: When a statement deletes or updates many parent rows, the engine used to run a separate child-table statement for every row and every cascading foreign key. Each key's cascade (delete, set null, set default) now runs once per statement over all the affected parent keys.
 prereq: dml-abandoned-statement-runs-end-of-statement-work, fk-prewalk-skip-when-no-restrict-reachable
 architecture: docs/runtime-dml.md#batched-fk-actions
 files:
-  - packages/quereus/src/runtime/fk-statement-batch.ts (new: restrict batch moved here; `getBatchableFkActions`, `createFkActionBatch`, shared `accumulateFkBatchKeys`, `flushFkActionBatch`, power-of-two chunking)
+  - packages/quereus/src/runtime/fk-statement-batch.ts (new: restrict batch moved here; `getBatchableFkActions`, `createFkActionBatch`, shared `accumulateFkBatchKeys`, `flushFkActionBatch`, power-of-two chunking; review: `actionKeysPerStatement`)
+  - packages/quereus/src/vtab/memory/module.ts (review: prefix `NOTE:` marked tripped)
   - packages/quereus/src/runtime/fk-column-match.ts (new: `FkColumnMatch` helpers, `referencedKeyValueChanged`, `anyReferencedColumnChanged`, moved out of foreign-key-actions.ts)
   - packages/quereus/src/runtime/foreign-key-actions.ts (restrict batch and column-match helpers removed; `withFkCascadeReentry` exported; new `fkChildWriteHead` shared by per-row and batched actions)
   - packages/quereus/src/runtime/emit/dml-executor.ts (`StatementFkBatches`, `createStatementFkBatches`; `processDeleteRow` / `processUpdateRow` skip per-row actions and accumulate; flush order in `runWithStatementSavepoints`)
@@ -14,7 +15,7 @@ files:
   - packages/quereus/test/logic/41-fk-cascade-conflict-and-self-ref.sqllogic (self-referencing `returning` case)
   - docs/runtime-dml.md (new § Batched FK actions; § Per-row post-write pipeline, statement cache, atomicity and § Batched RESTRICT updated), docs/sql-constraints.md (§ 7.6 statement-level action semantics), docs/runtime.md (index lines)
 ----
-# Review: run a statement's foreign-key actions once per key, not once per row
+# Run a statement's foreign-key actions once per key, not once per row
 
 Reported by SiteCAD (`quereus-cascade-actions-make-a-large-delete-quadratic`). A *propagating key* is an inbound foreign key whose action for the operation is `cascade`, `set null` or `set default`. Follow-up `fk-on-update-cascade-batch-mapping` (already in implement/, prereq on this) extends the batch to `on update cascade`.
 
@@ -43,7 +44,7 @@ The remaining gap in row 2 is the self-referencing key's child statement scannin
 - `test/performance-sentinels.spec.ts` → `FK cascade bulk parent delete` (rewritten): N = 600 parents, asserts total internal statement executions (hits + misses + busy fallbacks) equal `ceil(N / 512)` = 2 — pins "one statement per chunk per key", exercises chunking and padding. Generous timing bound kept.
 - Runs: `yarn workspace @quereus/quereus test` 11,204 passing; `yarn workspace @quereus/quereus lint` clean; `yarn test:store` 11,197 passing (its 15 `TransactionCoordinator … committed out from under it` warnings appear in earlier store logs too, e.g. `tickets/.logs/deferred-row-checks.store.log`); `yarn docs:check` OK.
 
-Ad-hoc probes (scratch script, not committed) confirmed: self-referencing `set null` DELETE nulls survivors only; composite key update set null / delete cascade over 650–700 keys = 2 statements per key; NOCASE parent key cascades `'ALICE'`/`'Bob'` children; 100 single-row DELETEs = 1 compile + 99 hits; set-default hitting a child CHECK rolls back every parent row; declared-FAIL parent keeps rows before the failing one and their set-null cascades run; zero-row statement issues nothing; `on update cascade` and self-referencing `on update set null` UPDATEs stay per row; early-stopping `returning` consumer still cascades the processed rows; two tables cascading into each other terminate.
+Ad-hoc probes (scratch script, not committed) confirmed: self-referencing `set null` DELETE nulls survivors only; composite key update set null / delete cascade over 650–700 keys = 2 statements per key (superseded in review: composite keys now go one per statement); NOCASE parent key cascades `'ALICE'`/`'Bob'` children; 100 single-row DELETEs = 1 compile + 99 hits; set-default hitting a child CHECK rolls back every parent row; declared-FAIL parent keeps rows before the failing one and their set-null cascades run; zero-row statement issues nothing; `on update cascade` and self-referencing `on update set null` UPDATEs stay per row; early-stopping `returning` consumer still cascades the processed rows; two tables cascading into each other terminate.
 
 ## Review focus / known gaps
 
@@ -60,3 +61,17 @@ Ad-hoc probes (scratch script, not committed) confirmed: self-referencing `set n
 - Flush order RESTRICT → actions → deferred maintenance → savepoint release, including the kept-rows (declared FAIL) and abandoned-consumer paths.
 - `processDeleteRow` / `processUpdateRow` skip only the main-path action call, not the `replacedRow` / eviction calls.
 - Docs read correctly for a newcomer (§ 7.6 user-facing list).
+
+## Review findings
+
+Read the diff of `ticket(implement): fk-cascade-actions-batch-per-statement` first, then the handoff. Checked: gate refusals against the docs (DELETE self-reference admitted; UPDATE refusals for `on update cascade`, REPLACE, cycles; lens-routed refused, and `executeForeignKeyActionsAndLens` fires lens actions only when lens-routed, so skipping the whole call drops nothing); flush order RESTRICT → actions → deferred maintenance → savepoint release, including the kept-rows (declared FAIL) and abandoned-consumer paths in `runWithStatementSavepoints`; that `processDeleteRow` / `processUpdateRow` skip only the main-path action call; accumulation from `storedRow` after the row's own bookkeeping; set-default / set-null / RESTRICT-below-cascade orderings against the per-row path by case analysis (the per-row pre-walk still catches every reachable RESTRICT, so "never accepts what per-row rejects" holds); docs runtime-dml.md, sql-constraints.md § 7.6, runtime.md.
+
+**Major, fixed in this pass — composite keys regressed ~20× against the per-row path.** The batched `where` for a composite key is an OR of `(a = ? and b = ?)` terms; the planner serves it with a full scan of the child testing every term per row. Measured (memory module, built package): child of 40,000 rows indexed on `(a, b)`, `delete from p where a < 1000`: 20,220 ms batched vs ~900 ms for 1,000 single-row deletes. Fix: `actionKeysPerStatement` in `fk-statement-batch.ts` sends a composite key's keys one per statement (the per-row statement shape, which seeks), keeping statement-level semantics: now 255 ms. One-column keys keep 512-key chunks. Docs (runtime-dml.md § Batched FK actions) updated. No new test: the defect is a cost, and a timing sentinel that separates the two shapes needs a child table large enough to make the suite slower; the measurement is recorded here and in the docs.
+
+**Major, filed — planner gaps behind the batch.** (1) A one-column `in (…)` on a child column indexed only as the leading column of a composite index scans (memory module's existing prefix `NOTE:`, now tripped): 1,747 ms batched vs 798 ms for single-row deletes on 40,000 children. (2) The OR-of-conjunctions form above; the RESTRICT batch still uses it for composite keys (a win on unindexed children, a loss on indexed ones — pre-existing since the RESTRICT batch). Filed as `plan/fk-batch-multi-key-match-seeks` (class fix in the planner, both arms); `NOTE:`s at `batchedKeyMatch` and in `MemoryTableModule.evaluateIndexAccess` point to it. Appended the chunking change to `implement/fk-on-update-cascade-batch-mapping`, whose design assumed wide composite chunks.
+
+**Minor / hygiene.** `fkChildWriteHead` quotes names with bare `"…"` rather than `quoteIdentifier` (a table name containing `"` would break the SQL) — moved verbatim from the per-row path, pre-existing, left as is. File sizes fine (`fk-statement-batch.ts` ~370 lines, `fk-column-match.ts` 120). Comments say why, not what.
+
+**Tests.** Kept both implementer tests: the sqllogic case pins the self-referencing `returning` semantics (a documented user-visible change), the sentinel pins one statement per 512-key chunk. No gate-level spec for UPDATE refusals added: existing `41-*` sections exercise those paths for correctness, and which path ran is not user-visible except through cost. Ran `yarn workspace @quereus/quereus test` (11,204 passing, 23 pending), `yarn workspace @quereus/quereus lint` (clean), `yarn docs:check` (OK). `yarn test:store` not re-run: the review change alters only chunk size for composite keys, emitting the SQL shape the per-row path already used on store.
+
+**Tripwires / accepted tradeoffs.** Implementer's `NOTE:`s (cache cap, lens-routed per row, cascaded FAIL undoes the statement) reviewed and kept. No other conditional concerns found. Event order (parent auto-event before its children's) — not checked beyond the test suite, which passes; a consumer that relies on child-before-parent event order would see the change.

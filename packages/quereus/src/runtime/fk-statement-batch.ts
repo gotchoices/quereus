@@ -201,6 +201,13 @@ export function accumulateFkBatchKeys(
  * for a composite one. Each operand compares under the key's collation
  * ({@link FkColumnMatch.childOperand}), exactly as the per-row `<op> = ?` does.
  */
+// NOTE: the planner serves neither multi-key form with index seeks over a composite index:
+// the OR of conjunctions scans the whole child table and tests every term per row, and a
+// one-column `in (…)` whose child column leads a composite index (but has no index of its
+// own) scans too (the prefix NOTE in `MemoryTableModule.evaluateIndexAccess`). The action
+// flush therefore sends composite keys one per statement ({@link actionKeysPerStatement});
+// the RESTRICT flush still sends them wide, which wins on an unindexed child and loses on an
+// indexed one. Ticket `fk-batch-multi-key-match-seeks` tracks the planner side.
 function batchedKeyMatch(matches: readonly FkColumnMatch[], tuples: readonly SqlValue[][]): { where: string; params: SqlValue[] } {
 	if (matches.length === 1) {
 		return {
@@ -301,7 +308,7 @@ export async function flushFkActionBatch(
 	for (const entry of batch) {
 		if (entry.keys.size === 0) continue;
 		const head = fkChildWriteHead(entry.childTable, entry.fk, batchedChildWrite(operation, entry.action));
-		for (const chunk of powerOfTwoChunks([...entry.keys.values()])) {
+		for (const chunk of powerOfTwoChunks([...entry.keys.values()], actionKeysPerStatement(entry.matches))) {
 			throwIfAborted(signal);
 			const { where, params } = batchedKeyMatch(entry.matches, chunk);
 			const sql = `${head} WHERE ${where}`;
@@ -319,15 +326,28 @@ function batchedChildWrite(operation: 'delete' | 'update', action: BatchedFkActi
 }
 
 /**
- * Splits `tuples` into chunks of at most {@link ACTION_BATCH_CHUNK_MAX}, padding each to a
- * power of two by repeating its last tuple (a repeated key matches nothing new). Each key
- * then has at most ten statement shapes (1, 2, 4, …, 512 keys), so the internal statement
- * cache reuses compiled statements across statements and rows: a run of single-row
- * DELETEs binds the same one-key statement each time.
+ * Most keys one action statement carries for a key matching `matches`: up to
+ * {@link ACTION_BATCH_CHUNK_MAX} for a one-column key, which `in (…)` matches with index
+ * seeks; one for a composite key, whose multi-key OR form scans the whole child table (see
+ * the NOTE at {@link batchedKeyMatch}) — measured on the memory module at about 20× the
+ * per-key cost over an indexed 40,000-row child. One key per statement is the per-row
+ * statement shape, so a composite key keeps today's index seek and its statement-level
+ * semantics, and pays one statement per distinct parent key.
  */
-function* powerOfTwoChunks(tuples: readonly SqlValue[][]): Generator<SqlValue[][]> {
-	for (let i = 0; i < tuples.length; i += ACTION_BATCH_CHUNK_MAX) {
-		const chunk = tuples.slice(i, i + ACTION_BATCH_CHUNK_MAX);
+function actionKeysPerStatement(matches: readonly FkColumnMatch[]): number {
+	return matches.length === 1 ? ACTION_BATCH_CHUNK_MAX : 1;
+}
+
+/**
+ * Splits `tuples` into chunks of at most `max` keys, padding each to a power of two by
+ * repeating its last tuple (a repeated key matches nothing new). Each key then has at most
+ * ten statement shapes (1, 2, 4, …, 512 keys), so the internal statement cache reuses
+ * compiled statements across statements and rows: a run of single-row DELETEs binds the
+ * same one-key statement each time.
+ */
+function* powerOfTwoChunks(tuples: readonly SqlValue[][], max: number): Generator<SqlValue[][]> {
+	for (let i = 0; i < tuples.length; i += max) {
+		const chunk = tuples.slice(i, i + max);
 		const size = nextPowerOfTwo(chunk.length);
 		const last = chunk[chunk.length - 1];
 		while (chunk.length < size) chunk.push(last);

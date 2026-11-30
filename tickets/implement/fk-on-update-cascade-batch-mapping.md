@@ -48,3 +48,7 @@ update child
 - Build the CASE mapping statement; the overlap test and the unchunked fallback with its `NOTE:`.
 - Run `yarn workspace @quereus/quereus test` and `yarn workspace @quereus/quereus lint`.
 - Docs: extend § Batched FK actions in docs/runtime-dml.md and § 7.6 in docs/sql-constraints.md.
+
+## Note from the prereq's review
+
+The review of `fk-cascade-actions-batch-per-statement` changed chunking: a composite key's keys now go **one per statement** (`actionKeysPerStatement` in `fk-statement-batch.ts`), because the OR-of-conjunctions `where` scans the whole child table (measured ~20× slower over an indexed 40,000-row child). Use the same chunker for the cascade-update mapping, so a composite key issues one `update … set a = ?, b = ? where (a = ? and b = ?)`-shaped statement per pair (the CASE collapses to a single branch). The overlap guard's "issue the whole mapping as one unchunked statement" fallback would reintroduce the scan for composite keys; for them, fall back to the per-row order of application instead, or keep that fallback and note its cost. Planner work that would let composite keys go wide again: `fk-batch-multi-key-match-seeks`.

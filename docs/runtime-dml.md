@@ -406,9 +406,16 @@ state. It re-checks `foreign_keys`, then for each key with collected keys, in th
 (<default>)`) with the per-row `where` replaced by the RESTRICT probe's batched one —
 `<child operand> in (?, …)` for a one-column key, an OR of `(a = ? and b = ?)` for a composite
 key, the operand carrying `collate` when the key's collation differs from the child column's.
-Keys go in chunks of at most 512, each padded to a power of two by repeating its last key (see
-the internal statement cache above), every statement wrapped in `withFkCascadeReentry`, with a
-cancellation check between chunks and the statement's signal passed to the child statements.
+A one-column key's keys go in chunks of at most 512, each padded to a power of two by repeating
+its last key (see the internal statement cache above). A composite key's go one per statement
+(`actionKeysPerStatement`): the planner serves the OR form with a full scan of the child that
+tests every term per row, measured at about 20× the per-key cost over an indexed 40,000-row
+child, while one key is the per-row statement shape and seeks. Every statement is wrapped in
+`withFkCascadeReentry`, with a cancellation check between chunks and the statement's signal
+passed to the child statements. The one-column `in (…)` seeks on an index of the child column
+alone; on the memory module, a child column indexed only as the leading column of a composite
+index is scanned (the prefix `NOTE:` in `MemoryTableModule.evaluateIndexAccess`), once per
+chunk — ticket `fk-batch-multi-key-match-seeks` covers both planner gaps.
 
 Each child statement is itself a multi-row DELETE/UPDATE and batches its own keys, so depth
 costs one statement per chunk per key per level, and a self-referencing tree ends when a level
