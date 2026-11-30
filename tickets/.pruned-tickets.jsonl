@@ -425,3 +425,4 @@
 {"slug":"write-scope-analyzer","file":"2-write-scope-analyzer.md","completedAt":"2026-10-26","commit":"8487f6bdc8badbc59331fff3fe0fd97e7327aad7","prunedAt":"2026-11-25T22:52:41.743Z"}
 {"slug":"write-scope-module-hook","file":"3-write-scope-module-hook.md","completedAt":"2026-10-26","commit":"94113d7d42aa431fa704b5be6e331eb014d77559","prunedAt":"2026-11-25T22:52:41.743Z"}
 {"slug":"apply-schema-creates-indexes-before-added-columns","file":"apply-schema-creates-indexes-before-added-columns.md","completedAt":"2026-10-18","commit":"b571152a70ee543abcd8724ff3319d8ec583191b","prunedAt":"2026-11-25T22:52:41.743Z"}
+{"slug":"write-scope-fresh-blob-into-text-column","file":"write-scope-fresh-blob-into-text-column.md","completedAt":"2026-10-28","commit":"9545940b25593f529618fe0839a4f1af19e34a33","prunedAt":"2026-11-30T20:29:36.186Z"}
