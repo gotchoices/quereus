@@ -9,6 +9,7 @@ import { QuereusError, throwIfAborted } from '../common/errors.js';
 import { createLogger } from '../common/logger.js';
 import { quoteIdentifier } from '../emit/ast-stringify.js';
 import { createCollationRowComparator, resolveCollationFunctions } from '../util/comparison.js';
+import { canonicalJsonString } from '../util/json-canonical.js';
 import { conflictAdmitsStatementEndFkWork, type BatchableRestrictFk } from '../planner/building/foreign-key-builder.js';
 import { type FkColumnMatch, physicalFkColumnMatches, fkMatchWhere, anyReferencedColumnChanged } from './fk-column-match.js';
 import { fkChildWriteHead, fkCascadeUpdateHead, withFkCascadeReentry, type FkChildWrite, type FkKeyMove } from './foreign-key-actions.js';
@@ -175,7 +176,13 @@ function serializeKeyTuple(values: SqlValue[]): string {
 		else if (typeof v === 'bigint') out += `i${v};`;
 		else if (typeof v === 'string') out += `s${v.length}:${v};`;
 		else if (v instanceof Uint8Array) out += `b${v.length}:${Array.from(v).join(',')};`;
-		else out += `x${String(v)};`;
+		else if (typeof v === 'boolean') out += `t${v};`;
+		else if (v === null) out += 'z;';
+		else {
+			// A JSON key: `String(v)` would collapse every object to `[object Object]`.
+			const json = canonicalJsonString(v);
+			out += `j${json.length}:${json};`;
+		}
 	}
 	return out;
 }

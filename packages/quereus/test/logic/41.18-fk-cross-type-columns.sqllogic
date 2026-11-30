@@ -16,7 +16,8 @@
 --     per-row re-key and eviction, then a two-row batched delete. Between steps the
 --     SET NULL / SET DEFAULT children are re-pointed at live parents. `typeof` on the
 --     cascaded child shows the new key stored in the child column's type.
--- The last section is a same-type control. Ticket fk-actions-miss-cross-type-children.
+-- Section 5 is a same-type control; section 6 a text child of a JSON parent. Ticket
+-- fk-actions-miss-cross-type-children.
 
 pragma foreign_keys = true;
 
@@ -323,4 +324,32 @@ select x from cd order by id;
 drop table cc;
 drop table cn;
 drop table cd;
+drop table p;
+
+-- =============================================================================
+-- 6. text child → json parent: the parent key binds as an object, so the child
+--    side is compared as JSON (a scalar comparand would be rejected at bind time),
+--    and the statement-end batch keeps distinct object keys distinct (the RESTRICT
+--    child references the last of three deleted keys; the re-key moves two).
+-- =============================================================================
+
+create table p (id json primary key);
+insert into p values ('{"a":1}'), ('[1,2]'), ('{"b":2}');
+
+create table r (id integer primary key, x text references p(id));
+insert into r values (1, '{"b":2}');
+delete from p;
+-- error: violates RESTRICT from 'r'
+drop table r;
+
+create table cc (id integer primary key, x text null references p(id) on delete cascade on update cascade);
+insert into cc values (1, '{"a":1}'), (2, '[1,2]'), (3, '{"b":2}');
+update p set id = json_array(id) where id <> '{"a":1}';
+select x from cc order by id;
+→ [{"x":"{\"a\":1}"},{"x":"[[1,2]]"},{"x":"[{\"b\":2}]"}]
+delete from p;
+select count(*) as n from cc;
+→ [{"n":0}]
+
+drop table cc;
 drop table p;

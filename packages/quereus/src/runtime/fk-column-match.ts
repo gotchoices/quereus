@@ -5,7 +5,7 @@ import type { Row, SqlValue } from '../common/types.js';
 import { quoteIdentifier } from '../emit/ast-stringify.js';
 import { sqlValueIdentical } from '../util/comparison.js';
 import { foreignKeyColumnComparison } from '../planner/analysis/comparison-collation.js';
-import type { CollationResolver } from '../types/logical-type.js';
+import { PhysicalType, type CollationResolver } from '../types/logical-type.js';
 
 // ---------------------------------------------------------------------------
 // FK column matching, shared by the per-row parent-side sites
@@ -54,8 +54,9 @@ export interface FkColumnMatch {
 export function fkColumnMatch(childCol: ColumnSchema, parentCol: ColumnSchema): FkColumnMatch {
 	const cmp = foreignKeyColumnComparison(childCol, parentCol);
 	const quoted = quoteIdentifier(childCol.name);
+	const collated = cmp.childNeedsCollate ? `${quoted} collate ${quoteIdentifier(cmp.collation.toLowerCase())}` : quoted;
 	return {
-		childOperand: cmp.childNeedsCollate ? `${quoted} collate ${quoteIdentifier(cmp.collation.toLowerCase())}` : quoted,
+		childOperand: objectParentChildOperand(collated, childCol, parentCol),
 		keyParam: parentKeyParam(childCol, parentCol),
 		keyEquality: cmp.keyEquality,
 	};
@@ -78,6 +79,20 @@ export function fkColumnMatch(childCol: ColumnSchema, parentCol: ColumnSchema): 
 function parentKeyParam(childCol: ColumnSchema, parentCol: ColumnSchema): string {
 	const parentType = parentCol.logicalType.name;
 	return childCol.logicalType.name === parentType ? '?' : `cast(? as ${parentType.toLowerCase()})`;
+}
+
+/**
+ * A scalar child of an object-class (JSON) parent compares JSON to JSON: the routing would
+ * convert the child side anyway, but only a written `cast` tells the bind-time guard
+ * (`collectScalarRequiredParams`, planner/analysis/scalar-param-usage.ts) so. Left to the
+ * routing's synthetic cast, the guard reads the child as a scalar and rejects the
+ * object-valued parent key.
+ */
+function objectParentChildOperand(operand: string, childCol: ColumnSchema, parentCol: ColumnSchema): string {
+	const parentType = parentCol.logicalType;
+	return parentType.physicalType === PhysicalType.OBJECT && childCol.logicalType.physicalType !== PhysicalType.OBJECT
+		? `cast(${operand} as ${parentType.name.toLowerCase()})`
+		: operand;
 }
 
 /** {@link fkColumnMatch} for each column of a physical FK, aligned with `fk.columns`. */
