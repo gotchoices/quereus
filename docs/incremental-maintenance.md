@@ -69,7 +69,7 @@ covering structure answers it.
 > being silently orphaned. The per-change order mirrors the DML executor's
 > (capture → MV maintenance → FK actions) and the external-change seam: child-side derived-row
 > validation first, then parent-side actions, then the MV-over-MV cascade — at both the
-> bounded-delta site (`maintainRowTime`) and the full-rebuild flush (`flushDeferredRebuilds`,
+> bounded-delta site (`maintainRowTime`) and the full-rebuild flush (`flushDeferredMaintenance`,
 > inside the statement-atomicity savepoint). A surviving RESTRICT throws (attributed to the
 > maintained table) and rolls the **source** write back. See `docs/materialized-views.md`
 > § Parent-side referential enforcement.
@@ -278,7 +278,7 @@ covering structure answers it.
 > only; the strategy skip is the authoritative gate.) The DML executor
 > (`runtime/emit/dml-executor.ts`) owns one `deferred` set per statement alongside the
 > `BackingConnectionCache`, threads it through every `maintainRowTimeStructures` call, and drains it
-> via `Database._flushDeferredRebuilds` → `MaterializedViewManager.flushDeferredRebuilds` at the
+> via `Database._flushDeferredMaintenance` → `MaterializedViewManager.flushDeferredMaintenance` at the
 > **end-of-statement savepoint boundary** — after the row loop (so each rebuild reads *all* the
 > statement's source writes, reads-own-writes) and before the statement-atomicity savepoint releases
 > (so a failed rebuild rolls the whole statement back, and an `ABORT`-class statement that only

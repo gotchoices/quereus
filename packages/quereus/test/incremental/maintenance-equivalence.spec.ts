@@ -1138,7 +1138,7 @@ describe('Materialized-view full-rebuild floor — build-time rejects', () => {
 /**
  * Count how many times the floor arm actually re-evaluates a body. Patches the manager's
  * `applyFullRebuild` instance method (shadowing the prototype), so every rebuild — the only
- * caller is the end-of-statement {@link MaterializedViewManager.flushDeferredRebuilds} drain,
+ * caller is the end-of-statement {@link MaterializedViewManager.flushDeferredMaintenance} drain,
  * since the DML boundary always defers — increments the counter. Install AFTER
  * {@link forceFullRebuild}. The deferral guarantee under test: N source rows touching one
  * full-rebuild MV in ONE statement ⇒ exactly ONE rebuild, not N.
@@ -1715,7 +1715,7 @@ describe('Materialized-view maintenance equivalence (full-rebuild floor, recursi
 /* ─────────── full-rebuild → full-rebuild chain + diamond (multi-round flush) ─────────── */
 
 /**
- * The shape that drives `flushDeferredRebuilds` PAST round 1: a full-rebuild producer feeding a
+ * The shape that drives `flushDeferredMaintenance` PAST round 1: a full-rebuild producer feeding a
  * full-rebuild consumer. A source write dirties only the producer (round 1); the producer's
  * rebuild emits a delta that re-dirties the full-rebuild consumer, rebuilt in round 2. Until the
  * eligibility flip made the floor SQL-reachable, no test could build two chained floor MVs, so the
@@ -2416,6 +2416,14 @@ describe('Materialized-view maintenance statement batching (residual arms)', () 
 			// The k=7 group from the surviving row must be maintained (flushed on the
 			// throw path), or read(MV) would lag evaluate(body) mid-transaction.
 			await assertEquivalent(db, body, 'after OR FAIL abort with surviving rows');
+		});
+
+		it('a RETURNING consumer that stops early still flushes the rows it processed', async () => {
+			// The break closes the DML generator at its first yield: one row is deleted and
+			// committed, so its group key must reach the backing on that close path too.
+			for await (const _row of db.eval('delete from src returning id')) break;
+			expect((await readOracle(db, 'select id from src')).length, 'exactly one row deleted').to.equal(1);
+			await assertEquivalent(db, body, 'after an abandoned delete … returning');
 		});
 
 		it('OR IGNORE / OR REPLACE multi-row statements stay equivalent', async () => {

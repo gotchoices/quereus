@@ -7,7 +7,7 @@
 // SAME parent-side referential-action engine an ordinary `delete from M` does —
 // RESTRICT / CASCADE / SET NULL / SET DEFAULT — instead of silently orphaning
 // `C`. The enforcement is wired in `MaterializedViewManager` at both backing-write
-// sites (`maintainRowTime` bounded-delta arms + `flushDeferredRebuilds` full-rebuild
+// sites (`maintainRowTime` bounded-delta arms + `flushDeferredMaintenance` full-rebuild
 // floor), reusing `runtime/foreign-key-actions.ts` unchanged.
 //
 // This is the DUAL of `maintained-table-declared-constraints.spec.ts` (constraints
