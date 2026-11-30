@@ -75,7 +75,7 @@ drop table fb;
 drop table fa;
 
 -- ===================================
--- 4. Multi-row parent UPDATE cascades per-row
+-- 4. Multi-row parent UPDATE cascade
 -- ===================================
 
 create table mp (id integer primary key);
@@ -93,6 +93,25 @@ select id, p_id from mc order by id;
 
 drop table mc;
 drop table mp;
+
+-- Each child follows its own parent's re-key exactly once. The NOCASE key compares more
+-- loosely than the parent's BINARY uniqueness, so 'C' (row 1's new key) is distinct from
+-- 'c' in the parent but matches row 2's old key for the children. Applied one parent key
+-- after another, child 10 would move to 'C' and then on to 'd' with row 2's children.
+create table mpw (id integer primary key, k integer, u text, unique (k, u));
+create table mcw (id integer primary key, k integer, r text collate nocase,
+	foreign key (k, r) references mpw(k, u) on update cascade);
+
+insert into mpw values (1, 1, 'a'), (2, 1, 'c');
+insert into mcw values (10, 1, 'a'), (20, 1, 'c');
+
+update mpw set u = case u when 'a' then 'C' when 'c' then 'd' end;
+
+select id, r from mcw order by id;
+→ [{"id":10,"r":"C"},{"id":20,"r":"d"}]
+
+drop table mcw;
+drop table mpw;
 
 -- ===================================
 -- 5. Self-referential FK with composite UNIQUE target

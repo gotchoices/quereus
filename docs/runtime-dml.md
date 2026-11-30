@@ -355,8 +355,8 @@ statement removed or re-keyed. Code: `runtime/fk-statement-batch.ts`, wired in
 **Statement-level semantics.** A batched statement first applies every row it matched, then
 runs each key's action over the collected parent keys — the SQL standard's ordering, where
 referential actions follow the statement's own row effects. The set of rows changed is the
-same as per row; see [Constraints § 7.6 FOREIGN KEY](sql-constraints.md#76-foreign-key-constraint)
-for what a user can observe.
+same as per row, short of the ON UPDATE CASCADE overlap below; see [Constraints § 7.6 FOREIGN
+KEY](sql-constraints.md#76-foreign-key-constraint) for what a user can observe.
 
 **The gate**, `getBatchableFkActions`, is runtime-only: the plan builds nothing per row for
 actions, so there is no plan side to agree with. It returns the propagating keys to batch,
@@ -371,8 +371,6 @@ when:
 - the statement's conflict resolution is not default/ABORT/ROLLBACK (shared with the RESTRICT
   gate, `conflictAdmitsStatementEndFkWork`; UPDATE and DELETE have no `or` clause today, so
   this guards lowered or future shapes);
-- **UPDATE only**, an inbound key is `on update cascade` — its child write binds each parent's
-  new key, which this batch does not carry (follow-up `fk-on-update-cascade-batch-mapping`);
 - **UPDATE only**, the table declares `on conflict replace` on its primary key, a column or a
   UNIQUE constraint (`tableDeclaresReplaceConflict`): a REPLACE eviction runs its delete cascade
   per row immediately (`processEvictions`, the `replacedRow` arm), and two rows of one
@@ -380,7 +378,8 @@ when:
 - **UPDATE only**, the propagating keys lead back to the table itself (`propagationReaches`,
   `schema/fk-propagation.ts`) — a self-referencing `on update set null`, or two tables
   referencing each other. A deferred action could rewrite a row the statement already wrote,
-  where per row the statement's own write lands last.
+  where per row the statement's own write lands last. A self-referencing `on update cascade`
+  stays per row for the same reason.
 
 DELETE batches self-referencing and cyclic keys: a row the statement deleted is simply gone, so
 no deferred action can contradict it. The gate resolves each key's referenced columns, so a
@@ -390,10 +389,13 @@ RESTRICT gate does.
 **Collection.** The RESTRICT batch's accumulator (`accumulateFkBatchKeys`) serves both
 batches: per key, OLD referenced-key tuples deduplicated by an injective serialization, tuples
 containing NULL skipped (MATCH SIMPLE), and on UPDATE rows that change no referenced column
-skipped. The executor accumulates after the row's own bookkeeping, so a row a declared FAIL
-reverts leaves no key behind, and it skips the row's per-row action call
-(`executeForeignKeyActionsAndLens`) — the gate guarantees there are no lens actions and, for
-UPDATE, no evictions. The upsert `do update` arm, `processEvictions` and the `replacedRow`
+skipped. For an `on update cascade` key it also keeps, under each OLD tuple, the NEW tuple from
+the row's stored NEW image (`FkKeyBatchEntry.newKeys`). The serialization is byte-exact, so two
+old keys equal only under a looser foreign-key collation stay two entries, in row order; the
+first parent row to contribute an OLD tuple supplies its NEW tuple. The executor accumulates
+after the row's own bookkeeping, so a row a declared FAIL reverts leaves no key behind, and it
+skips the row's per-row action call (`executeForeignKeyActionsAndLens`) — the gate guarantees
+there are no lens actions and, for UPDATE, no evictions. The upsert `do update` arm, `processEvictions` and the `replacedRow`
 arms keep their per-row calls, as do the parent-side actions materialized-view maintenance and
 external-change ingestion fire.
 
@@ -417,6 +419,45 @@ alone; on the memory module, a child column indexed only as the leading column o
 index is scanned (the prefix `NOTE:` in `MemoryTableModule.evaluateIndexAccess`), once per
 chunk — ticket `fk-batch-multi-key-match-seeks` covers both planner gaps.
 
+**ON UPDATE CASCADE** maps each child from its own parent's old key to that parent's new key
+(`flushCascadeUpdate`, statement text from `fkCascadeUpdateHead`, which the per-row action
+shares). Quereus has no `update … from`, so the mapping is a CASE per child key column,
+evaluated against the child row's old values, under the same batched `where`:
+
+```sql
+-- one-column key
+update child set fk = case <fk op> when ? then ? when ? then ? … else fk end
+ where <fk op> in (?, ?, …)
+-- composite key, overlap fallback only (see below)
+update child set a = case when <a op> = ? and <b op> = ? then ? … else a end,
+                 b = case when <a op> = ? and <b op> = ? then ? … else b end
+ where (<a op> = ? and <b op> = ?) or …
+```
+
+The CASE uses the `where`'s operands, so every selected row takes a branch (the first that
+matches) and the `else` only guards. A one-column key uses the simple CASE form, which compares
+as `<op> = ?` does and measured about four times cheaper per branch tried than the searched form
+(roughly 21 ns against 93 ns per branch per child row on the memory module). Every matched child
+row tries branches until one matches, so a one-column key's moves go at most 64 per statement
+(`cascadeMovesPerStatement`), not 512: re-keying 2,000 parents of an indexed child, 64 cut the
+cascade's own cost against per-row statements by 57% with one child per parent and 37% with
+five, 512 by 46% and 22%, and a searched CASE at 512 cost more than per-row statements with five
+children. A composite key's moves go one per statement, where the mapping is the per-row
+`set a = ?, b = ?`.
+
+Within one statement the mapping is simultaneous. Chunks run in order, though, so a chunk whose
+OLD key equals — under the key's equality, `FkColumnMatch.keyEquality` — the NEW key of an
+earlier chunk would match the children that chunk just moved and move them again.
+`chunkedMovesRematch` looks for such a pair (OLD keys sorted under the key's comparison, each
+NEW key binary-searched; the reverse direction is harmless, since those children have already
+left) and, when one exists, sends the whole mapping as one statement. A parent that checks its
+key's uniqueness row by row cannot produce such a pair under the key's own comparison: the
+earlier row would have collided with the later row's key, still in place. It takes a referenced
+key that is not unique, or a foreign key that compares more loosely than the parent's
+uniqueness (a NOCASE key over a BINARY unique column). The one statement costs O(children × N)
+comparisons for N moves, and a composite key's OR `where` scans the child; a tripwire `NOTE:`
+in `flushCascadeUpdate` covers the two-pass alternative.
+
 Each child statement is itself a multi-row DELETE/UPDATE and batches its own keys, so depth
 costs one statement per chunk per key per level, and a self-referencing tree ends when a level
 matches no rows. A self-referencing cascade re-enters the same SQL text while the outer level's
@@ -438,6 +479,11 @@ statement is still running; the cache's busy-guard gives that level a one-shot s
   fail` included — rolls back every row. Per row, on a parent that declares FAIL
   (`statementAndRow` mode), a FAIL raised inside a cascade kept the earlier parent rows. An
   accepted-tradeoff `NOTE:` sits at the flush call.
+- *ON UPDATE CASCADE moves each child once.* Per row, a child moved to one parent's new key could
+  be matched again by a later row's old key and moved on, when that later key equals the new one
+  under the foreign key's comparison (only possible through the non-unique or looser-collation
+  keys above). Batched, each child follows its own parent's re-key exactly once. Otherwise the
+  two give the same child rows.
 - *Order of observable effects* — see [the post-write pipeline](#per-row-post-write-pipeline-and-internal-evictions).
 - *Streaming `RETURNING`.* A consumer sees every parent row before any cascade runs; one that
   stops reading early still gets the cascades for the rows processed so far

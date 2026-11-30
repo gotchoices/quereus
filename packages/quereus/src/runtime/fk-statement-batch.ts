@@ -8,9 +8,10 @@ import { StatusCode } from '../common/types.js';
 import { QuereusError, throwIfAborted } from '../common/errors.js';
 import { createLogger } from '../common/logger.js';
 import { quoteIdentifier } from '../emit/ast-stringify.js';
+import { createCollationRowComparator, resolveCollationFunctions } from '../util/comparison.js';
 import { conflictAdmitsStatementEndFkWork, type BatchableRestrictFk } from '../planner/building/foreign-key-builder.js';
 import { type FkColumnMatch, physicalFkColumnMatches, fkMatchWhere, anyReferencedColumnChanged } from './fk-column-match.js';
-import { fkChildWriteHead, withFkCascadeReentry, type FkChildWrite } from './foreign-key-actions.js';
+import { fkChildWriteHead, fkCascadeUpdateHead, withFkCascadeReentry, type FkChildWrite, type FkKeyMove } from './foreign-key-actions.js';
 
 const log = createLogger('runtime:fk-batch');
 
@@ -25,7 +26,8 @@ const log = createLogger('runtime:fk-batch');
 // - RESTRICT (`getBatchableRestrictFks`, planner/building/foreign-key-builder.ts):
 //   one chunked existence probe per key. See docs/runtime-dml.md § Batched RESTRICT.
 // - cascade / set null / set default ({@link getBatchableFkActions}): one chunked
-//   child DELETE/UPDATE per key. See docs/runtime-dml.md § Batched FK actions.
+//   child DELETE/UPDATE per key; ON UPDATE CASCADE also collects each key's NEW tuple
+//   and maps old to new in one CASE. See docs/runtime-dml.md § Batched FK actions.
 //
 // The two gates never both admit one statement today (the RESTRICT gate needs every
 // inbound key to be RESTRICT, the action gate at least one propagating key), but the
@@ -38,6 +40,11 @@ export interface FkKeyBatchEntry extends BatchableRestrictFk {
 	readonly matches: readonly FkColumnMatch[];
 	/** Deduplicated OLD referenced-key tuples, keyed by an injective serialization. */
 	readonly keys: Map<string, SqlValue[]>;
+	/**
+	 * ON UPDATE CASCADE only: under each key of {@link keys}, the NEW referenced-key tuple
+	 * of the parent row that first contributed that OLD tuple (its stored NEW image).
+	 */
+	readonly newKeys?: Map<string, SqlValue[]>;
 }
 
 export type ParentRestrictBatch = FkKeyBatchEntry[];
@@ -61,6 +68,9 @@ const RESTRICT_BATCH_CHUNK = 500;
 
 /** Most keys one batched action statement carries; chunk sizes are the powers of two up to it. */
 const ACTION_BATCH_CHUNK_MAX = 512;
+
+/** Most moves one batched ON UPDATE CASCADE statement maps for a one-column key; see {@link cascadeMovesPerStatement}. */
+const CASCADE_UPDATE_CHUNK_MAX = 64;
 
 function newKeyBatchEntry<T extends BatchableRestrictFk>(parentTable: TableSchema, fk: T): T & FkKeyBatchEntry {
 	return {
@@ -88,9 +98,15 @@ export function createParentRestrictBatch(
  */
 export function createFkActionBatch(
 	parentTable: TableSchema,
+	operation: 'delete' | 'update',
 	fks: readonly BatchableFkAction[],
 ): FkActionBatch {
-	return fks.map(fk => newKeyBatchEntry(parentTable, fk));
+	return fks.map(fk => {
+		const entry = newKeyBatchEntry(parentTable, fk);
+		return operation === 'update' && fk.action === 'cascade'
+			? { ...entry, newKeys: new Map<string, SqlValue[]>() }
+			: entry;
+	});
 }
 
 /**
@@ -105,8 +121,6 @@ export function createFkActionBatch(
  * - `foreign_keys` is off;
  * - the write is lens-routed;
  * - the statement's conflict resolution is not default/ABORT/ROLLBACK;
- * - UPDATE: an inbound key is `on update cascade` (its child write binds each parent's
- *   new key, which this batch does not carry);
  * - UPDATE: the table declares `on conflict replace` — a REPLACE eviction runs its delete
  *   cascade per row immediately, which could interleave with the deferred update actions
  *   differently from today;
@@ -137,7 +151,6 @@ export function getBatchableFkActions(
 	for (const { childTable, fk } of db.schemaManager.getReferencingForeignKeys(tableSchema.schemaName, tableSchema.name)) {
 		const action = operation === 'delete' ? fk.onDelete : fk.onUpdate;
 		if (action === 'restrict') continue;
-		if (operation === 'update' && action === 'cascade') return undefined;
 		const parentColIndices = resolveReferencedColumnsForEnforcement(fk, tableSchema, childTable);
 		batchable.push({ childTable, fk, parentColIndices, action });
 	}
@@ -171,7 +184,9 @@ function serializeKeyTuple(values: SqlValue[]): string {
  * Accumulate one mutated parent row's OLD referenced-key tuples into a key batch
  * (RESTRICT or action) — the batched replacement for the per-row work, applying the
  * same skip rules: MATCH SIMPLE (a tuple containing NULL is unreferenceable) and, for
- * UPDATE, the referenced-column-change short-circuit.
+ * UPDATE, the referenced-column-change short-circuit. An entry that collects NEW tuples
+ * ({@link FkKeyBatchEntry.newKeys}) takes them from `newRow`, which must then be the
+ * stored NEW image.
  */
 export function accumulateFkBatchKeys(
 	db: Database,
@@ -191,7 +206,11 @@ export function accumulateFkBatchKeys(
 		if (values.some(v => v === null || v === undefined)) continue;
 
 		const key = serializeKeyTuple(values);
-		if (!entry.keys.has(key)) entry.keys.set(key, values);
+		if (entry.keys.has(key)) continue;
+		entry.keys.set(key, values);
+		if (entry.newKeys && newRow !== undefined) {
+			entry.newKeys.set(key, entry.parentColIndices.map(idx => newRow[idx]));
+		}
 	}
 }
 
@@ -208,7 +227,7 @@ export function accumulateFkBatchKeys(
 // flush therefore sends composite keys one per statement ({@link actionKeysPerStatement});
 // the RESTRICT flush still sends them wide, which wins on an unindexed child and loses on an
 // indexed one. Ticket `fk-batch-multi-key-match-seeks` tracks the planner side.
-function batchedKeyMatch(matches: readonly FkColumnMatch[], tuples: readonly SqlValue[][]): { where: string; params: SqlValue[] } {
+function batchedKeyMatch(matches: readonly FkColumnMatch[], tuples: readonly (readonly SqlValue[])[]): { where: string; params: SqlValue[] } {
 	if (matches.length === 1) {
 		return {
 			where: `${matches[0].childOperand} in (${tuples.map(() => '?').join(', ')})`,
@@ -307,6 +326,10 @@ export async function flushFkActionBatch(
 
 	for (const entry of batch) {
 		if (entry.keys.size === 0) continue;
+		if (entry.newKeys) {
+			await flushCascadeUpdate(db, parentTable, entry, entry.newKeys, signal);
+			continue;
+		}
 		const head = fkChildWriteHead(entry.childTable, entry.fk, batchedChildWrite(operation, entry.action));
 		for (const chunk of powerOfTwoChunks([...entry.keys.values()], actionKeysPerStatement(entry.matches))) {
 			throwIfAborted(signal);
@@ -321,8 +344,131 @@ export async function flushFkActionBatch(
 function batchedChildWrite(operation: 'delete' | 'update', action: BatchedFkAction): FkChildWrite {
 	if (action !== 'cascade') return action;
 	if (operation === 'delete') return 'delete';
-	// The action gate refuses `on update cascade`, so no such entry is ever built.
-	throw new QuereusError('Internal: an ON UPDATE CASCADE key reached the statement action batch', StatusCode.INTERNAL);
+	// `createFkActionBatch` gives every ON UPDATE CASCADE entry its NEW keys, which route it to `flushCascadeUpdate`.
+	throw new QuereusError('Internal: an ON UPDATE CASCADE batch entry has no NEW keys', StatusCode.INTERNAL);
+}
+
+/**
+ * One key's ON UPDATE CASCADE: the collected OLD → NEW moves, in accumulation (row) order, as
+ * `UPDATE child SET <fk cols> = <mapping> WHERE <batched match over the OLD keys>`
+ * ({@link fkCascadeUpdateHead}, {@link batchedKeyMatch}), in chunks of
+ * {@link cascadeMovesPerStatement} padded like the other actions' (a repeated move maps nothing
+ * new). Each statement maps every child it matches once, from its own parent's old key to that
+ * parent's new key. Chunks run in order, so a chunk whose OLD key equals an earlier chunk's NEW
+ * key would match the children that chunk just moved and move them again; when that can happen
+ * ({@link chunkedMovesRematch}) the whole mapping goes as one statement.
+ */
+async function flushCascadeUpdate(
+	db: Database,
+	parentTable: TableSchema,
+	entry: FkActionBatchEntry,
+	newKeys: ReadonlyMap<string, SqlValue[]>,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const moves = [...entry.keys].map(([key, oldKey]): FkKeyMove => ({ oldKey, newKey: newKeyFor(newKeys, key) }));
+	const perStatement = cascadeMovesPerStatement(entry.matches);
+	// NOTE: the single statement tries the CASE branches in order for every child row it matches,
+	// so a re-key of N parents whose new keys meet later old keys costs O(children × N)
+	// comparisons (a chained re-key of 2,000 parents with one child each: about 2 s on the memory
+	// module, where per-row statements overflowed the stack), and a composite key's
+	// OR-of-conjunctions `where` scans the whole child table. Reachable only through a referenced
+	// key that is not unique, or one the foreign key compares more loosely than the parent's own
+	// uniqueness. If large such re-keys show up, switch to two passes: read the matched children's
+	// keys first, then update them by primary key.
+	const chunkSize = chunkedMovesRematch(db, entry.matches, moves, perStatement) ? moves.length : perStatement;
+	for (const chunk of powerOfTwoChunks(moves, chunkSize)) {
+		throwIfAborted(signal);
+		const { head, params: setParams } = fkCascadeUpdateHead(entry.childTable, entry.fk, entry.matches, chunk);
+		const { where, params: whereParams } = batchedKeyMatch(entry.matches, chunk.map(move => move.oldKey));
+		const sql = `${head} WHERE ${where}`;
+		log('update cascade batch on %s: child=%s keys=%d', parentTable.name, entry.childTable.name, chunk.length);
+		await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, [...setParams, ...whereParams], signal));
+	}
+}
+
+/**
+ * Most moves one ON UPDATE CASCADE statement carries. A composite key goes one per statement, as
+ * its other actions do ({@link actionKeysPerStatement}), and the mapping collapses to the per-row
+ * `SET a = ?, b = ?`. A one-column key's mapping CASE is tried branch by branch for every child row
+ * the statement matches, so the chunk size trades statements against branches tried. Measured on
+ * the memory module, re-keying 2,000 parents of an indexed child: against per-row statements, 64
+ * moves per statement cut the cascade's own cost (the run minus the same parent and child updates
+ * with `foreign_keys` off) by 57% with one child per parent and 37% with five; 16 measured
+ * the same within noise, and 512 only 46% and 22%.
+ */
+function cascadeMovesPerStatement(matches: readonly FkColumnMatch[]): number {
+	return matches.length === 1 ? CASCADE_UPDATE_CHUNK_MAX : 1;
+}
+
+function newKeyFor(newKeys: ReadonlyMap<string, SqlValue[]>, key: string): SqlValue[] {
+	const newKey = newKeys.get(key);
+	if (newKey === undefined) {
+		throw new QuereusError('Internal: an ON UPDATE CASCADE batch key has no NEW tuple', StatusCode.INTERNAL);
+	}
+	return newKey;
+}
+
+/**
+ * Whether applying `moves` in chunks of `chunkSize`, one chunk after another, could move a child
+ * twice: some move's NEW key equals the OLD key of a move in a LATER chunk, under the key's
+ * equality ({@link FkColumnMatch.keyEquality}, value identity when undefined — `1` equals `1n`).
+ * The later chunk would then match the children the earlier one just moved there. Moves in one
+ * chunk map simultaneously, and a NEW key equal to an earlier chunk's OLD key is harmless: those
+ * children have already left.
+ *
+ * A parent that checks its key's uniqueness row by row never produces such a pair under the
+ * key's own comparison — the earlier row would have collided with the later row's key, still in
+ * place. It can when the referenced columns are not unique, or when the foreign key compares more
+ * loosely than their uniqueness (a NOCASE key over a BINARY unique column: one row `'a'` → `'C'`,
+ * a later row `'c'` → `'d'`).
+ */
+function chunkedMovesRematch(
+	db: Database,
+	matches: readonly FkColumnMatch[],
+	moves: readonly FkKeyMove[],
+	chunkSize: number,
+): boolean {
+	if (moves.length <= chunkSize) return false;
+	const compare = createCollationRowComparator(
+		resolveCollationFunctions(db.getCollationResolver(), matches.map(m => m.keyEquality)));
+	const chunkOf = (index: number): number => Math.floor(index / chunkSize);
+	const lastChunkByOldKey = lastChunkPerKey(moves.map((move, i) => ({ key: move.oldKey, chunk: chunkOf(i) })), compare);
+	return moves.some((move, i) => {
+		const found = findSortedKey(lastChunkByOldKey, move.newKey, compare);
+		return found !== undefined && found.chunk > chunkOf(i);
+	});
+}
+
+interface KeyChunk {
+	readonly key: readonly SqlValue[];
+	chunk: number;
+}
+
+type TupleCompare = (a: readonly SqlValue[], b: readonly SqlValue[]) => number;
+
+/** `keys` sorted by `compare`, keys equal under it merged into one entry holding their latest chunk. */
+function lastChunkPerKey(keys: KeyChunk[], compare: TupleCompare): KeyChunk[] {
+	keys.sort((a, b) => compare(a.key, b.key));
+	const merged: KeyChunk[] = [];
+	for (const k of keys) {
+		const last = merged[merged.length - 1];
+		if (last !== undefined && compare(last.key, k.key) === 0) last.chunk = Math.max(last.chunk, k.chunk);
+		else merged.push({ ...k });
+	}
+	return merged;
+}
+
+function findSortedKey(sorted: readonly KeyChunk[], key: readonly SqlValue[], compare: TupleCompare): KeyChunk | undefined {
+	let lo = 0;
+	let hi = sorted.length - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		const c = compare(sorted[mid].key, key);
+		if (c === 0) return sorted[mid];
+		if (c < 0) lo = mid + 1;
+		else hi = mid - 1;
+	}
+	return undefined;
 }
 
 /**
@@ -345,7 +491,7 @@ function actionKeysPerStatement(matches: readonly FkColumnMatch[]): number {
  * compiled statements across statements and rows: a run of single-row DELETEs binds the
  * same one-key statement each time.
  */
-function* powerOfTwoChunks(tuples: readonly SqlValue[][], max: number): Generator<SqlValue[][]> {
+function* powerOfTwoChunks<T>(tuples: readonly T[], max: number): Generator<T[]> {
 	for (let i = 0; i < tuples.length; i += max) {
 		const chunk = tuples.slice(i, i + max);
 		const size = nextPowerOfTwo(chunk.length);

@@ -921,10 +921,10 @@ export function createTypedRowComparator(
  */
 export function createCollationRowComparator(
 	collations: readonly CollationFunction[]
-): (a: Row, b: Row) => number {
+): (a: readonly SqlValue[], b: readonly SqlValue[]) => number {
 	const len = collations.length;
 
-	return (a: Row, b: Row): number => {
+	return (a: readonly SqlValue[], b: readonly SqlValue[]): number => {
 		for (let i = 0; i < len; i++) {
 			const cmp = compareSqlValuesFast(a[i], b[i], collations[i]);
 			if (cmp !== 0) return cmp;

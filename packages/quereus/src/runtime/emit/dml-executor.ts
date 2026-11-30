@@ -1545,7 +1545,7 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 		const restrictFks = getBatchableRestrictFks(ctx.db, tableSchema, operation, plan.onConflict, plan.lensRouted);
 		const restrict = restrictFks ? createParentRestrictBatch(tableSchema, restrictFks) : undefined;
 		const actionFks = getBatchableFkActions(ctx.db, tableSchema, operation, plan.onConflict, plan.lensRouted);
-		const actions = actionFks?.length ? createFkActionBatch(tableSchema, actionFks) : undefined;
+		const actions = actionFks?.length ? createFkActionBatch(tableSchema, operation, actionFks) : undefined;
 		if (!restrict && !actions) return {};
 		const flush = async (): Promise<void> => {
 			if (restrict) await flushParentRestrictBatch(ctx.db, tableSchema, operation, restrict);

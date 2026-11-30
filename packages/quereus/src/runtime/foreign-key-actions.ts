@@ -472,8 +472,12 @@ export async function withFkCascadeReentry<T>(db: Database, fn: () => Promise<T>
 	}
 }
 
-/** What a propagating action does to the matched child rows, short of a cascade UPDATE (whose SET binds the parent's new key). */
+/** What a propagating action does to the matched child rows, short of a cascade UPDATE (whose SET binds the parent's new key, {@link fkCascadeUpdateHead}). */
 export type FkChildWrite = 'delete' | 'setNull' | 'setDefault';
+
+function fkChildTarget(childTable: TableSchema): string {
+	return `"${childTable.schemaName}"."${childTable.name}"`;
+}
 
 /**
  * The child-table statement a propagating action issues, up to its `WHERE`: `DELETE FROM child`
@@ -483,7 +487,7 @@ export type FkChildWrite = 'delete' | 'setNull' | 'setDefault';
  * only in how the `WHERE` matches the parent keys.
  */
 export function fkChildWriteHead(childTable: TableSchema, fk: ForeignKeyConstraintSchema, write: FkChildWrite): string {
-	const qualifiedChildTable = `"${childTable.schemaName}"."${childTable.name}"`;
+	const qualifiedChildTable = fkChildTarget(childTable);
 	switch (write) {
 		case 'delete':
 			return `DELETE FROM ${qualifiedChildTable}`;
@@ -506,6 +510,73 @@ export function fkChildWriteHead(childTable: TableSchema, fk: ForeignKeyConstrai
 	}
 }
 
+/** One parent row's re-key as ON UPDATE CASCADE carries it to the children: its OLD and NEW referenced-key tuples, in FK column order. */
+export interface FkKeyMove {
+	readonly oldKey: readonly SqlValue[];
+	readonly newKey: readonly SqlValue[];
+}
+
+/** A cascade UPDATE's `SET` list and its parameters in textual order. */
+interface CascadeSet {
+	readonly set: string;
+	readonly params: SqlValue[];
+}
+
+/**
+ * The ON UPDATE CASCADE child statement up to its `WHERE`, with the `SET`'s parameters in textual
+ * order. One move binds its new key directly — `UPDATE child SET a = ?, b = ?`, the per-row
+ * statement. Several assign each FK column a CASE over the child row's old values, so every child
+ * row moves from its own parent's old key to that parent's new key in one simultaneous mapping, the
+ * first matching branch winning: `a = case <a op> when ? then ? … else a end` for a one-column key,
+ * `a = case when <a op> = ? and <b op> = ? then ? … else a end` per column for a composite one.
+ * `matches` must be the operands the statement's `WHERE` compares, so a row the `WHERE` selects
+ * always takes a branch; the `else` only guards.
+ *
+ * Shared by the per-row action ({@link executeSingleFKAction}) and the per-statement batch
+ * (`flushFkActionBatch`, `fk-statement-batch.ts`).
+ */
+export function fkCascadeUpdateHead(
+	childTable: TableSchema,
+	fk: ForeignKeyConstraintSchema,
+	matches: readonly FkColumnMatch[],
+	moves: readonly FkKeyMove[],
+): { head: string; params: SqlValue[] } {
+	const columns = fk.columns.map(idx => `"${childTable.columns[idx].name}"`);
+	const { set, params } = moves.length === 1
+		? directCascadeSet(columns, moves[0])
+		: columns.length === 1
+			? simpleCaseCascadeSet(columns[0], matches[0], moves)
+			: searchedCaseCascadeSet(columns, matches, moves);
+	return { head: `UPDATE ${fkChildTarget(childTable)} SET ${set}`, params };
+}
+
+function directCascadeSet(columns: readonly string[], move: FkKeyMove): CascadeSet {
+	return { set: columns.map(column => `${column} = ?`).join(', '), params: [...move.newKey] };
+}
+
+/**
+ * The simple CASE compares its base with each `when` exactly as `<op> = ?` does (collation and
+ * type routing included, `buildCaseMatcher` in runtime/emit/case.ts), and measured about four
+ * times cheaper per branch tried than the searched form.
+ */
+function simpleCaseCascadeSet(column: string, match: FkColumnMatch, moves: readonly FkKeyMove[]): CascadeSet {
+	const branches = moves.map(() => 'when ? then ?').join(' ');
+	return {
+		set: `${column} = case ${match.childOperand} ${branches} else ${column} end`,
+		params: moves.flatMap(move => [move.oldKey[0], move.newKey[0]]),
+	};
+}
+
+function searchedCaseCascadeSet(columns: readonly string[], matches: readonly FkColumnMatch[], moves: readonly FkKeyMove[]): CascadeSet {
+	const branches = moves.map(() => `when ${fkMatchWhere(matches)} then ?`).join(' ');
+	const params: SqlValue[] = [];
+	const set = columns.map((column, i) => {
+		for (const move of moves) params.push(...move.oldKey, move.newKey[i]);
+		return `${column} = case ${branches} else ${column} end`;
+	}).join(', ');
+	return { set, params };
+}
+
 async function executeSingleFKAction(
 	db: Database,
 	childTable: TableSchema,
@@ -525,12 +596,10 @@ async function executeSingleFKAction(
 	// and no newRow, this would silently issue a child DELETE instead.
 	if (action === 'cascade' && newRow !== undefined) {
 		// CASCADE UPDATE: update child FK columns to new parent values
-		const newParentValues = parentColIndices.map(idx => newRow[idx]);
-		const setClauses = fk.columns
-			.map(idx => `"${childTable.columns[idx].name}" = ?`)
-			.join(', ');
-		const sql = `UPDATE "${childTable.schemaName}"."${childTable.name}" SET ${setClauses} WHERE ${whereClause}`;
-		const params = [...newParentValues, ...oldParentValues];
+		const move: FkKeyMove = { oldKey: oldParentValues, newKey: parentColIndices.map(idx => newRow[idx]) };
+		const { head, params: setParams } = fkCascadeUpdateHead(childTable, fk, matches, [move]);
+		const sql = `${head} WHERE ${whereClause}`;
+		const params = [...setParams, ...oldParentValues];
 		log('CASCADE UPDATE: %s with params %o', sql, params);
 		await withFkCascadeReentry(db, () => db._internalStatementCache.run(sql, params));
 		return;
