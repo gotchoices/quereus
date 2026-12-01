@@ -1339,11 +1339,13 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 *    duplicate it deleted would spuriously reject it. {@link issuerEffectiveRows} supplies
 	 *    the merged view; the underlying builds its physical structure from its own committed
 	 *    rows, which is sound because every reader resolves an index entry back to its live row.
-	 * 2. **Enforce the new constraint.** An overlay built before the index knows nothing of it,
-	 *    and `IsolatedTable.findMergedUniqueConflict` only scans the underlying — so a pending
-	 *    row colliding with another pending row is nobody's job until the overlay itself carries
-	 *    the index. Forwarding is also what gives a merged secondary-index scan later in the
-	 *    transaction an overlay that can serve it.
+	 * 2. **Enforce the new constraint from the overlay's side.** An overlay built before the
+	 *    index knows nothing of it. `IsolatedTable.findMergedUniqueConflict` still finds a
+	 *    pending row colliding with another pending row, but only by scanning every staged
+	 *    row: its overlay phase seeks the overlay's own copy of the index, which exists only
+	 *    once forwarded, and the overlay's own UNIQUE enforcement needs that copy too.
+	 *    Forwarding is also what gives a merged secondary-index scan later in the transaction
+	 *    an overlay that can serve it.
 	 *
 	 * We use the stored table instance's createIndex() rather than the module-level method so
 	 * that the MemoryTable's local tableSchema property stays in sync. That property is what

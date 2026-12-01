@@ -2277,8 +2277,8 @@ describe('IsolationModule', () => {
 		});
 
 		it('a PARTIAL unique index created mid-transaction is enforced over the overlay\'s own staged rows', async () => {
-			// The conflicting row is staged, not committed, so only the overlay's own copy of the
-			// index can catch it — `IsolatedTable.findMergedUniqueConflict` scans the underlying.
+			// The conflicting row is staged, not committed, so it is caught on the overlay's side:
+			// by `findMergedUniqueConflict`'s overlay phase or the overlay's own copy of the index.
 			await db.exec(`CREATE TABLE iso_pix2 (id INTEGER PRIMARY KEY, code TEXT, status TEXT) USING isolated`);
 
 			await db.exec(`BEGIN`);

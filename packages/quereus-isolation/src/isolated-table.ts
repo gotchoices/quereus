@@ -1959,7 +1959,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		const overlayConflict = await this.findOverlayUniqueConflict(overlay, uc, predicate, newRow, selfPks, tombstoneIndex, compares);
 		if (overlayConflict) return overlayConflict;
 
-		return this.findUnderlyingUniqueConflict(overlay, uc, predicate, newRow, selfPks, tombstoneIndex, compares);
+		return this.findUnderlyingUniqueConflict(overlay, uc, predicate, newRow, selfPks, compares);
 	}
 
 	/**
@@ -2019,7 +2019,6 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		predicate: CompiledPredicate | undefined,
 		newRow: Row,
 		selfPks: SqlValue[][],
-		tombstoneIndex: number,
 		compares: ReadonlyArray<(a: SqlValue, b: SqlValue) => number>,
 	): Promise<{ pk: SqlValue[]; row: Row } | null> {
 		if (!this.underlyingTable.query) return null;

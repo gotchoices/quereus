@@ -68,7 +68,7 @@ An overlay copy of a partial base index holds only live rows that satisfy the ba
 
 ## Regression guard (one test)
 
-A test that pins the cost, so a later change cannot quietly bring back the scan. Wrap the overlay module through `IsolationConfig.overlay` (a `MemoryTableModule` whose tables are proxied so `query` counts the rows it yields, following the proxy in `pk-probe-unfiltered.spec.ts`). Stage 1,000 rows, run an indexed equality read whose answer has a handful of staged rows, and assert the overlay yielded at most a small constant number of rows (not about 1,000). The same test catches a write path that invalidates the key index on every write (previous ticket), because the rebuild would scan again. Put the counting module in a test helper file that `isolation-overlay-unique-check-seeks-overlay-index` can reuse; if that ticket landed first, reuse the helper it created.
+A test that pins the cost, so a later change cannot quietly bring back the scan. Wrap the overlay module through `IsolationConfig.overlay` (a `MemoryTableModule` whose tables are proxied so `query` counts the rows it yields, following the proxy in `pk-probe-unfiltered.spec.ts`). Stage 1,000 rows, run an indexed equality read whose answer has a handful of staged rows, and assert the overlay yielded at most a small constant number of rows (not about 1,000). The same test catches a write path that invalidates the key index on every write (previous ticket), because the rebuild would scan again. Put the counting module in a test helper file that `isolation-overlay-unique-check-seeks-overlay-index` can reuse; that ticket has landed: reuse its helper, `CountingMemoryModule` in `packages/quereus-isolation/test/counting-memory-module.ts`.
 
 ## Verification
 
