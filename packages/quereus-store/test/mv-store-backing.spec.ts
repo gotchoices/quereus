@@ -659,27 +659,18 @@ describe('materialized views `using store` (end-to-end)', () => {
 });
 
 describe('a store maintained table keeps its secondary indexes current', () => {
-	// Reproduction for store-backing-host-skips-secondary-indexes: the backing host's
-	// derivation writes must maintain every index store (explicit and the hidden `_uc_*`
-	// behind a declared UNIQUE), so an index seek on a table that is STILL maintained sees
-	// the derived rows. Every index here is full (no predicate), so each index store must
-	// hold exactly one entry per data row.
-	function expectIndexStoresMatchData(provider: TestProvider, indexNames: string[]): void {
-		const dataCount = provider.stores.get('main.mt')?.size ?? 0;
-		for (const name of indexNames) {
-			expect(provider.stores.get(`main.mt_idx_${name}`)?.size ?? 0, `index store ${name}`).to.equal(dataCount);
-		}
-	}
-
-	it('create-fill, row-time maintenance and refresh keep explicit and UNIQUE index stores in step', async () => {
+	// The backing host's derivation writes maintain the table's index stores, so an index
+	// seek on a table that is STILL maintained sees the derived rows. The byte-level check of
+	// every index store against a fresh rebuild, per host write path, lives in
+	// backing-host.spec.ts; this pins the engine-driven path end to end.
+	it('an index seek sees rows written by row-time maintenance and refresh', async () => {
 		const db = new Database();
 		const provider = createProvider();
 		db.registerModule('store', new StoreModule(provider));
 		try {
 			await db.exec('create table src (id integer primary key, tag text) using store');
-			await db.exec("insert into src values (1, 'x')");                 // create-fill (replaceContents)
+			await db.exec("insert into src values (1, 'x')");                 // written by the create-fill (replaceContents)
 			await db.exec('create table mt (id integer primary key, tag text unique, k text) using store maintained as select id, tag, tag as k from src');
-			expectIndexStoresMatchData(provider, ['_uc_tag']);
 			await db.exec('create index mt_k on mt (k)');
 			await db.exec("insert into src values (2, 'y')");                 // row-time upsert (insert)
 			expect(await rows(db, "select id from mt where k = 'y'")).to.deep.equal([{ id: 2 }]);
@@ -689,7 +680,6 @@ describe('a store maintained table keeps its secondary indexes current', () => {
 			await db.exec('delete from src where id = 2');                    // row-time delete
 			expect(await rows(db, "select id from mt where k = 'y'")).to.deep.equal([]);
 			await db.exec('refresh materialized view mt');                    // replace-all reconcile
-			expectIndexStoresMatchData(provider, ['_uc_tag', 'mt_k']);
 			expect(await rows(db, "select id from mt where k = 'z'")).to.deep.equal([{ id: 1 }]);
 		} finally {
 			await db.close();
@@ -698,11 +688,12 @@ describe('a store maintained table keeps its secondary indexes current', () => {
 	});
 });
 
-describe('detaching a store maintained table rebuilds its secondary indexes', () => {
-	// The backing host writes the data store only, so the derived rows are absent from the
-	// table's index stores until `drop maintained` rebuilds them. Plain StoreModule: the
-	// store-mode logic tests run behind the isolation layer and never reach this module's
-	// own enforcement seek.
+describe('a detached store maintained table keeps the index entries its derivation wrote', () => {
+	// The backing host maintains index stores, and detach repairs nothing, so after
+	// `drop maintained` the table's own UNIQUE enforcement seek and an explicit index must
+	// still find rows written by the create-fill and by row-time maintenance. Plain
+	// StoreModule: the store-mode logic tests run behind the isolation layer and never reach
+	// this module's own enforcement seek.
 	it('the declared UNIQUE rejects a duplicate of a derived row, and an explicit index finds it', async () => {
 		const db = new Database();
 		const provider = createProvider();

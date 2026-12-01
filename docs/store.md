@@ -405,7 +405,7 @@ Data store (main.users):
   key: encoded(42)  → value: {id:42, email:"alice@example.com", name:"Alice"}
 
 Index store (main.users_idx_email):
-  key: encoded("alice@example.com") + encoded(42)  → value: (empty)
+  key: encoded("alice@example.com") + encoded(42)  → value: encoded(42)  (the row's data key)
 ```
 
 **Benefits of separate index stores:**
@@ -419,7 +419,7 @@ Index maintenance occurs during `update()`:
 - DELETE: Remove index entries for old row from each index store
 - UPDATE: Remove old entries, add new entries
 
-A maintained table's derivation writes go through the backing host (`backing-host.ts`), which writes the data store only, so its index stores lack the derived rows while it is maintained (an index read misses them — tracked in `store-backing-host-skips-secondary-indexes`). `alter table … drop maintained` rebuilds every index store of the table (`StoreModule.retireBackingForAttach`, DDL-committing) before the table becomes user-writable, so UNIQUE enforcement and the isolation layer's duplicate check seek complete indexes.
+A maintained table's derivation writes go through the backing host (`backing-host.ts`), not `update()`, and it maintains the same index stores through the same per-row code (`StoreTable.maintainIndexesForChange`): row-time maintenance and `refresh` queue index ops into the transaction beside the data ops, and create-fill writes them in the data store's batch (one atomic batch when the provider has a shared commit domain). An index read on a table that is still maintained therefore sees the derived rows, and `alter table … drop maintained` needs no repair.
 
 The module's `getBestAccessPlan()` considers available indexes when evaluating filter constraints.
 

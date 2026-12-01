@@ -521,10 +521,10 @@ export interface VirtualTableModule<
 	 * the ordinary table surface.
 	 *
 	 * `plainSchema` is the detached (derivation-less) schema. A module whose
-	 * derivation writes left ordinary storage incomplete repairs it here too (the
-	 * store module rebuilds the index stores its backing host does not maintain).
-	 * Modules with nothing to migrate or repair (e.g. memory) omit the method. Omit ⇒
-	 * detach is catalog-only.
+	 * derivation writes left ordinary storage incomplete repairs it here too.
+	 * Modules with nothing to migrate or repair (memory, and the store module,
+	 * whose backing host writes the table's ordinary data and index stores) omit
+	 * the method. Omit ⇒ detach is catalog-only.
 	 */
 	retireBackingForAttach?(
 		db: Database,

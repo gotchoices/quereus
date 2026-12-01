@@ -1183,8 +1183,8 @@ export abstract class StoreTableBase extends VirtualTable {
 
 	// ── External row-write surface ────────────────────────────────────────
 	// Module-side entry point for externally-applied writes to a SOURCE table
-	// (the index-maintaining sibling of `StoreBackingHost`, which is for MV
-	// BACKING tables and deliberately keeps no indexes). Resolved per call via
+	// (the committed-storage sibling of `StoreBackingHost`, which writes
+	// maintained-table BACKING tables through the coordinator). Resolved per call via
 	// `StoreModule.getTableForExternalWrite`; addresses the table's CURRENT
 	// schema/encoding state so keys and index entries match its own DML paths.
 

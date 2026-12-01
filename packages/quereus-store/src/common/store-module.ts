@@ -277,29 +277,6 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	}
 
 	/**
-	 * Engine detach hook (`alter table … drop maintained`). A store maintained table keeps
-	 * its rows in its ordinary data store, so there is nothing to migrate back — but the
-	 * backing host writes the DATA store only, so every secondary index store (an explicit
-	 * index, or the hidden `_uc_*` behind a declared UNIQUE) lacks the rows the derivation
-	 * wrote. Detach is where the table becomes user-writable, and from then on this
-	 * module's own UNIQUE enforcement and the isolation layer's committed-side duplicate
-	 * check (`getUniqueConstraintIndex`) both seek those indexes, so each is rebuilt from
-	 * the data store here. DDL-committing, like every store DDL that rewrites physical
-	 * storage (see `ddlCommitPendingOps`). The rebuild does not re-judge uniqueness: the
-	 * derivation's post-batch enforcement already held every committed row to it.
-	 *
-	 * NOTE: index reads on a table that is STILL maintained miss the derived rows for the
-	 * same reason — tracked in `store-backing-host-skips-secondary-indexes`. Once the host
-	 * maintains index stores itself, this rebuild becomes redundant.
-	 */
-	async retireBackingForAttach(db: Database, schemaName: string, tableName: string, _plainSchema: TableSchema): Promise<void> {
-		const table = this.resolveOwnedTable(db, schemaName, tableName);
-		if (!table) return;
-		await this.ddlCommitPendingOps();
-		await this.rebuildSecondaryIndexes(schemaName, tableName, table, table.getMaterializedSchema(), db.getKeyNormalizerResolver(), true);
-	}
-
-	/**
 	 * Bind (or clear, with `undefined`) the lens-deployment forwarder. The host
 	 * (worker) calls this to route a logical `apply schema`'s deployment to the
 	 * sync layer; see {@link notifyLensDeployment}.

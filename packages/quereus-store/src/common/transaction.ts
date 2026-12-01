@@ -9,6 +9,7 @@ import { QuereusError, StatusCode } from '@quereus/quereus';
 import { bytesToHex, compareBytes } from './bytes.js';
 import type { DataChangeEvent, StoreEventEmitter } from './events.js';
 import type { AtomicBatch, KVStore } from './kv-store.js';
+import { PerStoreBatch, type IndexWriteSink } from './write-sink.js';
 
 /** Operation recorded in the transaction, addressed by explicit store handle. */
 interface PendingOp {
@@ -232,6 +233,22 @@ export class TransactionCoordinator {
     bucket.puts.delete(hex);
   }
 
+  /** Index-maintenance writes queued into this transaction, like {@link put} / {@link delete}. */
+  readonly indexSink: IndexWriteSink = {
+    put: (store, key, value) => this.put(key, value, store),
+    delete: (store, key) => this.delete(key, store),
+  };
+
+  /**
+   * A batch spanning this module's stores: the provider's {@link AtomicBatch} when it has a
+   * shared commit domain, else a {@link PerStoreBatch}. Used by {@link commit}, and by writes
+   * that bypass the transaction but must still land a table's data and index stores together
+   * (the backing host's `replaceContents`).
+   */
+  beginWriteBatch(): AtomicBatch {
+    return this.atomicBatchFactory?.() ?? new PerStoreBatch();
+  }
+
   /** Queue a data change event (fired on commit). */
   queueEvent(event: DataChangeEvent): void {
     if (!this.inTransaction) {
@@ -267,38 +284,23 @@ export class TransactionCoordinator {
           ops.push(op);
         }
 
-        // Atomic path — when the provider exposes a shared commit domain, queue
-        // every grouped op into ONE AtomicBatch (spanning every touched store of
-        // every table) and commit once. This is what makes a multi-table
-        // transaction all-or-nothing.
-        const atomicBatch = this.atomicBatchFactory?.();
-        if (atomicBatch) {
-          for (const [store, ops] of opsByStore) {
-            for (const op of ops) {
-              if (op.type === 'put') {
-                atomicBatch.put(store, op.key, op.value!);
-              } else {
-                atomicBatch.delete(store, op.key);
-              }
+        // Atomic path — when the provider exposes a shared commit domain, every
+        // grouped op lands in ONE AtomicBatch (spanning every touched store of
+        // every table), committed once. This is what makes a multi-table
+        // transaction all-or-nothing. Fallback — one batch per store, written
+        // sequentially. No worse than the prior per-table commits, which were
+        // already non-atomic across tables.
+        const batch = this.beginWriteBatch();
+        for (const [store, ops] of opsByStore) {
+          for (const op of ops) {
+            if (op.type === 'put') {
+              batch.put(store, op.key, op.value!);
+            } else {
+              batch.delete(store, op.key);
             }
-          }
-          await atomicBatch.write();
-        } else {
-          // Fallback path — one batch per store, written sequentially. No worse
-          // than the prior per-table commits, which were already non-atomic
-          // across tables.
-          for (const [store, ops] of opsByStore) {
-            const batch = store.batch();
-            for (const op of ops) {
-              if (op.type === 'put') {
-                batch.put(op.key, op.value!);
-              } else {
-                batch.delete(op.key);
-              }
-            }
-            await batch.write();
           }
         }
+        await batch.write();
       }
 
       // Fire all pending events

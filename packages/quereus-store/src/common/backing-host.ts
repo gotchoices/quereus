@@ -54,25 +54,23 @@
  * value-identical re-fill emits nothing (the same suppression the point-op and
  * `replace-all` arms have): N upgraded peers that each re-derive the same fill
  * diff to zero deltas, only the first author of a cold row publishes it. A
- * non-replicating backing stays event-free and byte-identical (its streaming
- * direct-batch path is untouched).
+ * non-replicating backing stays event-free.
  *
- * ## No secondary structures
+ * ## Secondary indexes and constraints
  *
  * MV-sugar backings carry no secondary indexes, UNIQUE
- * constraints, or FKs (`buildBackingTableSchema` builds none), so the host
- * writes the data store only. A `create table … maintained as` backing DOES
- * carry its declared constraints: CHECK / FK are validated engine-side, and
+ * constraints, or FKs (`buildBackingTableSchema` builds none). A
+ * `create table … maintained as` backing DOES carry its declared indexes and
+ * constraints, and every write path here keeps its index stores (each explicit
+ * index, and the hidden `_uc_*` behind each declared UNIQUE) in step with the data
+ * store through {@link StoreTable.maintainIndexesForChange} — the same per-row
+ * maintenance DML runs — so an index read on a table that is still maintained sees
+ * the derived rows, and detach needs no repair. A backing with no index store pays
+ * one empty-array check per change. CHECK / FK are validated engine-side, and
  * declared secondary UNIQUEs are enforced here, post-batch, via
  * {@link StoreTable.enforceSecondaryUniqueForMaintenance}, which scans the data
  * store rather than seeking an index. See the engine's `vtab/backing-host.ts`
  * § Constraint validation.
- *
- * The host writes the data store only, so a maintained table's secondary index
- * stores (an explicit index, or the hidden `_uc_*` behind a declared UNIQUE) do not
- * hold the derived rows. `StoreModule.retireBackingForAttach` rebuilds them at
- * detach, before the table becomes user-writable; index reads while the table is
- * still maintained are tracked in `store-backing-host-skips-secondary-indexes`.
  */
 
 import {
@@ -101,6 +99,9 @@ import { serializeRow, deserializeRow } from './serialization.js';
 
 /** The engine's BTreeKeyForPrimary: a bare value for a single-column PK, an array otherwise. */
 type BackingKey = SqlValue | SqlValue[];
+
+/** `replaceContents`' new rows by hex data key: encoded key, serialized value, and the row itself. */
+type FillEntries = Map<string, { key: Uint8Array; value: Uint8Array; row: Row }>;
 
 /**
  * Privileged per-backing-table surface over a store table — see the module
@@ -224,6 +225,14 @@ export class StoreBackingHost implements BackingHost {
 				}
 			}
 		}
+		// Index stores follow the realized changes in order — each carries the effective
+		// before-image, so repeated keys within one batch chain correctly. Queued before
+		// UNIQUE enforcement: a violation aborts the statement, and these ops roll back
+		// with the data ops.
+		for (const change of changes) {
+			await this.table.maintainIndexesForChange(change, this.coordinator.indexSink);
+		}
+
 		// Declared secondary-UNIQUE enforcement, post-batch against the final
 		// effective contents (engine contract — vtab/backing-host.ts § Constraint
 		// validation). Zero overhead for constraint-less backings.
@@ -331,32 +340,21 @@ export class StoreBackingHost implements BackingHost {
 	 *
 	 * Duplicate encoded data keys among `rows` are detected BEFORE any write, so a
 	 * thrown `onDuplicateKey()` (the MV "must be a set" gate) leaves the committed
-	 * contents untorn — and, on a replicating backing, queues no events. The clear
-	 * + rewrite then rides ONE provider batch (deletes of displaced old keys, then
-	 * puts), so a provider with atomic batches gives concurrent readers pre- or
-	 * post-swap state, never partial. Routed through the table's `openDataStore()`
-	 * so the lazy first-access `saveTableDDL` fires — the catalog write a freshly
-	 * created `using store` backing relies on to survive reopen. Stats reset to the
-	 * exact new count.
+	 * contents untorn — and, on a replicating backing, queues no events. Routed
+	 * through the table's `openDataStore()` so the lazy first-access `saveTableDDL`
+	 * fires — the catalog write a freshly created `using store` backing relies on to
+	 * survive reopen. Stats reset to the exact new count.
 	 *
-	 * Replication seam (opt-in only): when this backing carries
-	 * `quereus.sync.replicate = true`, the bulk path additionally diffs `rows`
-	 * against the COMMITTED before-image and queues ONE `DataChangeEvent` per
-	 * genuine insert / update / delete — and NOTHING for a byte-faithful-identical
-	 * key, exactly like {@link applyReplaceAll}. That restores suppression to the
-	 * fill path: a value-identical re-derivation (the same fill computed by another
-	 * upgraded peer) diffs to zero deltas and emits nothing, so only the first
-	 * author of a cold row publishes it (so it reaches never-upgrading old peers
-	 * that store this backing opaquely). The coordinator is NOT in a transaction at
-	 * the emit (committed at the top, or never began), so `queueEvent` emits
-	 * immediately into the store emitter; when the engine drives this mid-
-	 * transaction (create-fill / refresh under `db._ensureTransaction()`) the
-	 * emitter is batching, so the deltas flush as one grouped change-set at the
-	 * engine commit — the same place `applyMaintenance`'s events land.
-	 *
-	 * A non-replicating backing keeps the original streaming direct-batch path
-	 * verbatim (no old-value deserialization, no delta list) — byte-for-byte the
-	 * prior behavior, zero added cost for the common local-derivation case.
+	 * Two write paths:
+	 *  - {@link replaceByStreaming} — a backing that neither replicates nor keeps an
+	 *    index store (every MV-sugar backing, most maintained tables): stream the
+	 *    committed keys into one data-store batch. No old-value deserialization, no
+	 *    delta list.
+	 *  - {@link replaceByDiff} — a backing tagged `quereus.sync.replicate = true`, or
+	 *    one with secondary indexes (an explicit index, or the hidden `_uc_*` behind a
+	 *    declared UNIQUE): diff `rows` against the committed contents, because both
+	 *    the published events and the index maintenance need each row's genuine
+	 *    change.
 	 */
 	async replaceContents(rows: readonly Row[], onDuplicateKey?: () => QuereusError): Promise<void> {
 		if (this.coordinator.isInTransaction()) {
@@ -365,9 +363,9 @@ export class StoreBackingHost implements BackingHost {
 
 		// Build the duplicate-checked entry set FIRST, before any write or event, so a
 		// thrown onDuplicateKey leaves the committed contents untorn AND (replicating
-		// path) queues nothing. Carry the deserialized `row` so the event `newRow` is
-		// available without a re-deserialize on the emit pass.
-		const entries = new Map<string, { key: Uint8Array; value: Uint8Array; row: Row }>();
+		// path) queues nothing. Carry the deserialized `row` so the diff path has each
+		// delta's `newRow` without a re-deserialize.
+		const entries: FillEntries = new Map();
 		for (const row of rows) {
 			const key = this.table.encodeDataKey(this.extractPk(row));
 			const hex = bytesToHex(key);
@@ -383,45 +381,78 @@ export class StoreBackingHost implements BackingHost {
 		}
 
 		const store = await this.table.openDataStore();
-
-		if (!this.replicates) {
-			// Default (local-derivation) path: stream the committed contents, delete every
-			// key not in `entries`, put all entries. Byte-for-byte the prior behavior.
-			const batch = store.batch();
-			for await (const entry of store.iterate(buildFullScanBounds())) {
-				// Keys being rewritten are skipped (the put below covers them), so the
-				// batch carries no delete/put order dependence on the same key.
-				if (!entries.has(bytesToHex(entry.key))) {
-					batch.delete(entry.key);
-				}
-			}
-			for (const { key, value } of entries.values()) {
-				batch.put(key, value);
-			}
-			await batch.write();
-			await this.table.resetStats(rows.length);
-			return;
+		if (this.replicates || this.table.hasSecondaryIndexes()) {
+			await this.replaceByDiff(store, entries);
+		} else {
+			await this.replaceByStreaming(store, entries);
 		}
+		await this.table.resetStats(rows.length);
+	}
 
-		// Replicating path: snapshot the committed before-image and diff. The
-		// coordinator was committed above (or never began), so `store.iterate` yields
-		// exactly the committed contents (no pending state to merge) — the right
-		// before-image for the diff. Map insertion order = scan order = ascending key
-		// order, so the delete pass below emits in old-key order, mirroring applyReplaceAll.
+	/**
+	 * {@link replaceContents} for a backing with no index store and no replication:
+	 * stream the committed contents, delete every key not in `entries`, put all
+	 * entries — one data-store batch, so a provider with atomic batches gives
+	 * concurrent readers pre- or post-swap state, never partial.
+	 */
+	private async replaceByStreaming(store: KVStore, entries: FillEntries): Promise<void> {
+		const batch = store.batch();
+		for await (const entry of store.iterate(buildFullScanBounds())) {
+			// Keys being rewritten are skipped (the put below covers them), so the
+			// batch carries no delete/put order dependence on the same key.
+			if (!entries.has(bytesToHex(entry.key))) {
+				batch.delete(entry.key);
+			}
+		}
+		for (const { key, value } of entries.values()) {
+			batch.put(key, value);
+		}
+		await batch.write();
+	}
+
+	/**
+	 * {@link replaceContents} as the minimal keyed diff against the COMMITTED
+	 * contents, written as data ops plus the index ops each genuine change owes, and
+	 * published as one `DataChangeEvent` per change when the backing replicates.
+	 *
+	 * A byte-faithful-identical key writes nothing and emits nothing, exactly like
+	 * {@link applyReplaceAll}. That gives the fill path the suppression contract: a
+	 * value-identical re-derivation (the same fill computed by another upgraded peer)
+	 * diffs to zero deltas and emits nothing, so only the first author of a cold row
+	 * publishes it (so it reaches never-upgrading old peers that store this backing
+	 * opaquely), and an unchanged row costs no index churn.
+	 *
+	 * The coordinator is NOT in a transaction here (committed at the top of
+	 * {@link replaceContents}, or never began), so `store.iterate` yields exactly the
+	 * committed contents — the right before-image — and `queueEvent` emits
+	 * immediately into the store emitter; when the engine drives this
+	 * mid-transaction (create-fill / refresh under `db._ensureTransaction()`) the
+	 * emitter is batching, so the deltas flush as one grouped change-set at the
+	 * engine commit — the same place `applyMaintenance`'s events land.
+	 */
+	private async replaceByDiff(store: KVStore, entries: FillEntries): Promise<void> {
+		// NOTE: holds every committed row, deserialized, beside the new rows. If create-fill /
+		// refresh of a large indexed maintained table becomes memory-bound, merge the sorted
+		// committed scan with the sorted new keys instead of materializing both.
+		// Map insertion order = scan order = ascending key order, so the delete pass below
+		// emits in old-key order, mirroring applyReplaceAll.
 		const oldByKey = new Map<string, { key: Uint8Array; row: Row }>();
 		for await (const entry of store.iterate(buildFullScanBounds())) {
 			oldByKey.set(bytesToHex(entry.key), { key: entry.key, row: deserializeRow(entry.value) });
 		}
 
-		const batch = store.batch();
+		// NOTE: data and index ops share one batch. On a provider with a shared commit domain it is
+		// atomic; otherwise the per-store fallback writes the data store first, so a crash part-way
+		// leaves index stores behind the data — the same exposure as the coordinator's own commit.
+		const batch = this.coordinator.beginWriteBatch();
 		const deltas: BackingRowChange[] = [];
 		for (const { key, value, row } of entries.values()) {            // rows order
 			const existing = oldByKey.get(bytesToHex(key));
 			if (!existing) {
-				batch.put(key, value);
+				batch.put(store, key, value);
 				deltas.push({ op: 'insert', newRow: row });
 			} else if (!rowsValueIdentical(existing.row, row)) {
-				batch.put(key, value);
+				batch.put(store, key, value);
 				deltas.push({ op: 'update', oldRow: existing.row, newRow: row });
 			}
 			// else: byte-identical at this key — a true no-op. The put is skipped (the
@@ -432,19 +463,21 @@ export class StoreBackingHost implements BackingHost {
 		}
 		for (const { key, row } of oldByKey.values()) {                  // old-key order
 			if (entries.has(bytesToHex(key))) continue;
-			batch.delete(key);
+			batch.delete(store, key);
 			deltas.push({ op: 'delete', oldRow: row });
+		}
+		for (const delta of deltas) {
+			await this.table.maintainIndexesForChange(delta, batch);
 		}
 		await batch.write();
 
-		// Durable-then-publish: queue events only after the batch is durable. Not in a
-		// transaction → each queueEvent emits immediately (batched into the engine's
-		// change-set when one is open, flushed at engine commit).
-		const schema = this.table.getSchema();
-		for (const delta of deltas) {
-			this.coordinator.queueEvent(this.toDataChangeEvent(schema, delta));
+		// Durable-then-publish: queue events only after the batch is durable.
+		if (this.replicates) {
+			const schema = this.table.getSchema();
+			for (const delta of deltas) {
+				this.coordinator.queueEvent(this.toDataChangeEvent(schema, delta));
+			}
 		}
-		await this.table.resetStats(rows.length);
 	}
 
 	/**

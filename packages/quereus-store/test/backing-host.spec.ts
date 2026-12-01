@@ -29,9 +29,13 @@ import {
 	InMemoryKVStore,
 	StoreEventEmitter,
 	createIsolatedStoreModule,
+	buildFullScanBounds,
+	bytesToHex,
+	type KVStore,
 	type KVStoreProvider,
 	type DataChangeEvent,
 } from '../src/index.js';
+import { buildIndexEntries } from '../src/common/store-module-index-build.js';
 
 /** Module under test: either the registered isolation wrapper or the bare store module. */
 type BackingHostModule = StoreModule | IsolationModule;
@@ -383,6 +387,82 @@ describe('backing-host capability (store): DESC / NOCASE leading PK', () => {
 		expect(await collect(host.scanEffective(conn, {}))).to.deep.equal(
 			[['b', 1, 'b1'], ['A', 1, 'a1'], ['a', 2, 'a2']]);
 		conn.rollback();
+	});
+});
+
+describe('backing-host writes keep every index store equal to a fresh rebuild', () => {
+	// An explicit index over a NOCASE column, a partial index, and the hidden `_uc_tag`
+	// behind a declared UNIQUE. After each host write, every index store must hold exactly
+	// the bytes a from-scratch build over the committed data store produces.
+	let db: Database;
+	let provider: KVStoreProvider;
+	let storeModule: StoreModule;
+
+	beforeEach(async () => {
+		db = new Database();
+		provider = createProvider();
+		storeModule = new StoreModule(provider);
+		db.registerModule('store', storeModule);
+		await db.exec('create table t (g integer, id integer, k text collate nocase, tag text null unique, v integer, primary key (g, id)) using store');
+		await db.exec('create index t_k on t (k)');
+		await db.exec('create index t_v on t (v) where v > 0');
+		await db.exec("insert into t values (1, 1, 'a', 'x', 5), (1, 2, 'b', null, -1), (2, 1, 'c', 'y', 3)");
+	});
+	afterEach(async () => {
+		await db.close();
+		await provider.closeAll();
+	});
+
+	async function entriesOf(store: KVStore): Promise<string[]> {
+		const out: string[] = [];
+		for await (const e of store.iterate(buildFullScanBounds())) out.push(`${bytesToHex(e.key)}=${bytesToHex(e.value)}`);
+		return out;
+	}
+
+	async function expectIndexesMatchRebuild(step: string): Promise<void> {
+		const table = storeModule.getTable('main', 't')!;
+		const schema = table.getMaterializedSchema();
+		const keyCollation = (table.getConfig().collation || 'NOCASE').toUpperCase();
+		const dataStore = await provider.getStore('main', 't');
+		expect(schema.indexes?.map(ix => ix.name)).to.have.members(['t_k', 't_v', '_uc_tag']);
+		for (const index of schema.indexes!) {
+			const rebuilt = new InMemoryKVStore();
+			await buildIndexEntries(dataStore.iterate(buildFullScanBounds()), rebuilt, schema, index, keyCollation, db.getKeyNormalizerResolver(), true);
+			const actual = await provider.getIndexStore('main', 't', index.name);
+			expect(await entriesOf(actual), `${step}: index ${index.name}`).to.deep.equal(await entriesOf(rebuilt));
+		}
+	}
+
+	it('upsert, delete-key, delete-by-prefix, replace-all and replaceContents', async () => {
+		await expectIndexesMatchRebuild('DML seed');
+		const host = storeModule.getBackingHost(db, 'main', 't')!;
+		const conn = host.connect();
+
+		await host.applyMaintenance(conn, [
+			{ kind: 'upsert', row: [1, 3, 'D', 'z', 7] },     // insert
+			{ kind: 'upsert', row: [1, 1, 'A', 'x', -2] },    // case-only k under NOCASE; v leaves the partial index
+			{ kind: 'upsert', row: [1, 2, 'b', 'w', 4] },     // tag NULL → 'w'; v enters the partial index
+			{ kind: 'upsert', row: [1, 3, 'e', 'z', 8] },     // same key again in one batch
+			{ kind: 'upsert', row: [3, 1, 'f', 'q', 1] },
+			{ kind: 'delete-key', key: [2, 1] },
+		]);
+		await conn.commit();
+		await expectIndexesMatchRebuild('point ops');
+
+		await host.applyMaintenance(conn, [{ kind: 'delete-by-prefix', keyPrefix: [1] }]);
+		await conn.commit();
+		await expectIndexesMatchRebuild('delete-by-prefix');
+
+		await host.applyMaintenance(conn, [{
+			kind: 'replace-all',
+			rows: [[3, 1, 'F', 'q', 1], [4, 1, 'g', 'r', -5], [4, 2, 'h', null, 6]],
+		}]);
+		await conn.commit();
+		await expectIndexesMatchRebuild('replace-all');
+
+		await host.replaceContents([[4, 1, 'g', 'r2', -5], [5, 1, 'i', 's', 9]]);
+		await expectIndexesMatchRebuild('replaceContents');
+		expect((await entriesOf(await provider.getIndexStore('main', 't', 't_k'))).length).to.equal(2);
 	});
 });
 

@@ -44,6 +44,7 @@ import {
 } from './serialization.js';
 import { resolvePkKeyCollations, resolvePkKeyTransforms } from './pk-key-resolution.js';
 import type { DataChangeEvent } from './events.js';
+import { DIRECT_INDEX_SINK } from './write-sink.js';
 
 import { StoreTableConstraints } from './store-table-constraints.js';
 
@@ -494,7 +495,7 @@ export class StoreTable extends StoreTableConstraints {
 				// Update secondary indexes. An effective `oldRow` (a pending row at the
 				// same PK, evicted under REPLACE) cancels the earlier pending index-put;
 				// a commit-batch delete of a never-committed index key is a harmless no-op.
-				await this.updateSecondaryIndexes(inTransaction, oldRow, coerced, pk);
+				await this.updateSecondaryIndexes(this.indexSinkFor(inTransaction), oldRow, coerced, pk);
 
 				// Track statistics (only count as new if not replacing)
 				if (!existingRow) {
@@ -624,7 +625,7 @@ export class StoreTable extends StoreTableConstraints {
 				// Update secondary indexes. For PK-change UPDATE the old entry lives
 				// at oldPk and the new entry must land at newPk; for same-PK UPDATE
 				// both halves use the same key.
-				await this.updateSecondaryIndexes(inTransaction, oldRow, coerced, oldPk, newPk);
+				await this.updateSecondaryIndexes(this.indexSinkFor(inTransaction), oldRow, coerced, oldPk, newPk);
 
 				// Queue or emit the event(s). An update that RELOCATED the row is delivered
 				// as a `delete` at the old key then an `insert` at the new one, never a single
@@ -670,7 +671,7 @@ export class StoreTable extends StoreTableConstraints {
 
 				// Remove from secondary indexes
 				if (oldRow) {
-					await this.updateSecondaryIndexes(inTransaction, oldRow, null, pk);
+					await this.updateSecondaryIndexes(this.indexSinkFor(inTransaction), oldRow, null, pk);
 					this.trackMutation(-1, inTransaction);
 				}
 
@@ -694,8 +695,8 @@ export class StoreTable extends StoreTableConstraints {
 	/**
 	 * Apply externally-originated row ops directly to this source table's
 	 * COMMITTED storage: table-owned data-key put/delete, secondary-index
-	 * maintenance, and stats tracking. The index-maintaining counterpart of
-	 * `StoreBackingHost.applyMaintenance` (which targets index-less MV backings),
+	 * maintenance, and stats tracking. The committed-storage counterpart of
+	 * `StoreBackingHost.applyMaintenance` (which queues into the coordinator),
 	 * built for trusted replication-style writes.
 	 *
 	 * Deliberately:
@@ -736,9 +737,10 @@ export class StoreTable extends StoreTableConstraints {
 					const existing = await this.readEffectiveRowByKey(key);
 					if (!existing) break; // absent key → no storage/index/stats op, nothing reported
 					await store.delete(key);
-					await this.updateSecondaryIndexes(false, existing, null, op.pk);
+					const change: BackingRowChange = { op: 'delete', oldRow: existing };
+					await this.maintainIndexesForChange(change, DIRECT_INDEX_SINK);
 					this.trackMutation(-1, false);
-					changes.push({ op: 'delete', oldRow: existing });
+					changes.push(change);
 					break;
 				}
 				case 'upsert': {
@@ -751,12 +753,12 @@ export class StoreTable extends StoreTableConstraints {
 						break;
 					}
 					await store.put(key, serializeRow(op.row));
-					// PK derives from the row, so the key never relocates: oldPk == newPk.
-					await this.updateSecondaryIndexes(false, existing, op.row, pk);
-					if (!existing) this.trackMutation(+1, false);
-					changes.push(existing
+					const change: BackingRowChange = existing
 						? { op: 'update', oldRow: existing, newRow: op.row }
-						: { op: 'insert', newRow: op.row });
+						: { op: 'insert', newRow: op.row };
+					await this.maintainIndexesForChange(change, DIRECT_INDEX_SINK);
+					if (!existing) this.trackMutation(+1, false);
+					changes.push(change);
 					break;
 				}
 				default: {

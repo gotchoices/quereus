@@ -41,6 +41,7 @@ import {
 } from './serialization.js';
 import { columnCanHoldText, resolveIndexKeyCollations, resolveIndexKeyTransforms, resolvePkSemanticEquality } from './pk-key-resolution.js';
 import { findReusableIndexForUnique, implicitUniqueIndexName, withImplicitUniqueIndexes } from './implicit-unique-index.js';
+import { DIRECT_INDEX_SINK, type IndexWriteSink } from './write-sink.js';
 
 import { StoreTableScan } from './store-table-scan.js';
 
@@ -78,14 +79,47 @@ export abstract class StoreTableConstraints extends StoreTableScan {
 	private readonly indexPredicateCache: WeakMap<TableIndexSchema, CompiledPredicate> = new WeakMap();
 
 	/**
-	 * Update secondary indexes after a row change.
+	 * Where a DML write's index maintenance goes: the coordinator's pending transaction when
+	 * one is open, else straight to each index store.
+	 */
+	protected indexSinkFor(inTransaction: boolean): IndexWriteSink {
+		return inTransaction && this.coordinator ? this.coordinator.indexSink : DIRECT_INDEX_SINK;
+	}
+
+	/** True when the table keeps any index store — an explicit index, or a hidden `_uc_*`. */
+	hasSecondaryIndexes(): boolean {
+		return (this.materializedSchema.indexes?.length ?? 0) > 0;
+	}
+
+	/**
+	 * Maintain every index store for one realized row change, written through `sink` — the
+	 * entry point for writers that bypass {@link update}: the backing host's derivation
+	 * writes and the external-write path. Each side's PK comes from that side's own row, so
+	 * the stored index value is the data key of the row actually written.
+	 */
+	async maintainIndexesForChange(change: BackingRowChange, sink: IndexWriteSink): Promise<void> {
+		if (!this.hasSecondaryIndexes()) return;
+		switch (change.op) {
+			case 'insert': {
+				const pk = this.extractPK(change.newRow);
+				return this.updateSecondaryIndexes(sink, null, change.newRow, pk, pk);
+			}
+			case 'update':
+				return this.updateSecondaryIndexes(sink, change.oldRow, change.newRow, this.extractPK(change.oldRow), this.extractPK(change.newRow));
+			case 'delete':
+				return this.updateSecondaryIndexes(sink, change.oldRow, null, this.extractPK(change.oldRow));
+		}
+	}
+
+	/**
+	 * Update secondary indexes after a row change, writing through `sink`.
 	 *
 	 * For PK-change UPDATE, `oldPk` (where the existing entry lives) and `newPk`
 	 * (where the relocated entry will live) differ; using a single pk for both
 	 * sides leaks the old entry. Other paths pass the same pk for both.
 	 */
 	protected async updateSecondaryIndexes(
-		inTransaction: boolean,
+		sink: IndexWriteSink,
 		oldRow: Row | null,
 		newRow: Row | null,
 		oldPk: SqlValue[],
@@ -124,12 +158,7 @@ export abstract class StoreTableConstraints extends StoreTableScan {
 					{ values: oldPk, directions: this.pkDirections, collations: this.pkKeyCollations, transforms: this.pkKeyTransforms },
 					this.encodeOptions,
 				);
-
-				if (inTransaction && this.coordinator) {
-					this.coordinator.delete(oldIndexKey, indexStore);
-				} else {
-					await indexStore.delete(oldIndexKey);
-				}
+				await sink.delete(indexStore, oldIndexKey);
 			}
 
 			// Add new index entry (only if the new row is within scope).
@@ -148,13 +177,7 @@ export abstract class StoreTableConstraints extends StoreTableScan {
 				// (`scanIndex` → `resolveRowBatch` → `readEffectiveRowsByKeys`), never by
 				// decoding the suffix. `newPk` is the PK the entry is keyed under, so
 				// its data key byte-matches the data store's key for this row.
-				const dataKeyValue = this.encodeDataKey(newPk);
-
-				if (inTransaction && this.coordinator) {
-					this.coordinator.put(newIndexKey, dataKeyValue, indexStore);
-				} else {
-					await indexStore.put(newIndexKey, dataKeyValue);
-				}
+				await sink.put(indexStore, newIndexKey, this.encodeDataKey(newPk));
 			}
 		}
 	}
@@ -640,8 +663,13 @@ export abstract class StoreTableConstraints extends StoreTableScan {
 	 * `on conflict replace`/`ignore` default must not evict or drop derived
 	 * rows). Per-image cost is one effective full scan: unlike the DML path
 	 * ({@link findUniqueConflictFor}), this one is NOT routed through
-	 * {@link findUniqueConflictViaIndex}, because a backing table keeps no
-	 * secondary indexes by design — there is never an index store to seek.
+	 * {@link findUniqueConflictViaIndex}.
+	 *
+	 * NOTE: the host queues the batch's index ops before calling this, so the index
+	 * stores are current here and {@link findUniqueConflictViaIndex} (with this
+	 * full-scan fallback for an index it declines) could replace the scan. If
+	 * maintenance of a large maintained table with a declared UNIQUE shows up slow,
+	 * route through {@link findIndexForUniqueConstraint} first.
 	 *
 	 * Zero overhead when the table declares no secondary UNIQUE (every MV-sugar
 	 * backing, and most maintained tables): one empty-array check.
@@ -692,7 +720,7 @@ export abstract class StoreTableConstraints extends StoreTableScan {
 		} else {
 			await store.delete(key);
 		}
-		await this.updateSecondaryIndexes(inTransaction, oldRow, null, pk);
+		await this.updateSecondaryIndexes(this.indexSinkFor(inTransaction), oldRow, null, pk);
 		this.trackMutation(-1, inTransaction);
 
 		const schema = this.tableSchema!;
