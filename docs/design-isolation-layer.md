@@ -830,17 +830,20 @@ For each declared non-PK UNIQUE constraint:
   merged view  =  (overlay rows)  ∪  (underlying rows with no overlay entry)
   ```
 
-  - **Phase 1 — scan the overlay** (`findOverlayUniqueConflict`). The overlay is
-    the transaction's write set: small and already in memory. Skip tombstones and
-    the writer's own PK(s); a matching live overlay row IS the merged row (its
-    overlay value — not any stale underlying value — is what the merged view holds
-    for that PK), so a candidate moved off the value earlier in the same txn no
-    longer counts, and one moved *onto* it correctly does.
+  - **Phase 1 — seek the overlay** (`findOverlayUniqueConflict`). The overlay is
+    the transaction's write set. The lookup is an **index seek** on the overlay's own
+    copy of the rule's index when one resolves and passes the same gate as Phase 2
+    (below), else the full scan, so a write costs the same however many rows the
+    transaction has already staged. Skip tombstones and the writer's own PK(s); a
+    matching live overlay row IS the merged row (its overlay value — not any stale
+    underlying value — is what the merged view holds for that PK), so a candidate
+    moved off the value earlier in the same txn no longer counts, and one moved
+    *onto* it correctly does.
   - **Phase 2 — seek the underlying** (`findUnderlyingUniqueConflict`). Look up
     underlying rows matching the constrained columns, skipping the writer's own
     PK(s) **and** any PK the overlay already owns (Phase 1's territory, whatever
     the underlying still says). The lookup is an **index seek** when
-    `canSeekForConstraint` names an index (below) — the index a `CREATE UNIQUE
+    `seekableUniqueIndex` names an index (below) — the index a `CREATE UNIQUE
     INDEX` built, or the one the underlying module reports enforcing a rule declared
     in the table definition — else the full scan;
     either way the per-column match still runs, so a module that ignores the index
@@ -859,14 +862,22 @@ For each declared non-PK UNIQUE constraint:
   The evicted row is surfaced in the same user-facing schema shape whether it came
   from Phase 1 (an overlay row) or Phase 2 (an underlying row).
 
-**When Phase 2 may seek (`canSeekForConstraint`).** When there is an index that enforces
-the constraint over exactly its columns, AND every key column's index bytes are keyed
-under the collation this check *enforces* under. Which index:
+**When a phase may seek (`seekableUniqueIndex`).** When the table searched has an index
+that enforces the constraint over exactly its columns, AND every key column's index bytes
+are keyed under the collation this check *enforces* under. Both phases share this one
+gate. Phase 2 asks the underlying about the rule itself. Phase 1 asks the overlay about
+the overlay's own copy of the rule, found in the overlay schema's rule list by
+`derivedFromIndex`, else by name, else as the one unnamed rule over the same column list
+(`overlayUniqueConstraintFor`; no single match means the full scan). Every overlay index
+and rule is narrowed to live rows, so the index found holds exactly the live staged rows
+inside the rule's scope. Which index:
 
 - A constraint synthesized from a `CREATE UNIQUE INDEX` → that index, while
-  `derivedFromIndex` still names a live entry in `tableSchema.indexes`.
+  `derivedFromIndex` still names a live entry in the searched table's schema indexes
+  (`tableSchema.indexes` for the underlying, the overlay schema's copies for the overlay).
 - Any other constraint (`u integer unique`, table-level `unique (a, b)`) → the index the
-  underlying module names through the optional `VirtualTable.getUniqueConstraintIndex(uc)`.
+  searched table's module names through the optional
+  `VirtualTable.getUniqueConstraintIndex(uc)`.
   Both built-in backends enforce such a rule with an index the engine-facing schema does
   not list — a hidden `_uc_*` (or the rule's own name), or a reused user index over the
   same columns — and only the module knows which one it built, so the isolation layer
@@ -915,8 +926,10 @@ of an underlying-only row; and a same-PK UPDATE of a row already live in the
 overlay. The two same-PK UPDATE arms are gated on `uniqueColumnsChanged` (the
 engine's shared same-PK UPDATE gate — memory and store use the same function): the
 check runs only when a UNIQUE column, or a column a partial UNIQUE's predicate
-references, changed, because the check scans the whole overlay per constraint and
-an ungated bulk UPDATE of a non-UNIQUE column over N rows would cost O(N²). The
+references, changed, because the check costs an overlay lookup and a committed-side
+lookup per constraint that an update leaving those columns alone does not need (and
+where Phase 1 falls back to the full overlay scan, an ungated bulk UPDATE of a
+non-UNIQUE column over N rows would cost O(N²)). The
 staged-row arm compares against the overlay row; the underlying-only arm compares
 against the committed row, fetched by one primary-key lookup — a row with no overlay
 entry is in the merged view with exactly its committed values, so leaving every
@@ -953,14 +966,18 @@ PK that has a tombstone in the overlay.
 
 ### Trade-offs
 
-- Non-PK UNIQUE checks seek the backing index (O(log n) + overlay scan) rather than
-  scanning the underlying, collated or not, for an index-derived constraint and — on
-  the built-in backends — for one declared in the table definition. The O(n) full scan
-  remains for an underlying module without `getUniqueConstraintIndex`, and for a
-  constraint over a collation-blind (`json` / temporal) column enforced under a
-  non-BINARY collation (see `canSeekForConstraint`). The overlay's own
-  UNIQUE enforcement covers overlay-only conflicts; the merged-view search fills the
-  underlying-only gap. Phase 1 always scans the (small) overlay in full.
+- Non-PK UNIQUE checks seek the backing index on both sides (O(log n) in the overlay
+  plus O(log n) in the underlying) rather than scanning, collated or not, for an
+  index-derived constraint and — on the built-in backends and the default memory
+  overlay — for one declared in the table definition. The O(n) full scan of the
+  underlying remains for an underlying module without `getUniqueConstraintIndex`. The
+  full scan of the overlay remains for a host-supplied overlay module without
+  `getUniqueConstraintIndex` (on a rule declared in the table definition), and for an
+  overlay schema in which the rule's copy or its index cannot be found. Both sides keep
+  scanning for a constraint over a collation-blind (`json` / temporal) column enforced
+  under a non-BINARY collation (see `seekableUniqueIndex`). The overlay's own UNIQUE
+  enforcement covers overlay-only conflicts; the merged-view search fills the
+  underlying-only gap.
 - Same-PK REPLACE returns null instead of carrying the replaced row back to
   the DML executor, so FK CASCADE side-effects do not fire for replacements
   resolved through the isolation layer (tracked separately).

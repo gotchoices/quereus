@@ -1446,9 +1446,11 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// UNIQUE-relevant column owes the merged check first, under the
 					// statement's own OR (each UC then falls back to its own default) — never
 					// the PK-folded `argsForOverlay.onConflict`. Gated because the merged
-					// check scans the whole overlay per UC. A tombstoned target is never
-					// gated: the write revives it, and its stale values (a deleted overlay
-					// row keeps them) may since have been claimed by another row.
+					// check costs, per UC, an overlay lookup and a committed-side lookup
+					// that an update leaving those columns alone does not need. A
+					// tombstoned target is never gated: the write revives it, and its stale
+					// values (a deleted overlay row keeps them) may since have been claimed
+					// by another row.
 					const reviving = existingOverlayRow[tombstoneIndex] === 1;
 					if (reviving || this.uniqueColumnsChanged(existingOverlayRow.slice(0, tombstoneIndex), coercedValues!)) {
 						const ucResult = await this.checkMergedUniqueConstraints(overlay, coercedValues!, [targetPK], tombstoneIndex, args.onConflict, evicted);
@@ -1729,7 +1731,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * so an update leaving every UNIQUE-relevant column unchanged cannot add a duplicate
 	 * the merged view does not already hold — the staged-row arm's gate and the store's
 	 * own write path rest on the same argument. Costs one primary-key lookup and saves,
-	 * per constraint, an overlay scan and a committed-side lookup. A missing committed
+	 * per constraint, an overlay lookup and a committed-side lookup. A missing committed
 	 * row owes the check.
 	 *
 	 * A skipped row still meets the overlay's own UNIQUE enforcement on its way in, and a
@@ -1925,10 +1927,10 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 *
 	 *     merged view  =  (overlay rows)  ∪  (underlying rows with no overlay entry)
 	 *
-	 * Phase 1 scans the small in-memory overlay; Phase 2 seeks/scans the large
-	 * underlying, skipping any candidate whose PK the overlay already owns (Phase 1's
-	 * territory, whatever the underlying still says). Together they cover the merged
-	 * view exactly once with no row visited twice.
+	 * Phase 1 seeks (or scans) the overlay; Phase 2 seeks (or scans) the underlying,
+	 * skipping any candidate whose PK the overlay already owns (Phase 1's territory,
+	 * whatever the underlying still says). Together they cover the merged view exactly
+	 * once with no row visited twice.
 	 *
 	 * Phase 1 runs first, so when the constraint was ALREADY violated an overlay-side
 	 * conflict is reported in preference to an underlying one. Under a satisfied
@@ -1954,39 +1956,49 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		const collations = resolveUniqueEnforcementCollations(this.tableSchema!, uc, this.collationResolver);
 		const compares = uniqueEnforcementComparators(this.tableSchema!.columns, uc.columns, collations);
 
-		const overlayConflict = await this.findOverlayUniqueConflict(overlay, predicate, newRow, selfPks, tombstoneIndex, uc.columns, compares);
+		const overlayConflict = await this.findOverlayUniqueConflict(overlay, uc, predicate, newRow, selfPks, tombstoneIndex, compares);
 		if (overlayConflict) return overlayConflict;
 
 		return this.findUnderlyingUniqueConflict(overlay, uc, predicate, newRow, selfPks, tombstoneIndex, compares);
 	}
 
 	/**
-	 * Phase 1 — scan the overlay (this connection's uncommitted write set, small and
-	 * in-memory) for a live row conflicting with `newRow`. Tombstones and `selfPks` are
-	 * skipped; a matching live overlay row IS the merged row (stripped of the trailing
-	 * tombstone column), and its overlay value — not any stale underlying value — is
-	 * what the merged view holds for that PK
-	 * (isolation-merged-unique-stale-underlying-false-positive).
+	 * Phase 1 — find a live overlay row (this connection's uncommitted write set)
+	 * conflicting with `newRow`. Tombstones and `selfPks` are skipped; a matching live
+	 * overlay row IS the merged row (stripped of the trailing tombstone column), and its
+	 * overlay value — not any stale underlying value — is what the merged view holds for
+	 * that PK (isolation-merged-unique-stale-underlying-false-positive).
+	 *
+	 * The lookup is an equality seek on the overlay's own copy of `uc`'s index when
+	 * {@link overlaySeekIndex} resolves one, else the full scan, so a transaction's write
+	 * cost does not grow with the rows it has already staged. The seek is a request the
+	 * overlay never negotiated (a host overlay may answer with every row, tombstones
+	 * included), so every returned row still gets the per-row checks.
 	 */
 	private async findOverlayUniqueConflict(
 		overlay: VirtualTable,
+		uc: UniqueConstraintSchema,
 		predicate: CompiledPredicate | undefined,
 		newRow: Row,
 		selfPks: SqlValue[][],
 		tombstoneIndex: number,
-		constrainedCols: ReadonlyArray<number>,
 		compares: ReadonlyArray<(a: SqlValue, b: SqlValue) => number>,
 	): Promise<{ pk: SqlValue[]; row: Row } | null> {
 		if (!overlay.query) return null;
 		const pkIndices = this.getPrimaryKeyIndices();
 
-		for await (const overlayRow of overlay.query(this.createFullScanFilterInfo())) {
+		const seekIndex = this.overlaySeekIndex(overlay, uc);
+		const filterInfo = seekIndex
+			? makeSecondaryIndexEqSeekFilter(seekIndex, newRow)
+			: this.createFullScanFilterInfo();
+
+		for await (const overlayRow of overlay.query(filterInfo)) {
 			if (overlayRow[tombstoneIndex] === 1) continue; // deletion marker — not a live row
 			const pk = pkIndices.map(i => overlayRow[i]);
 			if (selfPks.some(self => this.keysEqual(pk, self))) continue;
 
 			const mergedRow = overlayRow.slice(0, tombstoneIndex) as Row;
-			if (this.rowMatchesUniqueConstraint(mergedRow, newRow, constrainedCols, compares, predicate)) {
+			if (this.rowMatchesUniqueConstraint(mergedRow, newRow, uc.columns, compares, predicate)) {
 				return { pk, row: mergedRow };
 			}
 		}
@@ -1996,7 +2008,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	/**
 	 * Phase 2 — find an underlying committed row conflicting with `newRow`, skipping
 	 * `selfPks` and any PK the overlay already owns (Phase 1's territory). The lookup is
-	 * an index seek when {@link canSeekForConstraint} allows it, else the full scan —
+	 * an index seek when {@link underlyingSeekIndex} allows it, else the full scan —
 	 * either way the per-column match runs, so a module that ignores the index hint and
 	 * returns extra rows stays correct. `getOverlayRow` fires only for the candidates the
 	 * seek actually returned, so it no longer costs one lookup per underlying row.
@@ -2013,7 +2025,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		if (!this.underlyingTable.query) return null;
 		const pkIndices = this.getPrimaryKeyIndices();
 
-		const seekIndex = this.canSeekForConstraint(uc);
+		const seekIndex = this.underlyingSeekIndex(uc);
 		const filterInfo = seekIndex
 			? makeSecondaryIndexEqSeekFilter(seekIndex, newRow)
 			: this.createFullScanFilterInfo();
@@ -2064,23 +2076,67 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		return true;
 	}
 
+	/** The underlying's index Phase 2 may seek for `uc`; see {@link seekableUniqueIndex}. */
+	private underlyingSeekIndex(uc: UniqueConstraintSchema): IndexSchema | null {
+		return this.seekableUniqueIndex(this.underlyingTable, this.tableSchema?.indexes, uc, uc);
+	}
+
 	/**
-	 * The secondary index Phase 2 may seek for `uc`, or null to fall back to a full scan.
+	 * The overlay's index Phase 1 may seek for `uc`, asked about the overlay's OWN copy of
+	 * the rule (see {@link overlayUniqueConstraintFor}); null falls back to the full scan.
+	 * Every overlay index and rule is narrowed to live rows (`createOverlaySchema`), so the
+	 * resolved index holds exactly the live staged rows inside the rule's scope; `uc`'s own
+	 * predicate, re-applied per row, still decides membership.
+	 *
+	 * Resolved on every call rather than cached: index DDL and ALTER change the overlay's
+	 * schema mid-transaction, and the lookup is a few array scans over the rule list.
+	 */
+	private overlaySeekIndex(overlay: VirtualTable, uc: UniqueConstraintSchema): IndexSchema | null {
+		const overlayUc = overlayUniqueConstraintFor(overlay.tableSchema?.uniqueConstraints, uc);
+		if (!overlayUc) return null;
+		return this.seekableUniqueIndex(overlay, overlay.tableSchema?.indexes, overlayUc, uc);
+	}
+
+	/**
+	 * The secondary index of `table` an equality seek may use to find `baseUc`'s
+	 * candidates, or null to fall back to a full scan. `tableUc` is the rule as `table`
+	 * knows it — the same object for the underlying, the overlay's narrowed copy for the
+	 * overlay — and `baseUc` the rule as this table enforces it.
 	 *
 	 * Which index:
 	 *  - a constraint synthesized from a `CREATE UNIQUE INDEX` → that index, when
-	 *    `derivedFromIndex` still names a live entry in `tableSchema.indexes`;
-	 *  - any other (`u integer unique`, table-level `unique (a, b)`) → whatever the
-	 *    underlying module answers through `getUniqueConstraintIndex`. Its enforcing index
-	 *    is usually absent from the engine-facing schema (the store's and memory's hidden
-	 *    `_uc_*`), and only the module knows whether it built one or reused a user index,
-	 *    so the isolation layer never derives the name itself. A module without the hook
-	 *    gets the full scan.
+	 *    `derivedFromIndex` still names a live entry in `schemaIndexes`;
+	 *  - any other (`u integer unique`, table-level `unique (a, b)`) → whatever `table`'s
+	 *    module answers through `getUniqueConstraintIndex`. Its enforcing index is usually
+	 *    absent from the engine-facing schema (the store's and memory's hidden `_uc_*`),
+	 *    and only the module knows whether it built one or reused a user index, so the
+	 *    isolation layer never derives the name itself. A module without the hook gets the
+	 *    full scan.
 	 *
-	 * Either way the index must also cover exactly `uc.columns`, and every key column's
-	 * index bytes must be keyed under the collation this check ENFORCES under.
+	 * Either way the index must also cover exactly `baseUc.columns`, and every key
+	 * column's index bytes must be keyed under the collation this check ENFORCES under
+	 * ({@link enforcementCollationsAreSeekable}).
+	 */
+	private seekableUniqueIndex(
+		table: VirtualTable,
+		schemaIndexes: ReadonlyArray<IndexSchema> | undefined,
+		tableUc: UniqueConstraintSchema,
+		baseUc: UniqueConstraintSchema,
+	): IndexSchema | null {
+		const index = tableUc.derivedFromIndex
+			// DROP INDEX may have retired it before a stale UC object is retired.
+			? schemaIndexes?.find(i => i.name === tableUc.derivedFromIndex)
+			: table.getUniqueConstraintIndex?.(tableUc);
+		if (!index || !indexCoversExactly(index, baseUc.columns)) return null;
+		return this.enforcementCollationsAreSeekable(baseUc) ? index : null;
+	}
+
+	/**
+	 * True when an equality seek on an index enforcing `uc` returns every row equal to the
+	 * probe under the collation `uc` is enforced under — the collation half of
+	 * {@link seekableUniqueIndex}'s gate.
 	 *
-	 * The collation half of the gate is what makes the seek sound rather than merely fast:
+	 * This half is what makes the seek sound rather than merely fast:
 	 * the seek REPLACES the full scan, so a window narrower than the enforcement-equal set
 	 * silently loses a UNIQUE violation. It used to demand BINARY outright, because the
 	 * store keyed every index column under the table-wide key collation and ignored the
@@ -2104,16 +2160,11 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * is built here (`makeSecondaryIndexEqSeekFilter` emits one EQ per key column and
 	 * nothing else), so a custom equality-only collation is fine.
 	 */
-	private canSeekForConstraint(uc: UniqueConstraintSchema): IndexSchema | null {
-		const index = uc.derivedFromIndex
-			// DROP INDEX may have retired it before a stale UC object is retired.
-			? this.tableSchema?.indexes?.find(i => i.name === uc.derivedFromIndex)
-			: this.underlyingTable.getUniqueConstraintIndex?.(uc);
-		if (!index || !indexCoversExactly(index, uc.columns)) return null;
+	private enforcementCollationsAreSeekable(uc: UniqueConstraintSchema): boolean {
 		// Enforcement collation per constrained column — the collation the module promised
 		// the index honours (for an index-derived UNIQUE it IS the index's COLLATE).
 		const enforcement = uniqueEnforcementCollations(this.tableSchema!, uc);
-		const seekable = uc.columns.every((colIdx, i) => {
+		return uc.columns.every((colIdx, i) => {
 			const column = this.tableSchema!.columns[colIdx];
 			const name = normalizeCollationName(enforcement[i] ?? 'BINARY');
 			if (name === 'BINARY') return true;
@@ -2124,7 +2175,6 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 			if (keyed === undefined) return true; // never-text: key bytes are type-native
 			return normalizeCollationName(keyed || 'BINARY') === name;
 		});
-		return seekable ? index : null;
 	}
 
 	/**
@@ -2459,6 +2509,28 @@ function indexCoversExactly(index: IndexSchema, columns: ReadonlyArray<number>):
 	return index.columns.length === columns.length
 		&& columns.every(col => index.columns.some(c => c.index === col))
 		&& index.columns.every(c => columns.includes(c.index));
+}
+
+/**
+ * The overlay's copy of the base rule `uc` among `overlayRules`, or undefined unless
+ * exactly one matches. `createOverlaySchema` copies every rule changing only its
+ * predicate, and an ALTER can add rules later, so positions are not reliable: match on
+ * `derivedFromIndex` when the rule has one, else on `name`, else on an unnamed rule over
+ * the same column list. Undefined sends Phase 1 to the full scan, which is always exact.
+ */
+function overlayUniqueConstraintFor(
+	overlayRules: ReadonlyArray<UniqueConstraintSchema> | undefined,
+	uc: UniqueConstraintSchema,
+): UniqueConstraintSchema | undefined {
+	const isCopy = uc.derivedFromIndex !== undefined
+		? (o: UniqueConstraintSchema) => o.derivedFromIndex === uc.derivedFromIndex
+		: uc.name !== undefined
+			? (o: UniqueConstraintSchema) => o.name === uc.name
+			: (o: UniqueConstraintSchema) => o.name === undefined
+				&& o.columns.length === uc.columns.length
+				&& o.columns.every((col, i) => col === uc.columns[i]);
+	const matches = overlayRules?.filter(isCopy) ?? [];
+	return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**

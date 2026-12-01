@@ -5,6 +5,7 @@ import type { VtabConcurrencyMode, FilterInfo, VirtualTableModule, BaseModuleCon
 import { IsolationModule, IsolatedTable } from '../src/index.js';
 import type { ConnectionOverlayState } from '../src/index.js';
 import { makeFullScanFilterInfo } from '../src/filter-info.js';
+import { CountingMemoryModule } from './counting-memory-module.js';
 
 /**
  * A memory table's LIVE schema, read through its canonical `getSchema()` — the schema the
@@ -7226,7 +7227,7 @@ describe('IsolationModule — two-phase merged UNIQUE check (index seek)', () =>
 	it('an `any` column with a declared COLLATE seeks, and still catches the collision', async () => {
 		// `any` keys under its declared NOCASE now (any-type-compare-honors-collation
 		// made ANY_TYPE.compare honor the handed collation), which is also the collation
-		// the merged check enforces under — so `canSeekForConstraint` admits the seek,
+		// the merged check enforces under — so `seekableUniqueIndex` admits the seek,
 		// and the NOCASE seek window for 'B@X' must hold the committed 'b@x'.
 		await db.exec(`create table t (id integer primary key, email any collate nocase) using isolated`);
 		await db.exec(`create unique index ux on t(email)`);
@@ -7305,40 +7306,9 @@ describe('IsolationModule — two-phase merged UNIQUE check (index seek)', () =>
 	});
 
 	it('a UNIQUE seeks O(matches) underlying rows — index-derived or declared, collated or not; a module without the hook scans', async () => {
-		type UnderlyingTable = Awaited<ReturnType<MemoryTableModule['create']>>;
 		// Counts every row the underlying yields from query(). The overlay is served by a
-		// SEPARATE (default) MemoryTableModule, so Phase 1's overlay scan is not counted —
-		// only the underlying PK lookup and Phase 2's seek/scan are. `withoutHook` hides
-		// `getUniqueConstraintIndex`, standing in for a module that does not offer it.
-		class CountingMemoryModule extends MemoryTableModule {
-			rowsYielded = 0;
-			constructor(private readonly withoutHook = false) { super(); }
-			private wrap(table: UnderlyingTable): UnderlyingTable {
-				const self = this;
-				return new Proxy(table, {
-					get(target, prop) {
-						if (prop === 'getUniqueConstraintIndex' && self.withoutHook) return undefined;
-						if (prop === 'query') {
-							return async function* (filterInfo: FilterInfo) {
-								for await (const row of target.query!(filterInfo)) {
-									self.rowsYielded++;
-									yield row;
-								}
-							};
-						}
-						const value = Reflect.get(target, prop, target);
-						return typeof value === 'function' ? value.bind(target) : value;
-					},
-				});
-			}
-			override async create(...args: Parameters<MemoryTableModule['create']>): Promise<UnderlyingTable> {
-				return this.wrap(await super.create(...args));
-			}
-			override async connect(...args: Parameters<MemoryTableModule['connect']>): Promise<UnderlyingTable> {
-				return this.wrap(await super.connect(...args));
-			}
-		}
-
+		// SEPARATE (default) MemoryTableModule, so Phase 1's overlay lookup is not counted —
+		// only the underlying PK lookup and Phase 2's seek/scan are.
 		const counting = new CountingMemoryModule();
 		const cdb = new Database();
 		const ciso = new IsolationModule({ underlying: counting });
@@ -7401,6 +7371,52 @@ describe('IsolationModule — two-phase merged UNIQUE check (index seek)', () =>
 		} finally {
 			await cdb.close();
 		}
+	});
+
+	it('Phase 1 seeks the overlay\'s copy of the rule\'s index — index-derived or declared — instead of scanning every staged row', async () => {
+		// Counts the rows the OVERLAY yields; the underlying is a plain module. Without the
+		// seek, Phase 1 walks all 1,000 staged rows for each rule on every write.
+		const counting = new CountingMemoryModule();
+		const cdb = new Database();
+		cdb.registerModule('isolated', new IsolationModule({ underlying: new MemoryTableModule(), overlay: counting }));
+		try {
+			// `ix` resolves through the overlay schema's copy of the index; `Email`'s rule
+			// through the overlay module's getUniqueConstraintIndex (its hidden `_uc_Email`).
+			await cdb.exec(`create table t (id integer primary key, u integer, Email text unique) using isolated`);
+			await cdb.exec(`create unique index ix on t(u)`);
+			await cdb.exec('begin');
+			const ins = cdb.prepare('insert into t values (?, ?, ?)');
+			for (let i = 0; i < 1000; i++) await ins.run([i, i, `e${i}@x`]);
+
+			counting.rowsYielded = 0;
+			await ins.run([5000, 5000, 'fresh@x']);   // no collision
+			const count = counting.rowsYielded;
+			expect(count, `the insert must seek the overlay (yielded ${count} of 1,000 staged rows)`).to.be.at.most(5);
+			await ins.finalize();
+
+			// The seek still finds a staged duplicate on either rule.
+			let err: unknown;
+			try { await cdb.exec(`insert into t values (5001, 7, 'other@x')`); } catch (e) { err = e; }
+			expect((err as QuereusError | undefined)?.message ?? '').to.match(/UNIQUE constraint failed: t \(u\)/);
+			err = undefined;
+			try { await cdb.exec(`insert into t values (5002, 5002, 'e7@x')`); } catch (e) { err = e; }
+			expect((err as QuereusError | undefined)?.message ?? '').to.match(/UNIQUE constraint failed: t \(Email\)/);
+			await cdb.exec('rollback');
+		} finally {
+			await cdb.close();
+		}
+	});
+
+	it('a collated rule finds a case-variant staged in the same transaction through the overlay seek', async () => {
+		await db.exec(`create table t (id integer primary key, email text collate nocase unique) using isolated`);
+		const tc = await connect('t');
+		await tc.update({ operation: 'insert', values: [1, 'a@x'] });   // staged
+		const res = await tc.update({ operation: 'insert', values: [2, 'A@X'] });
+		// The merged check names the base table; the overlay's own enforcement, which would
+		// catch what Phase 1 missed, names `_overlay_t_…`.
+		expect(res.status).to.equal('constraint');
+		expect((res as { message?: string }).message).to.equal('UNIQUE constraint failed: t (email)');
+		expect([...((res as { existingRow?: Row }).existingRow ?? [])]).to.deep.equal([1, 'a@x']);
 	});
 
 	it('the same-key update gate on committed-only rows: unrelated columns pass, a changed UNIQUE or predicate column is still checked', async () => {

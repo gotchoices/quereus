@@ -1191,7 +1191,7 @@ describe('Isolated Store Module', () => {
 			expect(rows.map(r => [r.id, r.email])).to.deep.equal([[1, 'b'], [2, 'a']]);
 		});
 
-		// store-index-collation-guard-collapse widened `IsolatedTable.canSeekForConstraint`
+		// store-index-collation-guard-collapse widened `IsolatedTable.seekableUniqueIndex`
 		// past BINARY-only, so Phase 2 now answers a COLLATED index-derived UNIQUE through
 		// an index seek instead of a full underlying scan. The seek REPLACES the scan, so a
 		// window narrower than the enforcement-equal set silently loses a violation — these
@@ -1217,7 +1217,7 @@ describe('Isolated Store Module', () => {
 		it('an ANY column with a declared COLLATE seeks and still catches the collision', async () => {
 			// `any` keys under its declared NOCASE now (any-type-compare-honors-collation
 			// made ANY_TYPE.compare honor the handed collation), which is also the
-			// collation the merged check enforces under — so `canSeekForConstraint`
+			// collation the merged check enforces under — so `seekableUniqueIndex`
 			// admits the seek, and the seek window must still hold the case variant.
 			await db.exec(`CREATE TABLE au (id INTEGER PRIMARY KEY, email ANY COLLATE NOCASE NOT NULL) USING store`);
 			await db.exec(`CREATE UNIQUE INDEX au_email ON au (email)`);
