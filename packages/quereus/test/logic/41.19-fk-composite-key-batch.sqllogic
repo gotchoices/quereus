@@ -4,9 +4,10 @@
 --
 -- Subject: a parent DELETE that removes many keys of a composite ON DELETE CASCADE foreign key
 -- sends them to the child in chunks of key tuples (docs/runtime-dml.md § Batched FK actions):
--- 20 keys go as a chunk of 16 and a chunk of 4 (padded). The child index covers only `ref_a`,
--- so each chunk seeks every child sharing a deleted key's `ref_a` — including the children of
--- the surviving parent with the same `a` and the other `b` — and must leave those in place.
+-- 19 keys go as a chunk of 16 and a chunk of 3 padded to 4 by repeating its last key. The child
+-- index covers only `ref_a`, so each chunk seeks every child sharing a deleted key's `ref_a` —
+-- including the children of the surviving parent with the same `a` and the other `b` — and must
+-- leave those in place.
 
 pragma foreign_keys = true;
 
@@ -18,6 +19,6 @@ create index mck_child_a on mck_child (ref_a);
 insert into mck_parent select (value - value % 2) / 2, value % 2 from generate_series(0, 39);
 insert into mck_child select value, (value % 40 - value % 2) / 2, value % 2 from generate_series(0, 79);
 
-delete from mck_parent where (a + b) % 2 = 0;
-select count(*) as left_children, sum(case when (ref_a + ref_b) % 2 = 0 then 1 else 0 end) as orphans from mck_child;
-→ [{"left_children":40,"orphans":0}]
+delete from mck_parent where (a + b) % 2 = 0 and a > 0;
+select count(*) as left_children, sum(case when (ref_a + ref_b) % 2 = 0 and ref_a > 0 then 1 else 0 end) as orphans from mck_child;
+→ [{"left_children":42,"orphans":0}]
