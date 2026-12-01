@@ -442,8 +442,10 @@ export class StoreBackingHost implements BackingHost {
 		}
 
 		// NOTE: data and index ops share one batch. On a provider with a shared commit domain it is
-		// atomic; otherwise the per-store fallback writes the data store first, so a crash part-way
-		// leaves index stores behind the data — the same exposure as the coordinator's own commit.
+		// atomic; otherwise the per-store fallback writes the data store first, so a crash part-way —
+		// or an index read interleaved between the per-store writes — sees index stores behind the
+		// data, short of the engine's "never partial" replaceContents contract. Same exposure as the
+		// coordinator's own commit; close both together if a non-atomic provider needs it.
 		const batch = this.coordinator.beginWriteBatch();
 		const deltas: BackingRowChange[] = [];
 		for (const { key, value, row } of entries.values()) {            // rows order
