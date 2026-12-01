@@ -18,6 +18,7 @@ import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
 import type { PlanNode } from '../../src/planner/nodes/plan-node.js';
 import { IndexSeekNode, EmptyResultNode } from '../../src/planner/nodes/table-access-nodes.js';
+import { FilterNode } from '../../src/planner/nodes/filter.js';
 
 function collectNodes<T extends PlanNode>(
 	root: PlanNode,
@@ -34,6 +35,7 @@ function collectNodes<T extends PlanNode>(
 
 const isIndexSeek = (n: PlanNode): n is IndexSeekNode => n instanceof IndexSeekNode;
 const isEmptyResult = (n: PlanNode): n is EmptyResultNode => n instanceof EmptyResultNode;
+const isFilter = (n: PlanNode): n is FilterNode => n instanceof FilterNode;
 
 describe('IN multi-seek inCount honesty (plan=5)', () => {
 	let db: Database;
@@ -217,6 +219,28 @@ describe('IN multi-seek inCount honesty (plan=5)', () => {
 			const rows: Array<Record<string, unknown>> = [];
 			for await (const r of db.eval(sql)) rows.push(r as Record<string, unknown>);
 			expect(rows).to.deep.equal([]);
+		});
+	});
+
+	// Results for these shapes (and more) are in test/logic/07.9.2-or-of-key-tuples.sqllogic.
+	describe('OR of key tuples', () => {
+		it('seeks each distinct key, not the cross product of the columns', async () => {
+			await db.exec('create table c (id integer primary key, a integer, b integer) using memory');
+			await db.exec('create index idx_ab on c(a, b)');
+			// Three distinct keys among five branches (a repeat, and one written b-first); the
+			// cross product of a ∈ {1, 2} and b ∈ {10, 20, 30} would be six.
+			const sql = 'select id from c where (a = 1 and b = 10) or (a = 1 and b = 20) or (a = 2 and b = 30)'
+				+ ' or (a = 1 and b = 10) or (b = 20 and a = 1)';
+			expect(inCountOf(sql)).to.equal(3);
+			expect(collectNodes(db.getPlan(sql), isFilter), 'the seek alone enforces the OR').to.have.lengthOf(0);
+		});
+
+		it('seeks the leading values of a key the index covers in part, and re-checks the OR', async () => {
+			await db.exec('create table p (id integer primary key, a integer, b integer) using memory');
+			await db.exec('create index idx_a on p(a)');
+			const sql = 'select id from p where (a = 1 and b = 10) or (a = 2 and b = 20) or (a = 1 and b = 20)';
+			expect(inCountOf(sql)).to.equal(2);
+			expect(collectNodes(db.getPlan(sql), isFilter), 'the OR is re-checked above the seek').to.have.lengthOf(1);
 		});
 	});
 });

@@ -12,7 +12,18 @@ import { MemoryVirtualTableConnection } from './connection.js';
 import type { MemoryTableConnection } from './layer/connection.js';
 import type { MemoryTableConfig } from './types.js';
 import { createMemoryTableLoggers } from './utils/logging.js';
-import { AccessPlanBuilder, equalitySeekKeyCount, equalityServesKeyColumn, isMultiValueEquality, nullSafeOrderingPrefixLength, rangeServesKeyColumn, validateAccessPlan } from '../best-access-plan.js';
+import {
+	AccessPlanBuilder,
+	constrainedColumns,
+	equalityRoleFilterIndex,
+	equalitySeekKeyCount,
+	equalityServesKeyColumn,
+	isMultiValueEquality,
+	nullSafeOrderingPrefixLength,
+	rangeServesKeyColumn,
+	resolveEqualityPrefix,
+	validateAccessPlan,
+} from '../best-access-plan.js';
 import type { BestAccessPlanRequest, BestAccessPlanResult, OrderingSpec, PredicateConstraint } from '../best-access-plan.js';
 import type { VTableEventEmitter } from '../events.js';
 import { alterEventShape } from '../alter-event-shape.js';
@@ -229,20 +240,25 @@ function estimateSortCost(rows: number): number {
 	return rows * Math.log2(rows) * SORT_COST_PER_COMPARISON;
 }
 
-/** Position of the first usable filter on `indexCol` that fills the equality role, or -1. */
-function firstEqualityFilter(indexCol: IndexColumnSchema, filters: readonly PredicateConstraint[]): number {
-	return filters.findIndex(f => f.columnIndex === indexCol.index && f.usable && equalitySeekKeyCount(f) !== null);
-}
-
 /**
- * True when `indexCol` carries an equality this index cannot serve. Such a column fills NO
+ * True when `indexCol`'s equality pick ({@link equalityRoleFilterIndex}, the pick
+ * {@link resolveEqualityPrefix} makes) is one this index cannot serve. Such a column fills NO
  * role on the index, range included: `rule-select-access-path` seeks the column's first
  * equality whenever any filter on that column is handled, so a range offered beside it
  * would be built as that equality's seek and then declined.
  */
 function blockedByUnservedEquality(indexCol: IndexColumnSchema, filters: readonly PredicateConstraint[]): boolean {
-	const i = firstEqualityFilter(indexCol, filters);
+	const i = equalityRoleFilterIndex(filters, indexCol.index);
 	return i >= 0 && !equalityServesKeyColumn(filters[i], indexCol);
+}
+
+/**
+ * Whether handled filter `f` is a multi-valued equality on a column `orderingColumns` names.
+ * Such a seek visits its keys one group at a time, so it cannot claim that column's order.
+ * Every column of a `TUPLE_IN` counts, not only its `columnIndex`.
+ */
+function isMultiValueEqualityOnAny(f: PredicateConstraint, orderingColumns: ReadonlySet<number>): boolean {
+	return isMultiValueEquality(f) && constrainedColumns(f).some(c => orderingColumns.has(c));
 }
 
 /**
@@ -253,7 +269,8 @@ function blockedByUnservedEquality(indexCol: IndexColumnSchema, filters: readonl
  * column restarts in each.
  *
  * A runtime-valued `IN` set never qualifies: `isMultiValueEquality` reports it as
- * multi-valued because its member count is unknown at plan time.
+ * multi-valued because its member count is unknown at plan time. Nor does a `TUPLE_IN`,
+ * which is always multi-valued and whose `columnIndex` is only its first column.
  */
 function collectEqualityBoundColumns(filters: readonly PredicateConstraint[], index: IndexSchema): ReadonlySet<number> {
 	const cols = new Set<number>();
@@ -980,17 +997,19 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	}
 
 	/**
-	 * Find equality matches for index columns (prefix matching).
-	 * Handles `=`, single-value `IN`, multi-value `IN`, and a runtime-valued `IN` set as
-	 * equality constraints — {@link equalitySeekKeyCount} is the single well-formedness
-	 * test, so the four cannot drift apart. Returns the total cardinality (the product of
-	 * the per-column seek-key counts) for cost estimation; for a runtime set that count is
-	 * its `maxCount` ceiling, the worst case the engine may deliver.
+	 * Find equality matches for index columns (prefix matching), through the shared
+	 * {@link resolveEqualityPrefix}: `=`, single- and multi-value `IN`, a runtime-valued `IN`
+	 * set and a `TUPLE_IN` all fill the equality role, and {@link equalitySeekKeyCount} is the
+	 * single well-formedness test. Returns the total cardinality (the product of the seek-key
+	 * counts of the distinct picked filters) for cost estimation; for a runtime set that count
+	 * is its `maxCount` ceiling, the worst case the engine may deliver, and a `TUPLE_IN` counts
+	 * its tuples once however many of its columns it pins.
 	 *
 	 * Claims the FIRST role-filling filter per column, matching the positional pick
 	 * `rule-select-access-path` makes — so a request carrying both a runtime set and a
 	 * literal `IN` on one column seeks whichever came first in `filters` order, and the
-	 * other survives as a residual.
+	 * other survives as a residual. A `TUPLE_IN` picked for only some of its columns is
+	 * claimed too: the rule seeks its projection and re-checks it above the scan.
 	 *
 	 * `isMultiSeek` is NOT `inCardinality > 1`: a runtime set is delivered as a multi-seek
 	 * whatever its ceiling, so a `maxCount === 1` set has cardinality 1 yet still walks the
@@ -1010,28 +1029,16 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 		indexCols: ReadonlyArray<IndexColumnSchema>,
 		filters: readonly PredicateConstraint[]
 	): { matchCount: number; handledFilters: boolean[]; inCardinality: number; isMultiSeek: boolean; collationsExact: boolean } {
+		const prefix = resolveEqualityPrefix(filters, indexCols);
 		const handledFilters = new Array(filters.length).fill(false);
-		let matchCount = 0;
-		let inCardinality = 1;
-		let isMultiSeek = false;
-		let collationsExact = true;
-
-		for (const indexCol of indexCols) {
-			// `=` (whose value may be undefined for parameter bindings — the actual value is
-			// supplied at runtime via seek key expressions), a well-formed literal `IN`, or a
-			// runtime-valued `IN` set.
-			const i = firstEqualityFilter(indexCol, filters);
-			if (i < 0 || !equalityServesKeyColumn(filters[i], indexCol)) {
-				break; // Can't use remaining index columns
-			}
-			handledFilters[i] = true;
-			matchCount++;
-			inCardinality *= equalitySeekKeyCount(filters[i])!;
-			if (isMultiValueEquality(filters[i])) isMultiSeek = true;
-			if (!rangeServesKeyColumn(filters[i], indexCol)) collationsExact = false;
-		}
-
-		return { matchCount, handledFilters, inCardinality, isMultiSeek, collationsExact };
+		for (const i of prefix.picks) handledFilters[i] = true;
+		return {
+			matchCount: prefix.picks.length,
+			handledFilters,
+			inCardinality: prefix.seekKeyCount,
+			isMultiSeek: prefix.isMultiSeek,
+			collationsExact: prefix.collationsExact,
+		};
 	}
 
 	/**
@@ -1132,9 +1139,7 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 			(f, i) => plan.handledFilters[i] && f.op === 'OR_RANGE'
 		);
 		const usesMultiInOnOrderedCol = request.filters.some(
-			(f, i) => plan.handledFilters[i]
-				&& isMultiValueEquality(f)
-				&& orderingColumns.has(f.columnIndex)
+			(f, i) => plan.handledFilters[i] && isMultiValueEqualityOnAny(f, orderingColumns)
 		);
 		let planA: BestAccessPlanResult;
 		let planACost: number;
@@ -1199,10 +1204,7 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 			// pure scan that doesn't push those filters.
 			const breaksOrdering = request.filters.some(
 				(f, i) => candidate.handledFilters[i]
-					&& (
-						f.op === 'OR_RANGE'
-						|| (isMultiValueEquality(f) && orderingColumns.has(f.columnIndex))
-					)
+					&& (f.op === 'OR_RANGE' || isMultiValueEqualityOnAny(f, orderingColumns))
 			);
 
 			let basePlan: BestAccessPlanResult;

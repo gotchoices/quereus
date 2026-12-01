@@ -7,7 +7,9 @@
  *
  * Guards:
  * - Only deduplicate deterministic expressions
- * - Skip bare column references and literals (cost 0, cheap to recompute)
+ * - Skip bare column references and literals (cost 0, cheap to recompute), and a
+ *   comparison of a column with a literal or parameter, or an AND / OR of those (cheap,
+ *   and seek keys)
  * - Require at least 2 occurrences of the same fingerprint
  *
  * Pass: Structural (top-down)
@@ -23,7 +25,9 @@ import { ProjectNode, type Projection } from '../../nodes/project-node.js';
 import { FilterNode } from '../../nodes/filter.js';
 import { SortNode, type SortKey } from '../../nodes/sort.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
+import { BinaryOpNode, CastNode } from '../../nodes/scalar.js';
 import { fingerprintExpression } from '../../analysis/expression-fingerprint.js';
+import { isComparisonOperator } from '../../analysis/comparison-collation.js';
 import type * as AST from '../../../parser/ast.js';
 
 const log = createLogger('optimizer:rule:scalar-cse');
@@ -44,6 +48,35 @@ interface FingerprintGroup {
 	locations: ExprLocation[];
 }
 
+/** The operand under any chain of casts. Classification only: nothing here rewrites the operand. */
+function underCasts(node: ScalarPlanNode): ScalarPlanNode {
+	let cur = node;
+	while (cur instanceof CastNode) cur = cur.operand;
+	return cur;
+}
+
+/**
+ * A comparison between a column and a literal or parameter (`a = 1`, `? < b`), or an AND / OR
+ * built only from such comparisons: little dearer than the column reads the rule already
+ * skips, and the shapes constraint extraction turns into index seek keys. Sharing one through
+ * a computed column hides it from extraction, so `(a = 1 and b = 10) or (a = 1 and b = 20)`
+ * would scan instead of seeking an index on `(a, b)`, to save a comparison or two per row.
+ */
+function isColumnConstantPredicate(node: ScalarPlanNode): boolean {
+	if (!(node instanceof BinaryOpNode)) return false;
+	const op = node.expression.operator;
+	if (op === 'AND' || op === 'OR') {
+		return isColumnConstantPredicate(node.left) && isColumnConstantPredicate(node.right);
+	}
+	if (!isComparisonOperator(op)) return false;
+	const isColumn = (n: ScalarPlanNode) => underCasts(n).nodeType === PlanNodeType.ColumnReference;
+	const isConstant = (n: ScalarPlanNode) => {
+		const t = underCasts(n).nodeType;
+		return t === PlanNodeType.Literal || t === PlanNodeType.ParameterReference;
+	};
+	return (isColumn(node.left) && isConstant(node.right)) || (isConstant(node.left) && isColumn(node.right));
+}
+
 /**
  * Recursively collect all scalar subexpression locations from a scalar expression tree.
  * Each subexpression that is non-trivial and deterministic gets its own location entry.
@@ -54,8 +87,11 @@ function collectSubexpressions(
 	index: number,
 	out: ExprLocation[]
 ): void {
-	// Skip column references and literals - they're trivially cheap
-	if (root.nodeType === PlanNodeType.ColumnReference || root.nodeType === PlanNodeType.Literal) {
+	// Skip column references and literals - they're trivially cheap - and comparisons of
+	// one with the other (and AND / OR of those), which are cheap too and must stay visible
+	// to seek extraction.
+	if (root.nodeType === PlanNodeType.ColumnReference || root.nodeType === PlanNodeType.Literal
+		|| isColumnConstantPredicate(root)) {
 		return;
 	}
 	// Skip non-deterministic expressions
@@ -270,6 +306,9 @@ export function ruleScalarCSE(node: PlanNode, _context: OptContext): PlanNode | 
 
 	// Helper: replace all occurrences of any duplicate group's nodes with colRefs
 	function replaceAllDuplicates(expr: ScalarPlanNode): ScalarPlanNode {
+		// Nothing inside a column-constant predicate was collected, so nothing there is replaced.
+		if (isColumnConstantPredicate(expr)) return expr;
+
 		// Check if this exact expression matches a fingerprint group
 		if (expr.nodeType !== PlanNodeType.ColumnReference &&
 			expr.nodeType !== PlanNodeType.Literal &&

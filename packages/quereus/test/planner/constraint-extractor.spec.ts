@@ -626,6 +626,20 @@ describe('Constraint Extractor — Mutation Killing Tests', () => {
 	});
 
 	// ===================================================================
+	// OR → TUPLE_IN collapse (plan shape: test/optimizer/in-multiseek-incount.spec.ts)
+	// ===================================================================
+	describe('OR → TUPLE_IN collapse', () => {
+		it('a branch pinning fewer columns than the others → residual', () => {
+			const a = colRef(101, 'a', 1);
+			const b = colRef(102, 'b', 2);
+			const expr = orNode(andNode(binOp('=', a, lit(1)), binOp('=', b, lit(2))), binOp('=', a, lit(3)));
+			const result = extractConstraints(expr, [TABLE_A]);
+			expect(result.allConstraints).to.have.length(0);
+			expect(result.residualPredicate).to.equal(expr);
+		});
+	});
+
+	// ===================================================================
 	// OR → OR_RANGE collapse
 	// ===================================================================
 	describe('OR → OR_RANGE collapse', () => {

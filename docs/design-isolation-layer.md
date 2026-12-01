@@ -610,7 +610,10 @@ When every prefix column carries one value, one seek binds them all (an equality
 leading columns of a longer key is a prefix seek, which the memory module serves). An `in (…)`
 list seeks once per distinct value of the leading column alone, leaving the other columns to
 the window, because a composite list arrives as per-column value lists whose cross product
-could be large. A NULL seek value is never seeked. Rows reached by two seeks (`in ('a', 'A')`
+could be large. The window itself (`buildMultiSeekWindowMatcher`) matches a multi-seek's keys
+whole — `inCount` keys of `seekWidth` values — not one value set per column: the key list of an
+OR of whole keys (`(a = 1 and b = 10) or (a = 2 and b = 20)`) is not a cross product, the planner
+consumes that OR into the seek, and a per-column reading would admit a staged `(1, 20)`. A NULL seek value is never seeked. Rows reached by two seeks (`in ('a', 'A')`
 under NOCASE) are dropped by primary key, using the key index's encoding. The plan's seeks
 return a superset of the window's rows, never fewer, so the window match afterwards returns
 exactly what a full scan would.

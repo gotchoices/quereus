@@ -136,6 +136,11 @@ function pushNotDown(node: ScalarPlanNode): ScalarPlanNode {
     return new UnaryOpNode(node.scope, notAst, normalize(node));
 }
 
+// NOTE: `normalize` calls this at every level of a nested AND / OR, and each call re-walks the
+// whole already-flattened subtree, so a left-deep OR of n disjuncts costs O(n²) — about 0.3 s
+// of planning for a 512-branch key OR (measured alongside `fingerprintExpression`, which has the
+// same per-subexpression walk). If wide key-list ORs (the batched foreign-key statements) show up
+// in planning profiles, flatten once at the top of an AND / OR run and normalize the leaves.
 function collectAssociative(op: string, parts: ScalarPlanNode[]): ScalarPlanNode[] {
     const result: ScalarPlanNode[] = [];
     for (const p of parts) {

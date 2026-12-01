@@ -1507,7 +1507,8 @@ interface OrderingSpec {
   nullsFirst?: boolean;
 }
 
-type ConstraintOp = '=' | '>' | '>=' | '<' | '<=' | 'MATCH' | 'LIKE' | 'GLOB' | 'IS NULL' | 'IS NOT NULL' | 'IN' | 'NOT IN';
+type ConstraintOp = '=' | '>' | '>=' | '<' | '<=' | 'MATCH' | 'LIKE' | 'GLOB' | 'IS NULL' | 'IS NOT NULL' | 'IN' | 'NOT IN' | 'OR_RANGE' | 'TUPLE_IN';
+// OR_RANGE and TUPLE_IN carry extra fields; see module-authoring.md
 ```
 
 ### Legacy Planning Interface

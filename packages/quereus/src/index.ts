@@ -113,7 +113,8 @@ export type {
 	ColumnMeta,
 	PredicateConstraint,
 	RuntimeSetSpec,
-	OrderingSpec
+	OrderingSpec,
+	EqualityPrefix
 } from './vtab/best-access-plan.js';
 export {
 	AccessPlanBuilder,
@@ -121,6 +122,10 @@ export {
 	validateAccessPlanRequest,
 	equalitySeekKeyCount,
 	isMultiValueEquality,
+	constrainedColumns,
+	fillsEqualityRoleOn,
+	equalityRoleFilterIndex,
+	resolveEqualityPrefix,
 	equalityServesKeyColumn,
 	rangeServesKeyColumn,
 	nullSafeOrderingPrefixLength,

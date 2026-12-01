@@ -95,6 +95,22 @@ describe('merged secondary-index reads seek the overlay index', () => {
 		expect(overlayRows, `the prefix read must seek the overlay (yielded ${overlayRows})`).to.be.at.most(SEEK_BUDGET);
 	});
 
+	it('a key-list read admits staged rows equal to a whole key, not to the cross product of its columns', async () => {
+		await db.exec('create table k (id integer primary key, a integer, b integer) using isolated');
+		await db.exec('create index k_ab on k(a, b)');
+		await insertAll('k', [[1, 1, 10], [2, 2, 20]]);
+		const read = 'select id from k where (a = 1 and b = 10) or (a = 2 and b = 20)';
+		await expectPlanUses(read, 'k_ab');
+
+		// Ids 3 and 4 pair each key's `a` with the other key's `b`.
+		await db.exec('begin');
+		await insertAll('k', [[3, 1, 20], [4, 2, 10], [5, 1, 10]]);
+		const result = await ids(read);
+		await db.exec('rollback');
+
+		expect(result).to.deep.equal([1, 2, 5]);
+	});
+
 	it('an in-list whose values are equal under the index collation returns each staged row once', async () => {
 		// 'a' and 'A' are distinct seek values, and both seek the same NOCASE index entries.
 		await db.exec('create table n (id integer primary key, name text collate nocase) using isolated');

@@ -61,8 +61,9 @@ function sameKeyColumns(index: TableIndexSchema, descriptor: IndexDescriptor): b
 
 /**
  * The EQ values the read binds per column. Several on one column form an `in (…)` set —
- * how the planner writes a multi-seek, a composite one as its per-column cross product —
- * which is how the window matcher reads them too.
+ * how the planner writes a multi-seek. A composite multi-seek's keys (a cross product, or
+ * the key list of an OR of whole keys) are taken here as one value set per column, which
+ * seeks a superset of them; the window matcher narrows it back to whole keys.
  */
 function eqValuesByColumn(filterInfo: FilterInfo): Map<number, SqlValue[]> {
 	const byColumn = new Map<number, SqlValue[]>();

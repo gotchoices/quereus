@@ -166,17 +166,20 @@ interface PredicateConstraint {
   ranges?: RangeSpec[];          // OR_RANGE only
   runtimeSet?: RuntimeSetSpec;   // an IN whose members arrive at query time
   collation?: string;            // normalized collation the comparison runs under; absent = BINARY
+  tupleColumns?: readonly number[];                    // TUPLE_IN only: the key's columns; [0] === columnIndex
+  tuples?: readonly (readonly (SqlValue | undefined)[])[]; // TUPLE_IN only: one key per entry, parallel to tupleColumns
+  tupleCollations?: readonly string[];                 // TUPLE_IN only: each column's collation; absent = BINARY
 }
 ```
 
 **`collation` names the collation the comparison runs under** — `'NOCASE'` for `b = 'x' collate nocase`, or for a plain `b = 'x'` on a column declared `collate nocase`. It is normalized, and absent means BINARY. Read it before offering an index for a filter; let `C` be the collation of the index column the filter would use:
 
-- **An equality** (`=`, `IN`) seeks that column, and counts as pinning it to one value for an ordering claim, only when `collationRefines(constraint.collation ?? 'BINARY', C)` (exported from `@quereus/quereus`): the predicate is BINARY, or equal to `C`. A coarser one does neither. `b = 'x' collate nocase` over a BINARY `(b, c)` matches the `'X'` and `'x'` groups, so a seek would miss rows and `c` restarts in each group.
+- **An equality** (`=`, `IN`, or one column of a `TUPLE_IN`, read under that column's entry in `tupleCollations`) seeks that column, and counts as pinning it to one value for an ordering claim, only when `collationRefines(constraint.collation ?? 'BINARY', C)` (exported from `@quereus/quereus`): the predicate is BINARY, or equal to `C`. A coarser one does neither. `b = 'x' collate nocase` over a BINARY `(b, c)` matches the `'X'` and `'x'` groups, so a seek would miss rows and `c` restarts in each group.
 - **A range bound or `OR_RANGE`** is served by that column only when its collation equals `C`. For a non-BINARY `C`, your runtime must also filter the bounds under `C` and you must advertise `honorsCollatedRangeBounds`.
 - **A prefix-range seek** (equalities on leading columns, then a range on the next) holds its prefix equalities to the range rule: each must equal its column's `C`, not merely refine it. The planner checks the whole prefix-range as range bounds, so a BINARY prefix over a NOCASE column gets the seek declined to a full scan. Offer the equality-only prefix seek instead and leave the range unhandled.
 - **Only the first filter of each role on a column counts.** The planner seeks the first equality, the first lower bound and the first upper bound on every column you mark handled. If that first filter fails the test, claim nothing on that column for this index: not a later filter that passes, and not a range beside an equality that fails. Leave the filter unhandled and it becomes a residual.
 
-`equalityServesKeyColumn(constraint, keyCol)` and `rangeServesKeyColumn(constraint, keyCol)` (exported from `@quereus/quereus`) are the first two tests ready-made, taking the index column's (or primary-key member's) `IndexColumnSchema`. Both bundled modules use them; the positional pick stays yours, since it depends on how you track roles.
+`equalityServesKeyColumn(constraint, keyCol)` and `rangeServesKeyColumn(constraint, keyCol)` (exported from `@quereus/quereus`) are the first two tests ready-made, taking the index column's (or primary-key member's) `IndexColumnSchema`; its `index` selects a `TUPLE_IN`'s per-column collation. Both bundled modules use them. For the equality role the positional pick is ready-made too: `resolveEqualityPrefix(filters, keyColumns)` returns the leading run of key columns pinned by equality (`picks`, one filter index per column), the seek-key count, whether the seek is a multi-seek, and whether every pin compares under its column's own collation. The memory module uses it; the range picks stay yours.
 
 The engine does not depend on your answer. It declines a mismatched seek to a scan plus a residual, and refuses an ordering claim the predicate's collation breaks (`orderingClaimSurvivesCollation`), so a module that ignores the field still returns the right rows. Reading it stops you offering plans the engine will discard: such a plan is costed as the seek you described, can win that comparison, and is then rebuilt as a scan.
 
@@ -337,12 +340,18 @@ worked example; the memory module's equality arm (`vtab/memory/module.ts`,
 **Claiming `handledFilters` — the positional contract**:
 
 A module may set `handledFilters[i] = true` only for a filter it will actually apply.
-For the seek-family operators (`=`, `IN`, `<`, `<=`, `>`, `>=`, `OR_RANGE`) the planner
-consumes at most one filter per column per role — the first `=`, the first lower bound,
+For the seek-family operators (`=`, `IN`, `TUPLE_IN`, `<`, `<=`, `>`, `>=`, `OR_RANGE`) the planner
+consumes at most one filter per column per role — the first equality, the first lower bound,
 the first upper bound, **in `request.filters` order**. Claim positionally: mark the first
 match, leave redundant same-column same-role filters unhandled so they survive as a
 residual `Filter`. The planner reattaches any claimed filter it did not consume, so without
 a LIMIT an over-claiming module costs a redundant filter, not a wrong answer.
+
+A column's equality is the first filter that is an `=`, a non-empty `IN`, or a `TUPLE_IN`
+listing that column (`resolveEqualityPrefix` makes exactly this pick). The planner seeks an
+`=` or `IN` when you claimed any filter on its column, but a `TUPLE_IN` only when you
+claimed that `TUPLE_IN` itself: a module that does not know the op never claims it, and the
+planner then picks the column's own `=` / `IN` as if the `TUPLE_IN` were absent.
 
 Ops outside the seek family (`IS NULL`, `IS NOT NULL`, `LIKE`, `GLOB`, `MATCH`, `NOT IN`)
 never become seek bounds, so the engine re-checks a claim on one above your scan and the
@@ -395,7 +404,7 @@ The rules, which `validateAccessPlan` rejects with `FORMAT` (and the planner wit
 
 - `indexName` is required, and a non-empty `seekColumnIndexes` is not allowed alongside.
 - Each entry is an integer index into `request.filters`, listed once, whose filter you claim in `handledFilters`.
-- Each listed filter's op is `=`, `<`, `<=`, `>` or `>=`, or an `IN` whose literal `value` list has exactly one element (delivered as `=`). A multi-value `IN`, a `runtimeSet`, `OR_RANGE`, `IS NULL`, `LIKE` and the rest cannot be listed.
+- Each listed filter's op is `=`, `<`, `<=`, `>` or `>=`, or an `IN` whose literal `value` list has exactly one element (delivered as `=`). A multi-value `IN`, a `runtimeSet`, `OR_RANGE`, `TUPLE_IN`, `IS NULL`, `LIKE` and the rest cannot be listed.
 - A `providesOrdering` claim still needs `orderingIndexName === indexName`.
 
 **Nulls.** A listed filter that compares with a literal NULL folds the whole access to an empty result and `query()` is never called. A run-time value that turns out NULL (a parameter bound to null) reaches you as a `null` in `args`; treat that comparison as false, which matches no row. (`col > null` and its siblings never reach you as filters at all: the engine keeps them as a residual.)
@@ -446,6 +455,36 @@ compared seek columns, your own cross-product cap — against `maxCount`, the wo
 could be handed. Use the exported `equalitySeekKeyCount(filter)` (seek keys it contributes
 as an equality, or `null` when it fills no equality role) and `isMultiValueEquality(filter)`
 rather than re-deriving the four `IN` shapes.
+
+**Key lists — `TUPLE_IN`**:
+
+An OR whose every branch pins the same two or more columns by equality —
+`(a = 1 and b = 10) or (a = 2 and b = 20)`, the shape the engine's batched foreign-key
+statements write — reaches you as one `TUPLE_IN` constraint rather than as nothing at all.
+`tupleColumns` lists the key's columns (the first is `columnIndex`), `tuples` the keys, each
+parallel to `tupleColumns`, and `tupleCollations` the collation each column compares under.
+A component that is not a literal (a placeholder, an outer column) is `undefined` in `tuples`;
+only the tuple count means anything then. A tuple with a NULL component matches nothing. The
+keys are whole keys: the constraint matches `(1, 10)` and `(2, 20)` above, never `(1, 20)`.
+There is no `value`, and `validateAccessPlanRequest` rejects a malformed one (`FORMAT`).
+
+A module that does not know the op loses nothing by ignoring it: unclaimed, it is re-applied
+as the original OR, exactly as before the op existed. To serve it, treat it as the equality
+pick on every column it lists (`resolveEqualityPrefix` does) and count its tuples once, not
+once per column: the planner builds one seek key per tuple, projected onto the seek columns,
+crossed only with the other picked filters' values. At `query()` time it arrives as an
+ordinary `plan=5` multi-seek (`inCount` keys of `seekWidth` values), literal keys already
+deduplicated and NULL-bearing ones dropped; keys bound at run time may repeat or carry NULLs,
+which you must skip as you would for an `IN`.
+
+You may claim a `TUPLE_IN` that your seek covers only in part — an index on `(a)`, or on
+`(a, z)`, for a key over `(a, b)`, or a column whose first equality is some other filter.
+The seek then runs the tuples' leading values, a superset of the rows wanted, and the planner
+re-checks the whole OR above your scan rather than consuming the claim. That re-check leaves
+a filter over the scan, so if you price against `request.limit`, price such a plan as if the
+`TUPLE_IN` were not applied: no `FilterInfo.limit` will be stamped for it. A `TUPLE_IN` is
+always multi-valued (`isMultiValueEquality`): it never pins a column for an ordering claim,
+and a seek on it visits several key groups.
 
 **Naming the chosen index — `indexName` and `indexDescriptor`**:
 

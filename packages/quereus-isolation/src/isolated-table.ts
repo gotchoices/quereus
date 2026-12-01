@@ -842,12 +842,12 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 *
 	 * Interpretation follows the plan kind:
 	 * - `scan` pushes no window — everything matches.
-	 * - `eqSeek` / `rangeSeek` / `prefixRangeSeek` / `multiSeek` carry one genuine
-	 *   (column, op, value) triple per constraint entry. Per-column EQ values form an
-	 *   IN set — the planner encodes an IN multi-seek as one EQ constraint per seek
-	 *   value on the same column, and a composite IN as its full per-column
-	 *   cross-product — so EQ matches when the row equals ANY of the column's values,
-	 *   while range bounds all AND together.
+	 * - `eqSeek` / `rangeSeek` / `prefixRangeSeek` carry one genuine (column, op, value)
+	 *   triple per constraint entry; EQ values on one column form an IN set (the row
+	 *   equals ANY of them), while range bounds all AND together.
+	 * - `multiSeek` carries `inCount` whole keys, one EQ entry per key column, decoded by
+	 *   {@link buildMultiSeekWindowMatcher}: the row must equal one key, which a set per
+	 *   column would overshoot for a key list that is not a cross product.
 	 * - `multiRangeSeek` constraint entries are positional placeholders (every arg is
 	 *   stamped GE); the real OR-of-ranges lives in the idxStr `rangeOps` parameters,
 	 *   decoded by {@link buildMultiRangeWindowMatcher}.
@@ -872,6 +872,10 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		const index = path.kind === 'index' ? path.index : undefined;
 		if (path.plan === 'multiRangeSeek') {
 			return this.buildMultiRangeWindowMatcher(filterInfo, index);
+		}
+		if (path.plan === 'multiSeek') {
+			const keyMatcher = this.buildMultiSeekWindowMatcher(filterInfo, index);
+			if (keyMatcher) return keyMatcher;
 		}
 		const conjunctive = path.plan === 'moduleSeek';
 		// A module-listed filter was accepted by the planner only when its collation equals
@@ -938,6 +942,43 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 				}
 			}
 			return true;
+		};
+	}
+
+	/**
+	 * Window matcher for a `multiSeek`: its EQ entries are `inCount` keys of `seekWidth`
+	 * values each, flattened in key order, and a row is in the window when it equals one
+	 * whole key. Reading the values as a set per column instead would admit their cross
+	 * product: exact for a composite `in (…)` (whose keys are that cross product), but not
+	 * for the key list of an OR of whole keys, `(a = 1 and b = 10) or (a = 2 and b = 20)`,
+	 * which must not admit `(1, 20)` — and whose OR the planner consumes, so no Filter above
+	 * would remove it.
+	 *
+	 * Undefined when the entries do not group into keys over one column list; the caller
+	 * then falls back to the per-column reading.
+	 */
+	private buildMultiSeekWindowMatcher(filterInfo: FilterInfo, index: IndexDescriptor | undefined): ((row: Row) => boolean) | undefined {
+		const entries = filterInfo.constraints.filter(c => c.argvIndex > 0);
+		const width = parseInt(decodeIdxStr(filterInfo.idxStr)?.params.get('seekWidth') ?? '1', 10);
+		if (!(width >= 1) || entries.length === 0 || entries.length % width !== 0) return undefined;
+		const columns = entries.slice(0, width).map(e => e.constraint.iColumn);
+		const groupsByColumns = entries.every((e, i) =>
+			e.constraint.op === IndexConstraintOp.EQ && e.constraint.iColumn === columns[i % width]);
+		if (!groupsByColumns) return undefined;
+
+		const comparators = columns.map(col =>
+			this.constraintComparator(col, index, this.tableSchema?.columns[col]?.collation));
+		const keys: SqlValue[][] = [];
+		for (let k = 0; k < entries.length; k += width) {
+			const key = entries.slice(k, k + width).map(e => filterInfo.args[e.argvIndex - 1]);
+			if (!key.some(v => v === null)) keys.push(key);
+		}
+		// NOTE: tries every key per staged row. If a wide key list over many staged rows shows
+		// up in profiles, sort the keys under `comparators` and binary-search instead.
+		return (row: Row): boolean => {
+			const values = columns.map(col => row[col]);
+			if (values.some(v => v === null)) return false;
+			return keys.some(key => key.every((v, i) => comparators[i](values[i], v) === 0));
 		};
 	}
 

@@ -19,7 +19,16 @@ import { RetrieveNode } from '../../nodes/retrieve-node.js';
 import { RemoteQueryNode } from '../../nodes/remote-query-node.js';
 import { SeqScanNode, IndexScanNode, IndexSeekNode, EmptyResultNode, type AccessPathAdvertisement } from '../../nodes/table-access-nodes.js';
 import { seqScanCost } from '../../cost/index.js';
-import { moduleSeekFiltersProblem, provesEmpty, type ColumnMeta, type BestAccessPlanRequest, type BestAccessPlanResult } from '../../../vtab/best-access-plan.js';
+import {
+	constrainedColumns,
+	filterCollationOn,
+	fillsEqualityRoleOn,
+	moduleSeekFiltersProblem,
+	provesEmpty,
+	type ColumnMeta,
+	type BestAccessPlanRequest,
+	type BestAccessPlanResult,
+} from '../../../vtab/best-access-plan.js';
 import { makeEmptyFilterInfo, makeFullScanFilterInfo, type FilterInfo } from '../../../vtab/filter-info.js';
 import { PRIMARY_INDEX_NAME, PRIMARY_PHYSICAL_INDEX_NAME, resolveIndexDescriptor, type AccessPath, type IndexDescriptor, type IndexPlanKind } from '../../../vtab/index-descriptor.js';
 import { encodeIdxStr, makeIdxStrSpec, withWalkDirection } from '../../../vtab/idx-str.js';
@@ -703,11 +712,7 @@ function selectPhysicalNodeFromPlan(
 		constraintsByCol.get(c.columnIndex)!.push(c);
 	}
 
-	// Determine handled columns
-	const handledByCol = new Set<number>();
-	constraints.forEach((c, i) => {
-		if (accessPlan.handledFilters[i] === true) handledByCol.add(c.columnIndex);
-	});
+	const handledByCol = handledSingleColumns(accessPlan, constraints);
 
 	// Per-column, per-role pickers. Each returns the FIRST constraint in `constraints`
 	// order filling that role — the positional contract module authors must claim
@@ -722,15 +727,11 @@ function selectPhysicalNodeFromPlan(
 	const findUpper = (colIdx: number): PlannerPredicateConstraint | undefined =>
 		(constraintsByCol.get(colIdx) ?? []).find(c => (c.op === '<' || c.op === '<=') && isHandled(c));
 
-	// Check if all seek columns have equality constraints (=, single-value IN, or multi-value IN)
+	// Check if all seek columns have equality constraints (=, IN, or a TUPLE_IN listing them)
 	const eqBySeekCol = new Map<number, PlannerPredicateConstraint>();
 	let allEquality = true;
 	for (const colIdx of seekCols) {
-		const colConstraints = constraintsByCol.get(colIdx) ?? [];
-		const eqConstraint = colConstraints.find(c =>
-			(c.op === '=' || (c.op === 'IN' && Array.isArray(c.value) && (c.value as unknown[]).length > 0)) &&
-			handledByCol.has(c.columnIndex)
-		);
+		const eqConstraint = pickSeekEquality(constraints, accessPlan.handledFilters, handledByCol, colIdx);
 		if (eqConstraint) {
 			eqBySeekCol.set(colIdx, eqConstraint);
 		} else {
@@ -740,23 +741,34 @@ function selectPhysicalNodeFromPlan(
 	}
 
 	if (allEquality && eqBySeekCol.size === seekCols.length) {
-		// Every arm below returns, and each consumes exactly the per-seek-column
-		// equality constraints — as seek keys, or (on a collation decline) as the
-		// residual re-applied above the scan.
-		for (const c of eqBySeekCol.values()) consumed.add(c);
+		const picks = [...new Set(eqBySeekCol.values())];
 
 		// Collation-cover analysis: a seek over an index whose per-column collation
 		// differs from the predicate's effective comparison collation is NOT a
 		// complete substitute for the predicate. Decline (scan + residual) on an
 		// unsafe mismatch; keep the seek and re-apply a residual when the index is a
 		// provable superset (BINARY predicate over a coarser index). See
-		// `index-collation-mismatch-residual-filter`.
+		// `index-collation-mismatch-residual-filter`. A TUPLE_IN is classified per column,
+		// under that column's own collation.
 		const cover = classifyCollationCover(
-			seekCols.map(colIdx => ({ colIdx, constraint: eqBySeekCol.get(colIdx)! })),
+			seekCols.map(colIdx => {
+				const constraint = eqBySeekCol.get(colIdx)!;
+				return { colIdx, constraint, collation: filterCollationOn(constraint, colIdx) };
+			}),
 			true,
 			indexColumnCollationLookup(tableRef.tableSchema, accessPlan, idxStrName),
 			honorsCollatedRangeBounds,
 		);
+
+		// Every arm below returns, and each consumes the per-seek-column equality
+		// constraints — as seek keys, or as the residual a collation decline or a coarser
+		// index re-applies. The exception is a TUPLE_IN the seek keys on only in part: its
+		// projected keys over-fetch, so unless the cover's residual already re-checks it,
+		// it stays unconsumed and `reattachUnconsumedConstraints` re-applies it.
+		for (const c of picks) {
+			if (seeksWholly(c, eqBySeekCol) || cover.residualConstraints.includes(c)) consumed.add(c);
+		}
+
 		if (!cover.useIndex) {
 			log('Declining index seek on %s (collation mismatch) — sequential scan + residual', physicalIndexName);
 			const scan = createSeqScan(tableRef);
@@ -765,12 +777,44 @@ function selectPhysicalNodeFromPlan(
 		const finishSeek = (leaf: IndexSeekNode): RelationalPlanNode =>
 			cover.residual ? new FilterNode(tableRef.scope, leaf, cover.residual) : leaf;
 
-		// Check for multi-value IN on a single-column seek (simple case)
-		const hasMultiValueIn = [...eqBySeekCol.values()].some(c =>
+		const hasMultiValueIn = picks.some(c =>
 			c.op === 'IN' && Array.isArray(c.value) && (c.value as unknown[]).length > 1
 		);
 
-		if (hasMultiValueIn && seekCols.length === 1) {
+		// Composite multi-seek: the keys come from several columns' value lists, or from a
+		// TUPLE_IN's whole keys (on any number of seek columns, one included).
+		if (picks.some(c => c.op === 'TUPLE_IN') || (hasMultiValueIn && seekCols.length > 1)) {
+			const keys = compositeSeekKeys(tableRef, seekCols, eqBySeekCol);
+			if (!keys) {
+				// Every key is NULL-bearing ⇒ no row can match.
+				log('Composite multi-seek on %s has only NULL-bearing keys — using empty result', physicalIndexName);
+				return createEmptyResultNode(tableRef);
+			}
+			const seekWidth = seekCols.length;
+			const seekConstraints: { constraint: IndexConstraint; argvIndex: number }[] = keys.seekKeys.map((_sk, i) => ({
+				constraint: { iColumn: seekCols[i % seekWidth], op: IndexConstraintOp.EQ, usable: true },
+				argvIndex: i + 1,
+			}));
+			const params = new Map([['inCount', String(keys.keyCount)]]);
+			if (seekWidth > 1) params.set('seekWidth', String(seekWidth));
+			const fi = makeIndexFilterInfo(
+				filterInfo, tableRef.tableSchema, accessPlan, idxStrName, 'multiSeek', seekConstraints, params,
+			);
+
+			log('Using composite index multi-seek on %s (%d seeks, width %d)', physicalIndexName, keys.keyCount, seekWidth);
+			return finishSeek(makeIndexSeek(
+				tableRef,
+				fi,
+				physicalIndexName,
+				keys.seekKeys,
+				false,
+				providesOrdering,
+				accessPlan.cost,
+				advertisement,
+			));
+		}
+
+		if (hasMultiValueIn) {
 			// Multi-seek: IN on single-column index
 			const colIdx = seekCols[0];
 			const inConstraint = eqBySeekCol.get(colIdx)!;
@@ -816,117 +860,6 @@ function selectPhysicalNodeFromPlan(
 			);
 
 			log('Using index multi-seek on %s (IN with %d values)', physicalIndexName, seekKeys.length);
-			return finishSeek(makeIndexSeek(
-				tableRef,
-				fi,
-				physicalIndexName,
-				seekKeys,
-				false,
-				providesOrdering,
-				accessPlan.cost,
-				advertisement,
-			));
-		}
-
-		if (hasMultiValueIn && seekCols.length > 1) {
-			// Composite IN multi-seek: generate cross-product of all column values
-			const columnValues: { colIdx: number; values: SqlValue[]; exprs?: ScalarPlanNode[] }[] = [];
-			for (const colIdx of seekCols) {
-				const c = eqBySeekCol.get(colIdx)!;
-				if (c.op === 'IN' && Array.isArray(c.value) && (c.value as unknown[]).length > 1) {
-					columnValues.push({
-						colIdx,
-						values: c.value as unknown as SqlValue[],
-						exprs: Array.isArray(c.valueExpr) ? c.valueExpr : undefined,
-					});
-				} else {
-					// Single equality value for this column: seek on the same key a
-					// single-column equality seek uses. Hand-rolling the `valueExpr` shape
-					// dispatch here once missed the scalar `= ?` shape, seeking on
-					// Literal(undefined), which the runtime's NULL-key skip drops.
-					const val = c.op === 'IN' && Array.isArray(c.value) ? (c.value as unknown as SqlValue[])[0] : c.value as SqlValue;
-					columnValues.push({
-						colIdx,
-						values: [val],
-						exprs: [equalitySeekKey(tableRef.scope, c, columnScalarType(tableRef, colIdx))],
-					});
-				}
-			}
-
-			const seekWidth = seekCols.length;
-
-			// A column is pure-literal iff its constraint carries no value expression
-			// (a `valueExpr` is present only for dynamic/parameter or mixed bindings).
-			// When every component is literal we can reduce the cross-product at plan
-			// time; otherwise the runtime scan-layer dedup/NULL-skip is authoritative.
-			const allLiteral = seekCols.every(colIdx => eqBySeekCol.get(colIdx)!.valueExpr === undefined);
-
-			if (allLiteral) {
-				// Build the cross-product of actual literal tuples, then drop any tuple
-				// with a NULL component and collapse duplicates so inCount reflects the
-				// effective distinct non-null seek count.
-				const valueTuples = cartesianProduct(columnValues.map(cv => cv.values));
-				const effectiveTuples = reduceLiteralSeekTuples(valueTuples);
-				if (effectiveTuples.length === 0) {
-					// Every cross-product tuple is NULL-bearing ⇒ no row can match.
-					log('Composite IN cross-product on %s is entirely NULL-bearing — using empty result', physicalIndexName);
-					return createEmptyResultNode(tableRef);
-				}
-
-				const seekKeys: ScalarPlanNode[] = effectiveTuples.flatMap(tuple =>
-					tuple.map((v, colPos) => literalFromValue(tableRef.scope, v, columnScalarType(tableRef, seekCols[colPos])))
-				);
-				const seekConstraints: { constraint: IndexConstraint; argvIndex: number }[] = seekKeys.map((_sk, i) => ({
-					constraint: { iColumn: seekCols[i % seekWidth], op: IndexConstraintOp.EQ, usable: true },
-					argvIndex: i + 1,
-				}));
-				const fi = makeIndexFilterInfo(
-					filterInfo, tableRef.tableSchema, accessPlan, idxStrName, 'multiSeek', seekConstraints,
-					new Map([['inCount', String(effectiveTuples.length)], ['seekWidth', String(seekWidth)]]),
-				);
-
-				log('Using composite index multi-seek on %s (cross-product of %d distinct non-null seeks, width %d)', physicalIndexName, effectiveTuples.length, seekWidth);
-				return finishSeek(makeIndexSeek(
-					tableRef,
-					fi,
-					physicalIndexName,
-					seekKeys,
-					false,
-					providesOrdering,
-					accessPlan.cost,
-					advertisement,
-				));
-			}
-
-			// Dynamic/mixed composite: keep the raw cross-product over value indices and
-			// let the runtime perform set-membership at execution time.
-			const crossProduct = cartesianProduct(columnValues.map(cv =>
-				cv.values.map((_v, i) => i)
-			));
-
-			// Build seekKeys — one ScalarPlanNode per value in flattened cross-product
-			const seekKeys: ScalarPlanNode[] = crossProduct.flatMap(combo =>
-				combo.map((valueIdx, colPos) => {
-					const cv = columnValues[colPos];
-					if (cv.exprs && cv.exprs[valueIdx]) {
-						return cv.exprs[valueIdx];
-					}
-					return literalFromValue(tableRef.scope, cv.values[valueIdx], columnScalarType(tableRef, cv.colIdx));
-				})
-			);
-
-			// Build seek constraints: one EQ constraint per value in the flattened args
-			const seekConstraints: { constraint: IndexConstraint; argvIndex: number }[] = seekKeys.map((_sk, i) => ({
-				constraint: { iColumn: seekCols[i % seekWidth], op: IndexConstraintOp.EQ, usable: true },
-				argvIndex: i + 1,
-			}));
-
-			const fi = makeIndexFilterInfo(
-				filterInfo, tableRef.tableSchema, accessPlan, idxStrName, 'multiSeek', seekConstraints,
-				new Map([['inCount', String(crossProduct.length)], ['seekWidth', String(seekWidth)]]),
-			);
-
-			log('Using composite index multi-seek on %s (cross-product of %d seeks, width %d)', physicalIndexName, crossProduct.length, seekWidth);
 			return finishSeek(makeIndexSeek(
 				tableRef,
 				fi,
@@ -1258,10 +1191,7 @@ function selectPhysicalNodeLegacy(
 	const advertisement = extractAdvertisement(accessPlan);
 	const honorsCollatedRangeBounds = accessPlan.honorsCollatedRangeBounds === true;
 	// Analyze the access plan to determine node type
-	const handledByCol = new Set<number>();
-	constraints.forEach((c, i) => {
-		if (accessPlan.handledFilters[i] === true) handledByCol.add(c.columnIndex);
-	});
+	const handledByCol = handledSingleColumns(accessPlan, constraints);
 	// Every '=' constraint, handled or not: an unhandled one still makes a sound seek key
 	// (grow-retrieve keeps it in the residual), so it may complete a PK cover.
 	const eqConstraints = constraints.filter(c => c.op === '=');
@@ -1467,6 +1397,188 @@ function createSeqScan(tableRef: TableReferenceNode, filterInfo?: FilterInfo, co
 	);
 
 	return seqScan;
+}
+
+/**
+ * The columns carrying a handled single-column filter. The per-column role pickers read this:
+ * a column the module claims any filter on has its first filter of each role seeked (the
+ * positional contract in docs/module-authoring.md). A `TUPLE_IN` is left out: it pins columns
+ * other than its `columnIndex`, so {@link pickSeekEquality} reads its own handled flag instead.
+ */
+function handledSingleColumns(accessPlan: BestAccessPlanResult, constraints: readonly PlannerPredicateConstraint[]): Set<number> {
+	const handled = new Set<number>();
+	constraints.forEach((c, i) => {
+		if (accessPlan.handledFilters[i] === true && c.op !== 'TUPLE_IN') handled.add(c.columnIndex);
+	});
+	return handled;
+}
+
+/** An `=`, or an `IN` with a non-empty literal-or-placeholder list. */
+function isSingleColumnSeekEquality(c: PlannerPredicateConstraint): boolean {
+	return c.op === '=' || (c.op === 'IN' && Array.isArray(c.value) && (c.value as unknown[]).length > 0);
+}
+
+/**
+ * The constraint an equality seek on `colIdx` keys on: the FIRST constraint filling the
+ * equality role on that column, which is the pick `resolveEqualityPrefix` makes for a module.
+ * An `=` or `IN` qualifies when its column carries a handled filter (the long-standing
+ * positional contract); a `TUPLE_IN` only when it is handled itself. A module that does not
+ * know `TUPLE_IN` leaves it unclaimed, and it must then be invisible here, so the column's
+ * own `=` / `IN` is seeked exactly as before the op existed.
+ */
+function pickSeekEquality(
+	constraints: readonly PlannerPredicateConstraint[],
+	handledFilters: readonly boolean[],
+	handledByCol: ReadonlySet<number>,
+	colIdx: number,
+): PlannerPredicateConstraint | undefined {
+	return constraints.find((c, i) => c.op === 'TUPLE_IN'
+		? handledFilters[i] === true && fillsEqualityRoleOn(c, colIdx)
+		: c.columnIndex === colIdx && handledByCol.has(colIdx) && isSingleColumnSeekEquality(c));
+}
+
+/**
+ * Whether the seek keys on every column `c` constrains. Always true for a single-column
+ * equality; for a `TUPLE_IN`, true only when each of its columns is a seek column that picked
+ * it. Otherwise the seek runs the tuples projected onto the columns it did pick, a superset.
+ */
+function seeksWholly(c: PlannerPredicateConstraint, eqBySeekCol: ReadonlyMap<number, PlannerPredicateConstraint>): boolean {
+	return c.op !== 'TUPLE_IN' || (c.tupleColumns ?? []).every(col => eqBySeekCol.get(col) === c);
+}
+
+/**
+ * One independent source of seek-key components for a composite multi-seek: a single column's
+ * `=` / `IN` values, or a `TUPLE_IN`'s tuples projected onto the seek columns that picked it.
+ * The seek keys are the cartesian product over dimensions, so a lone `TUPLE_IN` yields exactly
+ * its tuples, never the cross product of its columns' values.
+ */
+interface SeekDimension {
+	/** The positions in the seek tuple (indexes into the seek columns) this dimension fills, ascending. */
+	readonly positions: readonly number[];
+	readonly members: readonly SeekDimensionMember[];
+	/** Every component of every member is a plan-time literal. */
+	readonly literal: boolean;
+}
+
+/** One choice a dimension offers, its components parallel to {@link SeekDimension.positions}. */
+interface SeekDimensionMember {
+	/** Plan-time value per component; undefined where the component is not a literal. */
+	readonly values: readonly (SqlValue | undefined)[];
+	/** Value expression per component, where the constraint supplies one. */
+	readonly exprs: readonly (ScalarPlanNode | undefined)[];
+}
+
+/** The dimension a single-column equality at seek position `pos` contributes. */
+function columnDimension(tableRef: TableReferenceNode, c: PlannerPredicateConstraint, pos: number, colIdx: number): SeekDimension {
+	if (c.op === 'IN' && Array.isArray(c.value) && (c.value as unknown[]).length > 1) {
+		const values = c.value as unknown as SqlValue[];
+		const exprs = Array.isArray(c.valueExpr) ? c.valueExpr : undefined;
+		return {
+			positions: [pos],
+			members: values.map((v, i) => ({ values: [v], exprs: [exprs?.[i]] })),
+			literal: exprs === undefined,
+		};
+	}
+	// A single equality value: seek on the same key a single-column equality seek uses.
+	// Hand-rolling the `valueExpr` shape dispatch here once missed the scalar `= ?` shape,
+	// seeking on Literal(undefined), which the runtime's NULL-key skip drops.
+	const val = c.op === 'IN' && Array.isArray(c.value) ? (c.value as unknown as SqlValue[])[0] : c.value as SqlValue;
+	return {
+		positions: [pos],
+		members: [{ values: [val], exprs: [equalitySeekKey(tableRef.scope, c, columnScalarType(tableRef, colIdx))] }],
+		literal: c.valueExpr === undefined,
+	};
+}
+
+/**
+ * The dimension a `TUPLE_IN` contributes: its tuples, projected onto the seek columns that
+ * picked it. A tuple with a literal NULL anywhere — projected or not — matches nothing, so it
+ * is dropped here; a NULL bound at run time is left to the scan layer's NULL-key skip.
+ */
+function tupleInDimension(
+	c: PlannerPredicateConstraint,
+	seekCols: readonly number[],
+	eqBySeekCol: ReadonlyMap<number, PlannerPredicateConstraint>,
+): SeekDimension {
+	const positions = seekCols.flatMap((col, pos) => eqBySeekCol.get(col) === c ? [pos] : []);
+	const components = positions.map(pos => c.tupleColumns!.indexOf(seekCols[pos]));
+	const members: SeekDimensionMember[] = [];
+	c.tuples!.forEach((tuple, k) => {
+		if (tuple.some(v => v === null)) return;
+		members.push({
+			values: components.map(t => tuple[t]),
+			exprs: components.map(t => c.tupleValueExprs?.[k]?.[t]),
+		});
+	});
+	return { positions, members, literal: members.every(m => m.values.every(v => v !== undefined)) };
+}
+
+/** The dimensions an all-equality seek's keys are built from, one per distinct picked constraint. */
+function seekDimensions(
+	tableRef: TableReferenceNode,
+	seekCols: readonly number[],
+	eqBySeekCol: ReadonlyMap<number, PlannerPredicateConstraint>,
+): SeekDimension[] {
+	const dimensions: SeekDimension[] = [];
+	const seen = new Set<PlannerPredicateConstraint>();
+	seekCols.forEach((colIdx, pos) => {
+		const c = eqBySeekCol.get(colIdx)!;
+		if (seen.has(c)) return;
+		seen.add(c);
+		dimensions.push(c.op === 'TUPLE_IN'
+			? tupleInDimension(c, seekCols, eqBySeekCol)
+			: columnDimension(tableRef, c, pos, colIdx));
+	});
+	return dimensions;
+}
+
+/** Lay one member of each dimension into a seek tuple, each component at its dimension's position. */
+function assembleSeekTuple<T>(
+	dimensions: readonly SeekDimension[],
+	combo: readonly SeekDimensionMember[],
+	seekWidth: number,
+	component: (member: SeekDimensionMember, j: number, pos: number) => T,
+): T[] {
+	const tuple = new Array<T>(seekWidth);
+	dimensions.forEach((d, di) => d.positions.forEach((pos, j) => { tuple[pos] = component(combo[di], j, pos); }));
+	return tuple;
+}
+
+/**
+ * The flattened seek keys of a composite multi-seek (`keyCount` tuples, one value per seek
+ * column each), or undefined when no key can match.
+ *
+ * When every dimension is literal the keys are reduced at plan time — NULL-bearing tuples
+ * dropped, duplicates collapsed — so `inCount` reports the seeks actually performed. Otherwise
+ * the raw product is kept and the scan layer's NULL-key skip, equal-adjacent-key skip and
+ * primary-key dedup are authoritative.
+ */
+function compositeSeekKeys(
+	tableRef: TableReferenceNode,
+	seekCols: readonly number[],
+	eqBySeekCol: ReadonlyMap<number, PlannerPredicateConstraint>,
+): { seekKeys: ScalarPlanNode[]; keyCount: number } | undefined {
+	const dimensions = seekDimensions(tableRef, seekCols, eqBySeekCol);
+	const seekWidth = seekCols.length;
+	const columnTypes = seekCols.map(colIdx => columnScalarType(tableRef, colIdx));
+	const combos = cartesianProduct(dimensions.map(d => [...d.members]));
+
+	if (dimensions.every(d => d.literal)) {
+		const tuples = reduceLiteralSeekTuples(combos.map(combo =>
+			assembleSeekTuple(dimensions, combo, seekWidth, (m, j) => m.values[j] as SqlValue)));
+		if (tuples.length === 0) return undefined;
+		return {
+			seekKeys: tuples.flatMap(tuple => tuple.map((v, pos) => literalFromValue(tableRef.scope, v, columnTypes[pos]))),
+			keyCount: tuples.length,
+		};
+	}
+
+	if (combos.length === 0) return undefined;
+	return {
+		seekKeys: combos.flatMap(combo => assembleSeekTuple(dimensions, combo, seekWidth, (m, j, pos) =>
+			m.exprs[j] ?? literalFromValue(tableRef.scope, m.values[j] as SqlValue, columnTypes[pos]))),
+		keyCount: combos.length,
+	};
 }
 
 /** Compute the cartesian product of an array of arrays */
@@ -1692,6 +1804,8 @@ type CollationCover = 'MATCH' | 'COARSER_SAFE' | 'MISMATCH_UNSAFE';
 interface ConsumedConstraint {
 	colIdx: number;
 	constraint: PlannerPredicateConstraint;
+	/** The comparison's collation on `colIdx` when it is not `constraint.collation` (a `TUPLE_IN`'s later columns). */
+	collation?: string;
 }
 
 /** Aggregate cover decision for a seek's consumed constraints. */
@@ -1700,6 +1814,8 @@ interface CollationCoverDecision {
 	useIndex: boolean;
 	/** Residual predicate to re-apply above the leaf, or undefined when none is needed. */
 	residual?: ScalarPlanNode;
+	/** The constraints whose source expressions `residual` re-applies (empty when there is none). */
+	residualConstraints: readonly PlannerPredicateConstraint[];
 }
 
 /**
@@ -1782,11 +1898,16 @@ export function orderingClaimSurvivesCollation(
 	const honorsCollatedRangeBounds = accessPlan.honorsCollatedRangeBounds === true;
 	return constraints.every((c, i) => {
 		if (c.op === 'IS NULL' || c.op === 'IS NOT NULL') return true;
-		const isEquality = c.op === '=' || c.op === 'IN';
-		const bearsOnClaim = isEquality ? c.usable : accessPlan.handledFilters[i] === true;
-		if (!bearsOnClaim || (keyCollations && !keyCollations.has(c.columnIndex))) return true;
-		const indexColl = keyCollations?.get(c.columnIndex);
-		return classifyConstraintCover(c.collation, indexColl, isEquality, honorsCollatedRangeBounds) !== 'MISMATCH_UNSAFE';
+		const isEquality = c.op === '=' || c.op === 'IN' || c.op === 'TUPLE_IN';
+		// A TUPLE_IN pins no column, so only its own seek bears on the claim: a mismatch
+		// declines that seek to a scan, which emits no claimed order.
+		const bearsOnClaim = isEquality && c.op !== 'TUPLE_IN' ? c.usable : accessPlan.handledFilters[i] === true;
+		if (!bearsOnClaim) return true;
+		return constrainedColumns(c).every(col => {
+			if (keyCollations && !keyCollations.has(col)) return true;
+			const indexColl = keyCollations?.get(col);
+			return classifyConstraintCover(filterCollationOn(c, col), indexColl, isEquality, honorsCollatedRangeBounds) !== 'MISMATCH_UNSAFE';
+		});
 	});
 }
 
@@ -1901,28 +2022,30 @@ function classifyCollationCover(
 	collationForColumn: (colIdx: number) => string | undefined,
 	honorsCollatedRangeBounds: boolean
 ): CollationCoverDecision {
-	const allResiduals: ScalarPlanNode[] = [];
-	const coarserResiduals: ScalarPlanNode[] = [];
+	const coarser: PlannerPredicateConstraint[] = [];
 	let anyUnsafe = false;
 
-	for (const { colIdx, constraint } of consumed) {
-		allResiduals.push(constraint.sourceExpression);
+	for (const { colIdx, constraint, collation } of consumed) {
 		const indexColl = collationForColumn(colIdx);
-		const cover = classifyConstraintCover(constraint.collation, indexColl, isEquality, honorsCollatedRangeBounds);
+		const cover = classifyConstraintCover(collation ?? constraint.collation, indexColl, isEquality, honorsCollatedRangeBounds);
 		if (cover === 'COARSER_SAFE') {
-			coarserResiduals.push(constraint.sourceExpression);
+			coarser.push(constraint);
 		} else if (cover === 'MISMATCH_UNSAFE') {
 			anyUnsafe = true;
 		}
 	}
 
+	const reapplying = (constraints: readonly PlannerPredicateConstraint[]) => ({
+		residual: combineResidualExpressions(constraints.map(c => c.sourceExpression)),
+		residualConstraints: constraints,
+	});
 	if (anyUnsafe) {
-		return { useIndex: false, residual: combineResidualExpressions(allResiduals) };
+		return { useIndex: false, ...reapplying(consumed.map(({ constraint }) => constraint)) };
 	}
-	if (coarserResiduals.length > 0) {
-		return { useIndex: true, residual: combineResidualExpressions(coarserResiduals) };
+	if (coarser.length > 0) {
+		return { useIndex: true, ...reapplying(coarser) };
 	}
-	return { useIndex: true };
+	return { useIndex: true, residualConstraints: [] };
 }
 
 /**

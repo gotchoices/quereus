@@ -90,6 +90,13 @@ export interface PredicateConstraint extends VtabPredicateConstraint {
 	/** Range specifications for OR_RANGE constraints */
 	ranges?: RangeSpec[];
 	/**
+	 * `TUPLE_IN` only: the value expression of every tuple component, parallel to `tuples`
+	 * (and so to `tupleColumns`). Each entry evaluates to the component's value — never the
+	 * branch comparison — under the same contract as {@link valueExpr}; a literal component's
+	 * entry is its literal operand.
+	 */
+	tupleValueExprs?: readonly (readonly ScalarPlanNode[])[];
+	/**
 	 * The comparison's effective collation, stamped where the constraint is minted and
 	 * normalized. Required here so a mint site that forgets it does not compile.
 	 *
@@ -103,7 +110,8 @@ export interface PredicateConstraint extends VtabPredicateConstraint {
 	 * as a literal whose type carries NOCASE, which is why this is read off operand types
 	 * rather than off the expression's shape. An OR collapse carries the column operand's
 	 * collation, which its gate (`orBranchConstraintCollationOk`) has proved every branch
-	 * equals. A null test compares nothing and carries the column operand's collation.
+	 * equals; a `TUPLE_IN` carries its first column's, and every column's in `tupleCollations`.
+	 * A null test compares nothing and carries the column operand's collation.
 	 */
 	readonly collation: string;
 }
@@ -664,9 +672,10 @@ function flattenOrDisjuncts(expr: ScalarPlanNode): ScalarPlanNode[] {
  * Collation gate for one branch constraint of an OR collapse (ticket
  * `or-equality-collapse-collation-blind`).
  *
- * Both collapsed forms compare under the *column operand's own* collation —
+ * Every collapsed form compares under the *column operand's own* collation —
  * an OR_RANGE spec's bounds are interpreted in the index's declared-collation
- * ordering — while each written disjunct compares under its own effective
+ * ordering, and a TUPLE_IN compares each column under that column's — while each
+ * written disjunct compares under its own effective
  * collation (the shared provenance lattice in `comparison-collation.ts`;
  * constant folding keeps `'bob' COLLATE NOCASE` as a literal whose *type*
  * carries NOCASE, so shape checks never see the wrapper). A collapse is
@@ -711,9 +720,11 @@ function orBranchConstraintCollationOk(c: PredicateConstraint): boolean {
 /**
  * Attempt to extract index-friendly constraints from an OR expression.
  *
- * Handles two cases:
+ * Handles three cases, tried in order:
  * 1. All branches are equality on the same column → collapse to IN constraint
- * 2. All branches target the same table with extractable constraints → OR constraint group
+ * 2. All branches are range (or equality) on the same column → OR_RANGE
+ * 3. All branches are a conjunction of equalities on the same two or more columns →
+ *    TUPLE_IN, a list of whole keys
  *
  * Returns null if the OR cannot be extracted (remains residual).
  */
@@ -752,8 +763,8 @@ function tryExtractOrBranches(
 	}
 	if (allRelations.size !== 1) return null;
 
-	// Collation pre-gate covering both collapse cases below (IN and OR_RANGE
-	// both compare under the column's own collation): every branch constraint's
+	// Collation pre-gate covering every collapse case below (each compares under
+	// the column's own collation): every branch constraint's
 	// effective collation must equal it, else the whole OR stays residual —
 	// a completeness loss only, never a semantics change. Post-gate that one
 	// collation is exact for the collapsed constraint, which carries it.
@@ -787,7 +798,102 @@ function tryExtractOrBranches(
 	const orRangeResult = tryCollapseToOrRange(branches, expr);
 	if (orRangeResult) return orRangeResult;
 
+	// Case 3: All branches pin the same set of columns by equality → TUPLE_IN
+	return tryCollapseToTupleIn(branches, expr);
+}
+
+/** One component of a TUPLE_IN key: its plan-time value (undefined when not literal) and value expression. */
+interface TupleComponent {
+	value: SqlValue | undefined;
+	valueExpr: ScalarPlanNode;
+	isLiteral: boolean;
+}
+
+/**
+ * The key component an equality branch constraint contributes to a TUPLE_IN, or null when the
+ * constraint is not an `=` or a single-value literal-list `IN`, or its source yields no value
+ * expression. The value expression is the compared value, never the comparison — the same
+ * contract {@link collapseBranchesToIn} keeps.
+ */
+function tupleComponentOf(c: PredicateConstraint): TupleComponent | null {
+	const src = c.sourceExpression;
+	if (c.op === '=') {
+		if (c.valueExpr && !Array.isArray(c.valueExpr)) {
+			return { value: undefined, valueExpr: c.valueExpr, isLiteral: false };
+		}
+		const valueSide = src instanceof BinaryOpNode ? valueSideOf(src, c.attributeId) : undefined;
+		return valueSide ? { value: c.value as SqlValue, valueExpr: valueSide, isLiteral: true } : null;
+	}
+	if (c.op === 'IN' && !c.runtimeSet && Array.isArray(c.value) && (c.value as unknown[]).length === 1) {
+		if (Array.isArray(c.valueExpr)) {
+			return c.valueExpr.length === 1 ? { value: undefined, valueExpr: c.valueExpr[0], isLiteral: false } : null;
+		}
+		const member = src instanceof InNode && src.values?.length === 1 ? src.values[0] : undefined;
+		return member ? { value: (c.value as SqlValue[])[0], valueExpr: member, isLiteral: true } : null;
+	}
 	return null;
+}
+
+/**
+ * Collapse an OR whose every branch is a conjunction of equalities over the same two or more
+ * columns — `(a = 1 and b = 2) or (a = 3 and b = 4)` — into one TUPLE_IN listing the keys, so
+ * an index on those columns can seek each key instead of scanning with the OR as a filter.
+ *
+ * Each branch must pin every column of the set exactly once (a second constraint on one
+ * column declines the whole collapse), with an `=` or a single-value `IN`. Tuples follow the
+ * first branch's column order. The caller's collation gate has proved every branch compares
+ * each column under that column's own collation, so the first branch's collations are every
+ * branch's. A literal tuple with a NULL component is kept: it matches nothing, and the
+ * access-path rule drops it, but dropping it here would misalign `tuples` with the branches.
+ * `sourceExpression` is the whole OR, so an unconsumed TUPLE_IN re-applies it verbatim.
+ */
+function tryCollapseToTupleIn(
+	branches: { constraints: PredicateConstraint[] }[],
+	sourceExpr: ScalarPlanNode,
+): { constraints: PredicateConstraint[] } | null {
+	const columns = branches[0].constraints;
+	const attributeIds = columns.map(c => c.attributeId);
+	if (attributeIds.length < 2 || new Set(attributeIds).size !== attributeIds.length) return null;
+
+	const tuples: (SqlValue | undefined)[][] = [];
+	const tupleValueExprs: ScalarPlanNode[][] = [];
+	let hasNonLiteral = false;
+	let correlated = false;
+	for (const b of branches) {
+		if (b.constraints.length !== attributeIds.length) return null;
+		const tuple = new Array<SqlValue | undefined>(attributeIds.length);
+		const exprs = new Array<ScalarPlanNode | undefined>(attributeIds.length);
+		for (const c of b.constraints) {
+			const pos = attributeIds.indexOf(c.attributeId);
+			if (pos < 0 || exprs[pos] !== undefined) return null;
+			const component = tupleComponentOf(c);
+			if (!component) return null;
+			tuple[pos] = component.value;
+			exprs[pos] = component.valueExpr;
+			if (!component.isLiteral) hasNonLiteral = true;
+			if (c.correlated) correlated = true;
+		}
+		tuples.push(tuple);
+		tupleValueExprs.push(exprs as ScalarPlanNode[]);
+	}
+
+	const lead = columns[0];
+	const result: PredicateConstraint = {
+		columnIndex: lead.columnIndex,
+		attributeId: lead.attributeId,
+		op: 'TUPLE_IN',
+		usable: true,
+		sourceExpression: sourceExpr,
+		targetRelation: lead.targetRelation,
+		tupleColumns: columns.map(c => c.columnIndex),
+		tuples,
+		tupleCollations: columns.map(c => c.collation),
+		tupleValueExprs,
+		bindingKind: hasNonLiteral ? 'mixed' : 'literal',
+		correlated,
+		collation: lead.collation,
+	};
+	return { constraints: [result] };
 }
 
 /**
@@ -1308,7 +1414,7 @@ function equalityConstraintCollationOk(c: PredicateConstraint): boolean {
 	}
 	// Every `op: '='` constraint today is minted by `extractBinaryConstraint`
 	// with the BinaryOpNode itself as `sourceExpression` (OR collapse emits
-	// only 'IN'/'OR_RANGE'), so this permissive fallback is unreachable for
+	// only 'IN'/'OR_RANGE'/'TUPLE_IN'), so this permissive fallback is unreachable for
 	// equalities. If a new producer mints '=' constraints from another shape,
 	// it must either carry the comparison or be gated here explicitly.
 	return true;

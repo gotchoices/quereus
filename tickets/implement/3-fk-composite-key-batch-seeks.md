@@ -37,6 +37,13 @@ Adopt `resolveEqualityPrefix` in place of `resolveEqualityPins`' pick/product lo
 - **Self-referencing / cyclic DELETE cascade** with a composite key: deeper levels now go wide too. Covered by the existing FK logic files; run them.
 - **Statement-level semantics** are unchanged by chunk size (docs/runtime-dml.md § Batched FK actions); the action set per statement is the same rows.
 
+## Notes from `or-of-key-tuples-seek` (what landed, and what it measured)
+
+- **Planning cost of a wide OR.** Planning a 512-branch `(a = ? and b = ?) or …` over a 40,000-row memory table took about 340 ms (64 branches: 14 ms; 256: 60 ms), whether or not it seeks; a non-collapsible OR of the same size took about 620 ms. The growth is in `predicate-normalizer.ts` `collectAssociative` (re-flattens the whole subtree at every OR level, O(n²); `NOTE:` at the site) and `fingerprintExpression`. If the acceptance measurement loses, this is a likely cause: check whether the FK batch re-plans each chunk, and either fix the normalizer flatten or keep chunks smaller.
+- **`resolveEqualityPrefix` returns filter indexes** (`picks`, one per pinned key column), not column indexes as `resolveEqualityPins`' `cols` does; a `TUPLE_IN` picked for several columns appears once per column there and counts its tuples once in `seekKeyCount`.
+- **Isolation overlay.** `IsolatedTable.buildMultiSeekWindowMatcher` now matches a multi-seek's staged rows against whole keys (it used to read one value set per column, which admits the cross product). That was required for the memory module under isolation and covers the store under isolation too once it serves `TUPLE_IN`.
+- **Scalar CSE** no longer hoists a column-versus-literal/parameter comparison (or an AND/OR of them), so literal key lists with repeated values reach the extractor. The FK batch binds parameters and was never affected.
+
 ## Tests
 
 No new test file expected: the existing FK logic files (`41-foreign-keys.sqllogic`, `41.9-fk-restrict-batched.sqllogic`, and the cascade files they sit beside) cover correctness at any chunk size, and the prereq pins the plan shape. Add one composite-key cascade case to the existing FK logic file only if none deletes several parents of a composite key in one statement (check first). Run `yarn test` and `yarn test:store` (this ticket changes store planning).

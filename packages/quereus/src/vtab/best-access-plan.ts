@@ -14,7 +14,7 @@ import { collationRefines, normalizeCollationName } from '../util/comparison.js'
 /**
  * Constraint operators that can be pushed down to virtual tables
  */
-export type ConstraintOp = '=' | '>' | '>=' | '<' | '<=' | 'MATCH' | 'LIKE' | 'GLOB' | 'IS NULL' | 'IS NOT NULL' | 'IN' | 'NOT IN' | 'OR_RANGE';
+export type ConstraintOp = '=' | '>' | '>=' | '<' | '<=' | 'MATCH' | 'LIKE' | 'GLOB' | 'IS NULL' | 'IS NOT NULL' | 'IN' | 'NOT IN' | 'OR_RANGE' | 'TUPLE_IN';
 
 /**
  * Column metadata provided to virtual tables for planning
@@ -106,6 +106,52 @@ export interface PredicateConstraint {
 	 * column only when the two names are equal. See docs/module-authoring.md.
 	 */
 	readonly collation?: string;
+	/**
+	 * `TUPLE_IN` only: the columns a list of whole keys constrains, in the order each tuple
+	 * lists its values — at least two distinct column indexes, the first equal to
+	 * `columnIndex`. The constraint matches a row when the row's values on these columns
+	 * equal some tuple's, column by column (`(a = 1 and b = 2) or (a = 3 and b = 4)`). Such a
+	 * constraint carries no `value`. See docs/module-authoring.md § "`TUPLE_IN`".
+	 */
+	readonly tupleColumns?: readonly number[];
+	/**
+	 * `TUPLE_IN` only: the plan-time key tuples, each parallel to `tupleColumns`. An entry is
+	 * `undefined` where that component is not a literal (a parameter or an outer column);
+	 * only the tuple COUNT is meaningful then. A tuple with a NULL component matches nothing.
+	 */
+	readonly tuples?: readonly (readonly (SqlValue | undefined)[])[];
+	/**
+	 * `TUPLE_IN` only: the normalized collation each column's comparison runs under, parallel
+	 * to `tupleColumns`; absent means BINARY for every column. `collation` repeats the first.
+	 */
+	readonly tupleCollations?: readonly string[];
+}
+
+/**
+ * Why `f` is not a well-formed `TUPLE_IN`, or undefined when it is one (or is not a
+ * `TUPLE_IN` and carries none of its fields). See {@link PredicateConstraint.tupleColumns}.
+ */
+function tupleInProblem(f: PredicateConstraint): string | undefined {
+	if (f.op !== 'TUPLE_IN') {
+		return f.tupleColumns !== undefined || f.tuples !== undefined || f.tupleCollations !== undefined
+			? `tupleColumns, tuples and tupleCollations are only valid on a 'TUPLE_IN' constraint, got '${f.op}' on column ${f.columnIndex}`
+			: undefined;
+	}
+	const cols = f.tupleColumns;
+	if (!cols || cols.length < 2) return `TUPLE_IN on column ${f.columnIndex} must list at least two tupleColumns`;
+	if (new Set(cols).size !== cols.length) return `TUPLE_IN on column ${f.columnIndex} repeats a column in tupleColumns`;
+	if (cols[0] !== f.columnIndex) return `TUPLE_IN columnIndex ${f.columnIndex} must equal tupleColumns[0] (${cols[0]})`;
+	if (!f.tuples || f.tuples.length === 0) return `TUPLE_IN on column ${f.columnIndex} has no tuples`;
+	if (f.tuples.some(t => t.length !== cols.length)) {
+		return `TUPLE_IN on column ${f.columnIndex} has a tuple whose width is not ${cols.length}`;
+	}
+	if (f.tupleCollations !== undefined && f.tupleCollations.length !== cols.length) {
+		return `TUPLE_IN on column ${f.columnIndex} has ${f.tupleCollations.length} tupleCollations for ${cols.length} columns`;
+	}
+	if (f.value !== undefined || f.runtimeSet !== undefined) {
+		return `TUPLE_IN on column ${f.columnIndex} carries no value or runtimeSet; its keys are in tuples`;
+	}
+	return undefined;
 }
 
 /**
@@ -117,6 +163,8 @@ export interface PredicateConstraint {
  *                            bindings — only the LENGTH is meaningful at plan time)
  *   runtime-set `IN`       → `runtimeSet.maxCount`, the WORST case; the delivered count
  *                            is anywhere in `1..maxCount`
+ *   `TUPLE_IN`             → `tuples.length`, once for all of its columns (see
+ *                            {@link resolveEqualityPrefix})
  *   anything else          → null
  *
  * A malformed shape — an empty literal list, a `maxCount` that is not a positive integer —
@@ -134,6 +182,7 @@ export interface PredicateConstraint {
  */
 export function equalitySeekKeyCount(f: PredicateConstraint): number | null {
 	if (f.op === '=') return 1;
+	if (f.op === 'TUPLE_IN') return tupleInProblem(f) === undefined ? f.tuples!.length : null;
 	if (f.op === 'IN') {
 		if (f.runtimeSet) {
 			const { maxCount } = f.runtimeSet;
@@ -155,12 +204,101 @@ export function equalitySeekKeyCount(f: PredicateConstraint): number | null {
  * delivered count is not knowable at plan time, and mistaking a multi-seek for a constant
  * would elide a `Sort` the plan needs. (That is the one case where this disagrees with
  * `equalitySeekKeyCount(f) > 1`; the conservative answer is the safe one.) A malformed
- * one fills no equality role at all, so it is not multi-valued either.
+ * one fills no equality role at all, so it is not multi-valued either. A well-formed
+ * `TUPLE_IN` is always multi-valued, and never pins any of its columns to one value.
  */
 export function isMultiValueEquality(f: PredicateConstraint): boolean {
+	if (f.op === 'TUPLE_IN') return equalitySeekKeyCount(f) !== null;
 	if (f.op !== 'IN') return false;
 	if (f.runtimeSet) return equalitySeekKeyCount(f) !== null;
 	return Array.isArray(f.value) && (f.value as unknown[]).length > 1;
+}
+
+/**
+ * The columns a filter constrains: a `TUPLE_IN`'s `tupleColumns`, any other filter's
+ * `columnIndex`. A check that asks "does this filter touch column c" — an ordering gate
+ * looking for a multi-valued equality on an ordered column, say — must ask this rather
+ * than compare `columnIndex`, or it misses every `TUPLE_IN` column but the first.
+ */
+export function constrainedColumns(f: PredicateConstraint): readonly number[] {
+	return f.op === 'TUPLE_IN' && f.tupleColumns ? f.tupleColumns : [f.columnIndex];
+}
+
+/**
+ * Whether `f` fills the equality role on column `colIdx`: usable, a well-formed `=`, `IN`
+ * or `TUPLE_IN` ({@link equalitySeekKeyCount}), and constraining that column.
+ */
+export function fillsEqualityRoleOn(f: PredicateConstraint, colIdx: number): boolean {
+	return f.usable && equalitySeekKeyCount(f) !== null && constrainedColumns(f).includes(colIdx);
+}
+
+/**
+ * Position in `filters` of the filter that pins column `colIdx` for an equality seek, or -1:
+ * the FIRST filter that fills the equality role on it ({@link fillsEqualityRoleOn}). This is
+ * the positional pick `rule-select-access-path` seeks on, so a module that claims through it
+ * and the rule cannot disagree about which filter serves a column.
+ */
+export function equalityRoleFilterIndex(filters: readonly PredicateConstraint[], colIdx: number): number {
+	return filters.findIndex(f => fillsEqualityRoleOn(f, colIdx));
+}
+
+/** The equality-pinned leading run of an index key, as {@link resolveEqualityPrefix} finds it. */
+export interface EqualityPrefix {
+	/** Index into `filters` of the filter pinning each leading key column, in key order; its length is the pinned prefix's. */
+	readonly picks: readonly number[];
+	/**
+	 * Seek keys the prefix expands to: the product over the DISTINCT picked filters of
+	 * {@link equalitySeekKeyCount}. A `TUPLE_IN` picked for several columns counts its tuples
+	 * once — it lists whole keys, not a value per column to cross with the others.
+	 */
+	readonly seekKeyCount: number;
+	/** Any picked filter is multi-valued ({@link isMultiValueEquality}); a `TUPLE_IN` always is. */
+	readonly isMultiSeek: boolean;
+	/**
+	 * Every pick compares under its key column's own collation ({@link rangeServesKeyColumn}),
+	 * not merely a finer one — what a prefix-range seek needs of its prefix.
+	 */
+	readonly collationsExact: boolean;
+}
+
+/**
+ * The longest leading run of `keyColumns` pinned by equality, and what seeking it costs.
+ *
+ * Per key column, in key order, the pin is {@link equalityRoleFilterIndex}'s pick: the first
+ * usable filter that is an `=`, a well-formed `IN`, or a `TUPLE_IN` listing the column. The
+ * run stops at a column with no pick, or whose pick cannot seek it
+ * ({@link equalityServesKeyColumn}, read for a `TUPLE_IN` under that column's own entry in
+ * `tupleCollations`). `rule-select-access-path` makes exactly this pick per seek column.
+ *
+ * A `TUPLE_IN` need not have all of its columns inside the run (an index on `(a)` alone for a
+ * tuple over `(a, b)`, or a column whose first pick is some other filter). Seeking the
+ * tuples projected onto the pinned columns still returns every matching row, plus some that
+ * do not match, so a module may claim it: the engine does not consume a partially covered
+ * `TUPLE_IN` and re-checks it above the scan. That re-check leaves a filter over the scan, so
+ * a module pricing against `request.limit` must price such a plan as if the `TUPLE_IN` were
+ * not applied. See docs/module-authoring.md § "`TUPLE_IN`".
+ */
+export function resolveEqualityPrefix(
+	filters: readonly PredicateConstraint[],
+	keyColumns: ReadonlyArray<Pick<IndexColumnSchema, 'index' | 'collation'>>,
+): EqualityPrefix {
+	const picks: number[] = [];
+	const counted = new Set<number>();
+	let seekKeyCount = 1;
+	let isMultiSeek = false;
+	let collationsExact = true;
+	for (const keyCol of keyColumns) {
+		const i = equalityRoleFilterIndex(filters, keyCol.index);
+		if (i < 0 || !equalityServesKeyColumn(filters[i], keyCol)) break;
+		picks.push(i);
+		if (!counted.has(i)) {
+			counted.add(i);
+			seekKeyCount *= equalitySeekKeyCount(filters[i])!;
+		}
+		if (isMultiValueEquality(filters[i])) isMultiSeek = true;
+		if (!rangeServesKeyColumn(filters[i], keyCol)) collationsExact = false;
+	}
+	return { picks, seekKeyCount, isMultiSeek, collationsExact };
 }
 
 /** The collation a key column compares under, which is what the engine's index descriptor reads. */
@@ -168,8 +306,16 @@ function keyColumnCollation(keyCol: Pick<IndexColumnSchema, 'collation'>): strin
 	return normalizeCollationName(keyCol.collation ?? 'BINARY');
 }
 
-/** The collation a filter's comparison runs under; a filter that carries none means BINARY. */
-function filterCollation(f: PredicateConstraint): string {
+/**
+ * The normalized collation a filter's comparison on column `colIdx` runs under; a filter
+ * that carries none means BINARY. A `TUPLE_IN` compares each of its columns under its own
+ * entry in `tupleCollations`.
+ */
+export function filterCollationOn(f: PredicateConstraint, colIdx: number): string {
+	if (f.op === 'TUPLE_IN') {
+		const pos = f.tupleColumns?.indexOf(colIdx) ?? -1;
+		if (pos >= 0) return normalizeCollationName(f.tupleCollations?.[pos] ?? 'BINARY');
+	}
 	return normalizeCollationName(f.collation ?? 'BINARY');
 }
 
@@ -179,10 +325,11 @@ function filterCollation(f: PredicateConstraint): string {
  * predicate, or the key column's own collation). Exactly the equalities
  * `rule-select-access-path`'s collation cover accepts, so the engine never declines a seek
  * offered on this answer. `keyCol` is a secondary-index column or a `primaryKeyDefinition`
- * member. See docs/module-authoring.md § `PredicateConstraint.collation`.
+ * member; its `index` picks a `TUPLE_IN`'s per-column collation. See
+ * docs/module-authoring.md § `PredicateConstraint.collation`.
  */
-export function equalityServesKeyColumn(f: PredicateConstraint, keyCol: Pick<IndexColumnSchema, 'collation'>): boolean {
-	return collationRefines(filterCollation(f), keyColumnCollation(keyCol));
+export function equalityServesKeyColumn(f: PredicateConstraint, keyCol: Pick<IndexColumnSchema, 'index' | 'collation'>): boolean {
+	return collationRefines(filterCollationOn(f, keyCol.index), keyColumnCollation(keyCol));
 }
 
 /**
@@ -192,8 +339,8 @@ export function equalityServesKeyColumn(f: PredicateConstraint, keyCol: Pick<Ind
  * collation and to advertise `honorsCollatedRangeBounds`. Any other pairing walks a window
  * ordered differently from the predicate.
  */
-export function rangeServesKeyColumn(f: PredicateConstraint, keyCol: Pick<IndexColumnSchema, 'collation'>): boolean {
-	return filterCollation(f) === keyColumnCollation(keyCol);
+export function rangeServesKeyColumn(f: PredicateConstraint, keyCol: Pick<IndexColumnSchema, 'index' | 'collation'>): boolean {
+	return filterCollationOn(f, keyCol.index) === keyColumnCollation(keyCol);
 }
 
 /**
@@ -677,11 +824,14 @@ export class AccessPlanBuilder {
  * shape it was never promised. Called from {@link validateAccessPlan}, so every module
  * that follows the validate-your-plan convention gets it without a second call site.
  *
- * The checks are all on {@link RuntimeSetSpec}: it must ride an `IN`, it must not carry
- * plan-time `value`s (a module reading `value` on a runtime set would seek on garbage),
- * its ceiling must be a usable count, and an advisory `estimatedCount` must fall within
- * that ceiling — an estimate above `maxCount` describes a set the engine has promised
- * never to deliver, so it is an engine bug rather than a pessimistic guess.
+ * The filter checks are on {@link RuntimeSetSpec} and on `TUPLE_IN`. A runtime set must ride
+ * an `IN`, it must not carry plan-time `value`s (a module reading `value` on a runtime set
+ * would seek on garbage), its ceiling must be a usable count, and an advisory
+ * `estimatedCount` must fall within that ceiling — an estimate above `maxCount` describes a
+ * set the engine has promised never to deliver, so it is an engine bug rather than a
+ * pessimistic guess. A `TUPLE_IN` must list two or more distinct columns starting at
+ * `columnIndex`, at least one tuple, every tuple as wide as the column list, a collation
+ * per column if any, and no `value` or `runtimeSet`; its fields appear on no other op.
  */
 export function validateAccessPlanRequest(request: BestAccessPlanRequest): void {
 	// `undefined` is the legal spelling of "unknown" and every planner site sends it for a
@@ -696,6 +846,9 @@ export function validateAccessPlanRequest(request: BestAccessPlanRequest): void 
 	}
 
 	for (const filter of request.filters) {
+		const tupleProblem = tupleInProblem(filter);
+		if (tupleProblem !== undefined) quereusError(tupleProblem, StatusCode.FORMAT);
+
 		if (!filter.runtimeSet) continue;
 
 		if (filter.op !== 'IN') {
@@ -733,7 +886,7 @@ const MODULE_SEEK_RANGE_OPS: ReadonlySet<ConstraintOp> = new Set<ConstraintOp>([
  * Whether filter `f` may be listed in {@link BestAccessPlanResult.moduleSeekFilters}: a
  * comparison carrying one value — `=`, a range operator, or an `IN` whose literal list holds
  * exactly one element (delivered as `=`). A multi-value or runtime-set `IN`, an `OR_RANGE`,
- * and the operators that carry no single comparison value are not.
+ * a `TUPLE_IN`, and the operators that carry no single comparison value are not.
  */
 function isModuleSeekFilterOp(f: PredicateConstraint): boolean {
 	if (f.op === '=' || MODULE_SEEK_RANGE_OPS.has(f.op)) return true;
