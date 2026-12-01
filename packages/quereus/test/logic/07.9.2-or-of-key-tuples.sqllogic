@@ -75,3 +75,16 @@ select id from pz where (a = 1 and b = 20) or (a = 2 and b = 10) order by id;
 → [{"id":2},{"id":3}]
 
 drop table pz;
+
+-- ===== Index coarser than the comparison =====
+-- A NOCASE index over BINARY columns returns every case variant of a key; the OR must
+-- still be re-checked so only exact-case rows come back.
+
+create table ci (id integer primary key, a text, b text);
+create index ci_ab on ci(a collate nocase, b collate nocase);
+insert into ci values (1, 'x', 'y'), (2, 'X', 'Y'), (3, 'x', 'Y'), (4, 'q', 'r');
+
+select id from ci where (a = 'x' and b = 'y') or (a = 'q' and b = 'r') order by id;
+→ [{"id":1},{"id":4}]
+
+drop table ci;

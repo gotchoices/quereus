@@ -47,3 +47,7 @@ No behavior change. The plan shapes chosen must be identical before and after; t
 ## Update (review of `module-listed-seek-arguments-planner`)
 
 `wc -l packages/quereus/src/planner/rules/access/rule-select-access-path.ts` → 1925 lines (was 1643). Most of the growth is the module-listed seek arm: `selectPhysicalNodeFromModuleSeek` plus its helpers `isRangeComparison`, `moduleSeekIndexOp`, `moduleSeekKey`, `moduleSeekCover` and `moduleSeekKeepsItsSeek`. That arm shares only `makeIndexFilterInfo`, `makeIndexSeek`, the seek-key builders, the collation-cover classifier and `createEmptyResultNode` with the rest of the file, so it is the easiest piece to move into its own module, and doing that first would shrink the file before the harder split of `selectPhysicalNodeFromPlan`.
+
+## Update (review of `or-of-key-tuples-seek`)
+
+`wc -l packages/quereus/src/planner/rules/access/rule-select-access-path.ts` → 2073 lines (1950 before that ticket). The new composite multi-seek key builder — `compositeSeekKeys` with `SeekDimension`, `columnDimension`, `tupleInDimension`, `seekDimensions`, `assembleSeekTuple`, plus the existing `cartesianProduct` and `reduceLiteralSeekTuples` — is a second self-contained piece: it depends only on `equalitySeekKey`, `literalFromValue` and `columnScalarType`, so it can move to its own module alongside the module-listed seek arm.

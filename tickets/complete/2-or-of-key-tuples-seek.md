@@ -1,4 +1,4 @@
-description: A query matching a list of multi-column keys, written as "(a = 1 and b = 2) or (a = 3 and b = 4) or …", now looks each key up in a matching index instead of reading the whole table. Review the new key-list constraint, the planner and memory-module changes, and two fixes outside the original plan that the feature needed.
+description: A query matching a list of multi-column keys, written as "(a = 1 and b = 2) or (a = 3 and b = 4) or …", now looks each key up in a matching index instead of reading the whole table. Built, reviewed and complete.
 prereq: memory-prefix-in-multi-seek
 architecture: docs/module-authoring.md
 files:
@@ -12,7 +12,7 @@ files:
   - packages/quereus/src/index.ts (exports)
   - docs/module-authoring.md, docs/optimizer-fd.md, docs/memory-table.md, docs/optimizer-rules.md, docs/design-isolation-layer.md, docs/plugins.md
 ----
-# Review: seek an OR of whole-key conjunctions as a list of key tuples
+# Complete: seek an OR of whole-key conjunctions as a list of key tuples
 
 ## What was built
 
@@ -68,4 +68,28 @@ Ran: `yarn build`, `yarn typecheck`, `yarn lint`, `yarn test` (all workspaces gr
 
 ## Review findings
 
-(to be filled by the reviewer)
+Reviewed the diff of `ticket(implement): or-of-key-tuples-seek` before the handoff. `yarn build`, `yarn lint` and `yarn test` (all workspaces) pass after the review edits; the logic file also passes under `--store`.
+
+**Checked and correct (by reading and by probe against the built dist):**
+- Correctness across shapes: keys written b-first; an index on `(b, a)`; three-column keys over a two-column index; `a = 1 and (key OR)` (partial pick, OR re-checked); `a in (1, 2) and (key OR)`; mixed literal/parameter components; single-value `in (1)` components; text and real literals against integer columns; a `cast(a as integer)` column operand; two key ORs on overlapping columns; a key OR plus a range or an equality on another index column; `limit 1` with full and partial keys; a correlated subquery seeking per outer row; composite primary key with `update` through the shape. All returned the right rows.
+- Ordering: a primary-key multi-seek over out-of-order literal keys claims `(a, b)` order, and a `StreamAggregate` over it grouped correctly, so the runtime visits keys in index order. That claim is pre-existing behaviour of the composite `in` multi-seek, not new here.
+- Collation cover: a key list over a two-column NOCASE index of BINARY columns seeks and re-checks the OR once. `classifyCollationCover` can list the same `TUPLE_IN` twice (once per seek column), but `combineResidualExpressions` dedupes by identity, so no duplicate Filter.
+- Isolation layer: in a transaction that updates one row out of the key window, another into it, deletes one and inserts one, both literal and bound key lists returned exactly the staged-merged rows. `buildMultiSeekWindowMatcher` falls back to the per-column reading for any multi-seek whose entries are not uniform EQ groups (prefix + range), which is the old exact behaviour.
+- Extractor: branches with a residual conjunct, a repeated column, a range, or a nested multi-value `in` all leave the OR residual (completeness loss only).
+- Scalar CSE gate: `isColumnConstantPredicate` is worst-case quadratic on a wide OR that is *not* all column-constant (each level re-walks its left subtree); about 260k node visits at 512 branches, not worth a note. Column-to-column comparisons (including correlated ones) are still shared.
+- Modules that blanket-claim filters only do so for an empty result, so none claims a `TUPLE_IN` it doesn't serve.
+
+**Found and fixed in this pass:**
+- `docs/optimizer.md` still listed the seek-family operators and the OR collapses without `TUPLE_IN`; updated both passages to match `docs/module-authoring.md`.
+- No test pinned the one branch where a missed re-check would return wrong rows (a coarser index over-fetching case variants). Added a results case to `test/logic/07.9.2-or-of-key-tuples.sqllogic`; passes on memory and store.
+
+**Tripwires parked:**
+- `reduceLiteralSeekTuples` pairwise dedup is quadratic and now sees hundreds of tuples: `NOTE:` at the function (`rule-select-access-path.ts`).
+- Existing notes from implement stand: `collectAssociative` (planning cost of wide ORs) and the isolation window matcher's linear key scan.
+
+**Filed / appended:**
+- `rule-select-access-path.ts` measured at 2073 lines (`wc -l`, was 1950). Appended to the existing `debt-access-path-seek-selection-is-one-giant-function` backlog ticket, naming `compositeSeekKeys` and its dimension helpers as a self-contained extraction candidate. No new ticket.
+
+**Tests reviewed:** the extractor negative case, the two `inCount` plan tests and the isolation leak reproduction each pin a distinct contract with real branching; kept all. Nothing cut.
+
+**Not covered / accepted as stated in the handoff:** the `orderingClaimSurvivesCollation` `TUPLE_IN` arm stays unverified by test (the memory module never claims order over a handled `TUPLE_IN`, so the arm is unreachable in-tree today). `yarn test:store` was not re-run in full; only the changed logic file was run under `--store`, since review changes outside it are docs and a comment.

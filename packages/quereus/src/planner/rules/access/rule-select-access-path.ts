@@ -1760,6 +1760,9 @@ function reduceLiteralSeekValues(values: readonly SqlValue[]): SqlValue[] {
  * binary comparator; literal-only, same subset rationale as the scalar case.
  */
 function reduceLiteralSeekTuples(tuples: readonly SqlValue[][]): SqlValue[][] {
+	// NOTE: pairwise dedup, quadratic in the key count; key-list ORs now feed it hundreds of
+	// tuples (512 planned no slower than the bound form). If it shows in planning profiles,
+	// sort under compareSqlValues and drop adjacent equals.
 	const result: SqlValue[][] = [];
 	for (const tuple of tuples) {
 		if (tuple.some(v => v === null)) continue;

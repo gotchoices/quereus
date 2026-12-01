@@ -446,8 +446,8 @@ claimed filter stays in the plan only if `rule-select-access-path` turns it into
 key or bound (`FilterInfo.constraints`) or reattaches it above the scan.
 
 A module may set `handledFilters[i] = true` only for a filter it will actually apply.
-For the seek-family operators (`=`, `IN`, `<`, `<=`, `>`, `>=`, `OR_RANGE`) the planner
-consumes at most one filter per column per role — the first `=`, the first lower bound,
+For the seek-family operators (`=`, `IN`, `TUPLE_IN`, `<`, `<=`, `>`, `>=`, `OR_RANGE`) the planner
+consumes at most one filter per column per role — the first equality, the first lower bound,
 the first upper bound, **in `request.filters` order**. Claim positionally: mark the first
 match, leave redundant same-column same-role filters unhandled so they survive as a
 residual `Filter`. The planner reattaches any claimed filter it did not consume
@@ -782,7 +782,8 @@ if (shouldCache(node, context)) {
 ## Current limitations
 
 - **OR predicate extraction across different indexes** remains a residual filter. The
-  same-column collapses (OR-of-equalities ⇒ `IN`, OR-of-ranges ⇒ `OR_RANGE`) are
+  same-column collapses (OR-of-equalities ⇒ `IN`, OR-of-ranges ⇒ `OR_RANGE`) and the
+  same-columns key list (OR of whole-key equality conjunctions ⇒ `TUPLE_IN`) are
   implemented and gated on matching disjunct collation. Tracked by
   `tickets/backlog/known/4-or-to-union-rewriting.md`.
 - **An OR branch with two conditions on the same bound** (`(a > 7 and a > 5) or a < 1`,
