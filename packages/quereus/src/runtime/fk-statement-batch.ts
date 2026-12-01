@@ -70,6 +70,9 @@ const RESTRICT_BATCH_CHUNK = 500;
 /** Most keys one batched action statement carries; chunk sizes are the powers of two up to it. */
 const ACTION_BATCH_CHUNK_MAX = 512;
 
+/** Most keys one batched action statement carries for a composite key; see {@link actionKeysPerStatement}. */
+const COMPOSITE_ACTION_CHUNK_MAX = 16;
+
 /** Most moves one batched ON UPDATE CASCADE statement maps for a one-column key; see {@link cascadeMovesPerStatement}. */
 const CASCADE_UPDATE_CHUNK_MAX = 64;
 
@@ -226,12 +229,9 @@ export function accumulateFkBatchKeys(
  * textual order: `<op> in (?, …)` for a one-column key, an OR of `(<a op> = ? and <b op> = ?)`
  * for a composite one. Each operand compares under the key's collation and each parameter
  * carries the key's type ({@link FkColumnMatch}), exactly as the per-row `<op> = ?` does.
+ * The composite shape is load-bearing: the constraint extractor collapses an OR of whole-key
+ * conjunctions into one list of key tuples, which a child index on the key columns seeks.
  */
-// NOTE: the planner does not serve a composite key's OR of conjunctions with index seeks: it
-// scans the whole child table and tests every term per row. The action flush therefore sends
-// composite keys one per statement ({@link actionKeysPerStatement}); the RESTRICT flush still
-// sends them wide, which wins on an unindexed child and loses on an indexed one. Ticket
-// `or-of-key-tuples-seek` tracks the planner side.
 function batchedKeyMatch(matches: readonly FkColumnMatch[], tuples: readonly (readonly SqlValue[])[]): { where: string; params: SqlValue[] } {
 	if (matches.length === 1) {
 		return {
@@ -375,8 +375,7 @@ async function flushCascadeUpdate(
 	// NOTE: the single statement tries the CASE branches in order for every child row it matches,
 	// so a re-key of N parents whose new keys meet later old keys costs O(children × N)
 	// comparisons (a chained re-key of 2,000 parents with one child each: about 2 s on the memory
-	// module, where per-row statements overflowed the stack), and a composite key's
-	// OR-of-conjunctions `where` scans the whole child table. Reachable only through a referenced
+	// module, where per-row statements overflowed the stack). Reachable only through a referenced
 	// key that is not unique, or one the foreign key compares more loosely than the parent's own
 	// uniqueness. If large such re-keys show up, switch to two passes: read the matched children's
 	// keys first, then update them by primary key.
@@ -392,10 +391,14 @@ async function flushCascadeUpdate(
 }
 
 /**
- * Most moves one ON UPDATE CASCADE statement carries. A composite key goes one per statement, as
- * its other actions do ({@link actionKeysPerStatement}), and the mapping collapses to the per-row
- * `SET a = ?, b = ?`. A one-column key's mapping CASE is tried branch by branch for every child row
- * the statement matches, so the chunk size trades statements against branches tried. Measured on
+ * Most moves one ON UPDATE CASCADE statement carries. A composite key goes one per statement, so
+ * the mapping collapses to the per-row `SET a = ?, b = ?`. Its `where` would seek as a list of key
+ * tuples, as the other actions' does ({@link actionKeysPerStatement}); the limit is the mapping,
+ * which for several moves is a searched CASE per key column (`case when a = ? and b = ? then …`),
+ * measured about four times dearer per branch tried than the simple CASE a one-column key gets
+ * (see `simpleCaseCascadeSet`, runtime/foreign-key-actions.ts). A one-column key's mapping CASE is
+ * tried branch by branch for every child row the statement matches, so the chunk size trades
+ * statements against branches tried. Measured on
  * the memory module, re-keying 2,000 parents of an indexed child: against per-row statements, 64
  * moves per statement cut the cascade's own cost (the run minus the same parent and child updates
  * with `foreign_keys` off) by 57% with one child per parent and 37% with five; 16 measured
@@ -477,16 +480,32 @@ function findSortedKey(sorted: readonly KeyChunk[], key: readonly SqlValue[], co
 }
 
 /**
- * Most keys one action statement carries for a key matching `matches`: up to
- * {@link ACTION_BATCH_CHUNK_MAX} for a one-column key, which `in (…)` matches with index
- * seeks; one for a composite key, whose multi-key OR form scans the whole child table (see
- * the NOTE at {@link batchedKeyMatch}) — measured on the memory module at about 20× the
- * per-key cost over an indexed 40,000-row child. One key per statement is the per-row
- * statement shape, so a composite key keeps today's index seek and its statement-level
- * semantics, and pays one statement per distinct parent key.
+ * Most keys one action statement carries for a key matching `matches`.
+ *
+ * A one-column key goes up to {@link ACTION_BATCH_CHUNK_MAX}: `in (…)` seeks a child index and
+ * tests membership in one set per row. A composite key's OR of whole-key conjunctions seeks a
+ * child index on its columns as a list of key tuples, but its cost grows with the chunk in two
+ * places a set does not: planning the OR (about 300 ms at 512 keys on the memory module, paid
+ * once per statement shape), and, when the child index covers only part of the key (`(a)` for a
+ * key `(a, b)`), re-checking the whole OR on every row the seek fetches. Measured on the built
+ * package, `delete from p where a < 1000` cascading over 1,000 composite keys into a
+ * 40,000-row child (medians of fresh processes): one key per statement took 152 ms on the
+ * memory module with the child indexed on `(a, b)` and 155 ms on `(a)` (LevelDB 1,408 / 1,401
+ * ms); 16 keys took 111 / 138 ms (LevelDB 1,063 / 1,110 ms), and stayed ahead with a warm
+ * statement cache (92 / 115 ms against 126 / 130); 512 took 344 / 3,099 ms cold and 91 / 2,433
+ * ms warm. An unindexed child pays one scan per chunk instead of one per key: 27 s at one key,
+ * 8 s at 16, 16 s at 512 (every row tests every branch of its chunk).
+ *
+ * A composite key with a match that does not compare the bare child column
+ * ({@link FkColumnMatch.comparesBareChildColumn}) stays at one key per statement.
  */
+// NOTE: such a key's OR does not collapse to a key-tuple seek, so a chunk scans the child table,
+// while the per-key `a = ? and b collate nocase = ?` still seeks an index on the key's leading
+// bare columns. Batching it would win only on a child with no index usable on those columns; if
+// bulk deletes against such children show up slow, read the child's indexes here and batch then.
 function actionKeysPerStatement(matches: readonly FkColumnMatch[]): number {
-	return matches.length === 1 ? ACTION_BATCH_CHUNK_MAX : 1;
+	if (matches.length === 1) return ACTION_BATCH_CHUNK_MAX;
+	return matches.every(m => m.comparesBareChildColumn) ? COMPOSITE_ACTION_CHUNK_MAX : 1;
 }
 
 /**

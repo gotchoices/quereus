@@ -1321,6 +1321,15 @@ describe('StoreModule predicate pushdown', () => {
 
 				it('parameter-bound cross-product with a NULL component drops only that tuple', async () =>
 					expect(await ids(`select id from ct where a in (?, ?) and b in (?, ?) order by id`, [1, null, 10, 20])).to.deep.equal([1, 2]));
+
+				it('an OR of whole keys is claimed as one key list: one seek per pair, no residual', async () => {
+					// The cross product of the columns' values would be six keys and would need the
+					// OR kept above the seek to drop (1, 10), (2, 20) and (3, 20).
+					const q = `select id from ct where (a = 1 and b = 20) or (a = 2 and b = 10) or (a = 3 and b = 10) order by id`;
+					expect(await planProperties(q)).to.match(/idx=ix_ab\(\d+\);plan=5;inCount=3;seekWidth=2/);
+					expect(await planOps(q)).to.not.match(/FILTER/);
+					expect(await ids(q)).to.deep.equal([2, 3, 5]);
+				});
 			});
 
 			it('an IN list over the multi-seek cap declines to scan + residual and stays correct', async () => {
@@ -1703,7 +1712,7 @@ describe('StoreModule predicate pushdown', () => {
 				const plan = planFor('costed', [{
 					columnIndex: 1, op: 'IN', usable: true, runtimeSet: { maxCount: 1001 },
 				}], 1000);
-				expect(plan.explains, 'declined by the seek cap').to.match(/cost-only; IN cross-product/);
+				expect(plan.explains, 'declined by the seek cap').to.match(/cost-only; seek-key count 1001 exceeds the 1000-seek cap/);
 				expect(plan.indexName, 'so it advertises no seek').to.be.undefined;
 				expect(plan.handledFilters).to.deep.equal([false]);
 				expect(plan.rows).to.equal(100);
@@ -1942,6 +1951,26 @@ describe('StoreModule predicate pushdown', () => {
 
 			it('a no-match cross-product yields no rows', async () =>
 				expect(await abs(`select a, b from c where a in (9) and b in (10, 20)`)).to.deep.equal([]));
+
+			it('an IN beside a bound on the leading key column stays correct', async () =>
+				// Claiming the bound used to make the engine seek the IN as a one-column
+				// `_primary_` multi-seek, which `scanMultiSeekPrimary` rejects as malformed.
+				expect(await abs(`select a, b from c where a in (1, 3) and a > 0 order by a, b`)).to.deep.equal(['1/10', '1/20', '3/10']));
+
+			it('an OR of whole keys multi-seeks the key; one over part of a longer key does not', async () => {
+				const whole = `select a, b from c where (a = 1 and b = 20) or (a = 3 and b = 10) order by a, b`;
+				expect(await planProperties(whole)).to.match(/idx=_primary_\(0\);plan=5;inCount=2;seekWidth=2/);
+				expect(await abs(whole)).to.deep.equal(['1/20', '3/10']);
+
+				// `scanMultiSeekPrimary` serves whole keys only, so a key list pinning two of three
+				// members must fall through to the scan with the OR kept as a residual.
+				await db.exec(`create table c3 (a integer, b integer, x integer, primary key (a, b, x)) using store`);
+				await db.exec(`insert into c3 values (1, 10, 0), (1, 10, 1), (1, 20, 0), (2, 10, 0)`);
+				const part = `select a, b from c3 where (a = 1 and b = 10) or (a = 2 and b = 10) order by a, b, x`;
+				expect(await planProperties(part)).to.match(/idx=_primary_\(0\);plan=0/);
+				expect(await planOps(part)).to.match(/FILTER/);
+				expect(await abs(part)).to.deep.equal(['1/10', '1/10', '2/10']);
+			});
 
 			it('a PARTIAL pin keeps the pre-existing scan + residual', async () => {
 				// Only the leading key column is pinned, so there is no whole-key tuple to

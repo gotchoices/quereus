@@ -22,6 +22,7 @@ import type {
 	BestAccessPlanResult,
 	ColumnStatistics,
 	Database,
+	EqualityPrefix,
 	OrderingSpec,
 	PredicateConstraint,
 	TableIndexSchema,
@@ -31,12 +32,13 @@ import type {
 import {
 	AccessPlanBuilder,
 	combineConjunctive,
-	equalitySeekKeyCount,
+	equalityRoleFilterIndex,
 	equalityServesKeyColumn,
 	hasSemanticOrdering,
 	isMultiValueEquality,
 	nullSafeOrderingPrefixLength,
 	rangeServesKeyColumn,
+	resolveEqualityPrefix,
 	reversedIndexDescriptor,
 	selectivityFromHistogram,
 } from '@quereus/quereus';
@@ -56,30 +58,32 @@ import {
 } from './pk-key-resolution.js';
 
 /**
- * Planner-side constraint operator groups, as `BestAccessPlanRequest.filters` spells
- * them. Kept as one source of truth for the access-plan code below: {@link computeBestAccessPlan}
- * classifies each pushed filter with these, and {@link tryIndexAccessPlan} claims a filter as
- * handled only when it falls in the group the engine's access-path rule will consume.
- *
- * An IN is N equalities served as one multi-seek (`plan=5`), whether its members are a
- * literal list or a runtime-valued set — so EVERY equality arm here, primary key and
- * secondary index alike, fills its equality roles from this group. (The primary-key arms
- * used to keep a `'='`-only group, on the reasoning that a `_primary_` multi-seek's
- * emission order would break the isolation layer's primary-key merge. Both halves of that
- * are now false: the merge bug was fixed as `bug-isolation-multiseek-merge-order`, and
- * `StoreTableScan.scanMultiSeekPrimary` emits ascending by encoded data key — which IS
- * primary-key order — specifically to satisfy it.)
+ * The equality role on a column, as opposed to the bound operator groups below. Its filter is
+ * the engine's shared pick ({@link equalityRoleFilterIndex}): the first usable `=`, well-formed
+ * `IN` (a non-empty literal list or a runtime-valued set) or `TUPLE_IN` listing the column —
+ * the pick `rule-select-access-path` seeks on. An IN is N equalities and a `TUPLE_IN` a list
+ * of whole keys, each served as one multi-seek (`plan=5`), so EVERY equality arm here, primary
+ * key and secondary index alike, fills its equality roles through this one pick. (The
+ * primary-key arms used to keep a `'='`-only group, on the reasoning that a `_primary_`
+ * multi-seek's emission order would break the isolation layer's primary-key merge. Both
+ * halves of that are now false: the merge bug was fixed as
+ * `bug-isolation-multiseek-merge-order`, and `StoreTableScan.scanMultiSeekPrimary` emits
+ * ascending by encoded data key — which IS primary-key order — specifically to satisfy it.)
  */
-const EQ_OR_IN_OPS = ['=', 'IN'] as const;
+const EQUALITY_ROLE = 'equality';
+
+/** What fills a {@link SeekRole}: the {@link EQUALITY_ROLE}, or the first filter with one of these bound operators. */
+type RoleOps = typeof EQUALITY_ROLE | readonly string[];
 
 const LOWER_BOUND_OPS = ['>', '>='] as const;
 
 const UPPER_BOUND_OPS = ['<', '<='] as const;
 
 /**
- * Ceiling on the seek keys a single IN-list multi-seek may claim (the cross-product
- * for a composite seek). Above it the plan declines to cost-only — residual retained,
- * answer right, only the speed-up lost. The FK RESTRICT batch chunks at 500 keys, so
+ * Ceiling on the seek keys a single multi-seek may claim: an IN list's length, a key-tuple
+ * list's tuple count, and for a composite seek the product of those over the distinct
+ * picked filters. Above it the plan declines to cost-only — residual retained, answer
+ * right, only the speed-up lost. The FK batches send at most 512 keys per statement, so
  * 1000 leaves headroom while stopping an `a in (1..100) and b in (1..100)` 10k-seek
  * explosion.
  */
@@ -367,10 +371,10 @@ interface IndexPlanCandidate {
 	statsBacked: boolean;
 }
 
-/** One (column, operator-group) slot that the access-path rule fills from a single filter. */
+/** One (column, role) slot that the access-path rule fills from a single filter. */
 interface SeekRole {
 	colIdx: number;
-	ops: readonly string[];
+	ops: RoleOps;
 }
 
 /**
@@ -389,6 +393,7 @@ interface SeekRole {
  * Claiming must therefore be POSITIONAL and match the rule's first-match pick: claiming the
  * tighter-but-later duplicate instead would be actively wrong (the rule would still seek on
  * the earlier one). Any later duplicate stays unhandled so it survives in the residual Filter.
+ * A `TUPLE_IN` that fills the equality role on several columns is one claim.
  */
 function claimFirstPerRole(
 	filters: readonly PredicateConstraint[],
@@ -403,32 +408,33 @@ function claimFirstPerRole(
 }
 
 /**
- * Position in `filters` of the filter that fills the (`colIdx`, `ops`) role, or -1: the
- * FIRST filter on the column with an operator in the group, which is the pick
- * `rule-select-access-path` seeks on. Every positional decision in this file (claiming,
- * equality pins, the range collation gate, the histogram-priced bound) goes through it, so
- * the filter judged is always the filter served.
+ * Position in `filters` of the filter that fills the (`colIdx`, `ops`) role, or -1: for the
+ * {@link EQUALITY_ROLE} the engine's shared pick, else the FIRST filter on the column with an
+ * operator in the group — in both cases the pick `rule-select-access-path` seeks on. Every
+ * positional decision in this file (claiming, equality pins, the range collation gate, the
+ * histogram-priced bound) goes through it, so the filter judged is always the filter served.
  *
- * An 'IN' fills an equality role only when well-formed (a non-empty literal list or a
- * runtime-valued set, {@link equalitySeekKeyCount}). The rule's pick applies the same shape
- * gate, so a malformed IN is neither claimed here nor seeked there and survives as a residual.
+ * A malformed `IN` or `TUPLE_IN` ({@link equalitySeekKeyCount} null) fills no equality role.
+ * The rule's pick applies the same shape gate, so it is neither claimed here nor seeked there
+ * and survives as a residual.
  */
 function firstRoleFilterIndex(
 	filters: readonly PredicateConstraint[],
 	colIdx: number,
-	ops: readonly string[],
+	ops: RoleOps,
 ): number {
-	return filters.findIndex(f =>
-		f.columnIndex === colIdx && ops.includes(f.op)
-		&& (f.op !== 'IN' || equalitySeekKeyCount(f) !== null));
+	if (ops === EQUALITY_ROLE) return equalityRoleFilterIndex(filters, colIdx);
+	return filters.findIndex(f => f.columnIndex === colIdx && ops.includes(f.op));
 }
 
 /**
  * Whether a range seek may walk key column `keyCol` for the bounds `filters` carries on it,
  * as far as the predicate's collation decides it ({@link rangeServesKeyColumn}). True when
  * the column has a lower or an upper bound, the first of each that is present compares under
- * `keyCol`'s own collation, and the column's first equality, if it has one, may seek it
- * ({@link equalityServesKeyColumn}).
+ * `keyCol`'s own collation, and the column's equality pick, if it has one, may seek it
+ * ({@link equalityServesKeyColumn}). A `TUPLE_IN` listing the column is such a pick, judged
+ * under its own collation for this column, as `MemoryTableModule`'s `blockedByUnservedEquality`
+ * judges it.
  *
  * All or nothing per column, because the rule builds every role it finds on a handled
  * column: claiming the lower bound would have it build the upper too, and claiming a bound
@@ -440,7 +446,7 @@ function rangeServedOn(
 	filters: readonly PredicateConstraint[],
 	keyCol: TableIndexSchema['columns'][number],
 ): boolean {
-	const eq = firstRoleFilterIndex(filters, keyCol.index, EQ_OR_IN_OPS);
+	const eq = firstRoleFilterIndex(filters, keyCol.index, EQUALITY_ROLE);
 	if (eq >= 0 && !equalityServesKeyColumn(filters[eq], keyCol)) return false;
 	const bounds = [LOWER_BOUND_OPS, UPPER_BOUND_OPS]
 		.map(ops => firstRoleFilterIndex(filters, keyCol.index, ops))
@@ -455,49 +461,40 @@ function rangeRoles(colIdx: number): SeekRole[] {
 
 /**
  * The one equality role each seek column of an equality/prefix seek fills — filled by a
- * `'='` or a well-formed `IN` alike, on the primary-key arms and the secondary-index arm
- * identically (see the note on {@link EQ_OR_IN_OPS}).
+ * `'='`, a well-formed `IN` or a `TUPLE_IN` alike, on the primary-key arms and the
+ * secondary-index arm identically (see the note on {@link EQUALITY_ROLE}).
  */
 function equalityRoles(colIdxs: readonly number[]): SeekRole[] {
-	return colIdxs.map(colIdx => ({ colIdx, ops: EQ_OR_IN_OPS }));
-}
-
-/** The equality-pinned leading run of a key column list, with its seek arithmetic. */
-interface EqualityPins {
-	/** The pinned leading columns, in the order they were asked for. */
-	readonly cols: readonly number[];
-	/** Cross-product of the per-column seek-key counts (1 for a plain '='). */
-	readonly seekKeyCount: number;
-	/** true ⇒ delivered as a `plan=5` multi-seek, not a single point read. */
-	readonly isMultiSeek: boolean;
-	/**
-	 * true ⇒ every pin compares under its key column's own collation
-	 * ({@link rangeServesKeyColumn}), not merely a finer one. A prefix-range seek needs it:
-	 * the rule checks a prefix-range's prefix equalities as range bounds, so a BINARY pin over
-	 * a NOCASE key column would have the whole seek declined.
-	 */
-	readonly collationsExact: boolean;
+	return colIdxs.map(colIdx => ({ colIdx, ops: EQUALITY_ROLE }));
 }
 
 /**
- * The longest LEADING run of `keyColumns` whose every column carries a filter that can fill
- * an equality role on it, and what that run costs to seek.
+ * The equality-pinned leading run of a key column list, with its seek arithmetic
+ * ({@link EqualityPrefix}: `picks`, `seekKeyCount`, `isMultiSeek`, `collationsExact`), plus
+ * the table columns it pins.
+ */
+interface EqualityPins extends EqualityPrefix {
+	/** The pinned leading key columns' table column indexes, in key order; parallel to `picks`. */
+	readonly cols: readonly number[];
+}
+
+/**
+ * The longest LEADING run of `keyColumns` pinned by equality, and what that run costs to seek:
+ * the engine's {@link resolveEqualityPrefix}, so this module's claim and
+ * `rule-select-access-path`'s per-column pick cannot disagree. Per column the pin is the
+ * {@link EQUALITY_ROLE} pick; the run stops at a column with none, or whose pick compares under
+ * a collation coarser than, or incomparable with, the key column's (`b = 'x' collate nocase`
+ * over a BINARY key would under-fetch, so the rule declines it). That filter stays unclaimed
+ * and becomes a residual; every consumer of `cols` (claiming, the row estimate, the ordering
+ * advertisement's pinned set, the seek columns) is gated by the stop without a check of its own.
  *
- * Per column the pin is the FIRST such filter ({@link equalitySeekKeyCount} — a `'='`, a
- * non-empty literal `IN`, or a runtime-valued `IN` set). That is the same positional pick
- * {@link claimFirstPerRole} claims and `rule-select-access-path`'s `eqBySeekCol` seeks on,
- * so this module's claim and the rule's pick cannot disagree. A runtime-valued set
- * contributes its `maxCount` ceiling — the worst case the engine may deliver — so every
- * gate downstream judges the largest multi-seek it could ever be asked to perform.
- *
- * The run also stops at a column whose first equality compares under a collation coarser
- * than, or incomparable with, the key column's ({@link equalityServesKeyColumn} against
- * `keyCol.collation`, the collation the engine's index descriptor reports for that key).
- * `b = 'x' collate nocase` over a BINARY key matches both the `'X'` and `'x'` groups, so a
- * seek would under-fetch and the rule declines it. That filter stays unclaimed and becomes a
- * residual; every consumer of `cols` (claiming, the row estimate, the ordering
- * advertisement's pinned set, the seek columns) is gated by the stop without a check of its
- * own.
+ * `seekKeyCount` is the product over the distinct picked filters: a runtime-valued set
+ * contributes its `maxCount` ceiling (so every gate downstream judges the largest multi-seek
+ * it could be asked to perform), and a `TUPLE_IN` its tuple count once, however many columns
+ * it pins. A `TUPLE_IN` may pin only some of its columns (an index on `(a)` for keys over
+ * `(a, b)`): the rule then seeks the tuples projected onto the run and re-checks the whole
+ * predicate above the seek. `isMultiSeek` is NOT `seekKeyCount > 1`: a runtime-valued set is
+ * delivered as a `plan=5` multi-seek even at `maxCount === 1`.
  *
  * NOTE: only the FIRST equality per column counts, so `b = 'x' collate nocase and b = 'x'`
  * over a BINARY `b` offers no seek although the second equality could seek. Claiming the
@@ -507,32 +504,14 @@ interface EqualityPins {
  * ONE helper for both the primary-key arms ({@link resolvePrimaryKeyPins}, which needs the
  * run to cover the whole key) and the secondary-index arm (which takes whatever prefix it
  * gets): separate copies of this loop are how a `'='`-only PK arm and an IN-claiming index
- * arm drifted apart in the first place — see the note on {@link EQ_OR_IN_OPS}.
- *
- * `isMultiSeek` is NOT `seekKeyCount > 1`: a runtime-valued set is delivered as a `plan=5`
- * multi-seek even at `maxCount === 1`, so it must be judged as one rather than as the plain
- * point read its ceiling arithmetic would otherwise suggest. (`seekKeyCount > 1` implies
- * the flag — every factor above 1 is a multi-value equality — so the flag only ever *adds*
- * the `maxCount === 1` runtime-set case.)
+ * arm drifted apart in the first place — see the note on {@link EQUALITY_ROLE}.
  */
 function resolveEqualityPins(
 	filters: readonly PredicateConstraint[],
 	keyColumns: TableIndexSchema['columns'],
 ): EqualityPins {
-	const cols: number[] = [];
-	let seekKeyCount = 1;
-	let isMultiSeek = false;
-	let collationsExact = true;
-	for (const keyCol of keyColumns) {
-		const i = firstRoleFilterIndex(filters, keyCol.index, EQ_OR_IN_OPS);
-		if (i < 0 || !equalityServesKeyColumn(filters[i], keyCol)) break;
-		const pin = filters[i];
-		cols.push(keyCol.index);
-		seekKeyCount *= equalitySeekKeyCount(pin)!;
-		if (isMultiValueEquality(pin)) isMultiSeek = true;
-		if (!rangeServesKeyColumn(pin, keyCol)) collationsExact = false;
-	}
-	return { cols, seekKeyCount, isMultiSeek, collationsExact };
+	const prefix = resolveEqualityPrefix(filters, keyColumns);
+	return { ...prefix, cols: keyColumns.slice(0, prefix.picks.length).map(keyCol => keyCol.index) };
 }
 
 /**
@@ -897,6 +876,13 @@ function seekSurvivesVeto(
  * for `primaryKeyDefinition[0]` alone, so a claimed bound on a later member would be
  * silently dropped.
  *
+ * Also null when the leading member carries an `=` or `IN`. A claimed bound makes the rule
+ * seek that column's first `=` / `IN` instead (the positional contract), and only a
+ * multi-value `IN` can reach here (the prefix arm takes a single value first): the rule
+ * would build a one-column `_primary_` multi-seek, which `scanMultiSeekPrimary` refuses for a
+ * composite key. Checked on the raw filters rather than through {@link EQUALITY_ROLE}: an
+ * unclaimed `TUPLE_IN` ahead of the `IN` would hide it from that pick but not from the rule's.
+ *
  * Iteration is by PK key order (`StoreTable.scanPKRange`): the scan seeks to the window
  * start and stops at its end (`StoreTable.buildPKRangeBounds` derives the encoded bounds,
  * as a direction-agnostic `[gte, lt)` byte range, so `order by id desc` walks the same
@@ -921,6 +907,7 @@ function leadingPkRangePlan(
 	if (firstPkMember === undefined || pkOrderPreservingPrefix < 1) return null;
 	if (!rangeServedOn(request.filters, firstPkMember)) return null;
 	const firstPkColumn = firstPkMember.index;
+	if (request.filters.some(f => f.columnIndex === firstPkColumn && (f.op === '=' || f.op === 'IN'))) return null;
 
 	const { selectivity } = resolveArmEstimate(tableInfo, request.filters, 'range', [], firstPkColumn);
 	const rows = Math.max(1, Math.floor(estimatedRows * selectivity));
@@ -945,12 +932,13 @@ function leadingPkRangePlan(
  * `scanPKRange` walks forwards or backwards.
  *
  * The prefix is the leading equality run ({@link resolveEqualityPins}) cut at its first
- * multi-value pin (a multi-value `IN`, or any runtime-valued set). The cut is required:
- * `rule-select-access-path` turns a multi-value seek column into a `_primary_` multi-seek,
- * which `scanMultiSeekPrimary` serves only across the WHOLE key. So `a = 1 and b in (1, 2)`
- * over `(a, b, c)` seeks `a` and leaves the `IN` residual, and `a in (1, 2)` over `(a, b)`
- * offers no prefix at all. A full-length single-valued run never reaches here: the point
- * arm returned first.
+ * multi-value pin (a multi-value `IN`, any runtime-valued set, or a `TUPLE_IN`). The cut is
+ * required: `rule-select-access-path` turns a multi-value seek column into a `_primary_`
+ * multi-seek, which `scanMultiSeekPrimary` serves only across the WHOLE key. So
+ * `a = 1 and b in (1, 2)` over `(a, b, c)` seeks `a` and leaves the `IN` residual, and
+ * `a in (1, 2)` (or a key list over `(a, b)`) over `(a, b, c)` offers no prefix at all — the
+ * prefix `IN` is backlog `feat-store-primary-key-prefix-in-list-seek`. A full-length
+ * single-valued run never reaches here: the point arm returned first.
  *
  * The trailing bound on member `p` (the prefix length) mirrors the secondary
  * `prefixRange` arm in {@link tryIndexAccessPlan}. It needs a prefix that is
@@ -993,8 +981,7 @@ function pkPrefixPlan(
 ): BestAccessPlanResult | null {
 	const pk = tableInfo.primaryKeyDefinition;
 	const run = resolveEqualityPins(request.filters, pk);
-	const cut = run.cols.findIndex(colIdx =>
-		isMultiValueEquality(request.filters[firstRoleFilterIndex(request.filters, colIdx, EQ_OR_IN_OPS)]));
+	const cut = run.picks.findIndex(i => isMultiValueEquality(request.filters[i]));
 	// Re-resolved over the cut key rather than sliced, so `collationsExact` describes the
 	// members actually seeked.
 	const prefix = cut < 0 ? run : resolveEqualityPins(request.filters, pk.slice(0, cut));
@@ -1303,7 +1290,10 @@ function buildOrderingWalkPlan(
 
 /**
  * The `_primary_` multi-seek advertisement for a WHOLE-primary-key IN (`where pk in (…)`,
- * or a runtime-valued set on the PK), or null when a gate declines it.
+ * or a runtime-valued set on the PK), or a key list (`TUPLE_IN`) that, with any other
+ * equalities, pins every primary-key member, or null when a gate declines it. A key list
+ * over only part of the key never reaches here ({@link resolvePrimaryKeyPins} needs the whole
+ * key), so it falls through to the secondary-index and scan arms.
  *
  * `StoreTableScan.scanMultiSeekPrimary` is the runtime twin: it encodes one data key per
  * tuple, deduplicates, sorts ascending by encoded key, and point-reads each in bounded
@@ -1473,11 +1463,12 @@ function tryIndexAccessPlan(
 	// Mirrors MemoryTableModule.getAvailableIndexes (`if (idx.predicate) continue`).
 	if (index.predicate) return null;
 
-	// Contiguous leading-prefix equality → point/prefix seek. An IN filter counts as an
-	// equality here (it is N equalities, served as one multi-seek by
-	// StoreTable.scanMultiSeek); `inCount` is the cross-product of the per-column seek-key
-	// counts, matching the rule's seek-key count. See {@link resolveEqualityPins} for the
-	// positional pick, the predicate-collation stop and the runtime-set ceiling both arms share.
+	// Contiguous leading-prefix equality → point/prefix seek. An IN (N equalities) and a key
+	// list (`TUPLE_IN`, whole or partly covered by the prefix) count as equalities here, each
+	// served as one multi-seek by StoreTable.scanMultiSeek; `inCount` is the product of the
+	// distinct picked filters' seek-key counts, matching the rule's seek-key count. See
+	// {@link resolveEqualityPins} for the positional pick, the predicate-collation stop and the
+	// runtime-set ceiling both arms share.
 	const {
 		cols: eqCols,
 		seekKeyCount: inCount,
@@ -1601,7 +1592,7 @@ function tryIndexAccessPlan(
 	// Multi-seek declines. Cost-only keeps the residual, so the answer stays right
 	// and only the speed-up is lost.
 	if (inCount > MAX_MULTI_SEEK_KEYS) {
-		return costOnly(`cost-only; IN cross-product of ${inCount} exceeds the ${MAX_MULTI_SEEK_KEYS}-seek cap`);
+		return costOnly(`cost-only; seek-key count ${inCount} exceeds the ${MAX_MULTI_SEEK_KEYS}-seek cap`);
 	}
 	if (isMultiSeek && seekCols.some(colIdx => hasSemanticOrdering(tableInfo.columns[colIdx]?.logicalType))) {
 		// A plain EQ on a TIMESPAN/JSON column now seeks: `StoreTable.analyzeIndexAccess`

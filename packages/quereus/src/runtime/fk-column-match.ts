@@ -6,6 +6,7 @@ import { quoteIdentifier } from '../emit/ast-stringify.js';
 import { sqlValueIdentical } from '../util/comparison.js';
 import { foreignKeyColumnComparison } from '../planner/analysis/comparison-collation.js';
 import { PhysicalType, type CollationResolver } from '../types/logical-type.js';
+import { crossTypeCoercion } from '../types/comparison-coercion.js';
 
 // ---------------------------------------------------------------------------
 // FK column matching, shared by the per-row parent-side sites
@@ -44,6 +45,13 @@ export interface FkColumnMatch {
 	readonly keyParam: string;
 	/** Collation two parent key values must be equal under to be the same key for this FK; `undefined` ⇒ value identity. */
 	readonly keyEquality: string | undefined;
+	/**
+	 * The comparison reads the child column as stored: no `collate` on it, and the cross-type
+	 * routing converts the parameter rather than the column. Only then does the match pin the
+	 * child column for an index seek, and only then does an OR of whole-key matches collapse to
+	 * a key-tuple seek (the extractor's collation gate and its bare-column test both refuse it).
+	 */
+	readonly comparesBareChildColumn: boolean;
 }
 
 // NOTE: under the store module a plain `text primary key` parent reconciles to NOCASE at
@@ -59,6 +67,8 @@ export function fkColumnMatch(childCol: ColumnSchema, parentCol: ColumnSchema): 
 		childOperand: objectParentChildOperand(collated, childCol, parentCol),
 		keyParam: parentKeyParam(childCol, parentCol),
 		keyEquality: cmp.keyEquality,
+		comparesBareChildColumn: !cmp.childNeedsCollate
+			&& crossTypeCoercion(childCol.logicalType, parentCol.logicalType)?.side !== 'left',
 	};
 }
 

@@ -42,7 +42,7 @@ function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkC
 		const parentIdx = parentTable.columnIndexMap.get(ref.parentLogicalColumns[i].toLowerCase());
 		const parentCol = parentIdx === undefined ? undefined : parentTable.columns[parentIdx];
 		if (!childCol || !parentCol) {
-			return { childOperand: quoteIdentifier(ref.childLogicalColumns[i]), keyParam: '?', keyEquality: undefined };
+			return { childOperand: quoteIdentifier(ref.childLogicalColumns[i]), keyParam: '?', keyEquality: undefined, comparesBareChildColumn: true };
 		}
 		return fkColumnMatch(childCol, parentCol);
 	});

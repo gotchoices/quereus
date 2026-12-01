@@ -1184,8 +1184,8 @@ export abstract class StoreTableScan extends StoreTableBase {
 	 *
 	 * Reached from `computeBestAccessPlan`'s primary-key multi-seek arm
 	 * (store-module-access-plan.ts), which claims a whole-primary-key `IN` — literal list
-	 * or runtime-valued set — through `EQ_OR_IN_OPS` and advertises `_primary_` with every
-	 * PK column as its seek columns. That arm declines exactly the two shapes the
+	 * or runtime-valued set — or a key list (`TUPLE_IN`) pinning every PK column, and
+	 * advertises `_primary_` with every PK column as its seek columns. That arm declines exactly the two shapes the
 	 * {@link multiSeekMalformed} throws below assert against (over the seek cap, and a
 	 * semantic-ordering PK member), so a throw here means the plan and the scan disagreed.
 	 *

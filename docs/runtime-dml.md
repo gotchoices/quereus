@@ -332,7 +332,11 @@ deferred-maintenance flush (fail fast — skip wasted MV work) and before the st
 each FK's child table in ~500-key chunks (`fkcol in (?, …)`, or OR-of-conjunctions for a
 composite FK — plain SQL `=`/`IN` against the child column, plus an explicit `collate` when
 the key's collation differs from the child column's own, since a bound parameter carries
-none — so the probe compares exactly as the per-row `NOT EXISTS` does). A hit throws the same
+none — so the probe compares exactly as the per-row `NOT EXISTS` does). A composite FK's OR
+seeks a child index on its columns as a list of key tuples on both bundled modules (unless a
+column carries `collate`), but planning a 500-key OR costs about 200 ms on the memory module
+and each chunk is prepared afresh, so a 1,000-key composite RESTRICT delete spends most of its
+time planning (backlog `debt-fk-restrict-composite-probe-planning-cost`). A hit throws the same
 `FOREIGN KEY constraint failed: DELETE on '<parent>' violates RESTRICT from '<child>'`
 error and the statement savepoint unwinds every row — the same final state and error class
 as a per-row abort. The REPLACE-eviction path (`processEvictions`) always stays per-row.
@@ -411,15 +415,25 @@ key, the operand carrying `collate` when the key's collation differs from the ch
 and each `?` spelled `cast(? as <parent type>)` when the two columns' types differ (a scalar
 child of a JSON parent also casts the operand to `json`, so the object-valued key is not
 rejected as a scalar comparand; `FkColumnMatch` in `runtime/fk-column-match.ts`; see sql-constraints.md § 7.6 *Column types*).
-A one-column key's keys go in chunks of at most 512, each padded to a power of two by repeating
-its last key (see the internal statement cache above). A composite key's go one per statement
-(`actionKeysPerStatement`): the planner serves the OR form with a full scan of the child that
-tests every term per row, measured at about 20× the per-key cost over an indexed 40,000-row
-child, while one key is the per-row statement shape and seeks. Every statement is wrapped in
-`withFkCascadeReentry`, with a cancellation check between chunks and the statement's signal
-passed to the child statements. The one-column `in (…)` seeks on an index of the child column,
-including one where the child column leads a composite index (one prefix group per key). The
-composite key's OR form is the remaining planner gap, ticket `or-of-key-tuples-seek`.
+Keys go in chunks, each padded to a power of two by repeating its last key (see the internal
+statement cache above), of a size `actionKeysPerStatement` picks per key. A one-column key's go
+up to 512: the `in (…)` seeks on an index of the child column, including one where the child
+column leads a composite index (one prefix group per key). A composite key's go up to 16. The
+constraint extractor collapses its OR into one list of key tuples (`TUPLE_IN`, see
+[module-authoring.md](module-authoring.md)), which a child index on the key columns seeks one key
+at a time; an index on only a leading part of the key (`(a)` for a key `(a, b)`) seeks the keys'
+leading values and re-checks the OR on every row it fetches; an unindexed child is scanned once
+per chunk instead of once per key. The chunk stays small because a wide OR costs more where a
+set does not: planning it (about 300 ms at 512 keys on the memory module, once per statement
+shape) and that per-row re-check. Cascading 1,000 composite keys into a 40,000-row child took
+152 ms at one key per statement and 111 ms at 16 with the child indexed on `(a, b)`, 155 and
+138 ms with it indexed on `(a)` (LevelDB: 1,408 → 1,063 ms and 1,401 → 1,110 ms); at 512 keys
+the `(a)` case took 3,099 ms. A composite key with a column whose match does not compare the
+bare child column — it carries `collate`, or the type routing converts the child side
+(`FkColumnMatch.comparesBareChildColumn`) — goes one key per statement: its OR does not
+collapse, so a chunk would scan the child, while the per-key statement still seeks an index on
+the key's bare leading columns. Every statement is wrapped in `withFkCascadeReentry`, with a
+cancellation check between chunks and the statement's signal passed to the child statements.
 
 **ON UPDATE CASCADE** maps each child from its own parent's old key to that parent's new key
 (`flushCascadeUpdate`, statement text from `fkCascadeUpdateHead`, which the per-row action
@@ -445,7 +459,8 @@ row tries branches until one matches, so a one-column key's moves go at most 64 
 cascade's own cost against per-row statements by 57% with one child per parent and 37% with
 five, 512 by 46% and 22%, and a searched CASE at 512 cost more than per-row statements with five
 children. A composite key's moves go one per statement, where the mapping is the per-row
-`set a = ?, b = ?`.
+`set a = ?, b = ?`: its `where` would seek as a key list, but several moves need the searched
+CASE.
 
 Within one statement the mapping is simultaneous. Chunks run in order, though, so a chunk whose
 OLD key equals — under the key's equality, `FkColumnMatch.keyEquality` — the NEW key of an
@@ -457,8 +472,8 @@ key's uniqueness row by row cannot produce such a pair under the key's own compa
 earlier row would have collided with the later row's key, still in place. It takes a referenced
 key that is not unique, or a foreign key that compares more loosely than the parent's
 uniqueness (a NOCASE key over a BINARY unique column). The one statement costs O(children × N)
-comparisons for N moves, and a composite key's OR `where` scans the child; a tripwire `NOTE:`
-in `flushCascadeUpdate` covers the two-pass alternative.
+comparisons for N moves; a tripwire `NOTE:` in `flushCascadeUpdate` covers the two-pass
+alternative.
 
 Each child statement is itself a multi-row DELETE/UPDATE and batches its own keys, so depth
 costs one statement per chunk per key per level, and a self-referencing tree ends when a level
