@@ -443,6 +443,73 @@ describe('IsolationModule', () => {
 		});
 	});
 
+	describe('the overlay key index stays in step with the overlay', () => {
+		// A merged secondary-index read hides the committed rows whose keys are in a set kept up
+		// to date on each overlay write (ConnectionOverlayState.keyIndex). Each test builds that
+		// set with a secondary read, changes the overlay's rows outside the ordinary write path,
+		// and reads again: a stale set hides a committed row the overlay no longer stages, or
+		// shows one whose key moved under a deletion marker.
+		beforeEach(() => {
+			db.registerModule('isolated', new IsolationModule({ underlying: new MemoryTableModule() }));
+		});
+
+		async function rowsOf(sql: string): Promise<SqlValue[][]> {
+			return (await asyncIterableToArray(db.eval(sql))).map(row => Object.values(row));
+		}
+
+		it('rollback to a savepoint brings back a row deleted after it', async () => {
+			await db.exec(`create table users (id integer primary key, email text, name text) using isolated`);
+			await db.exec(`create index idx_email on users(email)`);
+			await db.exec(`insert into users values (1, 'a@x', 'A'), (2, 'b@x', 'B')`);
+
+			await db.exec('begin');
+			await db.exec(`update users set name = 'B2' where id = 2`); // the overlay pre-dates the savepoint
+			await db.exec('savepoint s');
+			await db.exec('delete from users where id = 1');
+			const byEmail = `select id from users where email = 'a@x'`;
+			expect(await rowsOf(byEmail)).to.deep.equal([]);
+
+			await db.exec('rollback to savepoint s');
+			expect(await rowsOf(byEmail)).to.deep.equal([[1]]);
+			await db.exec('rollback');
+		});
+
+		it('a failed statement un-stages the rows it wrote before failing', async () => {
+			await db.exec(`create table items (id integer primary key, grp text, code integer unique) using isolated`);
+			await db.exec(`create index idx_grp on items(grp)`);
+			await db.exec(`insert into items values (1, 'g', 10), (2, 'g', 20), (3, 'h', 21)`);
+
+			await db.exec('begin');
+			await db.exec(`insert into items values (4, 'g', 40)`); // the overlay pre-dates the statement
+			const byGroup = `select id, code from items where grp = 'g' order by id`;
+			expect(await rowsOf(byGroup)).to.deep.equal([[1, 10], [2, 20], [4, 40]]);
+
+			// Row 1 stages (10 → 11), then row 2 collides with row 3's code and the statement fails.
+			let err: unknown;
+			try { await db.exec(`update items set code = code + 1 where id in (1, 2)`); } catch (e) { err = e; }
+			expect(err).to.be.instanceOf(QuereusError);
+			expect(await rowsOf(byGroup)).to.deep.equal([[1, 10], [2, 20], [4, 40]]);
+			await db.exec('rollback');
+		});
+
+		it('an ALTER that moves a deleted row\'s key keeps the row hidden', async () => {
+			// No declared primary key: the key is every column, so the NULL → DEFAULT backfill moves
+			// the committed row's key, and the deletion marker moves with it.
+			await db.exec(`create table nk (x integer null default 0, y integer null) using isolated`);
+			await db.exec(`create index nk_y on nk(y)`);
+			await db.exec(`insert into nk (x, y) values (null, 1), (null, 2)`);
+
+			await db.exec('begin');
+			await db.exec('delete from nk where x is null and y = 1');
+			const byY = `select x, y from nk where y = 1`;
+			expect(await rowsOf(byY)).to.deep.equal([]);
+
+			await db.exec('alter table nk alter column x set not null');
+			expect(await rowsOf(byY)).to.deep.equal([]);
+			await db.exec('rollback');
+		});
+	});
+
 	describe('merged secondary-index key encoding (bigint / collation)', () => {
 		let isolatedModule: IsolationModule;
 

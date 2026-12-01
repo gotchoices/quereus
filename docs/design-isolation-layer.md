@@ -365,6 +365,7 @@ stack — hands back a handle indistinguishable from the writer's).
 
 1. Call `overlayConnection.rollbackToSavepoint(n)` to revert overlay changes
 2. The overlay module discards changes made after the savepoint
+3. Discard the key index of every overlay of the `Database` (see [Index Scan Merge](#index-scan-merge)); the next merged read rebuilds it
 
 ### Commit
 
@@ -556,8 +557,9 @@ detected and converted into an overwrite rather than a fresh insert.
 
 When scanning via secondary index:
 
-1. Full-scan the overlay ONCE. Collect the set of PKs it modified (tombstones included) and,
-   for each live (non-tombstone) row, keep it only if it satisfies the query's pushed
+1. Take the set of PKs the overlay modified (tombstones included) from the overlay's **key
+   index**, then full-scan the overlay ONCE and, for each live (non-tombstone) row, keep it
+   only if it satisfies the query's pushed
    constraints — the isolation layer re-applies that window itself (`buildConstraintMatcher`),
    because the overlay is never asked to resolve the scan's index name. That name may be one
    the underlying minted per plan (e.g. lamina's `_compound_v_0`), which no overlay declares.
@@ -578,6 +580,34 @@ When scanning via secondary index:
 4. Merge the two sorted streams by sort key:
    - Underlying row whose PK is in the modified set → skip (overlay shadows it)
    - Otherwise interleave overlay and underlying rows by sort key
+
+The modified set cannot come from an overlay index seek: an updated row sits in the overlay's
+indexes under its new values, and tombstones are in no overlay index (each copied index is
+narrowed to live rows). So it is maintained instead. The key index
+(`ConnectionOverlayState.keyIndex`, `overlay-key-index.ts`) holds the PK of every overlay
+row, live and tombstone. `IsolatedTable.writeOverlay`, the one path every overlay write in
+`IsolatedTable` takes, adds the key of each row a write puts in, and discards the whole index
+on any write that could take a key out. A discarded index is rebuilt by one overlay scan on
+the next merged read that needs it. Keys are only ever added to a live index. Discarding
+replaces the field and never mutates the old object, and each read probes a **snapshot**
+frozen when it starts. A statement that writes the table it is reading (a cascade, a
+key-changing update) therefore cannot hide a committed row from a read whose staged-row list
+was collected before the write. That matches the single up-front scan this replaced.
+
+The index is discarded on:
+
+- a delete (except the one that `restageAsTombstone` immediately writes back as a deletion
+  marker at the same key), a REPLACE that evicted other staged rows (`evictedRows`), an `ok`
+  that echoes no row, an update whose old key differs from the written row's, and any failed
+  or throwing write;
+- `rollback to savepoint`, including the statement savepoint a failed statement rolls back:
+  every overlay of that `Database` (`IsolationModule.invalidateOverlayKeyIndexes`);
+- `alter table`, `create index`, `drop index`: every overlay of the table, in a `finally`
+  (ALTER rewrites deletion markers outside `writeOverlay`, and `set collate` on a key column
+  changes the key encoding).
+
+Commit, rollback and the ALTER PRIMARY KEY overlay swap discard the overlay state, and the
+key index goes with it.
 
 The set of PKs modified in the overlay (used to exclude shadowed underlying rows)
 is keyed with the engine's canonical `serializeRowKey` encoder — one string
@@ -931,6 +961,12 @@ PK that has a tombstone in the overlay.
 - Same-PK REPLACE returns null instead of carrying the replaced row back to
   the DML executor, so FK CASCADE side-effects do not fire for replacements
   resolved through the isolation layer (tracked separately).
+- Merged secondary and unordered reads take the overlay's modified keys from a maintained key
+  index ([Index Scan Merge](#index-scan-merge)) rather than a per-read overlay scan. Cost:
+  memory proportional to the overlay, and one more structure every overlay write path must
+  keep in step (a path that cannot must invalidate). Declined alternative: probe the overlay
+  by primary key for each committed row the read returns. That needs no second structure, but
+  is slower than a set lookup for a large read over a small overlay, which is the common case.
 
 ---
 

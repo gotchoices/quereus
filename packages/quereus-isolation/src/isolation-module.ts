@@ -5,6 +5,7 @@ import { IsolatedTable } from './isolated-table.js';
 import { applyOverlayToUnderlying } from './flush.js';
 import { collectEntriesFromRows, collectOverlayEntries, iterateEffectiveRows, makePkKeySerializer, resolveTombstoneIndex, type OverlayEntry } from './overlay-rows.js';
 import { makeFullScanFilterInfo } from './filter-info.js';
+import { invalidateOverlayKeyIndex } from './overlay-key-index.js';
 import type { AlterMigrationHost } from './alter-migration.js';
 import {
 	applyPkRekeyMarkerDrops,
@@ -457,6 +458,37 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		if (!state) return;
 		await this.releaseOverlayTable(state);
 		this.connectionOverlays.delete(key);
+	}
+
+	/**
+	 * Discards the key index of every overlay staged against `db` (see
+	 * `ConnectionOverlayState.keyIndex`). Called on rollback to a savepoint, which restores
+	 * overlay rows outside `IsolatedTable`'s write path. Matched by the state's `db` rather
+	 * than by table name, so a renamed table's overlay is reached whichever `IsolatedTable`
+	 * owns the registered connection.
+	 */
+	invalidateOverlayKeyIndexes(db: Database): void {
+		for (const state of this.connectionOverlays.values()) {
+			if (state.db === db) invalidateOverlayKeyIndex(state);
+		}
+	}
+
+	/**
+	 * Runs one DDL against `schemaName.tableName`, then discards the key index of each of that
+	 * table's overlays, on every `Database`, whether the DDL succeeded or not. ALTER TABLE
+	 * rewrites overlay rows outside `IsolatedTable`'s write path (deletion markers dropped and
+	 * reinserted, a NOT NULL backfill that re-keys them) and `set collate` on a key column
+	 * changes the key encoding itself. Index DDL moves no keys today; it is included so the
+	 * rule stays "every DDL that touches overlays invalidates".
+	 */
+	private async invalidatingOverlayKeyIndexes<T>(schemaName: string, tableName: string, ddl: () => Promise<T>): Promise<T> {
+		try {
+			return await ddl();
+		} finally {
+			for (const key of this.connectionScopedKeys(this.connectionOverlays, schemaName, tableName)) {
+				invalidateOverlayKeyIndex(this.connectionOverlays.get(key)!);
+			}
+		}
 	}
 
 	/**
@@ -1324,6 +1356,18 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		indexSchema: IndexSchema,
 		rows?: IssuerRowSources,
 	): Promise<void> {
+		await this.invalidatingOverlayKeyIndexes(schemaName, tableName,
+			() => this.createIndexAndForward(db, schemaName, tableName, indexSchema, rows));
+	}
+
+	/** The body of {@link createIndex}. */
+	private async createIndexAndForward(
+		db: Database,
+		schemaName: string,
+		tableName: string,
+		indexSchema: IndexSchema,
+		rows?: IssuerRowSources,
+	): Promise<void> {
 		const state = this.getUnderlyingState(schemaName, tableName);
 		// An outer wrapper's row sources, if any, already name the rows; otherwise build our
 		// own from the issuing connection's overlay. Only a UNIQUE index judges rows.
@@ -1433,6 +1477,17 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * into — a silent divergence surfacing only as a commit-time rejection.
 	 */
 	async dropIndex(
+		db: Database,
+		schemaName: string,
+		tableName: string,
+		indexName: string
+	): Promise<void> {
+		await this.invalidatingOverlayKeyIndexes(schemaName, tableName,
+			() => this.dropIndexAndForward(db, schemaName, tableName, indexName));
+	}
+
+	/** The body of {@link dropIndex}. */
+	private async dropIndexAndForward(
 		db: Database,
 		schemaName: string,
 		tableName: string,
@@ -1599,6 +1654,18 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * so the atomic-abort guarantee above still holds.
 	 */
 	async alterTable(
+		db: Database,
+		schemaName: string,
+		tableName: string,
+		change: SchemaChangeInfo,
+		rows?: IssuerRowSources,
+	): Promise<TableSchema> {
+		return this.invalidatingOverlayKeyIndexes(schemaName, tableName,
+			() => this.alterTableAndOverlays(db, schemaName, tableName, change, rows));
+	}
+
+	/** The body of {@link alterTable}. */
+	private async alterTableAndOverlays(
 		db: Database,
 		schemaName: string,
 		tableName: string,

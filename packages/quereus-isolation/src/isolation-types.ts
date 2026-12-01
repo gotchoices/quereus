@@ -1,4 +1,5 @@
 import type { Database, TableIndexSchema as IndexSchema, VirtualTable, VirtualTableModule } from '@quereus/quereus';
+import type { OverlayKeyIndex } from './overlay-key-index.js';
 
 /** Partial-index predicate AST, as `IndexSchema`/`UniqueConstraintSchema` carry it. */
 export type Predicate = NonNullable<IndexSchema['predicate']>;
@@ -69,4 +70,15 @@ export interface ConnectionOverlayState {
 	 * rollback).
 	 */
 	poison?: { message: string };
+	/**
+	 * The primary keys of this overlay's rows, live and tombstone, which merged reads not
+	 * driven by the primary key use to decide which committed rows the overlay shadows.
+	 * Invariant: while defined, its key set equals the overlay's. `undefined` = stale; the
+	 * next merged read that needs it rebuilds it with one overlay scan. Every path that
+	 * could break the invariant either keeps it exact or invalidates (see
+	 * `overlay-key-index.ts` and `IsolatedTable.writeOverlay`).
+	 */
+	keyIndex?: OverlayKeyIndex;
+	/** Advanced by every invalidation and by every write made while `keyIndex` is stale. */
+	keyIndexEpoch?: number;
 }

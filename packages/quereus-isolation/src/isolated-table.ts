@@ -9,6 +9,7 @@ import type { MergeEntry, MergeConfig, SortKeyComparator } from './merge-types.j
 import { makeFullScanFilterInfo, makeSecondaryIndexEqSeekFilter } from './filter-info.js';
 import { type PkEquals, type PkKeyShape, EMPTY_PK_KEY_SHAPE, makePkKeyShape, pkEqualsFromShape, probeRowByPk } from './pk-probe.js';
 import { makePkKeySerializer } from './overlay-rows.js';
+import { type PkKeyOf, invalidateOverlayKeyIndex, recordOverlayKey, resolveOverlayKeyIndex } from './overlay-key-index.js';
 
 /** The cache entry served while `tableSchema` is still unpopulated; never mutated. */
 const EMPTY_PK_SHAPE_ENTRY: { shape: PkKeyShape; equals: PkEquals } = {
@@ -500,20 +501,21 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * For a stream with no describable order: the same PK exclusion, as a set merge.
 	 */
 	private async *mergedQuery(filterInfo: FilterInfo): AsyncGenerator<Row> {
-		const overlay = this.overlayTable;
-		if (!overlay) {
+		const state = this.getOverlayState();
+		if (!state) {
 			yield* this.underlyingTable.query!(filterInfo);
 			return;
 		}
+		const overlay = state.overlayTable;
 
 		const indexInfo = this.resolveScanIndex(filterInfo);
 
 		if (indexInfo.type === 'secondary') {
-			yield* this.mergedSecondaryIndexQuery(overlay, filterInfo, indexInfo);
+			yield* this.mergedSecondaryIndexQuery(state, filterInfo, indexInfo);
 			return;
 		}
 		if (indexInfo.type === 'unordered') {
-			yield* this.mergedUnorderedQuery(overlay, filterInfo);
+			yield* this.mergedUnorderedQuery(state, filterInfo);
 			return;
 		}
 
@@ -531,8 +533,8 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 *
 	 * Instead of position-based merging (which fails when overlay entries have
 	 * different index key values than the underlying rows they shadow), this:
-	 * 1. Full-scans the overlay ONCE, collecting all modified PKs and the non-tombstone
-	 *    data rows that fall inside the query's constraint window
+	 * 1. Takes the modified PKs from the overlay's key index and full-scans the overlay
+	 *    ONCE for the non-tombstone data rows that fall inside the query's constraint window
 	 * 2. Sorts the collected overlay rows by the scan's (indexKey, PK) sort key
 	 * 3. Queries underlying via secondary index, excluding modified PKs, and merges the
 	 *    sorted overlay rows in by sort key
@@ -546,17 +548,17 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * delta itself instead.
 	 */
 	private async *mergedSecondaryIndexQuery(
-		overlay: VirtualTable,
+		state: ConnectionOverlayState,
 		filterInfo: FilterInfo,
 		indexInfo: IndexScanInfo & { type: 'secondary' }
 	): AsyncGenerator<Row> {
-		if (!overlay.query) {
+		if (!state.overlayTable.query) {
 			yield* this.underlyingTable.query!(filterInfo);
 			return;
 		}
 
 		// Step 1: the modified PKs and the in-window staged rows.
-		const delta = await this.collectOverlayDelta(overlay, filterInfo);
+		const delta = await this.collectOverlayDelta(state, filterInfo);
 		const overlayRows = delta.rows;
 
 		// Step 2: sort the collected overlay rows by the merge's sort key. The full scan
@@ -606,13 +608,13 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * the overlay's in-window rows. The primary-key merge (`mergeStreams`) is never used
 	 * here, since its shadowing depends on the underlying emitting primary-key order.
 	 */
-	private async *mergedUnorderedQuery(overlay: VirtualTable, filterInfo: FilterInfo): AsyncGenerator<Row> {
-		if (!overlay.query) {
+	private async *mergedUnorderedQuery(state: ConnectionOverlayState, filterInfo: FilterInfo): AsyncGenerator<Row> {
+		if (!state.overlayTable.query) {
 			yield* this.underlyingTable.query!(filterInfo);
 			return;
 		}
 
-		const delta = await this.collectOverlayDelta(overlay, filterInfo);
+		const delta = await this.collectOverlayDelta(state, filterInfo);
 		for await (const underlyingRow of this.underlyingTable.query!(this.underlyingFilterInfoForMerge(filterInfo, []))) {
 			if (!delta.shadows(underlyingRow)) yield underlyingRow;
 		}
@@ -620,54 +622,62 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	}
 
 	/**
-	 * One full overlay scan collecting the primary keys the transaction modified AND its
-	 * in-window live rows — step 1 of every merge whose underlying stream is not in
-	 * primary-key order. The window filter is applied here, unconditionally: whether the
-	 * engine adds a residual Filter above the isolation scan depends on the underlying's
-	 * handledFilters, which the isolation layer does not control.
+	 * The primary keys the transaction modified AND its in-window live rows — step 1 of every
+	 * merge whose underlying stream is not in primary-key order. The window filter is applied
+	 * here, unconditionally: whether the engine adds a residual Filter above the isolation
+	 * scan depends on the underlying's handledFilters, which the isolation layer does not
+	 * control.
 	 *
-	 * The caller has checked `overlay.query` exists.
+	 * The modified keys come from a snapshot of the overlay's key index, taken before the
+	 * live-row scan, so both halves describe the overlay as of the same moment.
+	 *
+	 * The caller has checked `state.overlayTable.query` exists.
 	 */
-	private async collectOverlayDelta(overlay: VirtualTable, filterInfo: FilterInfo): Promise<OverlayDelta> {
+	private async collectOverlayDelta(state: ConnectionOverlayState, filterInfo: FilterInfo): Promise<OverlayDelta> {
+		const overlay = state.overlayTable;
 		const pkIndices = this.getPrimaryKeyIndices();
 		const tombstoneIndex = this.getTombstoneColumnIndex(overlay);
+		const keyIndex = await resolveOverlayKeyIndex(state, pkIndices, () => this.makePkShadowKeyOf());
+		const isStaged = keyIndex.snapshot();
 
-		// Key the modified-PK set through the engine's ONE row-identity recipe
-		// (`makePkKeySerializer` -> `makePkIdentitySerializer`): per-PK-column collation
-		// normalizer, semantic key transform for semantic-ordering types (TIMESPAN's
-		// groupKey, so a staged 'PT60M' shadows the committed 'PT1H' the backends store as
-		// one row), and NULL-grouping serialization (a synthesized all-columns PK does not
-		// force its members NOT NULL, so a NULL component is a value to tag, not a key to
-		// collapse). Never re-derive that recipe here: this set decides "same row?" for the
-		// rows the overlay writer and the sync engine key by the same recipe, and a local
-		// copy drifting from it is exactly how the NULL-PK shadow collapse got in. Both the
-		// build and probe below use this one encoder so they stay consistent.
-		// An unpopulated schema yields no PK indices at all, so the shadow set is degenerate
-		// either way; keying every row alike (as this did before the recipe was shared) beats
-		// throwing out of the serializer on a schema the underlying has not filled in yet.
-		const pkKeyOf = this.tableSchema
-			? makePkKeySerializer(this.db, this.tableSchema)
-			: () => '';
-		const pkShadowKey = (row: Row): string => pkKeyOf(pkIndices.map(i => row[i]));
-
-		// NOTE: full-scans the overlay on every merged non-primary read. Fine while an
-		// overlay holds a single transaction's writes (small); if isolation-write volume
-		// ever makes overlays large and this shows up hot, retarget to an overlay index
-		// with the same key columns when one exists, keeping this full scan as the
-		// fallback for underlying-minted index names no overlay index matches.
+		// NOTE: the modified keys come from the overlay's key index (maintained per write,
+		// rebuilt by one scan after an invalidation), but this live-row half still full-scans
+		// the overlay on every merged non-primary read, so a read costs time proportional to
+		// the staged rows. isolation-secondary-read-seeks-overlay-index replaces it with a seek
+		// of the overlay index sharing the read's key columns, keeping this scan as the
+		// fallback for underlying-minted index names no overlay index matches. A read that
+		// finds the key index stale scans twice (rebuild, then this); if an invalidation-heavy
+		// pattern (INSERT OR IGNORE no-ops, frequent savepoint rollbacks) shows up hot, fold
+		// the rebuild into this scan.
 		const matchesWindow = this.buildConstraintMatcher(filterInfo);
-		const modifiedPKs = new Set<string>();
 		const rows: Row[] = [];
 		for await (const row of overlay.query!(this.createFullScanFilterInfo())) {
-			modifiedPKs.add(pkShadowKey(row));
-			if (row[tombstoneIndex] !== 1) {
-				const dataRow = row.slice(0, tombstoneIndex);
-				if (matchesWindow(dataRow)) {
-					rows.push(dataRow);
-				}
-			}
+			if (row[tombstoneIndex] === 1) continue;
+			const dataRow = row.slice(0, tombstoneIndex);
+			if (matchesWindow(dataRow)) rows.push(dataRow);
 		}
-		return { shadows: row => modifiedPKs.has(pkShadowKey(row)), rows };
+		return { shadows: row => isStaged(pkIndices.map(i => row[i])), rows };
+	}
+
+	/**
+	 * The encoding the overlay's key index decides "same row?" with: the engine's ONE
+	 * row-identity recipe (`makePkKeySerializer` -> `makePkIdentitySerializer`) — per-PK-column
+	 * collation normalizer, semantic key transform for semantic-ordering types (TIMESPAN's
+	 * groupKey, so a staged 'PT60M' shadows the committed 'PT1H' the backends store as one
+	 * row), and NULL-grouping serialization (a synthesized all-columns PK does not force its
+	 * members NOT NULL, so a NULL component is a value to tag, not a key to collapse). Never
+	 * re-derive that recipe here: the key index decides "same row?" for the rows the overlay
+	 * writer and the sync engine key by the same recipe, and a local copy drifting from it is
+	 * exactly how the NULL-PK shadow collapse got in.
+	 *
+	 * An unpopulated schema yields no PK indices at all, so the key set is degenerate either
+	 * way; keying every row alike beats throwing out of the serializer on a schema the
+	 * underlying has not filled in yet.
+	 */
+	private makePkShadowKeyOf(): PkKeyOf {
+		return this.tableSchema
+			? makePkKeySerializer(this.db, this.tableSchema)
+			: () => '';
 	}
 
 	/**
@@ -1326,7 +1336,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 						if (ucResult !== null) return ucResult;
 
 						const overlayRow = [...(values ?? []), 0];
-						const result = await overlay.update({
+						const result = await this.writeOverlay(overlay, {
 							operation: 'update',
 							values: overlayRow,
 							oldKeyValues: pk,
@@ -1377,7 +1387,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 
 				// Normal insert into overlay with tombstone = 0
 				const overlayRow = [...(values ?? []), 0];
-				const result = await overlay.update({
+				const result = await this.writeOverlay(overlay, {
 					...argsForOverlay,
 					values: overlayRow,
 				});
@@ -1417,12 +1427,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 						const ucResult = await this.checkMergedUniqueConstraints(overlay, coercedValues!, [targetPK, newPK], tombstoneIndex, args.onConflict, evicted);
 						if (ucResult !== null) return ucResult;
 
-						// Remove existing overlay row then insert a tombstone so the underlying
-						// row at targetPK is hidden after flush.  Delete-then-insert avoids a
-						// same-layer upsert that some BTree implementations may not handle
-						// correctly when updating a value inserted in the same transaction.
-						await overlay.update({ operation: 'delete', values: undefined, oldKeyValues: targetPK });
-						await this.insertTombstoneForPK(overlay, targetPK, tombstoneIndex);
+						await this.restageAsTombstone(overlay, targetPK, tombstoneIndex);
 						// Reuse a tombstone already at newPK (a PK freed earlier in this txn)
 						// instead of colliding with it — see writeRelocatedRow.
 						const result = await this.writeRelocatedRow(overlay, newPK, overlayRow, tombstoneIndex, effectiveOR, args.preCoerced);
@@ -1446,7 +1451,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// The PK-folded action handed to the overlay is now inert: a same-PK
 					// update cannot conflict on the PK, and the merged check above has
 					// already cleared (or REPLACE-tombstoned) every live UNIQUE conflict.
-					const result = await overlay.update({
+					const result = await this.writeOverlay(overlay, {
 						...argsForOverlay,
 						values: overlayRow,
 						oldKeyValues: targetPK,
@@ -1486,7 +1491,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					const result = pkChanged
 						? await this.writeRelocatedRow(overlay, newPK, overlayRow, tombstoneIndex, effectiveOR, args.preCoerced)
 						: checked
-							? await overlay.update({ operation: 'insert', values: overlayRow, onConflict: effectiveOR, preCoerced: args.preCoerced })
+							? await this.writeOverlay(overlay, { operation: 'insert', values: overlayRow, onConflict: effectiveOR, preCoerced: args.preCoerced })
 							: await this.writeUncheckedCommittedRow(overlay, overlayRow, coercedValues!, targetPK, tombstoneIndex, args, effectiveOR, evicted);
 					const stripped = this.stripTombstoneFromResult(result, tombstoneIndex);
 					return this.attachEvicted(this.attachReplacedUnderlying(stripped, replacedUnderlyingRow), evicted, tombstoneIndex);
@@ -1514,7 +1519,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// from a row the overlay itself already wrote/coerced — mark preCoerced
 					// so the overlay doesn't re-run (non-idempotent) JSON coercion on it.
 					const tombstoneRow = [...existingOverlayRow.slice(0, tombstoneIndex), 1];
-					await overlay.update({
+					await this.writeOverlay(overlay, {
 						operation: 'update',
 						values: tombstoneRow,
 						oldKeyValues: targetPK,
@@ -1539,7 +1544,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// targetPK cells come from oldKeyValues (already coerced, read from the
 					// source scan) — mark preCoerced so the overlay doesn't re-run (non-idempotent)
 					// JSON coercion on them.
-					await overlay.update({
+					await this.writeOverlay(overlay, {
 						operation: 'insert',
 						values: tombstoneRow,
 						onConflict: args.onConflict,
@@ -1558,6 +1563,58 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 			default:
 				throw new Error(`Unknown operation: ${operation}`);
 		}
+	}
+
+	/**
+	 * Every overlay write this table makes goes through here, so the overlay's key index (see
+	 * `ConnectionOverlayState.keyIndex`) learns each key a write adds and is discarded by any
+	 * write that could have taken a key out. A failed write discards it too, then returns or
+	 * rethrows unchanged.
+	 *
+	 * @param keepsKey Only for the delete half of {@link restageAsTombstone}, whose key is
+	 *   written back before anything reads the overlay.
+	 */
+	private async writeOverlay(overlay: VirtualTable, args: UpdateArgs, keepsKey = false): Promise<UpdateResult> {
+		let result: UpdateResult;
+		try {
+			result = await overlay.update(args);
+		} catch (e) {
+			this.invalidateOverlayKeys();
+			throw e;
+		}
+		const state = this.getOverlayState();
+		if (state && !(keepsKey && args.operation === 'delete' && isUpdateOk(result))) {
+			const pk = this.soleKeyWritten(args, result, state.keyIndex?.keyOf);
+			if (pk) recordOverlayKey(state, pk);
+			else invalidateOverlayKeyIndex(state);
+		}
+		return result;
+	}
+
+	/**
+	 * The primary key of the one row `args` wrote, when the write can only have added that
+	 * key: an ok insert or update that echoed its row, evicted no other row, and did not move a
+	 * row off another key. Undefined for anything else — a delete, a failure, an eviction (the
+	 * overlay's own REPLACE resolution deleting staged rows), an ok with no echoed row (an
+	 * IGNORE, or a host overlay module that does not echo what it wrote) — which the caller
+	 * treats as "a key may have left the overlay".
+	 *
+	 * The tombstone column follows the table's columns, so `pkIndices` address the overlay row
+	 * unchanged. `keyOf` is absent while the key index is stale, when the moved-key test has
+	 * nothing to protect.
+	 */
+	private soleKeyWritten(args: UpdateArgs, result: UpdateResult, keyOf: PkKeyOf | undefined): SqlValue[] | undefined {
+		if (args.operation === 'delete' || !isUpdateOk(result) || !result.row || result.evictedRows?.length) return undefined;
+		const row = result.row;
+		const pk = this.getPrimaryKeyIndices().map(i => row[i]);
+		if (args.operation === 'update' && args.oldKeyValues && keyOf && keyOf(args.oldKeyValues) !== keyOf(pk)) return undefined;
+		return pk;
+	}
+
+	/** Discards this connection's overlay key index; the next merged read rebuilds it. */
+	private invalidateOverlayKeys(): void {
+		const state = this.getOverlayState();
+		if (state) invalidateOverlayKeyIndex(state);
 	}
 
 	/**
@@ -1706,7 +1763,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		evicted: Row[],
 	): Promise<UpdateResult> {
 		const insert = (onConflict: ConflictResolution | undefined) =>
-			overlay.update({ operation: 'insert', values: overlayRow, onConflict, preCoerced: args.preCoerced });
+			this.writeOverlay(overlay, { operation: 'insert', values: overlayRow, onConflict, preCoerced: args.preCoerced });
 		const first = await insert(ConflictResolution.ABORT);
 		if (first.status !== 'constraint' || first.constraint !== 'unique') return first;
 		const ucResult = await this.checkMergedUniqueConstraints(overlay, newRow, [pk], tombstoneIndex, args.onConflict, evicted);
@@ -1760,7 +1817,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	): Promise<UpdateResult> {
 		const existingAtNewPK = await this.getOverlayRow(overlay, newPK);
 		if (existingAtNewPK && existingAtNewPK[tombstoneIndex] === 1) {
-			return overlay.update({
+			return this.writeOverlay(overlay, {
 				operation: 'update',
 				values: overlayRow,
 				oldKeyValues: newPK,
@@ -1768,12 +1825,31 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 				preCoerced,
 			});
 		}
-		return overlay.update({
+		return this.writeOverlay(overlay, {
 			operation: 'insert',
 			values: overlayRow,
 			onConflict: effectiveOR,
 			preCoerced,
 		});
+	}
+
+	/**
+	 * Replaces the overlay row at `pk` with a deletion marker, so the underlying row at `pk` is
+	 * hidden after flush. Delete-then-insert avoids a same-layer upsert that some BTree
+	 * implementations may not handle correctly when updating a value inserted in the same
+	 * transaction.
+	 *
+	 * The key never leaves the overlay, so the delete keeps the key index; a failure between
+	 * the two writes, where it may have left, discards the index.
+	 */
+	private async restageAsTombstone(overlay: VirtualTable, pk: SqlValue[], tombstoneIndex: number): Promise<void> {
+		try {
+			await this.writeOverlay(overlay, { operation: 'delete', values: undefined, oldKeyValues: pk }, true);
+			await this.insertTombstoneForPK(overlay, pk, tombstoneIndex);
+		} catch (e) {
+			this.invalidateOverlayKeys();
+			throw e;
+		}
 	}
 
 	private async insertTombstoneForPK(overlay: VirtualTable, pk: SqlValue[], tombstoneIndex: number): Promise<void> {
@@ -1787,9 +1863,9 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		// `pk` is already coerced (callers pass targetPK/coercedValues cells) — mark
 		// preCoerced so the overlay doesn't re-run (non-idempotent) JSON coercion on it.
 		if (existing) {
-			await overlay.update({ operation: 'update', values: tombstoneRow, oldKeyValues: pk, preCoerced: true });
+			await this.writeOverlay(overlay, { operation: 'update', values: tombstoneRow, oldKeyValues: pk, preCoerced: true });
 		} else {
-			await overlay.update({ operation: 'insert', values: tombstoneRow, preCoerced: true });
+			await this.writeOverlay(overlay, { operation: 'insert', values: tombstoneRow, preCoerced: true });
 		}
 	}
 
@@ -2316,6 +2392,11 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * so we clear the overlay entirely, restoring "no uncommitted changes".
 	 */
 	async onConnectionRollbackToSavepoint(index: number): Promise<void> {
+		// The overlay's own connection restores its rows separately (in either order —
+		// the key index rebuilds lazily). Every overlay of this Database, not just this
+		// table's: after a rename the registered connection can belong to the old name
+		// (see buildConnection's NOTE), so sweeping by name could miss the live overlay.
+		this.isolationModule.invalidateOverlayKeyIndexes(this.db);
 		if (this.savepointsBeforeOverlay.has(index)) {
 			// Rolling back to before the overlay existed — discard all overlay changes
 			await this.clearOverlay();
