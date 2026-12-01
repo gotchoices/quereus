@@ -673,6 +673,12 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * An unpopulated schema yields no PK indices at all, so the key set is degenerate either
 	 * way; keying every row alike beats throwing out of the serializer on a schema the
 	 * underlying has not filled in yet.
+	 *
+	 * NOTE: built from this instance's `tableSchema`, and the rebuilt index is stored for the
+	 * transaction. An instance connected before an ALTER that changes a key column's collation
+	 * or position would store an index in the old encoding. No in-tree path does that
+	 * (statements connect fresh instances; the long-lived callback instance never reads); if
+	 * one appears, store the schema the index was keyed by and treat a mismatch as stale.
 	 */
 	private makePkShadowKeyOf(): PkKeyOf {
 		return this.tableSchema
@@ -2392,10 +2398,13 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * so we clear the overlay entirely, restoring "no uncommitted changes".
 	 */
 	async onConnectionRollbackToSavepoint(index: number): Promise<void> {
-		// The overlay's own connection restores its rows separately (in either order —
-		// the key index rebuilds lazily). Every overlay of this Database, not just this
-		// table's: after a rename the registered connection can belong to the old name
-		// (see buildConnection's NOTE), so sweeping by name could miss the live overlay.
+		// Every overlay of this Database, not just this table's: after a rename the registered
+		// connection can belong to the old name (see buildConnection's NOTE), so sweeping by
+		// name could miss the live overlay.
+		// NOTE: this runs before the overlay's own connection restores its rows. Sound only
+		// because no merged read runs inside the Database's rollback broadcast; if one ever
+		// could, a rebuild there would store pre-rollback keys (the epoch check does not catch
+		// it, since this invalidation came first) — invalidate again after the restore.
 		this.isolationModule.invalidateOverlayKeyIndexes(this.db);
 		if (this.savepointsBeforeOverlay.has(index)) {
 			// Rolling back to before the overlay existed — discard all overlay changes

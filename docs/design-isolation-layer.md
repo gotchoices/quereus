@@ -365,7 +365,7 @@ stack — hands back a handle indistinguishable from the writer's).
 
 1. Call `overlayConnection.rollbackToSavepoint(n)` to revert overlay changes
 2. The overlay module discards changes made after the savepoint
-3. Discard the key index of every overlay of the `Database` (see [Index Scan Merge](#index-scan-merge)); the next merged read rebuilds it
+3. Discard the key index of every overlay of the `Database` (see [Index Scan Merge](#index-scan-merge)); the next merged read rebuilds it. The code does this first, before step 1, which is sound because no merged read runs between the two inside the rollback broadcast
 
 ### Commit
 
@@ -593,6 +593,9 @@ replaces the field and never mutates the old object, and each read probes a **sn
 frozen when it starts. A statement that writes the table it is reading (a cascade, a
 key-changing update) therefore cannot hide a committed row from a read whose staged-row list
 was collected before the write. That matches the single up-front scan this replaced.
+A rebuild stores its result only if no invalidation, and no write made while the index was
+stale, landed during its scan (`ConnectionOverlayState.keyIndexEpoch`); otherwise the result
+serves that one read and the next read rebuilds again.
 
 The index is discarded on:
 
