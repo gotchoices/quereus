@@ -622,7 +622,9 @@ both exclude them from access planning), so only a third-party underlying reache
 
 The full overlay scan remains for an index name the underlying minted for one plan, for range
 plans (`rangeSeek`, `prefixRangeSeek`, `multiRangeSeek`), for `unorderedIndex` paths and
-`moduleSeek` plans, and when the leading key column cannot be seeked (above).
+`moduleSeek` plans, when the leading key column cannot be seeked (above), and when the plan
+has more seeks than the overlay has rows (the key index's size): a large `in (…)` key set
+against a few staged rows costs more in per-seek overhead than one scan of those rows.
 
 The modified set cannot come from an overlay index seek: an updated row sits in the overlay's
 indexes under its new values, and tombstones are in no overlay index (each copied index is
@@ -1036,7 +1038,7 @@ PK that has a tombstone in the overlay.
   `in (…)` read costs the same however much the transaction has staged. A full overlay scan, O(staged
   rows) per read, remains for an index name the underlying minted, for range plans, for
   unordered paths, for module-specific seeks, and for a semantic-ordering (or otherwise
-  unseekable) leading key column.
+  unseekable) leading key column, and for an `in (…)` list longer than the overlay's row count.
 
 ---
 

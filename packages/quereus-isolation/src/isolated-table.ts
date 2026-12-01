@@ -9,7 +9,7 @@ import type { MergeEntry, MergeConfig, SortKeyComparator } from './merge-types.j
 import { indexKeyOf, makeFullScanFilterInfo, makeSecondaryIndexEqSeekFilter } from './filter-info.js';
 import { type PkEquals, type PkKeyShape, EMPTY_PK_KEY_SHAPE, makePkKeyShape, pkEqualsFromShape, probeRowByPk } from './pk-probe.js';
 import { makePkKeySerializer } from './overlay-rows.js';
-import { type PkKeyOf, invalidateOverlayKeyIndex, recordOverlayKey, resolveOverlayKeyIndex } from './overlay-key-index.js';
+import { type OverlayKeyIndex, type PkKeyOf, invalidateOverlayKeyIndex, recordOverlayKey, resolveOverlayKeyIndex } from './overlay-key-index.js';
 import { keyHonorsCollation, planOverlayIndexSeeks } from './overlay-seek.js';
 
 /** The cache entry served while `tableSchema` is still unpopulated; never mutated. */
@@ -647,7 +647,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		// frequent savepoint rollbacks) shows up hot, fold the rebuild into the fallback scan.
 		const matchesWindow = this.buildConstraintMatcher(filterInfo);
 		const rows: Row[] = [];
-		for await (const row of this.overlayCandidates(overlay, filterInfo, pkIndices, keyIndex.keyOf)) {
+		for await (const row of this.overlayCandidates(overlay, filterInfo, pkIndices, keyIndex)) {
 			if (row[tombstoneIndex] === 1) continue;
 			const dataRow = row.slice(0, tombstoneIndex);
 			if (matchesWindow(dataRow)) rows.push(dataRow);
@@ -661,20 +661,22 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * {@link planOverlayIndexSeeks} finds one that serves the read, so the read costs the same
 	 * however much the transaction has staged; otherwise the full overlay scan (an index name
 	 * the underlying minted, a range or module-specific plan, an unordered path, a
-	 * semantic-ordering seek column). Either way the caller's tombstone skip and window match
+	 * semantic-ordering seek column), or when the plan has more seeks than the overlay has
+	 * rows — a large `in (…)` key set against a small overlay, where each seek costs more than
+	 * the few rows the scan would read. Either way the caller's tombstone skip and window match
 	 * decide what the read returns, never the seek.
 	 *
 	 * Several seeks can reach one row (`in ('a', 'A')` under NOCASE), so their rows are
-	 * deduplicated by `keyOf`, the key index's primary-key encoding.
+	 * deduplicated by the key index's primary-key encoding.
 	 */
 	private async *overlayCandidates(
 		overlay: VirtualTable,
 		filterInfo: FilterInfo,
 		pkIndices: readonly number[],
-		keyOf: PkKeyOf,
+		keyIndex: OverlayKeyIndex,
 	): AsyncGenerator<Row> {
 		const seeks = planOverlayIndexSeeks(filterInfo, overlay.tableSchema?.indexes, this.tableSchema?.columns);
-		if (!seeks) {
+		if (!seeks || seeks.length > keyIndex.size) {
 			yield* overlay.query!(this.createFullScanFilterInfo());
 			return;
 		}
@@ -685,7 +687,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		const seen = new Set<string>();
 		for (const seek of seeks) {
 			for await (const row of overlay.query!(seek)) {
-				const key = keyOf(pkIndices.map(i => row[i]));
+				const key = keyIndex.keyOf(pkIndices.map(i => row[i]));
 				if (seen.has(key)) continue;
 				seen.add(key);
 				yield row;

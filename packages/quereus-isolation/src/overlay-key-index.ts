@@ -32,6 +32,11 @@ export class OverlayKeyIndex {
 		if (!this.firstAdded.has(key)) this.firstAdded.set(key, ++this.added);
 	}
 
+	/** How many rows, live and tombstone, the overlay held as of the last add. */
+	get size(): number {
+		return this.firstAdded.size;
+	}
+
 	/**
 	 * A membership test frozen at the moment of the call: true iff `pk` was added at or before
 	 * it. A merged read collects its staged rows once, before it pulls its first underlying
