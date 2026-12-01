@@ -227,13 +227,11 @@ export function accumulateFkBatchKeys(
  * for a composite one. Each operand compares under the key's collation and each parameter
  * carries the key's type ({@link FkColumnMatch}), exactly as the per-row `<op> = ?` does.
  */
-// NOTE: the planner serves neither multi-key form with index seeks over a composite index:
-// the OR of conjunctions scans the whole child table and tests every term per row, and a
-// one-column `in (…)` whose child column leads a composite index (but has no index of its
-// own) scans too (the prefix NOTE in `MemoryTableModule.evaluateIndexAccess`). The action
-// flush therefore sends composite keys one per statement ({@link actionKeysPerStatement});
-// the RESTRICT flush still sends them wide, which wins on an unindexed child and loses on an
-// indexed one. Ticket `fk-batch-multi-key-match-seeks` tracks the planner side.
+// NOTE: the planner does not serve a composite key's OR of conjunctions with index seeks: it
+// scans the whole child table and tests every term per row. The action flush therefore sends
+// composite keys one per statement ({@link actionKeysPerStatement}); the RESTRICT flush still
+// sends them wide, which wins on an unindexed child and loses on an indexed one. Ticket
+// `or-of-key-tuples-seek` tracks the planner side.
 function batchedKeyMatch(matches: readonly FkColumnMatch[], tuples: readonly (readonly SqlValue[])[]): { where: string; params: SqlValue[] } {
 	if (matches.length === 1) {
 		return {

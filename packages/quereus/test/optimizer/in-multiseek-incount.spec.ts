@@ -152,6 +152,15 @@ describe('IN multi-seek inCount honesty (plan=5)', () => {
 			expect(inCountOf('SELECT id FROM c WHERE a IN (1, 2) AND b IN (10, 20)')).to.equal(4);
 		});
 
+		it('a multi-value IN on the leading column alone multi-seeks the index by prefix', () => {
+			// The trailing range is not offered as a prefix-range (the rule could not seek it
+			// with two prefix keys and would scan); it stays a filter over each prefix group.
+			for (const sql of ['SELECT id FROM c WHERE a IN (?, ?)', 'SELECT id FROM c WHERE a IN (1, 2) AND b > 15']) {
+				expect(inCountOf(sql), sql).to.equal(2);
+				expect(collectNodes(db.getPlan(sql), isIndexSeek)[0].indexName, sql).to.equal('idx_ab');
+			}
+		});
+
 		it('keeps only the non-null-bearing tuples and returns their rows', async () => {
 			// a∈{1,null} × b∈{10,20} → drop the NULL-bearing tuples, leaving (1,10),(1,20).
 			expect(inCountOf('SELECT id FROM c WHERE a IN (1, null) AND b IN (10, 20)')).to.equal(2);

@@ -417,10 +417,9 @@ its last key (see the internal statement cache above). A composite key's go one 
 tests every term per row, measured at about 20× the per-key cost over an indexed 40,000-row
 child, while one key is the per-row statement shape and seeks. Every statement is wrapped in
 `withFkCascadeReentry`, with a cancellation check between chunks and the statement's signal
-passed to the child statements. The one-column `in (…)` seeks on an index of the child column
-alone; on the memory module, a child column indexed only as the leading column of a composite
-index is scanned (the prefix `NOTE:` in `MemoryTableModule.evaluateIndexAccess`), once per
-chunk — ticket `fk-batch-multi-key-match-seeks` covers both planner gaps.
+passed to the child statements. The one-column `in (…)` seeks on an index of the child column,
+including one where the child column leads a composite index (one prefix group per key). The
+composite key's OR form is the remaining planner gap, ticket `or-of-key-tuples-seek`.
 
 **ON UPDATE CASCADE** maps each child from its own parent's old key to that parent's new key
 (`flushCascadeUpdate`, statement text from `fkCascadeUpdateHead`, which the per-row action

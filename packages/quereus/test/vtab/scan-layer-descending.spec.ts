@@ -123,6 +123,17 @@ describe('scanLayer descending range seek-start', () => {
 			expect(rows.map(r => r[2])).to.deep.equal([7, 6, 5]);
 		});
 
+		it('prefix multi-seek walks each distinct non-null key\'s group once, groups in key order', async () => {
+			await db.exec('create table sm (id integer primary key, k integer, r integer)');
+			await db.exec('create index idx_kr on sm (k, r)');
+			await db.exec('insert into sm values (1,0,1),(2,1,5),(3,1,7),(4,1,6),(5,2,1),(6,2,3),(7,3,1)');
+			const layer = getCommittedLayer(db, 'sm');
+			const shape = { indexName: 'idx_kr', equalityPrefixKeys: [[2], [1], [null], [2]] };
+			const ids = async (descending: boolean) => (await collect(layer, { ...shape, descending })).map(r => r[0]);
+			expect(await ids(false)).to.deep.equal([2, 4, 3, 5, 6]);
+			expect(await ids(true)).to.deep.equal([6, 5, 3, 4, 2]);
+		});
+
 		it('inclusive bound on the leading column of a two-column primary key keeps the bound group', async () => {
 			await db.exec('create table pk2 (a integer, b integer, primary key (a, b))');
 			await db.exec('insert into pk2 values (3,1),(5,1),(5,2),(5,3),(7,1)');

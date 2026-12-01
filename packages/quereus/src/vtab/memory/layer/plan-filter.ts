@@ -84,11 +84,14 @@ export function resolveScanComparators(
 			: (a, b) => compareSqlValuesFast(a, b, collationFunc);
 	};
 
-	const equalityPrefix = (plan.equalityPrefix ?? []).map((_, i) =>
+	// A prefix multi-seek narrows to one `equalityPrefix` per key, all of one width, so its
+	// first key sizes the comparators every narrowed sub-plan reuses.
+	const prefixLength = (plan.equalityPrefix ?? plan.equalityPrefixKeys?.[0])?.length ?? 0;
+	const equalityPrefix = Array.from({ length: prefixLength }, (_, i) =>
 		comparatorAt(i, plan.equalityPrefixCollations?.[i]));
 	// The range bound applies to the leading index column, or — for a prefix-range
 	// plan — to the column immediately after the equality prefix (see scan-plan.ts).
-	const bound = comparatorAt(plan.equalityPrefix?.length ?? 0, plan.boundCollation);
+	const bound = comparatorAt(prefixLength, plan.boundCollation);
 	// `!== 1`, not `> 1`: the zero-column (singleton) primary key's extractor returns
 	// `[]`, so it stores tuple keys too. `resolveIndexColumns` falls back to the
 	// synthesized all-columns definition exactly as `createPrimaryKeyFunctions` does,

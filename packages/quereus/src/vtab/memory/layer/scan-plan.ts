@@ -47,9 +47,17 @@ export interface ScanPlan {
 	 */
 	equalityPrefix?: SqlValue[];
 	/**
-	 * Per-column collations parallel to {@link equalityPrefix}, used so the
-	 * prefix-equality match honours the index column's declared collation rather
-	 * than a BINARY compare. Undefined (or an undefined entry) ⇒ BINARY.
+	 * A multi-seek (plan=5) whose keys are shorter than the scanned structure's key: each
+	 * names a leading part of the key, and the scan walks every row sharing it as one
+	 * {@link equalityPrefix} group. Always tuples, even one column wide, since the structure
+	 * is composite. All keys have the same width.
+	 */
+	equalityPrefixKeys?: SqlValue[][];
+	/**
+	 * Per-column collations parallel to {@link equalityPrefix} (and to each of
+	 * {@link equalityPrefixKeys}), used so the prefix-equality match honours the index
+	 * column's declared collation rather than a BINARY compare. Undefined (or an
+	 * undefined entry) ⇒ BINARY.
 	 */
 	equalityPrefixCollations?: string[];
 	/**
@@ -230,6 +238,11 @@ function collectEqualityPrefix(
 	return { equalityPrefix, equalityPrefixCollations };
 }
 
+/** A multi-seek's flattened args as `inCount` tuples of `seekWidth` values. */
+function groupSeekArgs(args: ReadonlyArray<SqlValue>, inCount: number, seekWidth: number): SqlValue[][] {
+	return Array.from({ length: inCount }, (_, i) => args.slice(i * seekWidth, (i + 1) * seekWidth));
+}
+
 function isLowerBoundOp(op: IndexConstraintOp): op is typeof ActualIndexConstraintOp.GT | typeof ActualIndexConstraintOp.GE {
 	return op === ActualIndexConstraintOp.GT || op === ActualIndexConstraintOp.GE;
 }
@@ -381,22 +394,21 @@ export function buildScanPlanFromFilterInfo(filterInfo: FilterInfo, tableSchema:
 			}
 		}
 	} else if (isMultiSeekPlan && indexSchema) {
-		// Multi-seek: args are individual lookup keys (single-col) or flattened composite keys
+		// Multi-seek: args are `inCount` keys of `seekWidth` values each, flattened, over the
+		// leading index columns in index order.
 		const inCount = parseInt(params.get('inCount') ?? '0', 10);
 		const seekWidth = parseInt(params.get('seekWidth') ?? '1', 10);
 		if (inCount > 0 && args.length >= inCount * seekWidth) {
-			if (seekWidth === 1) {
-				// Single-column: each arg is one key
-				equalityKeys = args.slice(0, inCount) as BTreeKey[];
-			} else {
-				// Composite: group args into composite keys
-				equalityKeys = [];
-				for (let i = 0; i < inCount; i++) {
-					const start = i * seekWidth;
-					const key = args.slice(start, start + seekWidth) as SqlValue[];
-					equalityKeys.push(key.length === 1 ? key[0] : key);
-				}
+			if (seekWidth < indexSchema.columns.length) {
+				const equalityPrefixKeys = groupSeekArgs(args, inCount, seekWidth);
+				const equalityPrefixCollations = Array.from(
+					{ length: seekWidth }, (_, i) => resolveColumnCollation(indexSchema, i) ?? 'BINARY');
+				return { indexName, descending, equalityPrefixKeys, equalityPrefixCollations, idxNum, idxStr };
 			}
+			// A whole key: a one-column structure stores scalar keys, so a width-1 key is unwrapped.
+			equalityKeys = seekWidth === 1
+				? args.slice(0, inCount) as BTreeKey[]
+				: groupSeekArgs(args, inCount, seekWidth);
 		}
 	} else if (isRangePlan && indexSchema) {
 		({ lowerBound, upperBound } = extractRangeBounds(

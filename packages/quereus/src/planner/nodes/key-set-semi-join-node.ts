@@ -51,14 +51,14 @@ export const RUNTIME_SET_MAX_KEYS = 1000;
  * included: dropping rows cannot create a tie). So under that condition both
  * branches satisfy the leaf's advertised order and the node may claim it.
  *
- * Restricted to a single-column index: for a composite index the seek would be
- * a leading-column *prefix* window, and "structure key order within a prefix
- * window" is not pinned by any current test. It costs nothing today — the
- * memory module declines a runtime-set `IN` on the leading column of a
- * composite key, and the literal form plans as a scan + Filter, so the
- * composite case is unreachable through either path. Relax the clause when a
- * module actually claims a leading-column multi-seek on a composite index, and
- * pin the prefix-window order first.
+ * Restricted to a single-column index: for a composite index the seek is a
+ * leading-column *prefix* multi-seek, one window per key.
+ * NOTE: the memory module now claims that shape and emits it in structure order
+ * (prefix groups sorted, each walked in index order; pinned by
+ * `test/vtab/scan-layer-descending.spec.ts`), so on it this clause can make the
+ * seek branch sort a stream that is already ordered. The store's prefix-window
+ * order is not pinned by any test, and this predicate is module-agnostic; pin
+ * that first if a sort above a composite-index key-set seek ever matters.
  */
 export function seekPreservesTargetOrder(
 	target: KeySetTargetNode,

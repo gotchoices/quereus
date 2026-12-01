@@ -11,7 +11,8 @@
 --
 -- Subject: the memory-vtab IN multi-seek over a COMPOSITE index — the a×b seek-key
 -- cross-product must drop NULL-bearing tuples and dedup by primary key, so duplicate
--- list values never multiply matches.
+-- list values never multiply matches. Also an IN on a leading part of the key alone,
+-- which seeks one prefix group per value.
 
 -- ===== Composite-index IN (cross-product) with a duplicate and a NULL =====
 
@@ -74,3 +75,46 @@ select a, b from tk where a in (?,?) and b = ? order by a, b;
 → [{"a":"x","b":"p"},{"a":"y","b":"p"}]
 
 drop table tk;
+
+-- ===== Multi-value IN on a leading part of a composite key (prefix multi-seek) =====
+-- Each IN value walks the group of rows sharing it. Duplicates and NULLs bound at run
+-- time (which the planner cannot drop) must neither repeat a row nor match NULL keys.
+
+create table pc (id integer primary key, a integer null, z integer);
+create index pc_az on pc(a, z);
+insert into pc values (1, 1, 10), (2, 1, 20), (3, 2, 10), (4, 3, 10), (5, null, 10);
+
+select id from pc where a in (1, 2, 2, null) order by id;
+→ [{"id":1},{"id":2},{"id":3}]
+
+-- params: [1, 2, 2, null]
+select id from pc where a in (?, ?, ?, ?) order by id;
+→ [{"id":1},{"id":2},{"id":3}]
+
+-- A range on the next key column filters each group.
+select id from pc where a in (1, 2) and z > 15 order by id;
+→ [{"id":2}]
+
+select id from pc where a in (3, 1) order by a desc, z desc;
+→ [{"id":4},{"id":2},{"id":1}]
+
+drop table pc;
+
+-- Collation-equal values on a NOCASE leading column walk one group, once.
+create table pn (id integer primary key, a text collate nocase, z integer);
+create index pn_az on pn(a, z);
+insert into pn values (1, 'x', 1), (2, 'X', 2), (3, 'y', 1);
+
+select id from pn where a in ('x', 'X') order by id;
+→ [{"id":1},{"id":2}]
+
+drop table pn;
+
+-- Leading part of a composite primary key.
+create table pp (k1 integer, k2 integer, v text, primary key (k1, k2));
+insert into pp values (1, 1, 'a'), (1, 2, 'b'), (2, 1, 'c'), (3, 1, 'd');
+
+select v from pp where k1 in (3, 1) order by k1, k2;
+→ [{"v":"a"},{"v":"b"},{"v":"d"}]
+
+drop table pp;

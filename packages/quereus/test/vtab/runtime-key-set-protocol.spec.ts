@@ -354,13 +354,14 @@ describe('runtime-valued IN sets (feat-runtime-key-set-protocol)', () => {
 			expect({ ...runtime, explains: '' }).to.deep.equal({ ...literal, explains: '' });
 		});
 
-		it('does not seek a composite index from a leading-column runtime set alone', () => {
-			// Pre-existing memory-module behaviour: `findEqualityMatches` demands equality on
-			// EVERY index column for the seek arm, so a leading-only prefix (literal or
-			// runtime) falls back to a scan. The store module does claim that prefix.
+		it('multi-seeks a composite index by prefix from a leading-column runtime set alone', () => {
+			// One prefix group per key on `by_ab`, as for a literal multi-value IN (and as the
+			// store module does). A one-column claim is what `rule-key-set-seek` accepts.
 			const runtime = plan('ct', [runtimeSetFilter(1, 4)]);
 			const literal = plan('ct', [literalInFilter(1, 4)]);
-			expect(runtime.handledFilters).to.deep.equal([false]);
+			expect(runtime.handledFilters).to.deep.equal([true]);
+			expect(runtime.indexName).to.equal('by_ab');
+			expect(runtime.seekColumnIndexes).to.deep.equal([1]);
 			expect({ ...runtime, explains: '' }).to.deep.equal({ ...literal, explains: '' });
 		});
 

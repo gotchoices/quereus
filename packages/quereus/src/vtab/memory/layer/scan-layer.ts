@@ -24,30 +24,71 @@ function seekKeyHasNull(key: BTreeKey, keyIsTuple: boolean): boolean {
 }
 
 /**
- * A multi-seek's keys arrive in seek-argument order (the order the `IN` list appears in
- * the SQL text), which need not match the scanned structure's own key order. `quereus-isolation`
- * merges this scan with a staged-row stream assuming both arrive in structure order (see
- * merge-iterator.ts), so sort them under that structure's own comparator — the same contract
- * the store backend already honors (see store-table-scan.ts). Reversed for a descending walk,
- * which emits the structure's keys backwards too. Both comparators already fold each key
- * column's logical type, collation and `DESC` direction, so this is the tree's physical order.
+ * A multi-seek's keys as the walk visits them. They arrive in seek-argument order (the order
+ * the `IN` list appears in the SQL text), which need not match the scanned structure's own key
+ * order. `quereus-isolation` merges this scan with a staged-row stream assuming both arrive in
+ * structure order (see merge-iterator.ts), so sort them under that structure's own comparator —
+ * the same contract the store backend already honors (see store-table-scan.ts). Reversed for a
+ * descending walk, which emits the structure's keys backwards too. Both comparators already fold
+ * each key column's logical type, collation and `DESC` direction, so this is the tree's physical
+ * order. They also compare keys shorter than the structure's position by position, so prefix
+ * keys of one width sort the same way.
  *
- * Keys pass through untouched for an index name the layer's schema does not know; the scan
+ * A key with a NULL component matches nothing and is dropped (see {@link seekKeyHasNull}). A key
+ * the comparator calls equal to the one before it (`IN (5, 5)`, NOCASE `'x'` and `'X'`) names the
+ * same entries, so it is dropped rather than sought again.
+ *
+ * Keys pass through unsorted for an index name the layer's schema does not know; the scan
  * body reports that with a better message than a sort could.
  */
-function orderSeekKeys(
-	keys: readonly BTreeKey[],
+function seekKeysInWalkOrder<TKey extends BTreeKey>(
+	keys: readonly TKey[],
 	plan: ScanPlan,
 	layer: Layer,
-	primaryKeyComparator: (a: BTreeKey, b: BTreeKey) => number,
-): readonly BTreeKey[] {
-	const compare = plan.indexName === 'primary'
-		? primaryKeyComparator
+	comparators: ResolvedScanComparators,
+): readonly TKey[] {
+	const live = keys.filter(key => !seekKeyHasNull(key, comparators.keyIsTuple));
+	const compare = structureKeyComparator(plan, layer);
+	if (!compare) return live;
+	const sorted = live.sort(plan.descending ? (a, b) => -compare(a, b) : compare);
+	return sorted.filter((key, i) => i === 0 || compare(sorted[i - 1], key) !== 0);
+}
+
+/** The comparator the scanned structure's tree orders its keys by, or undefined for an unknown index. */
+function structureKeyComparator(plan: ScanPlan, layer: Layer): ((a: BTreeKey, b: BTreeKey) => number) | undefined {
+	return plan.indexName === 'primary'
+		? layer.getPkExtractorsAndComparators(layer.getSchema()).primaryKeyComparator
 		: layer.getSecondaryIndex(plan.indexName)?.compareKeys;
-	if (!compare) return keys;
-	return plan.descending
-		? [...keys].sort((a, b) => -compare(a, b))
-		: [...keys].sort(compare);
+}
+
+/**
+ * Runs each narrowed plan in turn and yields every row once. A multi-seek is set membership,
+ * not a bag; {@link seekKeysInWalkOrder} already drops repeated keys, and this dedup of the
+ * yielded rows by primary key is the backstop behind it: keying on physical row identity is
+ * collation-agnostic, so it holds whatever the seek keys' comparator decides.
+ *
+ * NOTE: encodes every yielded row's primary key, which a prefix multi-seek pays once per row
+ * of every group. Distinct prefix groups are disjoint, so if wide groups ever show this in a
+ * profile, the prefix arm can skip the seen-set.
+ */
+function* scanEachRowOnce(
+	layer: Layer,
+	plans: Iterable<ScanPlan>,
+	comparators: ResolvedScanComparators,
+): Iterable<Row> {
+	// Membership is all the seen-set needs (not ordered iteration), so a Set of the lossless,
+	// type-aware PK encoding (collation-independent — see utils/primary-key-encode.ts) is
+	// lighter than a full BTree and keys on the same value-identity the PK comparator would.
+	const { primaryKeyExtractorFromRow, primaryKeyEncoder: encodePk } = layer.getPkExtractorsAndComparators(layer.getSchema());
+	const seen = new Set<string>();
+	for (const plan of plans) {
+		for (const row of scanLayerResolved(layer, plan, comparators)) {
+			const encoded = encodePk(primaryKeyExtractorFromRow(row));
+			if (seen.has(encoded)) continue;
+			seen.add(encoded);
+			yield row;
+		}
+	}
 }
 
 type ValueComparator = ResolvedScanComparators['bound'];
@@ -351,43 +392,31 @@ export function* scanLayer(
 
 /**
  * The scan body. `comparators` holds the plan's already-resolved bound/prefix
- * comparators; narrowing a plan (multi-seek → single key, multi-range → single range)
- * never changes which columns the prefix/bound comparators describe, so the same
- * functions are reused down the recursion.
+ * comparators; narrowing a plan (multi-seek → single key, prefix multi-seek → single
+ * prefix of the same width, multi-range → single range) never changes which columns the
+ * prefix/bound comparators describe, so the same functions are reused down the recursion.
  */
 function* scanLayerResolved(
 	layer: Layer,
 	plan: ScanPlan,
 	comparators: ResolvedScanComparators,
 ): Iterable<Row> {
-	// Multi-seek: iterate over multiple equality keys (e.g. `col IN (v1, v2, …)`).
-	// This is set-membership, not a bag, so two faults must be avoided:
-	//  - A duplicate seek key (`IN (5, 5)`, or two case-variant literals that hit the
-	//    same NOCASE index entry) must not re-yield its row. We dedup the *yielded
-	//    rows by primary key* — keying on physical row identity is collation-agnostic.
-	//  - A NULL (or NULL-containing) seek key contributes no match and must be skipped;
-	//    leaving it in would also fall through to the unbounded full-index walk below
-	//    (the point-seek branches gate on `equalityKey != null`).
+	// Multi-seek: one point seek per whole key (e.g. `col IN (v1, v2, …)` over a key of `col`).
+	// Dropping NULL-bearing keys up front matters for more than speed: a NULL key left in would
+	// fall through to the unbounded walk below (the point-seek branches gate on `equalityKey`).
 	if (plan.equalityKeys && plan.equalityKeys.length > 0) {
-		const seekSchema = layer.getSchema();
-		// Dedup by encoded primary key. Membership is all we need (ordered iteration
-		// of the seen-set is not), so a Set of the lossless, type-aware PK encoding
-		// (collation-independent — see utils/primary-key-encode.ts) is lighter than a
-		// full BTree and keys on the same value-identity the PK comparator would.
-		const { primaryKeyExtractorFromRow, primaryKeyEncoder: encodePk, primaryKeyComparator } =
-			layer.getPkExtractorsAndComparators(seekSchema);
-		const seen = new Set<string>();
-		for (const key of orderSeekKeys(plan.equalityKeys, plan, layer, primaryKeyComparator)) {
-			if (seekKeyHasNull(key, comparators.keyIsTuple)) continue;
-			const singlePlan: ScanPlan = { ...plan, equalityKey: key, equalityKeys: undefined };
-			for (const row of scanLayerResolved(layer, singlePlan, comparators)) {
-				const encoded = encodePk(primaryKeyExtractorFromRow(row));
-				// A key already in `seen` means this row was yielded by an earlier seek.
-				if (seen.has(encoded)) continue;
-				seen.add(encoded);
-				yield row;
-			}
-		}
+		const keys = seekKeysInWalkOrder(plan.equalityKeys, plan, layer, comparators);
+		yield* scanEachRowOnce(layer, keys.map(key => ({ ...plan, equalityKey: key, equalityKeys: undefined })), comparators);
+		return;
+	}
+
+	// Prefix multi-seek: each key names a leading part of the structure's key (`a IN (…)` over an
+	// index on `(a, z)`), walked as one prefix group. Groups visited in structure order, each walked
+	// in index order, are the structure order isolation's merge needs; the prefix walk below enters
+	// a group from its far end on a backwards walk and stops where the group ends.
+	if (plan.equalityPrefixKeys && plan.equalityPrefixKeys.length > 0) {
+		const keys = seekKeysInWalkOrder(plan.equalityPrefixKeys, plan, layer, comparators);
+		yield* scanEachRowOnce(layer, keys.map(key => ({ ...plan, equalityPrefix: key, equalityPrefixKeys: undefined })), comparators);
 		return;
 	}
 

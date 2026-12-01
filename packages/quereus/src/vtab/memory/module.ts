@@ -189,6 +189,38 @@ function estimateEqualityPrefixRows(
 }
 
 /**
+ * A multi-value equality on a leading part of an index (`a in (1, 2)` over `(a, z)`): one seek
+ * per prefix key, each walking the group of rows sharing it (see `equalityPrefixKeys` in
+ * layer/scan-plan.ts). `rule-select-access-path` builds it as a `plan=5` multi-seek whose width
+ * is the prefix's, which tells the scan to treat each key as a prefix.
+ *
+ * Priced like the single-valued prefix seek, by the rows the walks visit, but never below one
+ * seek per key: past the table-size clamp on `rows` (thousands of keys) the per-row price would
+ * otherwise fall below a whole-key multi-seek over the same keys, which `eqMatch(inCardinality)`
+ * prices per key.
+ */
+function prefixMultiSeekPlan(
+	tableInfo: TableSchema,
+	index: IndexSchema,
+	seekCols: readonly number[],
+	equalityMatches: { readonly inCardinality: number; readonly handledFilters: boolean[] },
+	estimatedTableSize: number,
+): BestAccessPlanResult {
+	const { inCardinality } = equalityMatches;
+	const rows = Math.min(estimatedTableSize,
+		inCardinality * estimateEqualityPrefixRows(tableInfo, seekCols, estimatedTableSize));
+	return AccessPlanBuilder
+		.eqMatch(Math.max(rows, inCardinality))
+		.setRows(rows)
+		.setHandledFilters(equalityMatches.handledFilters)
+		.setIsSet(false)
+		.setIndexName(index.name)
+		.setSeekColumns(seekCols)
+		.setExplanation(`Index prefix multi-seek(${inCardinality}) on ${index.name}`)
+		.build();
+}
+
+/**
  * Estimate the cost of an external O(n log n) sort over `rows` rows. Returns
  * 0 for ≤1 rows where no sort is required.
  */
@@ -850,20 +882,22 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 
 		// Prefix-equality + trailing-range on composite indexes.
 		//
-		// NOTE: `findEqualityMatches` counts a multi-value `IN` as a prefix match, but
-		// `rule-select-access-path` can only seek a *single-valued* prefix key, so for
-		// e.g. `a in (1, 2) and b > 15` it declines to a sequential scan and reattaches
-		// both predicates as a residual. Correct, but the cost advertised below is a
-		// range scan. If multi-value-IN prefixes with trailing ranges ever show up as
-		// slow plans, teach the rule a cross-product prefix-range seek (or stop claiming
-		// the trailing range here so the estimate matches the plan).
+		// Only over a single-valued prefix: `rule-select-access-path` seeks a prefix-range with
+		// one prefix key, so for `a in (1, 2) and b > 15` it would decline the range this arm
+		// advertises to a full scan. A multi-value prefix falls through to the prefix multi-seek
+		// below, which leaves the trailing range as a residual (the store's `tryIndexAccessPlan`
+		// excludes it for the same reason).
+		// NOTE: so each prefix group is walked whole and the range filters it. If a wide group
+		// under a selective trailing range ever shows up as slow, teach the multi-seek a
+		// per-group range (the rule a cross-product prefix-range seek) rather than claiming it here.
 		//
 		// Only over a prefix whose equalities compare under the index's own collations
 		// (`collationsExact`): the rule's prefix-range arm checks the prefix keys as range
 		// bounds, which admit no coarser-safe superset, so `b = 'x' collate binary and c > 5`
 		// over a NOCASE `(b, c)` would be declined to a full scan. Such a prefix falls through
 		// to the equality-only prefix seek below, which the rule keeps with a residual.
-		if (equalityMatches.collationsExact && equalityMatches.matchCount > 0 && equalityMatches.matchCount < indexCols.length) {
+		if (equalityMatches.collationsExact && !equalityMatches.isMultiSeek
+			&& equalityMatches.matchCount > 0 && equalityMatches.matchCount < indexCols.length) {
 			const trailingCol = indexCols[equalityMatches.matchCount];
 			const trailingRange = this.findRangeMatch(trailingCol, request.filters);
 			if (trailingRange.hasRange) {
@@ -874,18 +908,16 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 				const tableFraction = Math.max(1, Math.floor(estimatedTableSize / 8));
 				// A range narrows the equality it follows, so this must estimate fewer rows than
 				// the equality-only arm below or an index that cannot use the range outranks one
-				// that can. A multi-value prefix plans as a scan regardless (see the NOTE above).
+				// that can.
 				//
 				// NOTE: on an analyzed table with a near-unique prefix this reaches 1 row, which
 				// by arithmetic ties a unique whole-key seek at cost 0.8, so declaration order
 				// picks between them. If that choice ever shows up as a slow plan, break the tie
 				// towards the equality arm.
-				const estimatedRows = equalityMatches.isMultiSeek
-					? tableFraction
-					: Math.max(1, Math.min(
-						tableFraction,
-						Math.floor(estimateEqualityPrefixRows(tableInfo, seekCols.slice(0, -1), estimatedTableSize) / 2),
-					));
+				const estimatedRows = Math.max(1, Math.min(
+					tableFraction,
+					Math.floor(estimateEqualityPrefixRows(tableInfo, seekCols.slice(0, -1), estimatedTableSize) / 2),
+				));
 				return AccessPlanBuilder
 					.rangeScan(estimatedRows)
 					.setHandledFilters(combinedHandled)
@@ -897,23 +929,18 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 		}
 
 		// Equality on leading columns only. A whole-key match already returned above.
-		//
-		// NOTE: a multi-value `IN` in the prefix stays a scan, for literal lists and runtime
-		// key sets alike, because the scan layer's multi-seek (`orderSeekKeys`, `tree.get`)
-		// assumes whole keys. `a = 1 and b in (1, 2)` over `(a, b, c)` could still seek
-		// `a = 1` and leave the `IN` as a filter. If per-group `IN` lookups show up as slow,
-		// teach the multi-seek to walk each key as a prefix group. Tripped: the per-statement FK
-		// action batch emits `fk in (…)` against such indexes — ticket `fk-batch-multi-key-match-seeks`.
-		if (equalityMatches.matchCount > 0 && !equalityMatches.isMultiSeek) {
+		if (equalityMatches.matchCount > 0) {
 			const seekCols = indexCols.slice(0, equalityMatches.matchCount).map(c => c.index);
-			return AccessPlanBuilder
-				.eqMatch(estimateEqualityPrefixRows(tableInfo, seekCols, estimatedTableSize))
-				.setHandledFilters(equalityMatches.handledFilters)
-				.setIsSet(true)
-				.setIndexName(index.name)
-				.setSeekColumns(seekCols)
-				.setExplanation(`Index prefix seek on ${index.name}`)
-				.build();
+			return equalityMatches.isMultiSeek
+				? prefixMultiSeekPlan(tableInfo, index, seekCols, equalityMatches, estimatedTableSize)
+				: AccessPlanBuilder
+					.eqMatch(estimateEqualityPrefixRows(tableInfo, seekCols, estimatedTableSize))
+					.setHandledFilters(equalityMatches.handledFilters)
+					.setIsSet(true)
+					.setIndexName(index.name)
+					.setSeekColumns(seekCols)
+					.setExplanation(`Index prefix seek on ${index.name}`)
+					.build();
 		}
 
 		// Check for range constraints on first index column
