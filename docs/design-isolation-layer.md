@@ -312,13 +312,15 @@ This is analogous to LSM-tree merge or 3-way merge in version control.
 1. Execute query against overlay first
 2. Execute same query against underlying module
 3. Merge results using primary key ordering
-4. For secondary-index scans: one full scan of the overlay collects both the set of PKs the
-   overlay modified (tombstones included, so the underlying's shadowed rows drop from the
-   merge) and the overlay's live rows. The isolation layer itself re-applies the query's
-   pushed constraints to those rows and sorts them by the scan's (indexKey, PK) key before
-   merging — the overlay is never asked to resolve the scan's index name, because an
+4. For secondary-index scans: the set of PKs the overlay modified (tombstones included, so the
+   underlying's shadowed rows drop from the merge) comes from the overlay's key index, and the
+   overlay's live rows from a seek of the overlay's own copy of the scan's index, or from a full
+   overlay scan when no such copy serves the read. The isolation layer itself re-applies the
+   query's pushed constraints to those rows and sorts them by the scan's (indexKey, PK) key
+   before merging — the overlay is never handed the underlying's FilterInfo, because an
    underlying module may drive the scan under an index it minted per plan (e.g. lamina's
-   `_compound_v_0`), a name no table schema (and therefore no overlay) declares
+   `_compound_v_0`), a name no table schema (and therefore no overlay) declares. See
+   [Index Scan Merge](#index-scan-merge)
 
 #### Committed-snapshot reads get their own underlying handle
 
@@ -522,10 +524,14 @@ Uses the secondary index. If the overlay only tracks by primary key:
 
 The merge handles this by excluding every PK the overlay touched from the underlying's
 stream and contributing the overlay's live rows instead (filtered to the query's window and
-sorted by the scan's sort key — see *Read Operations* above; the merged read deliberately
-never queries the overlay by the scan's index name, which may be a name the underlying
-minted per plan). The overlay still copies the underlying's secondary indexes and UNIQUE
-constraints so that:
+sorted by the scan's sort key — see *Read Operations* above). The merged read seeks the
+overlay by the scan's index name only when the overlay's own schema declares an index of that
+name and key, and never relies on the seek being exact; the name may be one the underlying
+minted per plan, which no overlay declares. The overlay copies the underlying's secondary
+indexes and UNIQUE constraints so that:
+- A merged secondary read, and the merged UNIQUE check, can seek the staged rows instead of
+  scanning them all ([Index Scan Merge](#index-scan-merge), [Non-PK UNIQUE
+  Conflict](#non-pk-unique-conflict-checkmergeduniqueconstraints))
 - The overlay's own module natively enforces the table's UNIQUE constraints on staged rows
   (narrowed to live rows, below)
 - Mid-transaction index DDL can validate the staged rows and adopt the new structure into an
@@ -558,11 +564,12 @@ detected and converted into an overwrite rather than a fresh insert.
 When scanning via secondary index:
 
 1. Take the set of PKs the overlay modified (tombstones included) from the overlay's **key
-   index**, then full-scan the overlay ONCE and, for each live (non-tombstone) row, keep it
-   only if it satisfies the query's pushed
-   constraints — the isolation layer re-applies that window itself (`buildConstraintMatcher`),
-   because the overlay is never asked to resolve the scan's index name. That name may be one
-   the underlying minted per plan (e.g. lamina's `_compound_v_0`), which no overlay declares.
+   index**, then gather candidate overlay rows and, for each live (non-tombstone) one, keep it
+   only if it satisfies the query's pushed constraints. The candidates come from an **overlay
+   seek** when one serves the read (below), otherwise from ONE full overlay scan. Either way
+   the isolation layer re-applies the window itself (`buildConstraintMatcher`): the seek is a
+   request the overlay module never negotiated, it deliberately returns a superset, and the
+   scan returns every staged row.
    The matcher compares each constrained column the way the *underlying* filters its own
    stream: the index key column's collation normally, but the declared type's `compare` for
    a **semantic-ordering** column (TIMESPAN, JSON — see [types-ordering.md § Semantic
@@ -575,11 +582,47 @@ When scanning via secondary index:
    reaches staged rows through the `Filter` the engine reattaches above the merge
    ([OPT-024](invariants.md#opt-024--an-unconsumed-claimed-filter-is-reattached)).
 2. Sort the kept overlay rows by the scan's `(indexKey…, pk…)` sort key — the full scan emits
-   PK order, so the merge cannot rely on the overlay's emission order.
+   PK order and several seeks emit in seek order, so the merge cannot rely on the overlay's
+   emission order.
 3. Execute the index scan on the underlying table → committed rows in sort-key order.
 4. Merge the two sorted streams by sort key:
    - Underlying row whose PK is in the modified set → skip (overlay shadows it)
    - Otherwise interleave overlay and underlying rows by sort key
+
+**The overlay seek** (`planOverlayIndexSeeks` in `overlay-seek.ts`, run by
+`IsolatedTable.overlayCandidates`) keeps a merged secondary read's cost independent of how many
+rows the transaction has staged. Every overlay copies the table's secondary indexes under the
+same names and key columns, narrowed to live rows (see *Overlay Table Schema*), so the staged
+rows inside the read's window are all in the overlay's copy of the scanned index. A seek plan
+exists only when:
+
+- the access path is a secondary `index` walked by `eqSeek` or `multiSeek`;
+- the overlay schema declares an index of exactly the path's name (the memory module resolves
+  names case-sensitively) with the descriptor's key columns: same columns, order, direction,
+  and collation (`undefined` read as BINARY);
+- the EQ constraints bind a leading prefix of that key. The prefix stops at the first column
+  whose seek would not compare the way the window does: a semantic-ordering column, a column
+  the window compares under its declared collation while the index key has none, or a
+  collation-blind text type under a non-BINARY collation (`keyHonorsCollation`, shared with
+  the UNIQUE check).
+
+When every prefix column carries one value, one seek binds them all (an equality on the
+leading columns of a longer key is a prefix seek, which the memory module serves). An `in (…)`
+list seeks once per distinct value of the leading column alone, leaving the other columns to
+the window, because a composite list arrives as per-column value lists whose cross product
+could be large. A NULL seek value is never seeked. Rows reached by two seeks (`in ('a', 'A')`
+under NOCASE) are dropped by primary key, using the key index's encoding. The plan's seeks
+return a superset of the window's rows, never fewer, so the window match afterwards returns
+exactly what a full scan would.
+
+An overlay copy of a partial base index holds only the live rows its base predicate admits, so
+the seek skips staged rows outside the predicate, as the underlying's own partial index skips
+its committed ones. Neither built-in backend plans a partial index today (memory and store
+both exclude them from access planning), so only a third-party underlying reaches this.
+
+The full overlay scan remains for an index name the underlying minted for one plan, for range
+plans (`rangeSeek`, `prefixRangeSeek`, `multiRangeSeek`), for `unorderedIndex` paths and
+`moduleSeek` plans, and when the leading key column cannot be seeked (above).
 
 The modified set cannot come from an overlay index seek: an updated row sits in the overlay's
 indexes under its new values, and tombstones are in no overlay index (each copied index is
@@ -712,7 +755,8 @@ planner, so no negotiation happened at all and no engine sits above the call:
 *Someone else's negotiated FilterInfo* — a merged read negotiates with the **underlying** module
 and then reads the **overlay**, which claimed nothing. Both merged paths therefore re-apply the
 window over the overlay's stream with `buildConstraintMatcher`: `mergedSecondaryIndexQuery` because
-it full-scans the overlay outright (it cannot resolve an underlying-minted index name), and
+its candidates are a deliberate superset (seeks of the overlay's own index that ignore trailing
+bounds and extra `in (…)` values, or a full overlay scan), and
 `queryOverlayAsMergeEntries` because a host-supplied scan-only `IsolationConfig.overlay` may answer
 the underlying's seek with the whole overlay. Tombstones bypass the matcher deliberately — they
 carry null non-PK columns, and an out-of-window tombstone can only shadow a primary key the
@@ -987,6 +1031,12 @@ PK that has a tombstone in the overlay.
   keep in step (a path that cannot must invalidate). Declined alternative: probe the overlay
   by primary key for each committed row the read returns. That needs no second structure, but
   is slower than a set lookup for a large read over a small overlay, which is the common case.
+- Merged secondary reads take their in-window staged rows from equality seeks of the overlay's
+  copy of the scanned index ([Index Scan Merge](#index-scan-merge)), so an indexed equality or
+  `in (…)` read costs the same however much the transaction has staged. A full overlay scan, O(staged
+  rows) per read, remains for an index name the underlying minted, for range plans, for
+  unordered paths, for module-specific seeks, and for a semantic-ordering (or otherwise
+  unseekable) leading key column.
 
 ---
 

@@ -399,6 +399,29 @@ describe('isolation reads vs an OVERLAY that scans', () => {
 		await db.exec('rollback');
 	});
 
+	it('a staged secondary-index read returns only the in-window rows, each once', async () => {
+		// A merged secondary read seeks the overlay's copy of the read's index, once per
+		// `in (…)` value. This overlay answers every seek with all its rows, the tombstone
+		// included; the tombstone skip, the window and the primary-key dedupe keep the
+		// answer exact.
+		await db.exec('create index ix_v on t (v)');
+		await db.exec(`insert into t values (1, 'one'), (2, 'two')`);
+		await db.exec('begin');
+		await db.exec(`insert into t values (3, 'two'), (4, 'four'), (5, 'five')`);
+		await db.exec('delete from t where k = 1');
+		const point = `select k, v from t where v = 'two'`;
+		const list = `select k, v from t where v in ('one', 'two', 'four')`;
+		const plans = await asyncIterableToArray(db.eval(`select detail from query_plan(?) union all select detail from query_plan(?)`, [point, list]));
+		const byKey = (a: SqlValue[], b: SqlValue[]) => (a[0] as number) - (b[0] as number);
+		const pointRows = (await rows(point)).sort(byKey);
+		const listRows = (await rows(list)).sort(byKey);
+		await db.exec('rollback');
+
+		expect(plans.filter(p => String(p.detail).includes('USING ix_v')), 'both reads take the secondary-index path').to.have.length(2);
+		expect(pointRows).to.deep.equal([[2, 'two'], [3, 'two']]);
+		expect(listRows).to.deep.equal([[2, 'two'], [3, 'two'], [4, 'four']]);
+	});
+
 	it('staged rows commit through a scan-only overlay', async () => {
 		// `getOverlayRow` and the commit flush's overlay collection both read this
 		// overlay; neither may believe an unverified row.

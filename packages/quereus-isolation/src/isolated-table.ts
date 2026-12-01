@@ -1,15 +1,16 @@
 import type { CollationResolver, Database, DatabaseInternal, MaybePromise, Row, SqlValue, TableIndexSchema as IndexSchema, FilterInfo, SchemaChangeInfo, TableSchema, TableStatistics, UniqueConstraintSchema, CompiledPredicate, UpdateArgs, VirtualTableConnection, UpdateResult, AccessPath, IndexDescriptor, IndexKeyColumn } from '@quereus/quereus';
-import { VirtualTable, compareSqlValues, compareSqlValuesFast, BINARY_COLLATION, isUpdateOk, ConflictResolution, compilePredicate, QuereusError, StatusCode, resolveUniqueEnforcementCollations, uniqueEnforcementCollations, uniqueEnforcementComparators, uniqueColumnsChanged, normalizeCollationName, pkKeyCollationName, retargetFilterInfoIndex, PRIMARY_INDEX_NAME, coerceRowToSchema, IndexConstraintOp, decodeIdxStr, createTypedComparator, hasSemanticOrdering } from '@quereus/quereus';
+import { VirtualTable, compareSqlValues, compareSqlValuesFast, BINARY_COLLATION, isUpdateOk, ConflictResolution, compilePredicate, QuereusError, StatusCode, resolveUniqueEnforcementCollations, uniqueEnforcementCollations, uniqueEnforcementComparators, uniqueColumnsChanged, retargetFilterInfoIndex, PRIMARY_INDEX_NAME, coerceRowToSchema, IndexConstraintOp, decodeIdxStr, createTypedComparator, hasSemanticOrdering } from '@quereus/quereus';
 import type { IssuerRowSources } from '@quereus/quereus';
 import type { IsolationModule } from './isolation-module.js';
 import type { ConnectionOverlayState } from './isolation-types.js';
 import { IsolatedConnection, type IsolatedTableCallback } from './isolated-connection.js';
 import { mergeStreams, createMergeEntry, createTombstone } from './merge-iterator.js';
 import type { MergeEntry, MergeConfig, SortKeyComparator } from './merge-types.js';
-import { makeFullScanFilterInfo, makeSecondaryIndexEqSeekFilter } from './filter-info.js';
+import { indexKeyOf, makeFullScanFilterInfo, makeSecondaryIndexEqSeekFilter } from './filter-info.js';
 import { type PkEquals, type PkKeyShape, EMPTY_PK_KEY_SHAPE, makePkKeyShape, pkEqualsFromShape, probeRowByPk } from './pk-probe.js';
 import { makePkKeySerializer } from './overlay-rows.js';
 import { type PkKeyOf, invalidateOverlayKeyIndex, recordOverlayKey, resolveOverlayKeyIndex } from './overlay-key-index.js';
+import { keyHonorsCollation, planOverlayIndexSeeks } from './overlay-seek.js';
 
 /** The cache entry served while `tableSchema` is still unpopulated; never mutated. */
 const EMPTY_PK_SHAPE_ENTRY: { shape: PkKeyShape; equals: PkEquals } = {
@@ -533,19 +534,20 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 *
 	 * Instead of position-based merging (which fails when overlay entries have
 	 * different index key values than the underlying rows they shadow), this:
-	 * 1. Takes the modified PKs from the overlay's key index and full-scans the overlay
-	 *    ONCE for the non-tombstone data rows that fall inside the query's constraint window
+	 * 1. Takes the modified PKs from the overlay's key index, and the non-tombstone data
+	 *    rows inside the query's constraint window from a seek of the overlay's same-named
+	 *    index or, failing one, a full overlay scan ({@link collectOverlayDelta})
 	 * 2. Sorts the collected overlay rows by the scan's (indexKey, PK) sort key
 	 * 3. Queries underlying via secondary index, excluding modified PKs, and merges the
 	 *    sorted overlay rows in by sort key
 	 *
-	 * The overlay is deliberately never asked to resolve the query's index name. The
-	 * underlying module may drive this scan under an index it minted itself (lamina
-	 * mints `_column_<id>_`, `_compound_<name>_`, `_nd_<name>_`, `_intersect_<ids>_`
-	 * per plan) — a name no table schema, and therefore no overlay, declares — so
-	 * re-issuing the index-named FilterInfo against the overlay would throw
-	 * "Secondary index not found". The isolation layer filters and sorts the overlay
-	 * delta itself instead.
+	 * The overlay is never handed the underlying's FilterInfo. The underlying module may
+	 * drive this scan under an index it minted itself (lamina mints `_column_<id>_`,
+	 * `_compound_<name>_`, `_nd_<name>_`, `_intersect_<ids>_` per plan) — a name no table
+	 * schema, and therefore no overlay, declares — so re-issuing it against the overlay
+	 * would throw "Secondary index not found". The overlay is seeked only through an index
+	 * its own schema declares, and the isolation layer filters and sorts the overlay delta
+	 * itself either way.
 	 */
 	private async *mergedSecondaryIndexQuery(
 		state: ConnectionOverlayState,
@@ -562,9 +564,9 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		const overlayRows = delta.rows;
 
 		// Step 2: sort the collected overlay rows by the merge's sort key. The full scan
-		// emits in PK order, and the step-3 merge walks overlayRows expecting
-		// (indexKey, PK) order — sorting here decouples merge correctness from whatever
-		// order the overlay happens to emit.
+		// emits in PK order, several seeks in seek order, and the step-3 merge walks
+		// overlayRows expecting (indexKey, PK) order in the scan's direction — sorting here
+		// decouples merge correctness from whatever order the overlay happens to emit.
 		const mergeConfig = this.buildMergeConfig(indexInfo);
 		const compareSortKey = mergeConfig.compareSortKey ?? mergeConfig.comparePK;
 		const extractSortKey = mergeConfig.extractSortKey ?? mergeConfig.extractPK;
@@ -629,7 +631,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * control.
 	 *
 	 * The modified keys come from a snapshot of the overlay's key index, taken before the
-	 * live-row scan, so both halves describe the overlay as of the same moment.
+	 * live rows are read, so both halves describe the overlay as of the same moment.
 	 *
 	 * The caller has checked `state.overlayTable.query` exists.
 	 */
@@ -640,23 +642,55 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		const keyIndex = await resolveOverlayKeyIndex(state, pkIndices, () => this.makePkShadowKeyOf());
 		const isStaged = keyIndex.snapshot();
 
-		// NOTE: the modified keys come from the overlay's key index (maintained per write,
-		// rebuilt by one scan after an invalidation), but this live-row half still full-scans
-		// the overlay on every merged non-primary read, so a read costs time proportional to
-		// the staged rows. isolation-secondary-read-seeks-overlay-index replaces it with a seek
-		// of the overlay index sharing the read's key columns, keeping this scan as the
-		// fallback for underlying-minted index names no overlay index matches. A read that
-		// finds the key index stale scans twice (rebuild, then this); if an invalidation-heavy
-		// pattern (INSERT OR IGNORE no-ops, frequent savepoint rollbacks) shows up hot, fold
-		// the rebuild into this scan.
+		// NOTE: a read that finds the key index stale scans the overlay to rebuild it before
+		// the candidates are read; if an invalidation-heavy pattern (INSERT OR IGNORE no-ops,
+		// frequent savepoint rollbacks) shows up hot, fold the rebuild into the fallback scan.
 		const matchesWindow = this.buildConstraintMatcher(filterInfo);
 		const rows: Row[] = [];
-		for await (const row of overlay.query!(this.createFullScanFilterInfo())) {
+		for await (const row of this.overlayCandidates(overlay, filterInfo, pkIndices, keyIndex.keyOf)) {
 			if (row[tombstoneIndex] === 1) continue;
 			const dataRow = row.slice(0, tombstoneIndex);
 			if (matchesWindow(dataRow)) rows.push(dataRow);
 		}
 		return { shadows: row => isStaged(pkIndices.map(i => row[i])), rows };
+	}
+
+	/**
+	 * The overlay rows {@link collectOverlayDelta} filters: a superset of the staged rows the
+	 * read's window admits, each at most once. Seeks of the overlay's same-named index when
+	 * {@link planOverlayIndexSeeks} finds one that serves the read, so the read costs the same
+	 * however much the transaction has staged; otherwise the full overlay scan (an index name
+	 * the underlying minted, a range or module-specific plan, an unordered path, a
+	 * semantic-ordering seek column). Either way the caller's tombstone skip and window match
+	 * decide what the read returns, never the seek.
+	 *
+	 * Several seeks can reach one row (`in ('a', 'A')` under NOCASE), so their rows are
+	 * deduplicated by `keyOf`, the key index's primary-key encoding.
+	 */
+	private async *overlayCandidates(
+		overlay: VirtualTable,
+		filterInfo: FilterInfo,
+		pkIndices: readonly number[],
+		keyOf: PkKeyOf,
+	): AsyncGenerator<Row> {
+		const seeks = planOverlayIndexSeeks(filterInfo, overlay.tableSchema?.indexes, this.tableSchema?.columns);
+		if (!seeks) {
+			yield* overlay.query!(this.createFullScanFilterInfo());
+			return;
+		}
+		if (seeks.length === 1) {
+			yield* overlay.query!(seeks[0]);
+			return;
+		}
+		const seen = new Set<string>();
+		for (const seek of seeks) {
+			for await (const row of overlay.query!(seek)) {
+				const key = keyOf(pkIndices.map(i => row[i]));
+				if (seen.has(key)) continue;
+				seen.add(key);
+				yield row;
+			}
+		}
 	}
 
 	/**
@@ -794,10 +828,11 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * Builds the window predicate for the overlay side of a merged read.
 	 *
 	 * Both merged paths need it, for the same reason: the overlay's stream is not bound by
-	 * the constraints the underlying negotiated. A merged secondary read full-scans the
-	 * overlay outright (it cannot resolve an underlying-minted index name); a merged primary
-	 * read hands the overlay the underlying's FilterInfo, which the overlay module never
-	 * claimed and may legally answer with a superset. Either way this predicate re-applies
+	 * the constraints the underlying negotiated. A merged secondary read gathers a superset
+	 * of the window's staged rows (a full overlay scan, or seeks that ignore trailing bounds
+	 * and extra `in (…)` values); a merged primary read hands the overlay the underlying's
+	 * FilterInfo. Neither request was negotiated with the overlay module, which may legally
+	 * answer either with any superset. Either way this predicate re-applies
 	 * the pushed constraints that the underlying's index seek enforces on its own stream.
 	 *
 	 * Returns the shared {@link MATCH_ALL_ROWS} when the scan pushes no window, so callers
@@ -1006,7 +1041,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * it cannot serve with any superset of the requested rows — up to the whole table — so a
 	 * host-supplied scan-only `IsolationConfig.overlay` would otherwise merge staged rows
 	 * from outside the query's window into the answer. This is the same re-check
-	 * {@link mergedSecondaryIndexQuery} already runs over its full overlay scan, and a no-op
+	 * {@link mergedSecondaryIndexQuery} runs over its overlay candidates, and a no-op
 	 * (the identity matcher) for the full-scan reads the default memory overlay serves.
 	 *
 	 * Tombstones bypass the window deliberately: a tombstone carries null non-PK columns, so
@@ -1989,7 +2024,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 
 		const seekIndex = this.overlaySeekIndex(overlay, uc);
 		const filterInfo = seekIndex
-			? makeSecondaryIndexEqSeekFilter(seekIndex, newRow)
+			? makeSecondaryIndexEqSeekFilter(seekIndex, indexKeyOf(seekIndex, newRow))
 			: this.createFullScanFilterInfo();
 
 		for await (const overlayRow of overlay.query(filterInfo)) {
@@ -2026,7 +2061,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 
 		const seekIndex = this.underlyingSeekIndex(uc);
 		const filterInfo = seekIndex
-			? makeSecondaryIndexEqSeekFilter(seekIndex, newRow)
+			? makeSecondaryIndexEqSeekFilter(seekIndex, indexKeyOf(seekIndex, newRow))
 			: this.createFullScanFilterInfo();
 
 		for await (const underlyingRow of this.underlyingTable.query(filterInfo)) {
@@ -2141,19 +2176,10 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * store keyed every index column under the table-wide key collation and ignored the
 	 * connection's collation registry. Index bytes now encode under the index column's own
 	 * effective collation, which for an index-derived UNIQUE IS the enforcement collation
-	 * — so a collated index is seekable, and this asks per column:
-	 *
-	 *  - never-text column (`integer`, `real`, `blob`) → seekable; its key bytes are
-	 *    type-native and no collation is involved.
-	 *  - enforcement collation BINARY → seekable; BINARY equality is byte identity, which
-	 *    every backend's index key preserves.
-	 *  - otherwise seekable only when a key-encoding backend keys the column under that
-	 *    same collation, which is exactly what `pkKeyCollationName` answers: a
-	 *    collation-aware column (`text`, `any` — `compare` honors the handed collation)
-	 *    keys under its own collation (seekable), while a collation-blind text-capable
-	 *    column — `json`, the temporal types — keys hard-`BINARY` while this check still
-	 *    compares under the declared name (NOT seekable; a probe for `'B@X'` would
-	 *    byte-miss the committed `'b@x'`).
+	 * — so a collated index is seekable, column by column, exactly when
+	 * {@link keyHonorsCollation} says the index key holds the enforcement collation's
+	 * equality (a collation-blind `json` / temporal column keys hard-`BINARY`, so a probe
+	 * for `'B@X'` would byte-miss the committed `'b@x'`).
 	 *
 	 * Equality is all the seek needs — order preservation is a RANGE concern and no range
 	 * is built here (`makeSecondaryIndexEqSeekFilter` emits one EQ per key column and
@@ -2163,17 +2189,8 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		// Enforcement collation per constrained column — the collation the module promised
 		// the index honours (for an index-derived UNIQUE it IS the index's COLLATE).
 		const enforcement = uniqueEnforcementCollations(this.tableSchema!, uc);
-		return uc.columns.every((colIdx, i) => {
-			const column = this.tableSchema!.columns[colIdx];
-			const name = normalizeCollationName(enforcement[i] ?? 'BINARY');
-			if (name === 'BINARY') return true;
-			const keyed = pkKeyCollationName(column === undefined ? undefined : {
-				logicalType: column.logicalType,
-				collation: name,
-			});
-			if (keyed === undefined) return true; // never-text: key bytes are type-native
-			return normalizeCollationName(keyed || 'BINARY') === name;
-		});
+		return uc.columns.every((colIdx, i) =>
+			keyHonorsCollation(this.tableSchema!.columns[colIdx]?.logicalType, enforcement[i] ?? 'BINARY'));
 	}
 
 	/**

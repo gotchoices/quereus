@@ -2115,8 +2115,9 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * NULLs as distinct.) The overlay's PRIMARY KEY uniqueness is NOT narrowed — it must keep
 	 * covering tombstones so a re-insert at a tombstoned PK is detected and converted.
 	 *
-	 * `IsolatedTable.mergedSecondaryIndexQuery` wants exactly the live overlay rows out of
-	 * these indexes, so narrowing them is what it already expects.
+	 * `IsolatedTable.mergedSecondaryIndexQuery` seeks these indexes for the live staged rows
+	 * a read's window admits, so narrowing them is what it expects. A copied partial index
+	 * then holds only the live rows its base predicate admits, as the underlying's does.
 	 *
 	 * NOTE: a base column already named {@link tombstoneColumn} lands here as a SECOND column
 	 * of that name, and `columnIndexMap` resolves the name to the appended flag. Harmless

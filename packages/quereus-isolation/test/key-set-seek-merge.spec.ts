@@ -137,9 +137,9 @@ describe('key-set semi join through the isolation layer (feat-key-set-seek-store
 		});
 
 		it('excludes staged rows that fall outside the seek window', async () => {
-			// The overlay is FULL-scanned on a merged secondary read, so every staged row
-			// reaches `buildConstraintMatcher`; only the reconstructed IN set keeps the
-			// out-of-window one out. An AND-of-equalities reading would drop BOTH.
+			// The overlay is seeked once per key, and every row a seek returns still goes
+			// through `buildConstraintMatcher`; only the reconstructed IN set keeps the
+			// in-window one. An AND-of-equalities reading would drop it too.
 			await db.exec(`begin`);
 			await db.exec(`insert into t values (6, 60, 'out'), (7, 20, 'in')`);
 			mem.reset();

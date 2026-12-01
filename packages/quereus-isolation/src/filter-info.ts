@@ -35,28 +35,35 @@ export function makePkPointLookupFilter(pkIndices: readonly number[], pk: readon
 }
 
 /**
- * Creates a FilterInfo for an equality seek over a secondary `index`, binding each of
- * the index's key columns to `newRow`'s value for that column. Produces an O(log n)
- * index lookup for the isolation layer's UNIQUE-conflict check instead of a full scan.
- *
- * The seek values are read in INDEX-KEY order (`index.columns[i].index`), which need
- * not match the UNIQUE constraint's `columns` order — so read off the index, never
- * assume the two arrays agree.
+ * Creates a FilterInfo for an equality seek over a secondary `index`, binding its leading
+ * `prefix.length` key columns, in INDEX-KEY order (`index.columns[i]`), to `prefix`. A
+ * prefix shorter than the key seeks every row whose leading columns match; the memory
+ * module serves both shapes from the one `eqSeek` plan. Produces an O(log n) index lookup
+ * for the isolation layer's UNIQUE-conflict check and merged secondary reads instead of a
+ * full scan.
  *
  * Like {@link makePkPointLookupFilter}, this is a seek REQUEST rather than a contract:
  * a module that ignores the `idxStr` index hint may return the whole table, and nothing
- * between here and the module reapplies the equalities as a residual. The one caller
- * (`findUnderlyingUniqueConflict`) stays correct because it re-checks every returned row
- * against the constraint's columns itself — not because the equalities are enforced.
+ * between here and the module reapplies the equalities as a residual. Every caller
+ * re-checks each returned row itself (the UNIQUE match, the merged read's window) — it
+ * stays correct because of that check, not because the equalities are enforced.
  */
-export function makeSecondaryIndexEqSeekFilter(index: TableIndexSchema, newRow: readonly SqlValue[]): FilterInfo {
+export function makeSecondaryIndexEqSeekFilter(index: TableIndexSchema, prefix: readonly SqlValue[]): FilterInfo {
 	const descriptor: IndexDescriptor = {
 		name: index.name,
 		role: 'secondary',
 		keyColumns: index.columns.map(c => ({ columnIndex: c.index, desc: !!c.desc, collation: c.collation })),
-		unique: true,
+		unique: index.unique === true,
 	};
-	const seekColumnIndexes = index.columns.map(c => c.index);
-	const values = seekColumnIndexes.map(i => newRow[i]);
-	return makeIndexEqSeekFilterInfo(descriptor, seekColumnIndexes, values);
+	const seekColumnIndexes = index.columns.slice(0, prefix.length).map(c => c.index);
+	return makeIndexEqSeekFilterInfo(descriptor, seekColumnIndexes, prefix);
+}
+
+/**
+ * `row`'s values for every key column of `index`, in index-key order — which need not
+ * match a UNIQUE constraint's `columns` order, so read off the index, never assume the
+ * two arrays agree.
+ */
+export function indexKeyOf(index: TableIndexSchema, row: readonly SqlValue[]): SqlValue[] {
+	return index.columns.map(c => row[c.index]);
 }
