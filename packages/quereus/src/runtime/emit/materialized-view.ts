@@ -26,6 +26,7 @@ import {
 	revalidateBody,
 	unlinkCoveredUniqueConstraints,
 	adoptShapeFacts,
+	markForeignKeysUnscanned,
 } from './materialized-view-helpers.js';
 
 /**
@@ -311,6 +312,10 @@ async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Pro
 	// resolved — not drift to mark stale over. (Every other re-registration path leaves the
 	// stored rows alone and so keeps the check.)
 	db.registerMaterializedView(live, { backingRecomputed: true });
+
+	// With `foreign_keys` off the rebuild checked no foreign key. Marked before the diff goes
+	// downstream, so a maintained table joining through one re-plans before it reads the diff.
+	live = markForeignKeysUnscanned(db, live);
 
 	// The rebuild wrote the table through the privileged surface, which the DML boundary
 	// never sees: send its diff downstream (change log, referential actions, the cascade to

@@ -18,7 +18,7 @@ import { assertAnnouncedNonNull } from '../runtime/strict-representation.js';
 import { columnNeverNullOnRead } from '../vtab/capabilities.js';
 import type { RuntimeContext } from '../runtime/types.js';
 import { resolveBackingHost } from '../runtime/emit/materialized-view-helpers.js';
-import { assertTransitiveRestrictsForParentMutation, executeForeignKeyActionsAndLens } from '../runtime/foreign-key-actions.js';
+import { assertTransitiveRestrictsForParentMutation, executeForeignKeyActionsAndLens, parentSideForeignKeysEnforced } from '../runtime/foreign-key-actions.js';
 import { validateDerivedRowImage, type DerivedRowConstraintValidator } from './derived-row-validator.js';
 import { buildPrimaryKeyFromValues } from '../vtab/memory/utils/primary-key.js';
 import type { BTreeKeyForPrimary } from '../vtab/memory/types.js';
@@ -233,8 +233,11 @@ export function assertDerivedNotNullHolds(
  * {@link maintainRowTime} → the DML executor → the statement, rolling back the source write
  * attributed to `M`.
  *
- * Gate: a cheap `foreign_keys`-pragma early-return keeps the pragma-off path free (the
- * engine also early-returns, but skipping the `getTable` + loop avoids all per-change work).
+ * Gate: with `foreign_keys` off each delete/update change skips both engine calls through
+ * {@link parentSideForeignKeysEnforced} (`'all'`), which first marks unverified the inbound
+ * keys the change can orphan (for an update, those whose referenced values changed). This runs
+ * before the cascade, so a maintained table reading a child table re-plans before it is
+ * maintained from the change; once the keys are unverified it is the reverse-index lookup.
  * NOT gated on `plan.derivedRowValidator` — that gate is child-side (constraints *on* `M`);
  * an inbound FK lives on `C` and leaves `M`'s plan untouched. Beyond the gate it fires
  * unconditionally per delete/update change, but the engine no longer pays an `O(catalog)`
@@ -249,13 +252,13 @@ export async function enforceParentSideReferentialActions(
 	changes: readonly BackingRowChange[],
 ): Promise<void> {
 	const db = ctx as unknown as Database;
-	if (!db.options.getBooleanOption('foreign_keys')) return; // cheap gate; engine early-returns too
 	// The backing `TableSchema` — same object validateDerivedChanges resolves; its `.name`
 	// equals `M`'s, so an FK on `C` (`references M`) matches the engine's referencing scan.
 	const parent = ctx.schemaManager.getTable(plan.backingSchema, plan.backingTableName);
 	if (!parent) return; // backing gone ⇒ MV already broken
 	for (const change of changes) {
 		if (change.op === 'insert') continue; // inserts have no parent-side actions
+		if (!parentSideForeignKeysEnforced(db, parent, change.op, 'all', change.oldRow, change.newRow)) continue;
 		await assertTransitiveRestrictsForParentMutation(db, parent, change.op, change.oldRow, change.newRow);
 		await executeForeignKeyActionsAndLens(db, parent, change.op, change.oldRow, change.newRow);
 	}

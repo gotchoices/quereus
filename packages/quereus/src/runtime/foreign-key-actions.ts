@@ -49,13 +49,25 @@ function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkC
 	});
 }
 
-/** Which inbound foreign keys a parent-side site enforces: RESTRICT keys, or the propagating ones (cascade, set null, set default). */
-export type ParentSideFkWork = 'restrict' | 'actions';
+/**
+ * Which inbound foreign keys a parent-side site enforces: RESTRICT keys, the propagating ones
+ * (cascade, set null, set default), or every one — a site that gates the whole parent-side pass.
+ */
+export type ParentSideFkWork = 'restrict' | 'actions' | 'all';
 
 function isRestrictOnDelete(fk: ForeignKeyConstraintSchema): boolean { return fk.onDelete === 'restrict'; }
 function isRestrictOnUpdate(fk: ForeignKeyConstraintSchema): boolean { return fk.onUpdate === 'restrict'; }
 function propagatesOnDelete(fk: ForeignKeyConstraintSchema): boolean { return fk.onDelete !== 'restrict'; }
 function propagatesOnUpdate(fk: ForeignKeyConstraintSchema): boolean { return fk.onUpdate !== 'restrict'; }
+
+/** The inbound keys `work` covers for `operation`; `undefined` covers every one. */
+function keysCoveredBy(work: ParentSideFkWork, operation: 'delete' | 'update'): ((fk: ForeignKeyConstraintSchema) => boolean) | undefined {
+	switch (work) {
+		case 'all': return undefined;
+		case 'restrict': return operation === 'delete' ? isRestrictOnDelete : isRestrictOnUpdate;
+		case 'actions': return operation === 'delete' ? propagatesOnDelete : propagatesOnUpdate;
+	}
+}
 
 /**
  * Whether `foreign_keys` is on, for a per-row parent-side site about to skip its `work` when it
@@ -65,9 +77,11 @@ function propagatesOnUpdate(fk: ForeignKeyConstraintSchema): boolean { return fk
  * collation-equal change still marks). Once those keys are unverified it costs the reverse-index
  * lookup, a scan of its entries and one closure, so per-row sites can call it.
  *
- * With the option off when an execution starts, the executor has already marked every key the
- * statement can break (`DmlExecutorNode.breakableForeignKeys`), so this only matters when the
- * option is switched off between pulls of a statement already running.
+ * A DML statement: with the option off when an execution starts, the executor has already marked
+ * every key the statement can break (`DmlExecutorNode.breakableForeignKeys`), so this only matters
+ * when the option is switched off between pulls of a statement already running. A maintenance
+ * write of a maintained table has no such plan, so its gate (`enforceParentSideReferentialActions`,
+ * `work = 'all'`) is what marks.
  *
  * NOTE: the cascade sites run after the row's write, so for a mid-execution toggle the mark lands
  * after the write (still inside the statement's lock hold). If that path ever matters, make the
@@ -82,14 +96,12 @@ export function parentSideForeignKeysEnforced(
 	newRow: Row | undefined,
 ): boolean {
 	if (db.options.getBooleanOption('foreign_keys')) return true;
-	const covers = work === 'restrict'
-		? (operation === 'delete' ? isRestrictOnDelete : isRestrictOnUpdate)
-		: (operation === 'delete' ? propagatesOnDelete : propagatesOnUpdate);
+	const covers = keysCoveredBy(work, operation);
 	const sm = db.schemaManager;
 	const inbound = sm.getReferencingForeignKeys(parentTable.schemaName, parentTable.name);
 	sm._markForeignKeysUnverified(inbound, operation === 'delete' || newRow === undefined
 		? covers
-		: fk => covers(fk) && referencedValuesDiffer(fk, parentTable, oldRow, newRow));
+		: fk => (covers === undefined || covers(fk)) && referencedValuesDiffer(fk, parentTable, oldRow, newRow));
 	return false;
 }
 

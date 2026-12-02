@@ -766,6 +766,12 @@ export class MaterializedViewManager {
 		const changedBase = sourceBase.toLowerCase();
 		const keys = this.rowTimeBySource.get(changedBase);
 		if (!keys || keys.size === 0) return;
+		// NOTE: a constraint-verification mark announced during this loop (an unchecked
+		// maintenance write, `foreign_keys` off) recompiles dependents, which re-registers a plan
+		// at the end of this live Set, so a plan already visited can run again for this change.
+		// Harmless while every arm's apply is idempotent per change (value-identical upserts and
+		// absent-key deletes realize nothing; residual keys and full-rebuild marks dedupe); if one
+		// stops being so, iterate a snapshot of the keys instead.
 		for (const key of keys) {
 			const plan = this.rowTime.get(key);
 			if (!plan) continue;

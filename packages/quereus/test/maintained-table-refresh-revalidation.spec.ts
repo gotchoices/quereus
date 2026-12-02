@@ -223,25 +223,30 @@ describe('Maintained-table refresh re-validation', () => {
 
 	describe('pragma foreign_keys = off keeps the fast path (no retro-validation)', () => {
 		it('an FK-only maintained table refresh succeeds over an orphan drift when enforcement is off', async () => {
-			await db.exec(`pragma foreign_keys = off`);
 			await db.exec(`
 				create table parent (pid integer primary key);
+				insert into parent values (1);
 				create table src (id integer primary key, ref integer null, g text not null default 'keep');
+				insert into src (id, ref) values (1, 1);
 				create table mt (id integer primary key, ref integer null references parent(pid))
 					maintained as select id, ref from src where g <> 'skip';
-				insert into parent values (1);
-				insert into src (id, ref) values (1, 1);
 			`);
+			await db.exec(`pragma foreign_keys = off`);
 			await db.exec(`alter table src alter column g set collate nocase`); // stale
 			await db.exec(`insert into src (id, ref) values (2, 99)`); // orphan, unmaintained
+			const fkVerified = async (): Promise<unknown> =>
+				(await readAll(`select verified from foreign_key_info('mt')`))[0].verified;
+			expect(await fkVerified(), 'checked by the create-fill').to.equal(1);
 
 			// FK enforcement off ⇒ the FK scan would no-op, so the table keeps the
 			// validation-free fast path and the refresh admits the orphan (matching
-			// ordinary tables — pragma flips do not retro-validate).
+			// ordinary tables — pragma flips do not retro-validate), marking the key
+			// unverified instead.
 			await db.exec('refresh materialized view mt');
 			expect(await readAll('select id, ref from mt order by id'))
 				.to.deep.equal([{ id: 1, ref: 1 }, { id: 2, ref: 99 }]);
 			expect(isStale('mt')).to.equal(false);
+			expect(await fkVerified(), 'the refresh checked no foreign key').to.equal(0);
 		});
 	});
 

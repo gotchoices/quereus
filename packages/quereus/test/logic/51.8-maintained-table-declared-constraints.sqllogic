@@ -88,11 +88,35 @@ select count(*) as n from mfk;
 → [{"n":3}]
 
 -- pragma back on: the NEW delta validates; the pre-existing orphan (13) is
--- NOT retro-validated (matches ordinary tables — no retro-check on pragma flip)
+-- NOT retro-validated (matches ordinary tables — no retro-check on pragma flip),
+-- but the maintenance write that admitted it marked the foreign key unverified,
+-- so a query counts the orphan instead of folding it away
 pragma foreign_keys = true;
+select verified from foreign_key_info('mfk');
+→ [{"verified":0}]
+select count(*) as n from mfk where mfk.ref is not null and not exists (select 1 from parent where parent.pid = mfk.ref);
+→ [{"n":1}]
 insert into csrc values (14, 88);
 -- error: row derived into maintained table 'main.mfk' references a missing 'main.parent'
 delete from csrc where id = 13;
+
+-- the mark lands before the MV-over-MV cascade. mjoin was planned while the key
+-- was verified, so its body dropped the join to parent; the mark re-plans it
+-- before the cascade reaches it (it goes stale: the re-planned body reads parent,
+-- which its recorded sources lack), so the orphan never lands in it
+create table csrc2 (id integer primary key, ref integer not null);
+insert into csrc2 values (1, 1);
+create table mfk2 (id integer primary key, ref integer not null references parent(pid)) maintained as select id, ref from csrc2;
+create table mjoin (id integer primary key) maintained as select mfk2.id from mfk2 join parent on parent.pid = mfk2.ref;
+
+pragma foreign_keys = false;
+insert into csrc2 values (2, 55);
+pragma foreign_keys = true;
+
+select id from mfk2 order by id;
+→ [{"id":1},{"id":2}]
+select id from mjoin order by id;
+→ [{"id":1}]
 
 -- ===================================
 -- 4. subquery-bearing CHECK defers to commit with maintained-table attribution

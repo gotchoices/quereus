@@ -284,6 +284,11 @@ describe('Parent-side referential enforcement for maintained-table maintenance w
 			await db.exec('delete from src where id = 1'); // no RESTRICT
 			expect(await count('m')).to.equal(0);
 			expect(await readAll('select * from c'), 'child left orphaned, untouched').to.deep.equal([{ cid: 10, m_id: 1 }]);
+			// ...but the orphaning maintenance delete marked c's foreign key unverified, so a
+			// query counts the orphan instead of folding the anti-join away.
+			expect(await readAll(`select verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 0 }]);
+			expect(await readAll('select count(*) as n from c where not exists (select 1 from m where m.id = c.m_id)'))
+				.to.deep.equal([{ n: 1 }]);
 		});
 
 		it('a NULL referenced value fires no spurious action (MATCH SIMPLE)', async () => {

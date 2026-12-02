@@ -1010,8 +1010,9 @@ async function resolveAttachConnection(db: Database, host: BackingHost, qualifie
  *
  * The FK term is additionally gated on `pragma foreign_keys`: with enforcement off
  * the bulk FK scan no-ops, so an FK-only maintained table skips the scan rather than
- * preparing a no-op one. A table also declaring an applicable CHECK is always
- * scanned regardless of the pragma.
+ * preparing a no-op one (and the caller marks its foreign keys unverified,
+ * {@link markForeignKeysUnscanned}). A table also declaring an applicable CHECK is
+ * always scanned regardless of the pragma.
  */
 function hasApplicableConstraints(db: Database, mt: TableSchema): boolean {
 	const hasCheck = mt.checkConstraints.some(
@@ -1019,6 +1020,24 @@ function hasApplicableConstraints(db: Database, mt: TableSchema): boolean {
 	if (hasCheck) return true;
 	const fks = mt.foreignKeys ?? [];
 	return fks.length > 0 && db.options.getBooleanOption('foreign_keys');
+}
+
+/**
+ * The bulk scan checks no foreign key while `foreign_keys` is off
+ * ({@link validateDeclaredConstraintsOverContents}, {@link hasApplicableConstraints}), so a
+ * create-fill, attach reconcile or refresh run then leaves every foreign key of `mt` unchecked
+ * over the rows the table now holds: marks them unverified (announcing `table_modified`) and
+ * returns the table's live record — `mt` itself when the option is on or there is nothing to mark.
+ *
+ * Call it once the table's final record is registered — a reshape re-registers the record after
+ * the scan from module answers that would not carry a mark made earlier — and before the
+ * operation's changes cascade, so a consumer joining through one of these keys re-plans first.
+ */
+export function markForeignKeysUnscanned(db: Database, mt: MaintainedTableSchema): MaintainedTableSchema {
+	const foreignKeys = mt.foreignKeys;
+	if (!foreignKeys?.length || db.options.getBooleanOption('foreign_keys')) return mt;
+	db.schemaManager._markConstraintsUnverified(mt.schemaName, mt.name, { foreignKeys });
+	return db.schemaManager.getMaintainedTable(mt.schemaName, mt.name) ?? mt;
 }
 
 /**
@@ -1510,6 +1529,10 @@ export async function attachMaintainedDerivation(
 		});
 	}
 
+	// After the reshape event, so consumers it marked stale skip the recompile this mark
+	// would otherwise trigger. An unwind ran no scan, so it changes no verification state.
+	if (!db._isSchemaUnwinding()) live = markForeignKeysUnscanned(db, live);
+
 	// Cascade the GENUINE reconcile changes to consumer maintained tables: the
 	// reconcile wrote this table through the privileged surface, so the DML
 	// boundary never saw the writes. Identical content produced zero changes and
@@ -1800,7 +1823,10 @@ export interface RebuildBackingOptions {
  * ({@link validateDeclaredConstraintsOverContents}), which throws the
  * maintained-table-attributed CONSTRAINT diagnostic on the first violator. A throw
  * leaves the reconcile in the pending layer for the caller's savepoint (or the
- * implicit transaction) to discard, so the pre-refresh contents stay intact.
+ * implicit transaction) to discard, so the pre-refresh contents stay intact. With
+ * enforcement off no foreign key is checked; the refresh marks them unverified once its
+ * record is final ({@link markForeignKeysUnscanned}), not here, because the reshape arm
+ * re-registers the record after this returns.
  *
  * The caller sends the returned diff downstream (`Database._propagateRefreshChanges`).
  * Being pending, the rows commit or roll back with the transaction — except under

@@ -37,8 +37,9 @@
  *  - **FK pragma gate at evaluation time** — child-side FK existence is
  *    compiled unconditionally but evaluated only while
  *    `pragma foreign_keys` is on, re-read per validated row (the pragma can
- *    flip between create and a later source write). MATCH SIMPLE is inherited
- *    from the FK builder's null-guard chain.
+ *    flip between create and a later source write). An image validated with it
+ *    off marks the foreign keys it skipped unverified, before the cascade reads
+ *    the row. MATCH SIMPLE is inherited from the FK builder's null-guard chain.
  *  - **deferral parity** — a subquery-bearing CHECK (and every child-side FK,
  *    which is inherently EXISTS-shaped) routes to the deferred-constraint
  *    queue and validates at commit against final state, exactly as on an
@@ -59,6 +60,7 @@
 import type { Database } from './database.js';
 import { type TableSchema, type RowConstraintSchema, RowOpFlag, type RowOpMask } from '../schema/table.js';
 import type { MaintainedTableSchema } from '../schema/derivation.js';
+import type { ReferencingForeignKey } from '../schema/manager.js';
 import { maintainedTableCheckViolationError, maintainedTableFkViolationError } from '../schema/constraint-builder.js';
 import { buildConstraintChecks } from '../planner/building/constraint-builder.js';
 import { buildChildSideFKChecks } from '../planner/building/foreign-key-builder.js';
@@ -110,6 +112,12 @@ export interface DerivedRowConstraintValidator {
 	 *  (OLD = indices `0..n-1`, NEW = `n..2n-1`). */
 	readonly flatRowDescriptor: RowDescriptor;
 	readonly checks: ReadonlyArray<CompiledDerivedRowCheck>;
+	/**
+	 * The maintained table's foreign keys its `fk-child` checks stand for, in the shape
+	 * `SchemaManager._markForeignKeysUnverified` takes: what an image validated with
+	 * `foreign_keys` off marks unverified. Empty when there are no `fk-child` checks.
+	 */
+	readonly foreignKeys: ReadonlyArray<ReferencingForeignKey>;
 	/**
 	 * Lowercased `schema.table` names of the **constraint-only** dependency tables
 	 * this validator's compiled checks resolve against — the FK parent(s) and any
@@ -278,9 +286,11 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 	// needs the maintained-table attribution instead, which already names the missing
 	// parent. If a future check kind carries a message this path cannot reconstruct,
 	// thread `plan.violationMessage` through as the fallback rather than dropping it.
+	const checkedForeignKeys: ReferencingForeignKey[] = [];
 	for (const fk of fks) {
 		const single: TableSchema = { ...mv, foreignKeys: Object.freeze([fk]) };
 		const plans = buildChildSideFKChecks(ctx, single, RowOpFlag.INSERT, oldAttributes, newAttributes);
+		if (plans.length > 0) checkedForeignKeys.push({ childTable: mv, fk });
 		for (const plan of plans) {
 			const constraintName = fk.name ?? `_fk_${mv.name}`;
 			checks.push(compileDerivedRowCheck(db, plan, 'fk-child', constraintName,
@@ -296,6 +306,7 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 		numColumns: mv.columns.length,
 		flatRowDescriptor,
 		checks,
+		foreignKeys: checkedForeignKeys,
 		dependencyTables: computeDependencyTables(ctx, mv, fks),
 	};
 }
@@ -351,6 +362,7 @@ export function makePoisonedDerivedRowValidator(
 		tableName: prior.tableName,
 		numColumns: prior.numColumns,
 		flatRowDescriptor: prior.flatRowDescriptor,
+		foreignKeys: [], // its one check throws before any image is admitted
 		dependencyTables: prior.dependencyTables,
 		checks: [{
 			kind: 'check',
@@ -371,6 +383,11 @@ export function makePoisonedDerivedRowValidator(
  * `changeLogKey` is how the change log records the image's write; given, the queued
  * entries carry the row's identity, so commit skips them if a later maintenance write
  * removed the row and runs only the latest for a row written twice.
+ *
+ * With `foreign_keys` off the `fk-child` checks are skipped and the foreign keys they
+ * stand for ({@link DerivedRowConstraintValidator.foreignKeys}) are marked unverified,
+ * which announces `table_modified` for the maintained table. Once they are unverified
+ * the mark costs a catalog lookup per key and changes nothing, so it runs per image.
  */
 export async function validateDerivedRowImage(
 	db: Database,
@@ -379,7 +396,13 @@ export async function validateDerivedRowImage(
 	connectionId?: string,
 	changeLogKey?: MaintenanceChangeLogKey,
 ): Promise<void> {
+	// The FK pragma gate, re-read at evaluation time — never cached at registration.
 	const fkEnabled = db.options.getBooleanOption('foreign_keys');
+	// The row is already written and the caller cascades it next: marking here lets a
+	// consumer that joins through one of these keys re-plan before it reads the row.
+	if (!fkEnabled && validator.foreignKeys.length > 0) {
+		db.schemaManager._markForeignKeysUnverified(validator.foreignKeys);
+	}
 	// Flat OLD/NEW row, INSERT-shaped: OLD section all-NULL, NEW section the image.
 	const flatRow = [...new Array<SqlValue>(validator.numColumns).fill(null), ...newRow] as Row;
 
@@ -388,7 +411,6 @@ export async function validateDerivedRowImage(
 	let rowIdentity: DeferredRowIdentity | undefined;
 	try {
 		for (const check of validator.checks) {
-			// The FK pragma gate, re-read at evaluation time — never cached at registration.
 			if (check.kind === 'fk-child' && !fkEnabled) continue;
 
 			if (check.needsDeferred) {
