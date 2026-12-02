@@ -21,7 +21,7 @@ import type { ExternalRowChange } from '../src/core/database-internal.js';
 import type { ChangeScope, WatchEvent } from '../src/index.js';
 import { StatusCode, type SqlValue } from '../src/common/types.js';
 import { QuereusError } from '../src/common/errors.js';
-import { ConflictResolution } from '../src/common/constants.js';
+import { directWrite } from './util/direct-write.js';
 
 async function expectThrows(fn: () => Promise<unknown>, messageContains: string): Promise<Error> {
 	let thrown: unknown;
@@ -34,35 +34,6 @@ async function expectThrows(fn: () => Promise<unknown>, messageContains: string)
 	const err = thrown as Error;
 	void expect(err.message).to.include(messageContains);
 	return err;
-}
-
-/**
- * Apply a row mutation directly through the vtab (`vtab.update()`), bypassing
- * the DML executor — the test stand-in for an external storage write. The
- * memory table registers its connection with the Database on first use, so the
- * write rides the coordinated transaction (or, with none active, sits in the
- * connection's pending layer until the next coordinated commit — the seam's
- * implicit commit included).
- */
-async function directWrite(
-	db: Database,
-	tableName: string,
-	op: 'insert' | 'delete',
-	values: SqlValue[] | undefined,
-	oldKeyValues?: SqlValue[],
-): Promise<void> {
-	const tableSchema = db.schemaManager.getTable('main', tableName);
-	void expect(tableSchema, `table ${tableName} exists`).to.exist;
-	const moduleInfo = db._getVtabModule(tableSchema!.vtabModuleName ?? 'memory');
-	void expect(moduleInfo, 'memory module registered').to.exist;
-	const vtab = await moduleInfo!.module.connect(
-		db, moduleInfo!.auxData, 'memory', 'main', tableName, {}, tableSchema);
-	await vtab.update!({
-		operation: op,
-		values,
-		oldKeyValues,
-		onConflict: ConflictResolution.ABORT,
-	});
 }
 
 /** Collect all rows of a query as plain objects. */

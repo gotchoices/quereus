@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { Database } from '../src/index.js';
-import { ConflictResolution } from '../src/common/constants.js';
+import { directWrite as directWriteTo } from './util/direct-write.js';
 import type { SqlValue } from '../src/common/types.js';
 
 /**
@@ -27,18 +27,11 @@ describe('Database.refreshAllMaterializedViews — engine convergence', () => {
 	}
 
 	/**
-	 * Apply a row mutation directly through the vtab (`vtab.update()`), bypassing
-	 * the DML executor — the test stand-in for an external storage write that runs
-	 * NO MV maintenance. The memory table registers its connection with the
-	 * Database, so the write rides the next coordinated commit (the per-MV
-	 * implicit transaction `refreshAllMaterializedViews` opens).
+	 * A direct storage write that runs NO MV maintenance ({@link directWriteTo}); it rides the
+	 * next coordinated commit (the per-MV implicit transaction `refreshAllMaterializedViews` opens).
 	 */
-	async function directWrite(tableName: string, op: 'insert' | 'delete', values?: SqlValue[], oldKeyValues?: SqlValue[]): Promise<void> {
-		const tableSchema = db.schemaManager.getTable('main', tableName)!;
-		const moduleInfo = db._getVtabModule(tableSchema.vtabModuleName ?? 'memory')!;
-		const vtab = await moduleInfo.module.connect(
-			db, moduleInfo.auxData, 'memory', 'main', tableName, {}, tableSchema);
-		await vtab.update!({ operation: op, values, oldKeyValues, onConflict: ConflictResolution.ABORT });
+	function directWrite(tableName: string, op: 'insert' | 'delete', values?: SqlValue[], oldKeyValues?: SqlValue[]): Promise<void> {
+		return directWriteTo(db, tableName, op, values, oldKeyValues);
 	}
 
 	function isStale(name: string): boolean {

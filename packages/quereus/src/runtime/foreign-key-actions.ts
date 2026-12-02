@@ -481,31 +481,7 @@ export async function assertNoRestrictedChildrenForParentMutation(
 		// replaces this basis RESTRICT (the logical cascade must run, not abort).
 		if (suppressed.has(fk)) continue;
 
-		// A count mismatch means RESTRICT cannot be probed — raise rather than skip,
-		// which would silently let the parent write through.
-		const parentColIndices = resolveReferencedColumnsForEnforcement(fk, parentTable, childTable);
-		const matches = physicalFkColumnMatches(childTable, fk, parentTable, parentColIndices);
-
-		// UPDATE: only enforce when at least one referenced parent column changed.
-		if (operation === 'update' && newRow !== undefined) {
-			if (!anyReferencedColumnChanged(db, parentColIndices, matches, oldRow, newRow)) continue;
-		}
-
-		// MATCH SIMPLE: NULL parent values cannot be referenced.
-		const oldParentValues = parentColIndices.map(idx => oldRow[idx]) as SqlValue[];
-		if (oldParentValues.some(v => v === null || v === undefined)) continue;
-
-		const whereClause = fkMatchWhere(matches);
-		const schemaPrefix = childTable.schemaName.toLowerCase() !== 'main'
-			? `${quoteIdentifier(childTable.schemaName)}.`
-			: '';
-		const sql = `select 1 from ${schemaPrefix}${quoteIdentifier(childTable.name)} where ${whereClause} limit 1`;
-
-		log('RESTRICT check (%s): %s with params %o', operation, sql, oldParentValues);
-
-		// Cached internal statement (compiled once per shape) rather than a fresh
-		// per-row prepare/finalize — see InternalStatementCache.
-		if (await db._internalStatementCache.probe(sql, oldParentValues)) {
+		if (await childStillReferencesOldKey(db, parentTable, childTable, fk, oldRow, operation === 'update' ? newRow : undefined)) {
 			const opName = operation === 'delete' ? 'DELETE' : 'UPDATE';
 			throw new QuereusError(
 				`FOREIGN KEY constraint failed: ${opName} on '${parentTable.name}' violates RESTRICT from '${childTable.name}'`,
@@ -513,6 +489,46 @@ export async function assertNoRestrictedChildrenForParentMutation(
 			);
 		}
 	}
+}
+
+/**
+ * Whether a row of `childTable` still holds the key `oldRow` gave `fk` after the parent row
+ * became `newRow`, or was deleted (`newRow` undefined): the probe behind the RESTRICT check
+ * above and the ingestion seam's parent-side check (`core/ingested-row-verification.ts`).
+ * False without probing when an update leaves the key the same for the FK
+ * ({@link anyReferencedColumnChanged}) or the old key holds a NULL (MATCH SIMPLE).
+ *
+ * @throws QuereusError when the key's column count does not match the parent's: the probe
+ *   cannot be aimed, and skipping it would let the parent write through.
+ */
+export async function childStillReferencesOldKey(
+	db: Database,
+	parentTable: TableSchema,
+	childTable: TableSchema,
+	fk: ForeignKeyConstraintSchema,
+	oldRow: Row,
+	newRow: Row | undefined,
+): Promise<boolean> {
+	const parentColIndices = resolveReferencedColumnsForEnforcement(fk, parentTable, childTable);
+	const matches = physicalFkColumnMatches(childTable, fk, parentTable, parentColIndices);
+	if (newRow !== undefined && !anyReferencedColumnChanged(db, parentColIndices, matches, oldRow, newRow)) return false;
+
+	const oldParentValues = parentColIndices.map(idx => oldRow[idx]) as SqlValue[];
+	if (oldParentValues.some(v => v === null || v === undefined)) return false;
+
+	const schemaPrefix = childTable.schemaName.toLowerCase() !== 'main'
+		? `${quoteIdentifier(childTable.schemaName)}.`
+		: '';
+	const sql = `select 1 from ${schemaPrefix}${quoteIdentifier(childTable.name)} where ${fkMatchWhere(matches)} limit 1`;
+	log('Child probe for %s.%s: %s with params %o', parentTable.schemaName, parentTable.name, sql, oldParentValues);
+	// Cached internal statement (compiled once per shape) rather than a fresh
+	// per-row prepare/finalize — see InternalStatementCache.
+	return db._internalStatementCache.probe(sql, oldParentValues);
+}
+
+/** Whether `fk`'s action for a parent `operation` propagates to the child rows (cascade, set null, set default) rather than restricting the parent. */
+export function foreignKeyActionPropagates(fk: ForeignKeyConstraintSchema, operation: 'delete' | 'update'): boolean {
+	return operation === 'delete' ? propagatesOnDelete(fk) : propagatesOnUpdate(fk);
 }
 
 /**

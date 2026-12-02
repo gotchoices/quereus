@@ -29,6 +29,7 @@ import type { AssertionViolation } from './database-assertions.js';
 import {
 	executeForeignKeyActionsAndLens,
 } from '../runtime/foreign-key-actions.js';
+import { ingestedRowsByTable, markConstraintsBrokenByIngestedRows, type ResolvedRowChange } from './ingested-row-verification.js';
 import { createLogger } from '../common/logger.js';
 
 const log = createLogger('core:external-changes');
@@ -117,6 +118,20 @@ function assertChangeShape(tableSchema: TableSchema, change: BackingRowChange): 
 }
 
 /**
+ * Resolve every reported change to its table and shape-check it, before the batch has any
+ * effect: an unknown table errors with `NOTFOUND` and a malformed change with `MISUSE`
+ * before a transaction is begun.
+ */
+function resolveChanges(db: Database, changes: readonly ExternalRowChange[]): ResolvedRowChange[] {
+	const tableMemo = new Map<string, TableSchema>();
+	return changes.map(item => {
+		const tableSchema = resolveTableSchema(db, tableMemo, item);
+		assertChangeShape(tableSchema, item.change);
+		return { tableSchema, change: item.change };
+	});
+}
+
+/**
  * Run one ingestion batch. The caller (`Database.ingestExternalRowChanges`)
  * has already checked the database is open; everything else — exec-mutex
  * serialization, transaction/savepoint lifecycle, facet dispatch, deferred
@@ -175,6 +190,7 @@ async function ingestHoldingMutex(
 	const maintainMaterializedViews = options?.maintainMaterializedViews ?? true;
 	const applyForeignKeyActions = options?.applyForeignKeyActions ?? false;
 	const assertionFailureMode = options?.assertionFailureMode ?? 'throw';
+	const resolved = resolveChanges(db, changes);
 
 	// Trust-the-origin apply path: skip parent-side FK RESTRICT enforcement for the whole
 	// batch (the origin already enforced it at its own commit; re-enforcing here would wedge
@@ -205,13 +221,18 @@ async function ingestHoldingMutex(
 			const cache: BackingConnectionCache = new Map();
 			const deferred = new Set<string>();
 			const residualBatch: ResidualKeyBatch = new Map();
-			const tableMemo = new Map<string, TableSchema>();
 
-			for (const item of changes) {
-				const tableSchema = resolveTableSchema(db, tableMemo, item);
-				const { change } = item;
-				assertChangeShape(tableSchema, change);
+			// Trust boundary: refuse nothing, but mark unverified each constraint the stored
+			// rows now break, whatever the facets say. Before the change loop, so a
+			// maintained table whose plan relied on one re-plans before maintenance carries
+			// the rows into it.
+			await markConstraintsBrokenByIngestedRows(
+				db,
+				ingestedRowsByTable(resolved),
+				applyForeignKeyActions && db.options.getBooleanOption('foreign_keys'),
+			);
 
+			for (const { tableSchema, change } of resolved) {
 				// Derived from the RESOLVED schema — byte-identical to the DML
 				// executor's key, so capture/watch matching gets executor parity.
 				const tableKey = `${tableSchema.schemaName}.${tableSchema.name}`;
@@ -232,8 +253,8 @@ async function ingestHoldingMutex(
 				}
 
 				// Parent-side FK actions: update/delete only (inserts have no
-				// parent-side actions; child-side existence is deliberately NOT
-				// checked - trust boundary). The call runs with lensRouted =
+				// parent-side actions; child-side existence is never enforced -
+				// trust boundary - only judged above). The call runs with lensRouted =
 				// false: an external change is a physical basis write.
 				//
 				// Trust-the-origin: parent-side RESTRICT is NOT enforced on apply.

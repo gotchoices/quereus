@@ -967,6 +967,7 @@ surviving RESTRICT rolls the source write back.
 ### MV-021 — The ingestion seam trusts its origin and refuses no row
 
 - code: `packages/quereus/src/core/database-external-changes.ts` — `ingestExternalRowChanges`
+- code: `packages/quereus/src/core/ingested-row-verification.ts` — `markConstraintsBrokenByIngestedRows`
 - guard: `packages/quereus/test/external-row-change-ingestion.spec.ts` — `explicit: rollback discards the backing delta and capture in lockstep`
 - doc: [External row-change ingestion § Trust boundary](mv-ingestion.md#trust-boundary)
 

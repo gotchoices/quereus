@@ -63,20 +63,10 @@ import type { MaintainedTableSchema } from '../schema/derivation.js';
 import type { ReferencingForeignKey } from '../schema/manager.js';
 import { maintainedTableCheckViolationError, maintainedTableFkViolationError } from '../schema/constraint-builder.js';
 import { buildConstraintChecks } from '../planner/building/constraint-builder.js';
-import { buildChildSideFKChecks } from '../planner/building/foreign-key-builder.js';
-import { schemaAuthoredContext } from '../planner/building/schema-authored-context.js';
 import type { ConstraintCheck } from '../planner/nodes/constraint-check-node.js';
-import { PlanNode, type RowDescriptor, type ScalarPlanNode } from '../planner/nodes/plan-node.js';
-import { GlobalScope } from '../planner/scopes/global.js';
-import { ParameterScope } from '../planner/scopes/param.js';
-import { BuildTimeDependencyTracker, type PlanningContext } from '../planner/planning-context.js';
-import { columnSchemaToScalarType, tableColumnReadType } from '../planner/type-utils.js';
-import { buildOldNewRowDescriptors } from '../util/row-descriptor.js';
-import { EmissionContext } from '../runtime/emission-context.js';
-import { emitPlanNode } from '../runtime/emitters.js';
-import { Scheduler } from '../runtime/scheduler.js';
-import { createRowSlot } from '../runtime/context-helpers.js';
-import { createStrictRowContextMap, wrapTableContextsStrict } from '../runtime/strict-fork.js';
+import type { RowDescriptor } from '../planner/nodes/plan-node.js';
+import type { PlanningContext } from '../planner/planning-context.js';
+import { tableColumnReadType } from '../planner/type-utils.js';
 import type { RuntimeContext } from '../runtime/types.js';
 import { StatusCode, type Row, type SqlValue } from '../common/types.js';
 import { QuereusError } from '../common/errors.js';
@@ -84,6 +74,15 @@ import { expressionToString } from '../emit/ast-stringify.js';
 import { isTruthy } from '../util/comparison.js';
 import { newSectionRowIdentity, type DeferredRowIdentity } from '../runtime/deferred-constraint-queue.js';
 import type { MaintenanceChangeLogKey } from './database-materialized-views-plans.js';
+import {
+	compileConstraintEvaluator,
+	constraintBuildContext,
+	foreignKeyExistenceChecks,
+	insertShapedFlatRow,
+	insertShapedRowAttributes,
+	openRowImageContext,
+	type RowImageContext,
+} from './row-image-constraints.js';
 
 /** One compiled declared constraint over a single derived row image. */
 interface CompiledDerivedRowCheck {
@@ -150,28 +149,9 @@ function referencesRowImageQualifier(node: unknown): boolean {
 	return Object.values(rec).some(referencesRowImageQualifier);
 }
 
-/** Fresh single-purpose planning context for compiling constraint expressions
- *  outside a statement build (the `explain.ts` standalone-context shape). */
-function freshPlanningContext(db: Database): PlanningContext {
-	return {
-		db,
-		schemaManager: db.schemaManager,
-		parameters: {},
-		scope: new ParameterScope(new GlobalScope(db.schemaManager)),
-		cteNodes: new Map(),
-		schemaDependencies: new BuildTimeDependencyTracker(),
-		schemaCache: new Map(),
-		cteDescriptors: new Map(),
-		outputScopes: new Map(),
-	};
-}
-
 /**
- * Optimize + emit one built constraint expression and wrap it in the
- * throw-on-violation evaluator. Optimization runs the full pass stack so a
- * subquery-bearing expression's relational subtree becomes physical (the DML
- * pipeline gets this for free by optimizing the whole statement plan); a plain
- * scalar passes through unchanged. The wrapper throws the table-attributed
+ * Compile one built constraint expression ({@link compileConstraintEvaluator}) and wrap
+ * it in the throw-on-violation evaluator. The wrapper throws the table-attributed
  * error itself so the SAME evaluator serves the inline path and the deferred
  * queue (whose generic `CHECK constraint failed` message must never surface
  * for a derived row).
@@ -183,10 +163,9 @@ function compileDerivedRowCheck(
 	constraintName: string,
 	violation: () => QuereusError,
 ): CompiledDerivedRowCheck {
-	const optimized = db.optimizer.optimize(plan.expression, db) as ScalarPlanNode;
-	const scheduler = new Scheduler(emitPlanNode(optimized, new EmissionContext(db)));
+	const evaluate = compileConstraintEvaluator(db, plan);
 	const evaluator = async (rctx: RuntimeContext): Promise<SqlValue> => {
-		const value = await scheduler.run(rctx) as SqlValue;
+		const value = await evaluate(rctx);
 		// The constraint-check truthy/NULL-pass rule (shared isTruthy semantics):
 		// NULL passes, everything else fails unless truthy.
 		// NOTE: ignores `ConstraintCheck.messageValued` (the inverted, message-as-value
@@ -235,28 +214,11 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 	const fks = mv.foreignKeys ?? [];
 	if (declaredChecks.length === 0 && fks.length === 0) return undefined;
 
-	// Schema-authored build, exactly as the DML pipeline does it: the fresh context
-	// carries no schema path of its own, and `buildConstraintChecks` /
-	// `buildChildSideFKChecks` no longer narrow internally, so the wrapper is what makes
-	// an unqualified relation name inside a CHECK / FK probe resolve against the
-	// maintained table's OWN schema rather than the ambient default.
-	const ctx = schemaAuthoredContext(freshPlanningContext(db), mv.schemaName);
-	const oldAttributes = mv.columns.map(col => ({
-		id: PlanNode.nextAttrId(),
-		name: col.name,
-		// OLD values are always NULL for the INSERT-shaped derived row image.
-		type: columnSchemaToScalarType(col, { nullable: true }),
-		sourceRelation: `OLD.${mv.name}`,
-	}));
+	const ctx = constraintBuildContext(db, mv.schemaName);
 	// NEW is a stored derived row, typed as a read of it: a declared NOT NULL the body does
 	// not verify may hold NULL here, and must not let a CHECK fold as if it could not.
-	const newAttributes = mv.columns.map((col, i) => ({
-		id: PlanNode.nextAttrId(),
-		name: col.name,
-		type: tableColumnReadType(mv, i),
-		sourceRelation: `NEW.${mv.name}`,
-	}));
-	const { flatRowDescriptor } = buildOldNewRowDescriptors(oldAttributes, newAttributes);
+	const attributes = insertShapedRowAttributes(mv, (_column, i) => tableColumnReadType(mv, i));
+	const { oldAttributes, newAttributes, flatRowDescriptor } = attributes;
 
 	const checks: CompiledDerivedRowCheck[] = [];
 
@@ -278,9 +240,6 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 		});
 	}
 
-	// Build each FK through a single-FK schema view so the compiled check pairs
-	// with its declaring FK by construction, independent of what the builder does
-	// with any one FK.
 	// NOTE: the builder's `ConstraintCheck.violationMessage` (the absent-parent text
 	// `runtime/row-constraints.ts` reports) is deliberately IGNORED here — a derived row
 	// needs the maintained-table attribution instead, which already names the missing
@@ -288,8 +247,7 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 	// thread `plan.violationMessage` through as the fallback rather than dropping it.
 	const checkedForeignKeys: ReferencingForeignKey[] = [];
 	for (const fk of fks) {
-		const single: TableSchema = { ...mv, foreignKeys: Object.freeze([fk]) };
-		const plans = buildChildSideFKChecks(ctx, single, RowOpFlag.INSERT, oldAttributes, newAttributes);
+		const plans = foreignKeyExistenceChecks(ctx, mv, fk, attributes);
 		if (plans.length > 0) checkedForeignKeys.push({ childTable: mv, fk });
 		for (const plan of plans) {
 			const constraintName = fk.name ?? `_fk_${mv.name}`;
@@ -403,11 +361,9 @@ export async function validateDerivedRowImage(
 	if (!fkEnabled && validator.foreignKeys.length > 0) {
 		db.schemaManager._markForeignKeysUnverified(validator.foreignKeys);
 	}
-	// Flat OLD/NEW row, INSERT-shaped: OLD section all-NULL, NEW section the image.
-	const flatRow = [...new Array<SqlValue>(validator.numColumns).fill(null), ...newRow] as Row;
+	const flatRow = insertShapedFlatRow(newRow);
 
-	let rctx: RuntimeContext | undefined;
-	let slot: ReturnType<typeof createRowSlot> | undefined;
+	let image: RowImageContext | undefined;
 	let rowIdentity: DeferredRowIdentity | undefined;
 	try {
 		for (const check of validator.checks) {
@@ -428,21 +384,13 @@ export async function validateDerivedRowImage(
 				continue;
 			}
 
-			if (!rctx) {
-				rctx = {
-					db,
-					stmt: undefined,
-					params: {},
-					context: createStrictRowContextMap(),
-					tableContexts: wrapTableContextsStrict(new Map()),
-					enableMetrics: false,
-				};
-				slot = createRowSlot(rctx, validator.flatRowDescriptor);
-				slot.set(flatRow);
+			if (!image) {
+				image = openRowImageContext(db, validator.flatRowDescriptor);
+				image.set(flatRow);
 			}
-			await check.evaluator(rctx); // throws the attributed error on violation
+			await check.evaluator(image.rctx); // throws the attributed error on violation
 		}
 	} finally {
-		slot?.close();
+		image?.close();
 	}
 }
