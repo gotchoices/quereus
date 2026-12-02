@@ -12,7 +12,7 @@ Which constraints the body already guarantees — and so need no enforcement at 
 
 ## Enforcement by constraint class
 
-Enforcement splits by class, with each constraint classified at deploy into an enforcement obligation recorded on the lens slot.
+Enforcement splits by class, with each constraint classified at deploy into an enforcement obligation recorded on the lens slot, and classified again when a basis object the proof read changes ([lens-prover.md § When the verdict is recomputed](lens-prover.md#when-the-verdict-is-recomputed)).
 
 ### Row-local (`not null`, `check`)
 

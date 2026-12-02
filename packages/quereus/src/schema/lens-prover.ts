@@ -403,6 +403,9 @@ function reproveSlot(slot: LensSlot, db: Database): void {
  * The basis records the proof read: every table and view the body plan resolved
  * (`view_read` for an inlined basis view), plus the single basis source the proof reads
  * from the catalog directly. A body that failed to plan leaves the snapshot incomplete.
+ * NOTE: `function` dependencies are not recorded, so re-registering a UDF the body or an
+ * authored inverse calls (new flags, new implementation) does not re-prove the slot; if the
+ * bijection / round-trip verdict must follow function re-registration, record them here.
  */
 function snapshotProofBasis(ctx: ProveContext): LensBasisSnapshot {
 	const sm = ctx.db.schemaManager;
