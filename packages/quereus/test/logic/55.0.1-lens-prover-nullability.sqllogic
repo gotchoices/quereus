@@ -37,3 +37,45 @@ declare lens for app3 over basis3 { }
 
 apply schema app3;
 -- error: lens.nullability-mismatch
+
+-- ===================================
+-- A body's top-level `where note is not null` makes `note` not null, so the same
+-- NOT NULL logical column deploys (docs/types-inference.md, Nullability of a
+-- column read through a relation)
+-- ===================================
+
+declare schema basis9 {
+	table t (
+		id integer primary key,
+		note text null
+	)
+}
+
+-- run
+
+apply schema basis9;
+insert into basis9.t values (1, 'a'), (2, null);
+
+-- run
+
+declare logical schema app9 {
+	table t (
+		id integer primary key,
+		note text
+	)
+}
+
+-- run
+
+declare lens for app9 over basis9 {
+	view t as select * from basis9.t where note is not null
+}
+
+-- run
+
+apply schema app9;
+
+-- run
+
+select * from app9.t order by id;
+→ [{"id":1,"note":"a"}]

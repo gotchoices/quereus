@@ -15,7 +15,7 @@ large enough to read on their own live in the topic documents below.
 | Document | Covers | Written for |
 | --- | --- | --- |
 | [Semantic Ordering and Comparison Identity](types-ordering.md) | Types whose declared order differs from their storage order: the `semanticOrdering` / `collationAware` flags, and every surface that routes through `compare` or through `groupKey` identity. | An engine developer touching comparison, key, or identity code. |
-| [Function and Operator Result Types](types-inference.md) | How a result type is announced before the value exists: `inferReturnType` / `validateArgTypes`, what an omitted return type costs, and the one binary-operator classification the planner and the evaluator both read. | A function or plugin author, and anyone touching `BinaryOpNode.generateType`. |
+| [Function and Operator Result Types](types-inference.md) | How a result type is announced before the value exists: `inferReturnType` / `validateArgTypes`, what an omitted return type costs, the one binary-operator classification the planner and the evaluator both read, and how an outer join or a `where c is not null` changes a column's announced nullability. | A function or plugin author, and anyone touching `BinaryOpNode.generateType`. |
 | [Parameter Types](types-parameters.md) | Parameter typing end to end: inference from bound values, explicit type hints, and what is validated on every execution of a prepared statement. | An application developer binding parameters, and anyone touching `prepare()` or `ParameterScope`. |
 | [Collations and Types](types-collations.md) | Type-specific collation support and how a collation is resolved and applied to a typed comparison. | A type or collation author, and anyone touching collation resolution. |
 

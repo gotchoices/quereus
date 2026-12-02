@@ -209,6 +209,28 @@ describe('ALTER TABLE ADD COLUMN NOT NULL backfill delegation', () => {
 		expect(await collect(db, `select id, extra from t`)).to.deep.equal([{ id: 1, extra: null }]);
 	});
 
+	it('delegating module: `is not null` conjuncts let one maintained-table declaration fit both modules', async () => {
+		db = new Database();
+		db.registerModule('total', new TotalMemoryModule());
+
+		await db.exec(`create table t (id integer primary key) using total`);
+		await db.exec(`insert into t values (1), (2)`);
+		await db.exec(`alter table t add column required text not null`);
+		await db.exec(`create table m (id integer primary key, required text not null) using memory`);
+		await db.exec(`insert into m values (1, 'y')`);
+
+		// Over the grandfathering module every column reads nullable, so the body needs one
+		// `is not null` per copied column; the grandfathered NULL rows are filtered out.
+		const body = (source: string) => `select id, required from ${source} where id is not null and required is not null`;
+		await db.exec(`create table mt (id integer primary key, required text) maintained as ${body('t')}`);
+		expect(await collect(db, `select * from mt`)).to.deep.equal([]);
+		await db.exec(`update t set required = 'x' where id = 1`);
+		expect(await collect(db, `select * from mt order by id`)).to.deep.equal([{ id: 1, required: 'x' }]);
+
+		await db.exec(`create table mm (id integer primary key, required text) maintained as ${body('m')}`);
+		expect(await collect(db, `select * from mm`)).to.deep.equal([{ id: 1, required: 'y' }]);
+	});
+
 	it('APPLY SCHEMA over a delegating module does not abort on NOT NULL ADD COLUMN', async () => {
 		db = new Database();
 		db.registerModule('total', new TotalMemoryModule());

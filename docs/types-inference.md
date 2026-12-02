@@ -3,8 +3,9 @@
 > **Stability: Stable** — see [Stability Tiers](stability.md#tiers).
 
 How the planner decides the type of a value it has not seen: a polymorphic function's return
-type, and a binary operator's result type. Both answers are announced at plan time and must
-match what the evaluator actually produces. A satellite of [Quereus Type System](types.md).
+type, an operator's result type, and the nullability of a column read through an outer join
+or a filter. Every answer is announced at plan time and must match what the evaluator
+actually produces. A satellite of [Quereus Type System](types.md).
 
 ## Polymorphic Function Type Inference
 
@@ -244,6 +245,36 @@ a duration string yields a TIMESPAN string, numeric text yields its number, anyt
 yields null — so the operand's type is not one of the answers. `select -'42'` used to
 announce `TEXT` while producing the number `-42`.
 
-## Column reference types
+## Nullability of a column read through a relation
+
+A relational operator can change what a column may hold without changing a single value: an outer join pads one side with NULLs, and a filter removes the rows where a column is NULL. Both show in the column's announced nullability, which is what the lens prover, the maintained-table shape check and a statement's result columns read.
+
+### Outer joins
 
 Every rule above starts from its operands' announced types, and a column operand's type is fixed when the reference is resolved. A reference resolved above an outer join to the side the join pads with NULLs (the right side of `left join`, the left of `right join`, either side of `full join`) carries that column's type widened to nullable, as the join's own output does, so `b.x + 1`, `b.x collate nocase` and the key of `group by b.x` over `a left join b` announce nullable even when `b.x` is declared NOT NULL (`planner/scopes/null-supplying.ts`). The join's ON / USING condition resolves against each side's own types, since it compares real rows.
+
+### Filters
+
+A filter (`where`, `having`, or a residual filter the optimizer re-applies) announces a column not null when a top-level conjunct of its predicate rejects every row where that column is NULL (`nonNullAttributesUnder`, `planner/analysis/null-rejection.ts`; `FilterNode.getType` / `getAttributes`). For a bare column `c` the recognized conjuncts are `c is not null`, `not (c is null)` and `not c` (NULL there makes the conjunct NULL, so the row is dropped). Only the top-level `and` chain is read. Guard discharge for partial unique indexes and implication-form CHECK constraints (`buildPredicateFacts`, `planner/util/fd-utils.ts`) reads the same recognizer.
+
+So `select s.id as entity_id from Src s where s.id is not null` announces `entity_id` not null, and a maintained table over that body can declare the column `not null` while `s.id` remains the derived key ([materialized-views.md § Declared shape](materialized-views.md#create-table--maintained-as-declared-shape-form)).
+
+What stays nullable:
+
+- A disjunction (`c is not null or d = 1`), a negated conjunction, a `case` arm or a subquery: none is a top-level conjunct.
+- The column read through the padded side of an outer join above the filter, re-widened as described above. This holds for an expression over that column too.
+- An expression over the narrowed column (`lower(s.name)` under `where s.name is not null`) and a `group by` key over it. Both take their type from the FROM clause, which is resolved before the filter is applied. Only a column a projection passes through unchanged carries the narrowing, because a bare column reference takes the type its source publishes (`effectiveProjectionType`, `planner/nodes/project-node.ts`).
+- `returning` of an `update` or `delete` whose `where` narrows: it resolves against the target table's row.
+
+The narrowing touches announced nullability only. Keys, `isSet`, row constraints and every physical property (functional dependencies, equivalence classes) are the source's, so the derived key of a body is the same with or without the filter.
+
+**Why it holds through optimization.** A statement's result type (`Statement.getColumnDefs`) and a materialized view's or maintained table's backing shape (`deriveBackingShape`) are read from the optimized plan. Rules move a filter (pushdown to one side of a join, merging two filters into one `and`) but keep it above the rows it filters, and nothing is pushed to the side an outer join pads. When a module claims `c is not null` handled, `rule-select-access-path` uses it for no seek key, so `reattachUnconsumedConstraints` puts it back in a filter above the scan. It drops the filter only when the column is declared NOT NULL on a module that does not grandfather NULLs (`columnNeverNullOnRead`), and then the column's type is already not null. A change that turns `is not null` into a seek bound must keep the announcement; a `NOTE:` at `reattachUnconsumedConstraints` says so.
+
+**Modules that grandfather NULLs.** Over a module declaring `permitsGrandfatheredNotNullViolators`, every column reads nullable, including one declared NOT NULL. A body that has to derive NOT NULL columns over such a module needs one `is not null` conjunct per copied column (`where id is not null and required is not null`). The same body derives the same shape over a module that does not grandfather, so one maintained-table declaration is accepted over both.
+
+#### Rejected alternatives
+
+- Relax the maintained-table shape check so that a declared `null` column accepts a body deriving not null. Declined: a declaration says what has to hold, and the check stays exact in both directions.
+- `coalesce(c, …)` in the body. It narrows the type, but the projection is then a computed column rather than a pass-through one, so the derived key is lost.
+- Resolve select-list references through a scope narrowed by the `where` clause, so that `lower(s.name)` narrows too. Broader, but it changes the type captured by every reference above a `where`. Revisit when comparisons such as `c = 3` are recognized as rejecting NULL.
+- Announce result types from the plan as built rather than as optimized. Not needed while `is not null` is never consumed as a seek key; it becomes needed once a NULL-rejecting predicate can be consumed that way.

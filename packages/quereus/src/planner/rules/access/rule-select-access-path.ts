@@ -427,6 +427,14 @@ function holdsForEveryRow(tableSchema: TableSchema, constraint: PlannerPredicate
  * a reattached `MATCH` runs the engine's scalar evaluation, which may not know the module's
  * semantics. Decide then whether to exempt it, knowing an exemption brings the staged-row
  * leak back for that operator.
+ *
+ * NOTE: `FilterNode` announces a column `where c is not null` keeps as NOT NULL, and the
+ * statement's result type is read from the optimized plan. That holds only because no seek
+ * role consumes a module-claimed `IS NOT NULL`, so this function always puts it back in a
+ * `Filter` (or `holdsForEveryRow` already types the column NOT NULL). A change that consumes
+ * it as a seek bound (backlog `feat-store-claim-is-not-null-seek-bound`) removes the `Filter`
+ * and the narrowed announcement with it, unless the announced-type step of
+ * `feat-filter-narrows-on-null-rejecting-comparisons` lands first.
  */
 function reattachUnconsumedConstraints(
 	tableRef: TableReferenceNode,

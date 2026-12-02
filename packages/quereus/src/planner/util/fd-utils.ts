@@ -14,6 +14,7 @@ import type { SqlValue } from '../../common/types.js';
 import { compareSqlValues, normalizeCollationName, semanticOrderingsAgree } from '../../util/comparison.js';
 import { flipComparison, literalValue } from '../analysis/predicate-shape.js';
 import { effectiveBetweenBoundCollation, effectiveComparisonCollation, effectiveInCollation, isValueDiscriminatingEquality, operandCollation } from '../analysis/comparison-collation.js';
+import { literalSqlValueOf, nonNullAttributeOf } from '../analysis/null-rejection.js';
 
 const log = createLogger('planner:fd');
 
@@ -1103,7 +1104,7 @@ interface PredicateFacts {
 	readonly columnEqs: ReadonlyMap<number, ReadonlySet<number>>;
 	/** column indices known to be NULL via `col IS NULL`. */
 	readonly isNullCols: ReadonlySet<number>;
-	/** column indices known to be NOT NULL via `col IS NOT NULL`. */
+	/** column indices a conjunct proves NOT NULL (`nonNullAttributeOf`, analysis/null-rejection.ts). */
 	readonly isNotNullCols: ReadonlySet<number>;
 	/**
 	 * column index → set of literal values from `col IN (lit, lit, …)`.
@@ -1270,12 +1271,15 @@ function buildPredicateFacts(
 	const stack: ScalarPlanNode[] = [predicate];
 	while (stack.length > 0) {
 		const n = stack.pop()!;
+		if (n instanceof BinaryOpNode && n.expression.operator === 'AND') {
+			stack.push(n.left, n.right);
+			continue;
+		}
+		const nonNullAttr = nonNullAttributeOf(n);
+		const nonNullIdx = nonNullAttr === undefined ? undefined : attrIdToIndex.get(nonNullAttr);
+		if (nonNullIdx !== undefined) isNotNullCols.add(nonNullIdx);
 		if (n instanceof BinaryOpNode) {
 			const op = n.expression.operator;
-			if (op === 'AND') {
-				stack.push(n.left, n.right);
-				continue;
-			}
 			if (op === '=' || op === '==') {
 				const lIdx = columnIndexOf(n.left);
 				const rIdx = columnIndexOf(n.right);
@@ -1307,14 +1311,11 @@ function buildPredicateFacts(
 				}
 				continue;
 			}
-			// IS / IS NOT may be written as binary with literal NULL on the right.
-			if (op === 'IS' || op === 'IS NOT') {
+			// IS may be written as binary with literal NULL on the right (`IS NOT` is
+			// recorded above by `nonNullAttributeOf`).
+			if (op === 'IS') {
 				const lIdx = columnIndexOf(n.left);
-				if (lIdx === undefined) continue;
-				const lit = literalSqlValueOf(n.right);
-				if (lit !== null) continue;
-				if (op === 'IS') isNullCols.add(lIdx);
-				else isNotNullCols.add(lIdx);
+				if (lIdx !== undefined && literalSqlValueOf(n.right) === null) isNullCols.add(lIdx);
 				continue;
 			}
 			if (op === '<' || op === '<=' || op === '>' || op === '>=') {
@@ -1358,19 +1359,15 @@ function buildPredicateFacts(
 			const cIdx = columnIndexOf(n.operand);
 			if (cIdx === undefined) continue;
 			if (op === 'IS NULL') isNullCols.add(cIdx);
-			else if (op === 'IS NOT NULL') isNotNullCols.add(cIdx);
 			// `WHERE NOT col` excludes both NULL and zero rows. Pin `col = 0` so
 			// it discharges partial-UC guards rewritten the same way at production.
 			// Numeric-only: for TEXT/BLOB/BOOLEAN columns `col = 0` (strict
 			// `sqlValueEquals`) is not equivalent to `NOT col` (TEXT `''` and
 			// boolean `false` are falsy but compare unequal to integer 0), so the
 			// rewrite would falsely discharge a `col = 0` guard for rows the
-			// runtime filter actually keeps. `IS NOT NULL` is still recorded —
-			// that's sound regardless of type.
-			else if (op === 'NOT') {
-				if (isColumnNumeric(cIdx)) literalEqs.set(cIdx, 0);
-				isNotNullCols.add(cIdx);
-			}
+			// runtime filter actually keeps. Its `IS NOT NULL` fact is recorded
+			// above for every type.
+			else if (op === 'NOT' && isColumnNumeric(cIdx)) literalEqs.set(cIdx, 0);
 			continue;
 		}
 		if (n instanceof InNode) {
@@ -1416,17 +1413,6 @@ function buildPredicateFacts(
 	}
 
 	return { literalEqs, columnEqs, isNullCols, isNotNullCols, inListEqs, rangeBounds };
-}
-
-function literalSqlValueOf(n: ScalarPlanNode): SqlValue | undefined {
-	let cur: ScalarPlanNode = n;
-	while (cur instanceof CastNode || cur instanceof CollateNode) {
-		cur = cur.operand;
-	}
-	if (cur instanceof LiteralNode) {
-		return literalValue(cur.expression);
-	}
-	return undefined;
 }
 
 function ecIndexOf(

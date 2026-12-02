@@ -1,0 +1,87 @@
+/**
+ * Which columns a predicate proves non-NULL in every row it keeps.
+ *
+ * One recognizer, read by every planner site that needs the answer: `FilterNode`
+ * narrows the announced type of each column it proves non-NULL, and guard discharge
+ * (`buildPredicateFacts` in `planner/util/fd-utils.ts`) records the same columns as
+ * `isNotNullCols`. Backlog tickets that widen the set of recognized predicates
+ * (`feat-filter-narrows-on-null-rejecting-comparisons`) or consume it
+ * (`feat-outer-join-to-inner-on-null-rejecting-filter`) extend this module rather
+ * than adding their own definition. The counterpart for constraints pushed to a
+ * module is `NULL_EXCLUDING_OPS` in `vtab/best-access-plan.ts`.
+ *
+ * Conservative by construction: omitting an id costs a narrowing (a column announced
+ * nullable that never holds NULL), while including a wrong one announces NOT NULL
+ * over a column a row can violate. When in doubt, a shape is not recognized.
+ */
+
+import type { SqlValue } from '../../common/types.js';
+import type { ScalarPlanNode } from '../nodes/plan-node.js';
+import { ColumnReferenceNode } from '../nodes/reference.js';
+import { BinaryOpNode, CastNode, CollateNode, LiteralNode, UnaryOpNode } from '../nodes/scalar.js';
+import { literalValue } from './predicate-shape.js';
+import { splitConjuncts } from './predicate-conjuncts.js';
+
+/**
+ * The plan-time literal a node holds once `CAST` and `COLLATE` wrappers are peeled,
+ * or `undefined` when it is not a literal. SQL `NULL` is returned as `null`.
+ */
+export function literalSqlValueOf(n: ScalarPlanNode): SqlValue | undefined {
+	let cur: ScalarPlanNode = n;
+	while (cur instanceof CastNode || cur instanceof CollateNode) {
+		cur = cur.operand;
+	}
+	if (cur instanceof LiteralNode) {
+		return literalValue(cur.expression);
+	}
+	return undefined;
+}
+
+/**
+ * The attribute id of the bare column a single conjunct proves non-NULL in every row
+ * where the conjunct is TRUE, or `undefined`. Recognized shapes:
+ *
+ *  - `col IS NOT NULL`
+ *  - `col IS NOT NULL` spelled as the binary `IS NOT` with a literal NULL on the right
+ *  - `NOT (col IS NULL)`
+ *  - `NOT col` — a NULL `col` makes the conjunct NULL, so the row is rejected
+ */
+export function nonNullAttributeOf(conjunct: ScalarPlanNode): number | undefined {
+	if (conjunct instanceof UnaryOpNode) {
+		const op = conjunct.expression.operator;
+		if (op === 'IS NOT NULL') return bareColumnAttribute(conjunct.operand);
+		if (op === 'NOT') return notOperandNonNullAttribute(conjunct.operand);
+		return undefined;
+	}
+	if (conjunct instanceof BinaryOpNode && conjunct.expression.operator === 'IS NOT') {
+		if (literalSqlValueOf(conjunct.right) !== null) return undefined;
+		return bareColumnAttribute(conjunct.left);
+	}
+	return undefined;
+}
+
+/**
+ * The attribute ids every row satisfying `predicate` holds non-NULL. Walks the
+ * top-level `AND` chain only — a disjunct, a negated conjunction, a `CASE` arm or a
+ * subquery proves nothing about every kept row.
+ */
+export function nonNullAttributesUnder(predicate: ScalarPlanNode): ReadonlySet<number> {
+	const ids = new Set<number>();
+	for (const conjunct of splitConjuncts(predicate)) {
+		const id = nonNullAttributeOf(conjunct);
+		if (id !== undefined) ids.add(id);
+	}
+	return ids;
+}
+
+function bareColumnAttribute(n: ScalarPlanNode): number | undefined {
+	return n instanceof ColumnReferenceNode ? n.attributeId : undefined;
+}
+
+/** `NOT col` and `NOT (col IS NULL)` — the operand of the `NOT`. */
+function notOperandNonNullAttribute(operand: ScalarPlanNode): number | undefined {
+	if (operand instanceof UnaryOpNode && operand.expression.operator === 'IS NULL') {
+		return bareColumnAttribute(operand.operand);
+	}
+	return bareColumnAttribute(operand);
+}

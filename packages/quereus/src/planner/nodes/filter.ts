@@ -1,6 +1,7 @@
 import { PlanNodeType } from './plan-node-type.js';
 import { PlanNode, type RelationalPlanNode, type ScalarPlanNode, type UnaryRelationalNode, type Attribute, isRelationalNode, isScalarNode, type PhysicalProperties, type FunctionalDependency, type ConstantBinding } from './plan-node.js';
 import type { RelationType } from '../../common/datatype.js';
+import { Cached } from '../../util/cached.js';
 import type { Scope } from '../scopes/scope.js';
 import { formatExpression } from '../../util/plan-formatter.js';
 import { quereusError } from '../../common/errors.js';
@@ -8,6 +9,7 @@ import { StatusCode } from '../../common/types.js';
 import type { PredicateCapable, PredicateSourceCapable } from '../framework/characteristics.js';
 import { createTableInfoFromNode, extractConstraints } from '../analysis/constraint-extractor.js';
 import { normalizePredicate } from '../analysis/predicate-normalizer.js';
+import { nonNullAttributesUnder } from '../analysis/null-rejection.js';
 import { addFd, addSingletonFd, closeConstantBindingsOverEcs, extractEqualityFds, mergeConstantBindings, mergeEquivClasses, predicateImpliesGuard, stripGuard } from '../util/fd-utils.js';
 import { deriveFilterAttributeDefaults } from '../analysis/update-lineage.js';
 import { filterCost } from '../cost/index.js';
@@ -23,11 +25,20 @@ export const DEFAULT_FILTER_SELECTIVITY = 0.5;
  * Represents a filter operation (WHERE clause).
  * It takes an input relation and a predicate expression,
  * and outputs rows for which the predicate is true.
+ *
+ * Its output announces every column a top-level conjunct proves non-NULL
+ * (`nonNullAttributesUnder`) as `nullable: false`; everything else — ids, names,
+ * keys, `isSet` — is the source's. See docs/types-inference.md § Nullability of a
+ * column read through a relation.
  */
 export class FilterNode extends PlanNode implements UnaryRelationalNode, PredicateCapable, PredicateSourceCapable {
 	override readonly nodeType = PlanNodeType.Filter;
 	readonly isPredicateCapable = true as const;
 	readonly isPredicateSourceCapable = true as const;
+
+	private readonly nonNullIdsCache: Cached<ReadonlySet<number>>;
+	private readonly attributesCache: Cached<readonly Attribute[]>;
+	private readonly typeCache: Cached<RelationType>;
 
 	constructor(
 		scope: Scope,
@@ -50,16 +61,17 @@ export class FilterNode extends PlanNode implements UnaryRelationalNode, Predica
 		// complexity ever needs to drive plan choice, fold a per-row predicate factor into
 		// filterCost() rather than re-summing the child here.
 		super(scope, estimatedCostOverride ?? filterCost(source.estimatedRows ?? 1));
+		this.nonNullIdsCache = new Cached(() => nonNullAttributesUnder(this.predicate));
+		this.attributesCache = new Cached(() => narrowedAttributes(this.source.getAttributes(), this.nonNullIdsCache.value));
+		this.typeCache = new Cached(() => narrowedRelationType(this.source.getType(), this.source.getAttributes(), this.nonNullIdsCache.value));
 	}
 
 	getType(): RelationType {
-		// Filter preserves the type of the source relation
-		return this.source.getType();
+		return this.typeCache.value;
 	}
 
 	getAttributes(): readonly Attribute[] {
-		// Filter preserves the same attributes as its source
-		return this.source.getAttributes();
+		return this.attributesCache.value;
 	}
 
 	getChildren(): readonly [RelationalPlanNode, ScalarPlanNode] {
@@ -102,6 +114,9 @@ export class FilterNode extends PlanNode implements UnaryRelationalNode, Predica
 			rows = srcRows ?? est;
 		}
 
+		// The source's attributes, not this node's narrowed ones: what the predicate
+		// proves non-NULL reaches guard discharge through `buildPredicateFacts`, so
+		// `isColumnNonNullable` answers only for what held before this Filter.
 		const sourceAttrs = this.source.getAttributes();
 		const attrIdToIndex = this.source.getAttributeIndex();
 		const { fds: predFds, equivPairs, constantBindings: predBindings } = extractEqualityFds(this.predicate, attrIdToIndex);
@@ -303,6 +318,43 @@ export class FilterNode extends PlanNode implements UnaryRelationalNode, Predica
 	getPredicates(): readonly ScalarPlanNode[] {
 		return [normalizePredicate(this.predicate)];
 	}
+}
+
+/**
+ * `sourceAttrs` with each attribute whose id is in `nonNullIds` re-typed
+ * `nullable: false`. Returns `sourceAttrs` itself when nothing changes. The type is
+ * spread, never rebuilt: `logicalType` is compared by identity downstream.
+ */
+function narrowedAttributes(sourceAttrs: readonly Attribute[], nonNullIds: ReadonlySet<number>): readonly Attribute[] {
+	if (nonNullIds.size === 0) return sourceAttrs;
+	let changed = false;
+	const out = sourceAttrs.map(attr => {
+		if (!nonNullIds.has(attr.id) || attr.type.nullable === false) return attr;
+		changed = true;
+		return { ...attr, type: { ...attr.type, nullable: false } };
+	});
+	return changed ? out : sourceAttrs;
+}
+
+/**
+ * `sourceType` with column `i` re-typed `nullable: false` when `sourceAttrs[i]` (the
+ * attribute at the same position) has its id in `nonNullIds`. Keys, `isSet` and row
+ * constraints pass through. Returns `sourceType` itself when nothing changes.
+ */
+function narrowedRelationType(
+	sourceType: RelationType,
+	sourceAttrs: readonly Attribute[],
+	nonNullIds: ReadonlySet<number>,
+): RelationType {
+	if (nonNullIds.size === 0) return sourceType;
+	let changed = false;
+	const columns = sourceType.columns.map((col, i) => {
+		const id = sourceAttrs[i]?.id;
+		if (id === undefined || !nonNullIds.has(id) || col.type.nullable === false) return col;
+		changed = true;
+		return { ...col, type: { ...col.type, nullable: false } };
+	});
+	return changed ? { ...sourceType, columns } : sourceType;
 }
 
 /**

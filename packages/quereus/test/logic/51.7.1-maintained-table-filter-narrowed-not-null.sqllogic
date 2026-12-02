@@ -1,0 +1,66 @@
+-- 51.7.1-maintained-table-filter-narrowed-not-null.sqllogic — a body's top-level
+-- `where c is not null` announces `c` not null, so a maintained table can declare
+-- it not null while keeping the derived key (docs/types-inference.md, Nullability
+-- of a column read through a relation). Every create below also compares the
+-- declared primary key against the derived one.
+
+create table Src (id integer null primary key, name text);
+insert into Src values (1, 'a'), (null, 'n');
+
+-- ===================================
+-- 1. The filtered column is not null; maintenance follows the filter both ways
+-- ===================================
+
+create table T (entity_id integer primary key, tag text) maintained as select s.id as entity_id, s.name as tag from Src s where s.id is not null;
+select * from T order by entity_id;
+→ [{"entity_id":1,"tag":"a"}]
+
+update Src set id = 5 where id is null;
+select * from T order by entity_id;
+→ [{"entity_id":1,"tag":"a"},{"entity_id":5,"tag":"n"}]
+
+update Src set id = null where id = 1;
+select * from T order by entity_id;
+→ [{"entity_id":5,"tag":"n"}]
+
+-- ===================================
+-- 2. The shape check stays exact: a declared `null` over the narrowed column is refused
+-- ===================================
+
+create table T2 (entity_id integer null primary key, tag text) maintained as select s.id as entity_id, s.name as tag from Src s where s.id is not null;
+-- error: body derives not null
+
+-- ===================================
+-- 3. What does not narrow: an OR, a padded outer-join side, an expression over one
+-- ===================================
+
+create table T3 (entity_id integer primary key, tag text) maintained as select s.id as entity_id, s.name as tag from Src s where s.id is not null or s.name = 'zz';
+-- error: body derives nullable
+
+create table Other (k integer primary key);
+insert into Other values (5), (7);
+
+create table T4 (k integer primary key, entity_id integer) maintained as select o.k, s.entity_id from Other o left join (select id as entity_id from Src where id is not null) s on s.entity_id = o.k;
+-- error: body derives nullable
+
+create table T4c (k integer primary key, a integer) maintained as select o.k, abs(s.entity_id) as a from Other o left join (select id as entity_id from Src where id is not null) s on s.entity_id = o.k;
+-- error: body derives nullable
+
+-- ===================================
+-- 4. A view passes the narrowing through
+-- ===================================
+
+create view V as select s.id as entity_id, s.name as tag from Src s where s.id is not null;
+create table T5 (entity_id integer primary key, tag text) maintained as select entity_id, tag from V;
+select * from T5 order by entity_id;
+→ [{"entity_id":5,"tag":"n"}]
+
+-- ===================================
+-- 5. RETURNING is not narrowed by the statement's WHERE
+-- ===================================
+
+delete from Src where id is null;
+update Src set id = null where id is not null returning id;
+→ [{"id":null}]
+select * from T order by entity_id;
+→ []
