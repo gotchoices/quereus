@@ -281,7 +281,7 @@ The narrowing touches announced nullability only. Keys, `isSet`, row constraints
 
 ## Declared and verified nullability
 
-A column's NOT NULL is two facts: what the declaration requires (the obligation), and whether the stored rows are known to meet it (verification). A module declaring `permitsGrandfatheredNotNullViolators` has the first without the second. `ScalarType` (`common/datatype.ts`) records both:
+A column's NOT NULL is two facts: what the declaration requires (the obligation), and whether the stored rows are known to meet it (verification). A column marked unverified on its registered table ([module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state)), and every NOT NULL column of a module declaring `permitsGrandfatheredNotNullViolators`, has the first without the second. `ScalarType` (`common/datatype.ts`) records both:
 
 | State | `nullable` | `declaredNotNull` |
 | --- | --- | --- |

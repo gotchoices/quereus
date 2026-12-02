@@ -1,0 +1,42 @@
+description: A storage module can now say, column by column and for as long as it holds, that the rows it stores may break a column's NOT NULL, and change that as rows come and go; queries stop relying on that column the moment the call returns, and tables kept up to date from it follow.
+prereq: declared-vs-verified-shape-checks-compare-declarations
+architecture: docs/module-capabilities.md
+difficulty: hard
+files:
+  - packages/quereus/src/schema/column.ts (`ColumnSchema.notNullUnverified`)
+  - packages/quereus/src/vtab/capabilities.ts (`columnNeverNullOnRead` reads it)
+  - packages/quereus/src/schema/constraint-verification.ts (`ConstraintVerificationChange`, `columnsAfterVerificationChange`)
+  - packages/quereus/src/schema/manager.ts (`setConstraintVerification`, `commitCatalogOnlyTableSwap`)
+  - packages/quereus/src/runtime/emit/materialized-view-helpers.ts (`tryRecompileMaterializedViewLive` tail, `reregisterMaintainedRecord`, `announceVerificationChange`, `sameMembers`)
+  - packages/quereus/src/schema/lens-prover.ts (`NOTE:` in `classifyNotNullConstraint`)
+  - packages/quereus/test/constraint-verification.spec.ts
+  - docs/module-capabilities.md (§ Constraint verification state), docs/module-authoring-schema-changes.md, docs/schema.md, docs/mv-schema-change.md, docs/types-inference.md, docs/usage-types.md, docs/materialized-views.md
+----
+Third step of "keep declared apart from verified" (direction decided by Nathan Allan, 2026-12-01). Each column of a registered table can now carry `notNullUnverified`: the rows stored now are not known to satisfy its NOT NULL. A module reports it on the `TableSchema` it returns from `create` / `alterTable`, and changes it afterwards through `SchemaManager.setConstraintVerification(schemaName, tableName, { notNull: { col: boolean } })`. That call swaps the catalog record and announces `table_modified` synchronously, so every cached plan that read the table is dropped before it returns. `columnNeverNullOnRead` answers false for such a column only, so read-side conclusions (key promotion, `IS NULL` folding, FK child nullability) drop for that column alone. The declaration, write enforcement, generated DDL, the catalog comparison, the schema hash and sync are unaffected. Maintained tables follow their sources: when a recompile finds the body verifying a different set of declared NOT NULLs, it swaps the maintained table's record, re-registers maintenance and announces a genuine `table_modified` for it, so the change cascades down chains. A materialized view keyed on a column that becomes unverified goes stale through the existing superkey gate, and `refresh` revives it. The module-wide `permitsGrandfatheredNotNullViolators` flag still works and is OR-ed with the per-column state. It is retired by `constraint-trust-retire-module-wide-flags`; CHECK and foreign keys follow in `constraint-trust-check-and-foreign-key-state`. The rule's home is `docs/module-capabilities.md` § Constraint verification state. Its invariant entry is held back in `tickets/blocked/invariant-register-outgrows-word-cap.md` because the register has no room.
+
+Implemented in `ticket(implement): constraint-trust-not-null-state-per-column`.
+
+## Review findings
+
+Read the implement diff first, then the handoff. Lint (`packages/quereus` `corepack yarn lint`, exit 0), `corepack yarn test` (11242 passing, 23 pending, 0 failing) and `corepack yarn docs:check` (OK) all pass after the review edits.
+
+**Correctness — checked by reading, plus one scratch run.**
+- *Crash risk on the drift path.* The handoff noted that when the verification set changes and registration then detects body-function drift, the record has already been swapped and the caller's stale path runs with the old `mv` object. Checked against the registered-object assertion (`assertAnnouncedTableIsRegistered`, run before every listener): `emitBackingInvalidation` reads the current record from the catalog before announcing, so the announced object is always the registered one. No crash. `markMaterializedViewStale` sets `stale` on the derivation, which the old and new records share, so the flag lands. Accepted as the handoff describes it.
+- *Diamond chains.* `tryRecompileMaterializedViewLive` reads `backing` from the live catalog, not from the `mv` the outer loop holds, so the second pass over an already-swapped table registers maintenance against the current record. Idempotent as claimed.
+- *Plan caches.* Every planner cache that keys on a table record is a `WeakMap` keyed by the record object (check extraction, partial-UNIQUE extraction, assertion hoist), so the new record misses. Statements invalidate by name; assertions bump their generation; maintained tables recompile. No name-keyed plan cache was found that ignores `table_modified`.
+- *`isBodyIrrelevantTableChange`* compares declarations only (`bodyRelevantColumnMatches`), so a verification change is body-irrelevant and live dependents take the recompile path. This matches the docs.
+- *`columnsAfterVerificationChange`.* If the same column is named twice in different case with opposite values, it reports a change and announces once even though the net state is unchanged. That only re-plans more than needed. Contrived; left as is.
+
+**Major — filed:** `tickets/fix/lens-proved-keys-outlive-basis-verification.md` (repro verified). A lens deployed while a basis `NOT NULL UNIQUE` column was verified classifies the logical `unique` as `proved`. The prover never revisits that classification, so every later read plan keeps an unconditional key fact after `setConstraintVerification` marks the column unverified. A scratch spec (deleted) showed the obligation still `proved` with an unguarded FD after the change, and `enforced-set-level` with the FD gone after `apply schema x` again. This contradicts the rule this ticket's doc states, so it serves the current-release anchor. It is filed at the class level: `proved` obligations that rest on basis state need a currency check, as the row-time arm already has. The ticket also asks the fix to check whether out-of-band basis DDL causes the same staleness. The implementer's `NOTE:` in `classifyNotNullConstraint` covers the related NOT NULL obligation and is still accurate. Its "revisit if a `proved` obligation is ever used to skip a read-side check" condition is already met for key obligations, and the new ticket covers that.
+
+**Minor — fixed inline (docs):**
+- `docs/module-capabilities.md` § Constraint verification state now has a fifth item recording the lens gap above as a known limit, so guarantee 1 no longer reads as complete.
+- `docs/types-inference.md` § Declared and verified nullability, `docs/usage-types.md` (announced column types) and `docs/materialized-views.md` § Declared and verified NOT NULL still named the module-wide flag as the only source of "declared, unverified". Each now names the per-column state too and links to the rule's home.
+
+**Tripwires:** none added. `keyColumnInfo`'s existing `NOTE:` (`planner/mutation/capture-correlation.ts`) now also applies to a column marked unverified per column, but `constraint-trust-retire-module-wide-flags` (item 4) already claims switching that site to `columnNeverNullOnRead`, so it was left to that ticket.
+
+**Tests:** all six new tests were kept. Each pins a separate guarantee: per-column scope, re-planning a prepared statement, no-op and refusal, derived tables following through a two-level chain, a keyed view going stale and being revived, and the state an `alterTable` returns. None of them restates the implementation or tests a mock. No test was added. The one defect found is reproduced in the new fix ticket, where its test belongs.
+
+**Known gaps carried from the handoff, unchanged:** a store-hosted table was never driven through `setConstraintVerification` (the store listener's no-write behaviour was confirmed by reading `persistTableCatalogEntryIfChanged`). Native modules drop a host-set state at the table's next module-routed ALTER (documented limit, lifted by `constraint-trust-check-and-foreign-key-state`). The root `yarn test` fan-out and `yarn test:store` were not run in review.
+
+**Size:** `schema/manager.ts` and `runtime/emit/materialized-view-helpers.ts` are already tracked in `tickets/backlog/debt-oversized-source-files.md`. This change added about 50 lines to each and put the per-column logic in a new 55-line module. Nothing new to file.
