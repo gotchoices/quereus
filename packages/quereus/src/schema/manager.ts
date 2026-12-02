@@ -1100,9 +1100,9 @@ export class SchemaManager {
 	_markForeignKeysUnverified(refs: Iterable<ReferencingForeignKey>, include?: (fk: ForeignKeyConstraintSchema) => boolean): void {
 		let byChild: Map<TableSchema, ForeignKeyConstraintSchema[]> | undefined;
 		for (const { childTable, fk } of refs) {
-			if (include && !include(fk)) continue;
 			const live = this.getTable(childTable.schemaName, childTable.name);
-			if (!live || !foreignKeyMarkPending(live, fk)) continue;
+			// `include` last: a per-row caller's filter may compare row values.
+			if (!live || !foreignKeyMarkPending(live, fk) || (include && !include(fk))) continue;
 			byChild ??= new Map();
 			const pending = byChild.get(live);
 			if (pending) pending.push(fk);

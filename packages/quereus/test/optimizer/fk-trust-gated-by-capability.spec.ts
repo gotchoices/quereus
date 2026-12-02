@@ -5,15 +5,16 @@
  *
  * Default vtab modules leave the cap off: a declared, verified FK is a hard
  * inclusion dependency (`child.fk ⊆ parent.pk`), so INNER join elimination, the
- * semi/anti-join FK folds, and IND seeding all fire. An orphan inserted here with
- * `pragma foreign_keys = false` marks the FK unverified, so on the plain memory
- * module the folds decline and the orphan behaves like a real orphan — the
- * control. Modules that opt in (e.g. Lamina, whose `ALTER TABLE … ADD
- * CONSTRAINT` grandfathers orphans and whose replication can delete parents
- * out-of-band) hold orphans no engine write marks; the cap cases model that by
- * putting the FK back to verified after the orphan lands, and show the cap alone
- * suppresses both producers of the existence claim — `lookupCoveringFK` and
- * `seedTableForeignKeyInds`.
+ * semi/anti-join FK folds, and IND seeding all fire. The fixture inserts an
+ * orphan with `pragma foreign_keys = false` (which marks the FK unverified — see
+ * 41.20-fk-written-unchecked-is-unverified.sqllogic) and then puts the FK back to
+ * verified: the state an orphan-permitting module reaches with no engine write to
+ * mark it (e.g. Lamina, whose `ALTER TABLE … ADD CONSTRAINT` grandfathers orphans
+ * and whose replication can delete parents out-of-band). On plain memory the
+ * folds then return rows a real join would drop — pinned as the control. Modules
+ * that opt in suppress both producers of the existence claim —
+ * `lookupCoveringFK` and `seedTableForeignKeyInds` — so every consumer keeps the
+ * join and the orphan behaves like a real orphan.
  *
  * The at-most-one claim (`checkFkPkAlignment`) is deliberately NOT gated:
  * LEFT-join elimination and `atMostOne-left` fan-out must survive the cap
@@ -105,12 +106,12 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 
 	/**
 	 * Parent with one row, child with a matched row (10) and an orphan (20 → pa=99,
-	 * no parent), inserted with enforcement off, which marks the FK unverified.
-	 * `fkState: 'verified'` puts it back: the "backend holds a row the FK never
+	 * no parent), inserted with enforcement off, which marks the FK unverified; the
+	 * FK is then put back to verified. That is the "backend holds a row the FK never
 	 * vouched for" state an orphan-permitting module reaches without any engine
-	 * write, so a case sees the capability alone.
+	 * write, so the control and the cap cases differ by the capability alone.
 	 */
-	async function setupParChi(childModuleName: string, parentModuleName = childModuleName, fkState: 'as-written' | 'verified' = 'as-written'): Promise<void> {
+	async function setupParChi(childModuleName: string, parentModuleName = childModuleName): Promise<void> {
 		await db.exec(`create table par (pid integer primary key) using ${parentModuleName}`);
 		await db.exec(`create table chi (id integer primary key, pa integer not null references par(pid)) using ${childModuleName}`);
 		await db.exec('insert into par values (1)');
@@ -118,7 +119,7 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 		await db.exec('insert into chi values (10, 1)');
 		await db.exec('insert into chi values (20, 99)');
 		await db.exec('pragma foreign_keys = true');
-		if (fkState === 'verified') reverifyForeignKeys('chi');
+		reverifyForeignKeys('chi');
 	}
 
 	const innerQ = 'select c.id from chi c join par p on c.pa = p.pid';
@@ -126,16 +127,18 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 	const antiQ = 'select id from chi where not exists (select 1 from par where par.pid = chi.pa)';
 
 	describe('INNER join elimination', () => {
-		it('control (cap absent): the unchecked insert left the FK unverified, so the join survives', async () => {
+		it('control (cap absent, FK verified): join eliminated and the orphan leaks into the result', async () => {
 			await setupParChi('memory');
 			const rows = await planRows(innerQ);
-			expect(joinCount(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.be.greaterThan(0);
+			expect(joinCount(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.equal(0);
+			// Pinned wrong answer: a real join would drop id=20. A verified FK over an
+			// orphan no engine write marked is what the cap exists for.
 			const out = await results(innerQ + ' order by c.id');
-			expect(out.map(r => r.id)).to.deep.equal([10]);
+			expect(out.map(r => r.id)).to.deep.equal([10, 20]);
 		});
 
 		it('cap on: join survives and the orphan is dropped', async () => {
-			await setupParChi('orphanmem', 'orphanmem', 'verified');
+			await setupParChi('orphanmem', 'orphanmem');
 			const rows = await planRows(innerQ);
 			expect(joinCount(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.be.greaterThan(0);
 			const out = await results(innerQ + ' order by c.id');
@@ -143,7 +146,7 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 		});
 
 		it('cap on, parent side only: still suppressed (orphan-permitting parent can lose rows out-of-band)', async () => {
-			await setupParChi('memory', 'orphanmem', 'verified');
+			await setupParChi('memory', 'orphanmem');
 			const rows = await planRows(innerQ);
 			expect(joinCount(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.be.greaterThan(0);
 			const out = await results(innerQ + ' order by c.id');
@@ -174,16 +177,16 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 	});
 
 	describe('semi-join FK trivialization', () => {
-		it('control (cap absent): the FK is unverified, so EXISTS is answered from the data', async () => {
+		it('control (cap absent, FK verified): semi-join dropped — the orphan passes EXISTS', async () => {
 			await setupParChi('memory');
 			const rows = await planRows(semiQ);
-			expect(rows.some(r => JOIN_OPS.has(r.op)), `plan ops=${rows.map(r => r.op).join(',')}`).to.equal(true);
+			expect(rows.some(r => JOIN_OPS.has(r.op)), `plan ops=${rows.map(r => r.op).join(',')}`).to.equal(false);
 			const out = await results(semiQ + ' order by id');
-			expect(out.map(r => r.id)).to.deep.equal([10]);
+			expect(out.map(r => r.id)).to.deep.equal([10, 20]);
 		});
 
 		it('cap on: semi-join survives and EXISTS is answered from the data', async () => {
-			await setupParChi('orphanmem', 'orphanmem', 'verified');
+			await setupParChi('orphanmem', 'orphanmem');
 			const rows = await planRows(semiQ);
 			expect(rows.some(r => JOIN_OPS.has(r.op)), `plan ops=${rows.map(r => r.op).join(',')}`).to.equal(true);
 			const out = await results(semiQ + ' order by id');
@@ -192,14 +195,14 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 	});
 
 	describe('anti-join FK empty fold', () => {
-		it('control (cap absent): the FK is unverified, so NOT EXISTS returns the orphan row', async () => {
+		it('control (cap absent, FK verified): NOT EXISTS folds to empty — the orphan is hidden', async () => {
 			await setupParChi('memory');
 			const out = await results(antiQ + ' order by id');
-			expect(out.map(r => r.id)).to.deep.equal([20]);
+			expect(out.map(r => r.id)).to.deep.equal([]);
 		});
 
 		it('cap on: NOT EXISTS returns the orphan row', async () => {
-			await setupParChi('orphanmem', 'orphanmem', 'verified');
+			await setupParChi('orphanmem', 'orphanmem');
 			const out = await results(antiQ + ' order by id');
 			expect(out.map(r => r.id)).to.deep.equal([20]);
 		});
@@ -224,7 +227,7 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 		}
 
 		it('default (cap absent): one IND per declared FK', async () => {
-			await setupParChi('memory', 'memory', 'verified');
+			await setupParChi('memory', 'memory');
 			const phys = buildReference(new MemoryTableModule()).computePhysical([]);
 			expect(phys.inds, 'FK seeds an IND by default').to.exist;
 			expect(phys.inds).to.have.lengthOf(1);
@@ -237,7 +240,7 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 			// The schema-registered module is plain memory; the capability rides on
 			// the module passed at construction — proving reference.ts hands its own
 			// module to seedTableForeignKeyInds rather than the schema's.
-			await setupParChi('memory', 'memory', 'verified');
+			await setupParChi('memory', 'memory');
 			const phys = buildReference(new OrphanMemoryModule()).computePhysical([]);
 			// `out.inds` is only set when non-empty (see reference.ts); absence is
 			// the contract.
@@ -255,21 +258,21 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 		const findParent = (t: string, s: string) => db.schemaManager.findTable(t, s);
 
 		it('default: lookup matches and the seeder mints one IND', async () => {
-			await setupParChi('memory', 'memory', 'verified');
+			await setupParChi('memory', 'memory');
 			const { chi, par } = schemas();
 			expect(lookupCoveringFK(chi, par, [1], [0]), 'covering FK found').to.exist;
 			expect(seedTableForeignKeyInds(chi, findParent)).to.have.lengthOf(1);
 		});
 
 		it('cap on child module: both producers return the empty answer', async () => {
-			await setupParChi('orphanmem', 'memory', 'verified');
+			await setupParChi('orphanmem', 'memory');
 			const { chi, par } = schemas();
 			expect(lookupCoveringFK(chi, par, [1], [0])).to.equal(undefined);
 			expect(seedTableForeignKeyInds(chi, findParent)).to.deep.equal([]);
 		});
 
 		it('cap on parent module only: both producers return the empty answer', async () => {
-			await setupParChi('memory', 'orphanmem', 'verified');
+			await setupParChi('memory', 'orphanmem');
 			const { chi, par } = schemas();
 			expect(lookupCoveringFK(chi, par, [1], [0])).to.equal(undefined);
 			// Per-FK parent check inside the seeder loop.
@@ -297,7 +300,7 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 			// gate must treat an absent module as ungated, exactly like the CHECK
 			// precedent — and a future `requireVtabModule` refactor must not start
 			// throwing here.
-			await setupParChi('memory', 'memory', 'verified');
+			await setupParChi('memory', 'memory');
 			const { chi, par } = schemas();
 			const bareChi: TableSchema = { ...chi, vtabModule: undefined };
 			const barePar: TableSchema = { ...par, vtabModule: undefined };

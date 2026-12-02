@@ -12,7 +12,7 @@ import { createCollationRowComparator, resolveCollationFunctions } from '../util
 import { canonicalJsonString } from '../util/json-canonical.js';
 import { conflictAdmitsStatementEndFkWork, type BatchableRestrictFk } from '../planner/building/foreign-key-builder.js';
 import { type FkColumnMatch, physicalFkColumnMatches, fkMatchWhere, anyReferencedColumnChanged } from './fk-column-match.js';
-import { fkChildWriteHead, fkCascadeUpdateHead, parentSideForeignKeysEnforced, withFkCascadeReentry, type FkChildWrite, type FkKeyMove } from './foreign-key-actions.js';
+import { fkChildWriteHead, fkCascadeUpdateHead, withFkCascadeReentry, type FkChildWrite, type FkKeyMove } from './foreign-key-actions.js';
 
 const log = createLogger('runtime:fk-batch');
 
@@ -49,6 +49,17 @@ export interface FkKeyBatchEntry extends BatchableRestrictFk {
 }
 
 export type ParentRestrictBatch = FkKeyBatchEntry[];
+
+/**
+ * Whether `foreign_keys` is on, for a batch flush about to skip its work when it is not. When it
+ * is off, first marks unverified the keys of the entries that collected a parent key (for an
+ * UPDATE the batch collects only changed ones): the batch form of `parentSideForeignKeysEnforced`.
+ */
+function batchedForeignKeysEnforced(db: Database, batch: readonly FkKeyBatchEntry[]): boolean {
+	if (db.options.getBooleanOption('foreign_keys')) return true;
+	db.schemaManager._markForeignKeysUnverified(batch.filter(entry => entry.keys.size > 0));
+	return false;
+}
 
 /** A propagating action the statement batch carries out. */
 export type BatchedFkAction = 'cascade' | 'setNull' | 'setDefault';
@@ -266,7 +277,7 @@ export async function flushParentRestrictBatch(
 	batch: ParentRestrictBatch,
 ): Promise<void> {
 	if (db._isFkRestrictSuppressed()) return;
-	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict')) return;
+	if (!batchedForeignKeysEnforced(db, batch)) return;
 
 	for (const entry of batch) {
 		if (entry.keys.size === 0) continue;
@@ -327,7 +338,7 @@ export async function flushFkActionBatch(
 	batch: FkActionBatch,
 	signal?: AbortSignal,
 ): Promise<void> {
-	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'actions')) return;
+	if (!batchedForeignKeysEnforced(db, batch)) return;
 
 	for (const entry of batch) {
 		if (entry.keys.size === 0) continue;

@@ -7,6 +7,7 @@ import type { Row, SqlValue } from '../common/types.js';
 import { QuereusError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
 import { createLogger } from '../common/logger.js';
+import { compareSqlValues } from '../util/comparison.js';
 import { expressionToString, quoteIdentifier } from '../emit/ast-stringify.js';
 import type { LensSlot } from '../schema/lens.js';
 import { resolveSlotBasisSource } from '../schema/lens-prover.js';
@@ -57,11 +58,12 @@ function propagatesOnDelete(fk: ForeignKeyConstraintSchema): boolean { return fk
 function propagatesOnUpdate(fk: ForeignKeyConstraintSchema): boolean { return fk.onUpdate !== 'restrict'; }
 
 /**
- * Whether `foreign_keys` is on, for a parent-side site about to skip its `work` when it is not.
- * When it is off, first marks unverified each foreign key referencing `parentTable` that `work`
- * covers for `operation`, since the rows this mutation leaves may orphan its children. When those
- * keys are already unverified it costs the reverse-index lookup and a scan of its entries, so
- * per-row sites can call it.
+ * Whether `foreign_keys` is on, for a per-row parent-side site about to skip its `work` when it
+ * is not. When it is off, first marks unverified each foreign key referencing `parentTable` that
+ * `work` covers for `operation` and that this row can orphan: every one for a DELETE, those whose
+ * referenced values differ between `oldRow` and `newRow` for an UPDATE (compared binary, so a
+ * collation-equal change still marks). Once those keys are unverified it costs the reverse-index
+ * lookup, a scan of its entries and one closure, so per-row sites can call it.
  *
  * With the option off when an execution starts, the executor has already marked every key the
  * statement can break (`DmlExecutorNode.breakableForeignKeys`), so this only matters when the
@@ -76,14 +78,31 @@ export function parentSideForeignKeysEnforced(
 	parentTable: TableSchema,
 	operation: 'delete' | 'update',
 	work: ParentSideFkWork,
+	oldRow: Row,
+	newRow: Row | undefined,
 ): boolean {
 	if (db.options.getBooleanOption('foreign_keys')) return true;
 	const covers = work === 'restrict'
 		? (operation === 'delete' ? isRestrictOnDelete : isRestrictOnUpdate)
 		: (operation === 'delete' ? propagatesOnDelete : propagatesOnUpdate);
 	const sm = db.schemaManager;
-	sm._markForeignKeysUnverified(sm.getReferencingForeignKeys(parentTable.schemaName, parentTable.name), covers);
+	const inbound = sm.getReferencingForeignKeys(parentTable.schemaName, parentTable.name);
+	sm._markForeignKeysUnverified(inbound, operation === 'delete' || newRow === undefined
+		? covers
+		: fk => covers(fk) && referencedValuesDiffer(fk, parentTable, oldRow, newRow));
 	return false;
+}
+
+/** Whether any of `fk`'s parent columns holds a different value (binary) in the two images; a parent column that does not resolve counts as changed. */
+function referencedValuesDiffer(fk: ForeignKeyConstraintSchema, parentTable: TableSchema, oldRow: Row, newRow: Row): boolean {
+	const names = fk.referencedColumnNames;
+	if (!names || names.length === 0) {
+		return parentTable.primaryKeyDefinition.some(({ index }) => compareSqlValues(oldRow[index], newRow[index]) !== 0);
+	}
+	return names.some(name => {
+		const index = parentTable.columnIndexMap.get(name.toLowerCase());
+		return index === undefined || compareSqlValues(oldRow[index], newRow[index]) !== 0;
+	});
 }
 
 /**
@@ -109,7 +128,7 @@ export async function executeForeignKeyActions(
 	lensRouted = false,
 	visitedTables?: Set<string>,
 ): Promise<void> {
-	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'actions')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'actions', oldRow, newRow)) return;
 
 	const visited = visitedTables ?? new Set<string>();
 	const parentKey = `${parentTable.schemaName}.${parentTable.name}`.toLowerCase();
@@ -257,7 +276,7 @@ export async function assertTransitiveRestrictsForParentMutation(
 	// Trust-the-origin apply path: RESTRICT is enforced by the origin at its own commit,
 	// so the receiver skips it (gating cascade-action propagation is intentionally NOT here).
 	if (db._isFkRestrictSuppressed()) return;
-	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict', oldRow, newRow)) return;
 	// The schema shows no RESTRICT anywhere along the propagation chain, so every read
 	// below would be wasted. Basis graph only: a lens-routed write adds the logical
 	// RESTRICT pre-check and divergent-key suppression, which that graph does not see.
@@ -429,7 +448,7 @@ export async function assertNoRestrictedChildrenForParentMutation(
 	// Trust-the-origin apply path: RESTRICT is enforced by the origin at its own commit,
 	// so the receiver skips it (gating cascade-action propagation is intentionally NOT here).
 	if (db._isFkRestrictSuppressed()) return;
-	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict', oldRow, newRow)) return;
 
 	// Basis RESTRICT FKs a divergent non-RESTRICT logical FK overrides — their RESTRICT
 	// pre-check is suppressed so the parent mutation a logical cascade must complete is

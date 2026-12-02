@@ -38,6 +38,20 @@ select verified from foreign_key_info('c2');
 select count(*) as n from c2 where not exists (select 1 from p2 where p2.id = c2.pid);
 → [{"n":1}]
 
+-- An unchecked UPDATE of a parent marks only the keys over the parent columns it changes.
+create table p4 (id integer primary key, u integer unique, x integer);
+create table c4 (id integer primary key, pid integer references p4(id), pu integer references p4(u));
+insert into p4 values (1, 10, 0);
+insert into c4 values (1, 1, 10);
+
+pragma foreign_keys = false;
+update p4 set x = 5;
+update p4 set u = 11;
+pragma foreign_keys = true;
+
+select name, verified from foreign_key_info('c4') order by name;
+→ [{"name":"_fk_c4_pid","verified":1},{"name":"_fk_c4_pu","verified":0}]
+
 -- A maintained table whose body joins through the foreign key: the mark lands before the
 -- unchecked row is written, so the row's maintenance runs on a body that keeps the join.
 create table p3 (id integer primary key);
