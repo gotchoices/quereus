@@ -18,6 +18,8 @@ if-nothing: Synced databases keep the wrong-result bug for merged rows; nothing 
 reversible: yes — the seam's policy is internal; switching later changes only which rules start unverified.
 confidence: low — the per-row checking cost on large sync batches was not measured.
 checked: 2026-12-02
+decision: A
+decided: Nathan Allan, 2026-12-02
 ----
 **Blocked — category (a): the architecture is silent on a question of consequence.** Invariant MV-021 says the ingestion seam "trusts its origin and re-validates nothing", which was written to stop the seam from *refusing* a replicated row. It says nothing about whether the engine may still *record* that a row was not checked. It unblocks when the maintainer picks an option.
 
