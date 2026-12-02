@@ -688,6 +688,33 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 		}
 	});
 
+	it('a lens over a basis VIEW is demoted by the tables the view reads: advisory over a declaring table, strict once a non-declaring table joins', async () => {
+		const db = new Database();
+		try {
+			db.registerModule('gfmem', new GrandfatheredMemoryModule());
+			await db.exec('create table CarCore (id integer primary key, speed integer) using gfmem');
+			await db.exec('create view CarV as select id, speed from main.CarCore');
+			await db.exec('declare logical schema vapp { table Car { id integer primary key, speed integer } }');
+			await db.exec('declare lens for vapp over main { view Car as select id, speed from CarV }');
+			await db.exec('apply schema vapp');
+			const warnings = db.declaredSchemaManager.getDeployedLensReport('vapp')?.warnings ?? [];
+			for (const column of ['id', 'speed']) {
+				expect(
+					warnings.some(w => w.code === 'lens.nullability-mismatch' && w.site.column === column),
+					`advisory for Car.${column}`,
+				).to.equal(true);
+			}
+
+			await db.exec('create table M (id integer primary key, n integer null)');
+			await db.exec('create view CarM as select c.id, m.n as speed from main.CarCore c join main.M m on m.id = c.id');
+			await db.exec('declare logical schema mapp { table Car { id integer primary key, speed integer } }');
+			await db.exec('declare lens for mapp over main { view Car as select id, speed from CarM }');
+			await expectThrows(() => db.exec('apply schema mapp'), /lens\.nullability-mismatch/);
+		} finally {
+			await db.close();
+		}
+	});
+
 	it('a logical UNIQUE over a basis UNIQUE on the grandfathering module is not `proved`: stored NULLs escape a NULL-skipping key', async () => {
 		const db = new Database();
 		try {

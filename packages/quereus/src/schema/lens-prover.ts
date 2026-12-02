@@ -24,7 +24,8 @@ import { ConflictResolution, FunctionFlags } from '../common/constants.js';
 import { compareSqlValues } from '../util/comparison.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import type { SqlValue } from '../common/types.js';
-import { columnNeverNullOnRead } from '../vtab/capabilities.js';
+import { columnNeverNullOnRead, permitsGrandfatheredNotNull } from '../vtab/capabilities.js';
+import { collectTableReferences } from '../planner/analysis/relation-key.js';
 
 const log = createLogger('schema:lens-prover');
 
@@ -445,40 +446,37 @@ function familiesCompatible(a: AffinityFamily, b: AffinityFamily): boolean {
 }
 
 /**
- * Whether EVERY basis table the compiled body's FROM reads belongs to a module
- * declaring `permitsGrandfatheredNotNullViolators` (and at least one resolved).
- * Such a declarant may legitimately hold rows lacking a value for a declared
- * NOT NULL column — grandfathered by a structurally-total schema change, or
- * replicated from a peer at an older schema epoch — so a nullable basis-derived
- * expression under a `not null` logical column is the EXPECTED seam shape
- * there, not a contradiction. Conservative on anything unclear: an opaque FROM
- * node (subquery/function), an unqualified table name (a CTE shadow — see
- * {@link resolveSingleBasisSource}), an unresolvable table, or any one
+ * Whether EVERY table the planned body reads belongs to a module declaring
+ * `permitsGrandfatheredNotNullViolators` (and it reads at least one). Such a
+ * declarant may legitimately hold rows lacking a value for a declared NOT NULL
+ * column — grandfathered by a structurally-total schema change, or replicated
+ * from a peer at an older schema epoch — so a nullable basis-derived expression
+ * under a `not null` logical column is the EXPECTED seam shape there, not a
+ * contradiction.
+ *
+ * Read off the plan, not the AST: planning has already resolved basis views,
+ * subqueries (scalar ones included) and CTEs down to the table references that
+ * supply rows, and each reference carries the module its column read types came
+ * from. A body that did not plan, reads no table, or reads any one table of a
  * non-declaring module keeps the strict error.
  */
 // NOTE: the demotion is per body, so in a mixed-module body every `not null` logical column
-// sourced from a declaring module (its key included) is the strict error; if mixed bodies
-// over a declaring module show up in practice, demote per column by the source module.
+// sourced from a declaring module (its key included) is the strict error, and in an
+// all-declaring body a column made nullable by something else (a `nullif`, a table-valued
+// function source) is demoted too; if either shows up in practice, demote per column by the
+// source module.
 function basisPermitsGrandfatheredNotNull(ctx: ProveContext): boolean {
-	let sawAny = false;
-	const walk = (node: AST.FromClause): boolean => {
-		if (node.type === 'join') return walk(node.left) && walk(node.right);
-		if (node.type !== 'table' || node.table.schema === undefined) return false;
-		const table = ctx.db.schemaManager.getSchema(node.table.schema)?.getTable(node.table.name);
-		if (table?.vtabModule?.getCapabilities?.().permitsGrandfatheredNotNullViolators !== true) return false;
-		sawAny = true;
-		return true;
-	};
-	const from = ctx.slot.compiledBody.from;
-	if (!from || from.length === 0) return false;
-	return from.every(walk) && sawAny;
+	if (!ctx.root) return false;
+	const refs = [...collectTableReferences(ctx.root).values()];
+	return refs.length > 0 && refs.every(ref => permitsGrandfatheredNotNull(ref.node.vtabModule));
 }
 
 /**
  * Each mapped column's basis-derived type & nullability satisfy the logical
  * declaration. A nullable basis expression under a `not null` logical column
- * errors unless the logical column supplies a total default — except over a
- * basis whose module declares `permitsGrandfatheredNotNullViolators`
+ * errors unless the logical column supplies a total default — except when every
+ * table the body reads belongs to a module declaring
+ * `permitsGrandfatheredNotNullViolators`
  * ({@link basisPermitsGrandfatheredNotNull}), where the same diagnostic is
  * demoted to a warning-severity advisory (governable, non-blocking): the
  * declarant has told us grandfathered/older-epoch rows may lack the value, so

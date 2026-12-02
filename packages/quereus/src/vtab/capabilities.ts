@@ -162,9 +162,9 @@ export interface ModuleCapabilities {
 	 * When true, the planner reads every column of this module's tables as
 	 * nullable (`columnNeverNullOnRead`, below): announced types say nullable, a
 	 * NOT NULL UNIQUE is no longer a key, and no NOT-NULL-derived optimizer fact
-	 * is drawn. In the lens prover (checked against every basis table the
-	 * compiled body reads — mixed-module bodies stay strict), the nullability
-	 * diagnostic is demoted to a
+	 * is drawn. In the lens prover (checked against every table the planned body
+	 * reads, through basis views, subqueries and CTEs — mixed-module bodies stay
+	 * strict), the nullability diagnostic is demoted to a
 	 * non-blocking warning-severity advisory: still emitted, surfaced in the
 	 * deploy report and `quereus_lens_advisories`, and ack-governable
 	 * (`quereus.lens.ack.nullability-mismatch`), but it no longer blocks the
@@ -231,7 +231,18 @@ export function columnNeverNullOnRead(
 	module: CapabilityProvider | undefined = table.vtabModule,
 ): boolean {
 	if (table.columns[columnIndex]?.notNull !== true) return false;
-	return module?.getCapabilities?.().permitsGrandfatheredNotNullViolators !== true;
+	return !permitsGrandfatheredNotNull(module);
+}
+
+/**
+ * Whether `module` declares `permitsGrandfatheredNotNullViolators`. The single read
+ * of the flag: the planner's column read types ({@link columnNeverNullOnRead}) and
+ * the lens prover's nullability demotion both ask through here, so "nullable
+ * because the module permits grandfathered NULLs" and "demoted because it permits
+ * them" cannot disagree.
+ */
+export function permitsGrandfatheredNotNull(module: CapabilityProvider | undefined): boolean {
+	return module?.getCapabilities?.().permitsGrandfatheredNotNullViolators === true;
 }
 
 /**
