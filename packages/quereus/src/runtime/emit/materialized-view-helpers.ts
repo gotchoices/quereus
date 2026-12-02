@@ -1134,6 +1134,8 @@ async function validateDeclaredConstraintsOverContents(
 	}
 }
 
+let attachSavepointCounter = 0;
+
 /**
  * The attach core shared by `alter table … set maintained as` (fresh attach and
  * re-attach) and `create table … maintained as` (attach-to-empty, via
@@ -1399,6 +1401,12 @@ export async function attachMaintainedDerivation(
 	let current: TableSchema = maintained;
 	let moduleMutated = false;
 	let reconcileCommitted = false;
+	// The attach's row writes — the reconcile, the referential actions' child writes, the
+	// change-log entries and the consumer cascade — run under their own savepoint, as a
+	// refresh does, so a failure inside an explicit transaction takes them back without the
+	// transaction's rollback (autocommit gets the same from its implicit transaction).
+	const savepoint = `__attach_${attachSavepointCounter++}`;
+	await db._createSavepointBroadcast(savepoint);
 	try {
 		if (reshapePlan) {
 			// Pre-reconcile structural ops (rename/add/loosen/drop — none throw on
@@ -1491,6 +1499,10 @@ export async function attachMaintainedDerivation(
 			// record rather than restore the prior one over them. Then
 			// mirror reshapeBackingInPlace's post batch: re-register the catalog after
 			// EACH op so a mid-batch throw cannot strand catalog/module divergence.
+			// NOTE: if a post-reconcile op throws after this commit, the savepoint takes back the
+			// CASCADE / SET NULL child writes while the reconcile's deletes stay committed, so a
+			// child can be left orphaned under a verified key. Part of the accepted early-commit
+			// limitation on reshapeBackingInPlace; revisit with it.
 			await db._commitConnectionEarly(conn, () => { reconcileCommitted = true; });
 			for (const op of reshapePlan.postReconcileOps) {
 				current = await reshapeThroughModule(db, module, schemaName, name, current, op);
@@ -1505,6 +1517,7 @@ export async function attachMaintainedDerivation(
 			db.registerMaterializedView(live);
 		}
 	} catch (e) {
+		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
 		if (reconcileCommitted) {
 			// The reconciled rows are already committed and the catalog tracks the
 			// module per-op — leave the new record in place, stale (reads re-validate;
@@ -1528,10 +1541,53 @@ export async function attachMaintainedDerivation(
 		throw e;
 	}
 
+	try {
+		live = await linkAndPropagateAttach(db, prior, priorMaintained, live, bodySql, reshapePlan !== undefined, changes);
+	} catch (e) {
+		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
+		throw e;
+	}
+	await db._releaseSavepointBroadcast(savepoint);
+
+	sm.getChangeNotifier().notifyChange(priorMaintained
+		? {
+			type: 'materialized_view_modified',
+			schemaName, objectName: name,
+			oldObject: priorMaintained, newObject: live,
+		}
+		: {
+			type: 'materialized_view_added',
+			schemaName, objectName: name,
+			newObject: live,
+		});
+
+	if (live.derivation.coarsenedKey) {
+		warnKeyCoarsening(schemaName, name, live.derivation.coarsenedKey);
+	}
+	return live;
+}
+
+/**
+ * The tail of {@link attachMaintainedDerivation} once the derivation is registered for its
+ * final record: covering-structure links, the reshape event, the unscanned-FK mark, then the
+ * realized diff to the change log and consumer maintained tables. Returns the live record
+ * (the mark may replace it).
+ */
+async function linkAndPropagateAttach(
+	db: Database,
+	prior: TableSchema,
+	priorMaintained: MaintainedTableSchema | undefined,
+	live: MaintainedTableSchema,
+	bodySql: string,
+	reshaped: boolean,
+	changes: readonly BackingRowChange[],
+): Promise<MaintainedTableSchema> {
+	const sm = db.schemaManager;
+	const { schemaName, name } = live;
 	if (priorMaintained) unlinkCoveredUniqueConstraints(db, priorMaintained);
 	linkCoveredUniqueConstraints(db, live, bodySql);
 
-	if (reshapePlan) {
+	if (reshaped) {
 		// The table's column SHAPE changed, and the modified-event channel has no
 		// maintenance listener — fire the same single table_modified the refresh
 		// reshape fires, BEFORE the row cascade below, so consumer maintained
@@ -1550,29 +1606,13 @@ export async function attachMaintainedDerivation(
 
 	// The reconcile wrote this table through the privileged surface, so the DML boundary
 	// never saw the writes: record the GENUINE reconcile changes in the change log and cascade
-	// them to consumer maintained tables (the referential actions ran inside the try above).
+	// them to consumer maintained tables (the referential actions already ran, before any early commit).
 	// Identical content produced zero changes and therefore zero dispatch. An unwind's
 	// re-attach records and cascades too; only its enforcement and scan stand down.
 	// NOTE: a `create table … maintained as` fill records one change-log entry per row of a
 	// table nothing can yet reference or assert over; if create-fill volume ever matters,
 	// skip the recording when the attach found the table empty.
 	await db._propagateBulkWriteChanges(live, changes);
-
-	sm.getChangeNotifier().notifyChange(priorMaintained
-		? {
-			type: 'materialized_view_modified',
-			schemaName, objectName: name,
-			oldObject: priorMaintained, newObject: live,
-		}
-		: {
-			type: 'materialized_view_added',
-			schemaName, objectName: name,
-			newObject: live,
-		});
-
-	if (live.derivation.coarsenedKey) {
-		warnKeyCoarsening(schemaName, name, live.derivation.coarsenedKey);
-	}
 	return live;
 }
 
@@ -2942,7 +2982,10 @@ async function reshapeBackingInPlace(
 	// transaction ends, so an assertion that rejects them at COMMIT fails the commit
 	// but cannot take them back, and a rollback leaves them (the refresh re-marks the
 	// view stale instead). The structural ops above are non-transactional anyway, so
-	// the arm is DDL-grade. Revisit if module column ops ever become transactional.
+	// the arm is DDL-grade. The same holds for a post-reconcile op that throws below: the
+	// refresh's savepoint takes back the referential actions' child writes but not the
+	// committed deletes, so a child can be left orphaned under a verified key.
+	// Revisit if module column ops ever become transactional.
 	const changes = await rebuildBacking(db, live,
 		{ commitEarly: true, validationColumns: previewReshapedColumns(live, shape) });
 

@@ -625,6 +625,20 @@ describe('Parent-side referential enforcement for maintained-table maintenance w
 			expect(await readAll('select * from c')).to.deep.equal([{ cid: 10, m_id: 2 }]);
 		});
 
+		it('attach in an explicit transaction: RESTRICT takes back only the attach', async () => {
+			await seedPlainParent();
+			await db.exec('begin');
+			await db.exec('insert into src values (3, 3)');
+			await expectError(
+				() => db.exec('alter table m set maintained as select id, v from src'),
+				`DELETE on 'm' violates RESTRICT from 'c'`,
+			);
+			await db.exec('commit');
+			expect(await readAll('select * from m order by id')).to.deep.equal([{ id: 1, v: 1 }, { id: 2, v: 2 }]);
+			expect(await readAll('select id from src order by id')).to.deep.equal([{ id: 1 }, { id: 3 }]);
+			expect(await readAll(orphans)).to.deep.equal([{ n: 0 }]);
+		});
+
 		it('attach: CASCADE removes the child of a row the reconcile deletes', async () => {
 			await seedPlainParent('on delete cascade');
 			await db.exec('alter table m set maintained as select id, v from src');

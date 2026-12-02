@@ -1,7 +1,7 @@
 description: When turning a table into a maintained one is undone (rolled back, or failed after the switch), the table stays marked as maintained and up to date while holding its old rows, so it silently disagrees with its own definition from then on.
 architecture: docs/materialized-views.md
 files:
-  - packages/quereus/src/runtime/emit/materialized-view-helpers.ts (`attachMaintainedDerivation`: everything after its try/catch — `_propagateBulkWriteChanges`, the lifecycle event)
+  - packages/quereus/src/runtime/emit/materialized-view-helpers.ts (`attachMaintainedDerivation`: everything after its try/catch — `linkAndPropagateAttach`, which calls `_propagateBulkWriteChanges`, then the savepoint release and the lifecycle event)
   - packages/quereus/src/runtime/emit/materialized-view.ts (`refreshMaintainedTable` / `markStaleIfPresent`: the remedy refresh already uses)
   - packages/quereus/src/core/database.ts (`_onTransactionUndo`)
 repro: verified
@@ -27,7 +27,7 @@ insert into m values (1, 1);
 ```
 
 1. Explicit rollback: `begin; alter table m set maintained as select id, v from src; rollback;`
-2. A consumer fails inside the attach statement — `create table m2 (id integer primary key, v integer, check (v < 50)) maintained as select id, v from m;` before the attach; the attach then fails with the CHECK message from `main.m2` while cascading its diff (the cascade runs after the attach's try/catch, so its catch does not restore the prior record).
+2. A consumer fails inside the attach statement (the attach's savepoint takes back the rows, inside an explicit transaction too, but the catalog stays switched) — `create table m2 (id integer primary key, v integer, check (v < 50)) maintained as select id, v from m;` before the attach; the attach then fails with the CHECK message from `main.m2` while cascading its diff (the cascade runs after the attach's try/catch, so its catch does not restore the prior record).
 3. A commit-time assertion rejects the attach — `create assertion m_small check (not exists (select 1 from m where v > 50));` before the attach; the attach fails with `Integrity assertion failed: m_small`. Reachable since `maintained-table-attach-skips-parent-side-enforcement` made the attach record its diff in the change log; before that the assertion was never dispatched and the attach wrongly succeeded.
 
 ## Expected
