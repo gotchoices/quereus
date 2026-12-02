@@ -120,6 +120,16 @@ export const EXISTENCE_FLAG_TYPE: ScalarType = {
 	isReadOnly: true,
 };
 
+/** Whether the join pads the left side with NULLs on an unmatched row (`right` / `full`). */
+export function leftIsNullSupplied(joinType: JoinType): boolean {
+	return joinType === 'right' || joinType === 'full';
+}
+
+/** Whether the join pads the right side with NULLs on an unmatched row (`left` / `full`). */
+export function rightIsNullSupplied(joinType: JoinType): boolean {
+	return joinType === 'left' || joinType === 'full';
+}
+
 export function buildJoinAttributes(
 	leftAttrs: readonly Attribute[],
 	rightAttrs: readonly Attribute[],
@@ -131,13 +141,13 @@ export function buildJoinAttributes(
 	if (joinType === 'semi' || joinType === 'anti') return leftAttrs.slice() as Attribute[];
 
 	const attributes: Attribute[] = [];
+	const leftNullable = leftIsNullSupplied(joinType);
 	for (const attr of leftAttrs) {
-		const isNullable = joinType === 'right' || joinType === 'full';
-		attributes.push(isNullable ? { ...attr, type: { ...attr.type, nullable: true } } : attr);
+		attributes.push(leftNullable ? { ...attr, type: { ...attr.type, nullable: true } } : attr);
 	}
+	const rightNullable = rightIsNullSupplied(joinType);
 	for (const attr of rightAttrs) {
-		const isNullable = joinType === 'left' || joinType === 'full';
-		attributes.push(isNullable ? { ...attr, type: { ...attr.type, nullable: true } } : attr);
+		attributes.push(rightNullable ? { ...attr, type: { ...attr.type, nullable: true } } : attr);
 	}
 	// Existence flags are appended AFTER both sides — boolean NOT NULL, never
 	// marked nullable (the clean-boolean point), with their pre-minted stable ids.
@@ -178,15 +188,11 @@ export function buildJoinRelationType(
 		type: EXISTENCE_FLAG_TYPE,
 	}));
 
+	const leftNullable = leftIsNullSupplied(joinType);
+	const rightNullable = rightIsNullSupplied(joinType);
 	const combinedColumns = [
-		...leftType.columns.map(col => {
-			const isNullable = joinType === 'right' || joinType === 'full';
-			return isNullable ? { ...col, type: { ...col.type, nullable: true } } : col;
-		}),
-		...rightType.columns.map(col => {
-			const isNullable = joinType === 'left' || joinType === 'full';
-			return isNullable ? { ...col, type: { ...col.type, nullable: true } } : col;
-		}),
+		...leftType.columns.map(col => leftNullable ? { ...col, type: { ...col.type, nullable: true } } : col),
+		...rightType.columns.map(col => rightNullable ? { ...col, type: { ...col.type, nullable: true } } : col),
 		// Existence flags appended after both sides; never part of any join key.
 		...existenceColumns,
 	];

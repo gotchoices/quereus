@@ -13,6 +13,7 @@ import type { Scope } from '../scopes/scope.js';
 import { MultiScope } from '../scopes/multi.js';
 import { ShadowScope } from '../scopes/shadow.js';
 import { EmptyScope } from '../scopes/empty.js';
+import { NullSupplyingScope } from '../scopes/null-supplying.js';
 import { ProjectNode, type Projection } from '../nodes/project-node.js';
 import { buildComparison, buildExpression } from './expression.js';
 import { FilterNode } from '../nodes/filter.js';
@@ -21,7 +22,7 @@ import { CTEReferenceNode } from '../nodes/cte-reference-node.js';
 import { InternalRecursiveCTERefNode as _InternalRecursiveCTERefNode } from '../nodes/internal-recursive-cte-ref-node.js';
 import type { CTEScopeNode, CTEPlanNode } from '../nodes/cte-node.js';
 import { JoinNode, type ExistenceColumnSpec } from '../nodes/join-node.js';
-import { EXISTENCE_FLAG_TYPE } from '../nodes/join-utils.js';
+import { EXISTENCE_FLAG_TYPE, leftIsNullSupplied, rightIsNullSupplied } from '../nodes/join-utils.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
 import { BinaryOpNode } from '../nodes/scalar.js';
 import { TEXT_TYPE } from '../../types/builtin-types.js';
@@ -813,17 +814,23 @@ function buildJoin(joinClause: AST.JoinClause, parentContext: PlanningContext, c
 		throw new QuereusError('Could not find output scope for join source', StatusCode.INTERNAL);
 	}
 
-	// Create a combined scope for the join that includes both left and right columns
-	const combinedScope = new MultiScope([leftScope, rightScope]);
-
 	// Context for building the ON condition: the join's own two peers first, then the
 	// enclosing query. Both peers are own-only scopes (see registerColumnScope), so
 	// neither can answer for the other, and everything they do not own — a correlated
-	// outer column, a bind parameter — must still resolve, one level later.
+	// outer column, a bind parameter — must still resolve, one level later. The ON
+	// condition compares real rows, so it sees each side's own (unwidened) types.
 	const joinContext: PlanningContext = {
 		...parentContext,
-		scope: new ShadowScope([combinedScope, parentContext.scope])
+		scope: new ShadowScope([new MultiScope([leftScope, rightScope]), parentContext.scope])
 	};
+
+	// The join's output scope: above the join a null-supplied side's columns are NULL on
+	// unmatched rows, so references resolved there carry the widened type.
+	const joinType = joinClause.joinType;
+	const combinedScope = new MultiScope([
+		leftIsNullSupplied(joinType) ? new NullSupplyingScope(leftScope) : leftScope,
+		rightIsNullSupplied(joinType) ? new NullSupplyingScope(rightScope) : rightScope,
+	]);
 
 	let condition: ScalarPlanNode | undefined;
 	let usingColumns: string[] | undefined;

@@ -279,6 +279,71 @@ describe('Announced result-column types match produced values', () => {
 		});
 	});
 
+	// A column reference takes its type from the FROM source it names, where the column can
+	// be NOT NULL; above an outer join it is NULL on every unmatched row. A bare `select b.x`
+	// was already right (the projection re-reads the join's attributes); every expression,
+	// GROUP BY key and derived-table column over it announced NOT NULL.
+	describe('announced nullability above an outer join (the padded side is NULL on unmatched rows)', () => {
+		beforeEach(async () => {
+			await db.exec('create table a (id integer primary key)');
+			await db.exec('create table b (id integer primary key, x integer)');
+			await db.exec('create table c (id integer primary key, z integer)');
+			await db.exec('insert into a values (1), (2)');
+			await db.exec('insert into b values (1, 10)');
+			await db.exec('insert into c values (1, 100)');
+		});
+
+		function overColumn(col: string, from: string): string[] {
+			return [
+				`select ${col} + 1 as v from ${from}`,
+				`select case when ${col} > 0 then ${col} else ${col} end as v from ${from}`,
+				`select ${col} collate nocase as v from ${from}`,
+				`select ${col} as v from ${from} group by ${col}`,
+			];
+		}
+
+		it('announces nullable for every expression over a padded column, and only those', async () => {
+			const padded = [
+				...overColumn('b.x', 'a left join b on b.id = a.id'),
+				...overColumn('x', 'a left join b on b.id = a.id'),
+				...overColumn('b.x', 'a left join b using (id)'),
+				...overColumn('a.id', 'a right join b on b.id = a.id'),
+				...overColumn('a.id', 'a full join b on b.id = a.id'),
+				...overColumn('b.x', 'a full join b on b.id = a.id'),
+				// Nested: a padded join as input to another join (padded again, for the last), and
+				// a padded side that is a derived table over a join.
+				...overColumn('b.x', 'a left join b on b.id = a.id join c on c.id = a.id'),
+				...overColumn('b.x', 'a left join b on b.id = a.id right join c on c.id = a.id'),
+				...overColumn('s.z', 'a left join (select b.id, c.z from b join c on c.id = b.id) s on s.id = a.id'),
+				`select (select b.x + 1) as v from a left join b on b.id = a.id`,
+			];
+			for (const sql of padded) expect(await announcedNullable(sql), sql).to.equal(true);
+
+			const preserved = [
+				...overColumn('a.id', 'a left join b on b.id = a.id'),
+				...overColumn('b.x', 'a right join b on b.id = a.id'),
+				...overColumn('b.x', 'a join b on b.id = a.id'),
+			];
+			for (const sql of preserved) expect(await announcedNullable(sql), sql).to.equal(false);
+		});
+
+		it('lets a derived table keep and find the NULLs of a padded column', async () => {
+			await db.exec('create materialized view mv as select a.id, b.x + 1 as y from a left join b on b.id = a.id');
+			const nullIds: unknown[] = [];
+			for await (const row of db.eval('select id from mv where y is null')) nullIds.push(row.id);
+			expect(nullIds).to.deep.equal([2]);
+
+			await db.exec('create table m_ok (id integer primary key, y integer null) maintained as select a.id, b.x + 1 as y from a left join b on b.id = a.id');
+			let refused: unknown;
+			try {
+				await db.exec('create table m_bad (id integer primary key, y integer) maintained as select a.id, b.x + 1 as y from a left join b on b.id = a.id');
+			} catch (e) {
+				refused = e;
+			}
+			expect(String(refused)).to.match(/body derives nullable/);
+		});
+	});
+
 	describe('numeric builtins over a stored ±Infinity', () => {
 		// A REAL value can be ±Infinity (`1e999` is a REAL literal), so a function that
 		// preserves its argument's type must pass it through, not null it under a

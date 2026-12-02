@@ -243,3 +243,7 @@ The last row matters: `runtime/emit/unary.ts` value-sniffs a non-numeric operand
 a duration string yields a TIMESPAN string, numeric text yields its number, anything else
 yields null — so the operand's type is not one of the answers. `select -'42'` used to
 announce `TEXT` while producing the number `-42`.
+
+## Column reference types
+
+Every rule above starts from its operands' announced types, and a column operand's type is fixed when the reference is resolved. A reference resolved above an outer join to the side the join pads with NULLs (the right side of `left join`, the left of `right join`, either side of `full join`) carries that column's type widened to nullable, as the join's own output does, so `b.x + 1`, `b.x collate nocase` and the key of `group by b.x` over `a left join b` announce nullable even when `b.x` is declared NOT NULL (`planner/scopes/null-supplying.ts`). The join's ON / USING condition resolves against each side's own types, since it compares real rows.
