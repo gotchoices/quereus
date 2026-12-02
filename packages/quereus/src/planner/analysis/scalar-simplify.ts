@@ -36,6 +36,11 @@ import { planTimeLiteralValue } from './predicate-shape.js';
  * rewrites leave of `where x is not null`) is replaced by its source: otherwise it would
  * cost a predicate evaluation per row, and sit between a scan and the operators that
  * read the scan's order.
+ *
+ * NOTE: a literal these rewrites produce beneath an operator other than AND/OR (`not
+ * (k is null)` → `NOT false`, a CASE arm, a comparison) is not folded again, because
+ * border detection ran before them; it is evaluated per row. If such residue ever shows
+ * up in a hot plan, re-run constant evaluation over a rewritten subtree.
  */
 export function simplifyNode(node: PlanNode): PlanNode {
 	if (node instanceof UnaryOpNode) return foldNullTest(node) ?? node;

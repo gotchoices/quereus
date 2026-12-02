@@ -22,6 +22,10 @@ select length(name) as len FROM t WHERE length(name) > 3 AND length(name) < 6 OR
 select length(name) as len1, length(name) as len2 FROM t WHERE id = 1;
 → [{"len1":5,"len2":5}]
 
+-- Unaliased duplicates keep the names their text gives them, not the CSE column's
+select length(name), length(name) FROM t WHERE id = 1;
+→ [{"length(name)":5,"length(name):1":5}]
+
 -- Expression in projection and ORDER BY
 select value * 2 as doubled FROM t ORDER BY value * 2;
 → [{"doubled":10},{"doubled":20},{"doubled":30},{"doubled":40}]

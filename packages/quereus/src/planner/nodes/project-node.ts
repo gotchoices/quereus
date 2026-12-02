@@ -87,9 +87,14 @@ export class ProjectNode extends PlanNode implements UnaryRelationalNode, Projec
 
 		this.outputTypeCache = new Cached(() => {
 			// Build column names with proper duplicate handling
-			const columnNames = disambiguateColumnNames(this.projections.map(proj => {
+			const columnNames = disambiguateColumnNames(this.projections.map((proj, index) => {
 				// Determine base column name
 				if (proj.alias) return proj.alias;
+				// A rebuild keeps the name the built node gave the column: an optimizer rewrite
+				// of the expression (constant folding, a common-subexpression reference) must
+				// not rename a result column.
+				const predefinedName = predefinedAttributes?.[index]?.name;
+				if (predefinedName !== undefined) return predefinedName;
 				// For column references, use the unqualified column name
 				if (proj.node instanceof ColumnReferenceNode) return proj.node.expression.name;
 				// For expressions, use the string representation

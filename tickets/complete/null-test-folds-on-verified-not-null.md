@@ -2,12 +2,13 @@ description: The optimizer now simplifies "is this column empty" tests to a cons
 architecture: docs/optimizer-const.md
 files:
   - packages/quereus/src/planner/analysis/scalar-simplify.ts (new: the rewrites)
-  - packages/quereus/src/planner/analysis/const-pass.ts (applies them post-order in `replaceBorderNodes`; skips a select-list / RETURNING item's own root)
+  - packages/quereus/src/planner/analysis/const-pass.ts (applies them post-order in `replaceBorderNodes`)
+  - packages/quereus/src/planner/nodes/project-node.ts, returning-node.ts (review: a rebuilt node keeps its unaliased column names)
   - packages/quereus/src/planner/building/with.ts, packages/quereus/src/planner/nodes/recursive-cte-node.ts (recursive CTE column nullability: both cases merged, to a fixpoint)
   - packages/quereus/src/planner/building/default-scope.ts, generated-column-scope.ts, constraint-builder.ts (`buildNotNullDefaults`) (pre-enforcement row images typed by what reaches them)
   - packages/quereus/src/planner/mutation/decomposition.ts, multi-source.ts (view-insert envelope `suppliedColumns` nullable; multi-source capture key columns nullable as read)
   - packages/quereus/src/planner/mutation/capture-correlation.ts (NOTE updated), packages/quereus/src/vtab/memory/module.ts and planner/building/view-mutation-builder.ts (tripwire NOTEs)
-  - packages/quereus/test/logic/26.5-join-null-safe-key-fold.sqllogic (new)
+  - packages/quereus/test/logic/26.5-join-null-safe-key-fold.sqllogic (new), 86-scalar-cse.sqllogic (review: unaliased-duplicate naming case)
   - packages/quereus/test/optimizer/empty-relation.spec.ts, extended-constraint-pushdown.spec.ts, rule-inner-join-existence-recovery.spec.ts, rule-semijoin-existence-recovery.spec.ts (updated)
   - docs/optimizer-const.md (§ 5a), docs/optimizer.md (Pass 0), docs/types-inference.md
 ----
@@ -20,7 +21,7 @@ Split out of plan `constraint-trust-retire-module-wide-flags` (point 4); the key
 - `x is null` → false, `x is not null` → true, when `x`'s type is `nullable: false` and `x` contains no write.
 - With a literal operand holding a non-NULL plan-time value (SQL truthiness via `isTruthy`; a pending-Promise literal or a NULL literal is left alone): `p and false` / `p or true` → the literal (only if `p` contains no write); `p and true` / `p or false` → `p` (only if `p` is BOOLEAN-typed, since AND/OR yield a boolean: `5 or false` is true, not 5).
 - `Filter(x, true)` → `x`. Not in the ticket; added because `where a is not null` on a NOT NULL column otherwise left a per-row `Filter(true)` where the memory module used to absorb the predicate, which put a filter between the min/max boundary scan and its LIMIT (caught by `overclaiming-module.spec.ts`). It also removes `where 1 = 1`.
-- A select-list or RETURNING item's own root expression is not simplified, only what is beneath it: result column names come from the optimized plan, so `select k is null` would otherwise return a column named `false`. Runtime constant folding already renames such columns (`select 1 + 1` → column `2`); that is unchanged and documented.
+- (As implemented, a select-list or RETURNING item's own root was left unsimplified to keep its column name. Review replaced that guard with a root-cause fix; see *Review findings*.)
 
 ## Type fixes the fold required
 
@@ -82,3 +83,31 @@ The fold is exactly as sound as `nullable: false`. Each of these announced NOT N
 - `vtab/memory/module.ts` IS NULL arm: NOTE (possibly dead; remove if nothing reaches it).
 - `view-mutation-builder.ts` `__shared_key`: NOTE (announced NOT NULL, though a key default can yield NULL; type it nullable before anything tests it with `is null`).
 - `capture-correlation.ts` `captureKeyEquality`: NOTE updated. The disjunction's cost now remains only where both operands read nullable.
+
+## Review findings
+
+Read the implement diff (`ticket(implement): null-test-folds-on-verified-not-null`) before the handoff, then probed the running code.
+
+**Correctness of the rewrites.**
+- Three-valued logic: checked `foldAgainstLiteral` against the runtime's `combineAnd` / `combineOr` / `isTruthy` (`runtime/emit/binary.ts`). The plan-time truthiness is the same function the runtime uses, and NULL literals are excluded. Sound.
+- `p and true` → `p` only for BOOLEAN-typed `p`. Probed a `boolean` column holding true/false/1/0/NULL through `b or false`, `coalesce(b or false, 9)` and `typeof(...)`: the values match the unfolded form.
+- Null-test soundness: ran about 70 expressions over NOT NULL operands, comparing `x` with `case when x is null …`. The expressions covered empty aggregates, scalar subqueries over empty or padded sides, `lag`/`lead`/framed window functions, `case` with no `else`, `/ 0`, `% 0`, `sqrt(-1)`, failed casts, `json_extract` misses, union/except subqueries and `json_each`. No mismatch. The `columnSchemaToScalarType` call sites that announce the declaration (insert/update NEW, CHECK, FK, RETURNING, `WriteCoercionNode`) all read the row after NOT NULL enforcement, or take the operand's nullability. Agrees with the implementer's audit.
+- Recursive CTE fixpoint: termination is monotone through `mergeNullability`/`withNullability`, `setRecursiveCaseQuery` resets the attribute cache, and the three-column sqllogic case needs two widening rounds. Correct.
+- Plans folded on a verified NOT NULL are dropped when verification changes, using the existing mechanism pinned by `constraint-verification.spec.ts`.
+
+**Found and fixed (minor, inline).**
+- **Column renaming by optimizer rewrites (pre-existing, made more visible by this ticket).** `ProjectNode` and `ReturningNode` re-derived an unaliased column's name from the rewritten expression on every rebuild. Their attributes kept the old name. Reachable before this ticket: `select upper(s), upper(s) from t` returned columns `$cse_46` and `$cse_46:1` (scalar CSE), and `select 1 + 1` returned a column named `2`. The implementer had worked around it for this fold only, by not simplifying a projection's root (`namesColumn` in `const-pass.ts`). Fixed at the root: both nodes now take an unaliased column's name from the predefined attributes they are rebuilt with (`project-node.ts`, `returning-node.ts`), and the `namesColumn` guard is removed. A projected `k is null` now folds and keeps its name. Pinned by a new unaliased-duplicate case in `86-scalar-cse.sqllogic` (all existing CSE cases used aliases, which hid the bug). `docs/optimizer-const.md` § 5a and the 26.5 test comment are updated to match.
+
+**Tripwire recorded.**
+- A literal produced beneath NOT/CASE/comparison (`not (k is null)` → `NOT false`) is not folded again. Parked as a `NOTE:` on `simplifyNode` in `scalar-simplify.ts`.
+- The implementer's NOTEs at the memory module's IS NULL arm, `__shared_key` in `view-mutation-builder.ts`, and `captureKeyEquality` were reviewed and stand as written.
+
+**Tests.** The implementer's new sqllogic file pins the plan-equality and soundness contracts with branching behind them; kept. The four updated specs now pin the empty-relation and LEFT-join outcomes rather than the old route; kept. Nothing was cut: no test restates the implementation or verifies a mock.
+
+**Docs.** Read `docs/optimizer-const.md` § 5a, `docs/optimizer.md` Pass 0 and `docs/types-inference.md`. They are accurate, apart from the column-name paragraph, which was corrected as above.
+
+**Not done / out of scope.** `IS TRUE` / `IS FALSE` / `XOR` simplification. A plugin UDF or TVF that declares a non-nullable result and returns NULL now gives a wrong `is null` answer. That is the plugin's contract and is checked only in strict mode; no ticket. The full `yarn test:store` was not run.
+
+**Categories with nothing found.** Resource cleanup: no resources are acquired. Performance: `simplifyNode` costs an `instanceof` check per node, and the side-effect walk runs only on candidate nodes. Type safety: no `any` or casts were added. File size: `scalar-simplify.ts` is about 110 lines.
+
+**Validation (after the review edits).** `yarn workspace @quereus/quereus test`: 11258 passing, 23 pending, 0 failing. `test:columns-strict`: 11258 passing, 0 failing. `lint`: clean.

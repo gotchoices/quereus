@@ -52,7 +52,7 @@ export class ReturningNode extends PlanNode implements RelationalPlanNode {
   ) {
     super(scope);
 
-    this.outputTypeCache = new Cached(() => this.buildOutputType());
+    this.outputTypeCache = new Cached(() => this.buildOutputType(predefinedAttributes));
     this.attributesCache = new Cached(() => {
       // If predefined attributes are provided, use them (for optimization)
       if (predefinedAttributes) {
@@ -63,13 +63,17 @@ export class ReturningNode extends PlanNode implements RelationalPlanNode {
     });
   }
 
-  private buildOutputType(): RelationType {
+  private buildOutputType(predefinedAttributes: readonly Attribute[] | undefined): RelationType {
     // Return type is based on the projections, similar to ProjectNode
-    const columnNames = disambiguateColumnNames(this.projections.map(proj => {
+    const columnNames = disambiguateColumnNames(this.projections.map((proj, index) => {
       // Determine base column name; preserve the spelling supplied by the user
       // (matches ProjectNode behaviour for SELECT — case-insensitive matching is
       // a resolution concern, not an output-name concern).
       if (proj.alias) return proj.alias;
+      // A rebuild keeps the name the built node gave the column, whatever an optimizer
+      // rewrite did to the expression (as ProjectNode does).
+      const predefinedName = predefinedAttributes?.[index]?.name;
+      if (predefinedName !== undefined) return predefinedName;
       if (proj.node instanceof ColumnReferenceNode) {
         const expr = proj.node.expression;
         return expr.table ? `${expr.table}.${expr.name}` : expr.name;

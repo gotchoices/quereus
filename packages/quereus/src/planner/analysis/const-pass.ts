@@ -15,8 +15,6 @@ import { LiteralNode } from '../nodes/scalar.js';
 import { createLogger } from '../../common/logger.js';
 import type { ScalarType } from '../../common/datatype.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
-import { ProjectNode } from '../nodes/project-node.js';
-import { ReturningNode } from '../nodes/returning-node.js';
 import { simplifyNode } from './scalar-simplify.js';
 
 const log = createLogger('optimizer:folding');
@@ -251,12 +249,12 @@ function isSubsetOf<T>(setA: Set<T>, setB: Set<T>): boolean {
 }
 
 /**
- * Replace border nodes with appropriate literals. `namesColumn` marks a projection's own
- * expression: its text names the output column (`select k is null` is column
- * "k is null"), so the type-driven simplification leaves that node in place and works
- * beneath it only, rather than renaming the column "false".
+ * Replace border nodes with appropriate literals, then apply the type-driven
+ * simplification to the rebuilt node. A projection's output column keeps the name its
+ * built node gave it (`ProjectNode` rebuilds with its attributes), so neither rewrite
+ * renames `select k is null` to `false`.
  */
-function replaceBorderNodes(node: PlanNode, ctx: ConstFoldingContext, namesColumn = false): PlanNode {
+function replaceBorderNodes(node: PlanNode, ctx: ConstFoldingContext): PlanNode {
 	// If this node is a border node, replace it
 	if (ctx.borderNodes.has(node.id)) {
 		try {
@@ -290,17 +288,11 @@ function replaceBorderNodes(node: PlanNode, ctx: ConstFoldingContext, namesColum
 
 	// Recursively replace children
 	const children = node.getChildren();
-	const projects = namesOutputColumns(node);
-	const replacedChildren = children.map((child, i) => replaceBorderNodes(child, ctx, projects && i > 0));
+	const replacedChildren = children.map(child => replaceBorderNodes(child, ctx));
 
 	const rebuilt = replacedChildren.some((child, i) => child !== children[i])
 		? node.withChildren(replacedChildren)
 		: node;
 	// Post-order, so `p or (false and q)` sees its folded child and reduces to `p`.
-	return namesColumn ? rebuilt : simplifyNode(rebuilt);
-}
-
-/** Whether `node`'s children after its first (the relational source) are named output columns. */
-function namesOutputColumns(node: PlanNode): boolean {
-	return node instanceof ProjectNode || node instanceof ReturningNode;
+	return simplifyNode(rebuilt);
 }

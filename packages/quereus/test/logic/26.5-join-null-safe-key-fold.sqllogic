@@ -54,8 +54,7 @@ select nsk_m.id, nsk_n.w from nsk_m left join nsk_n on nsk_n.k = nsk_m.k or (nsk
 select nsk_a.k from nsk_a left join nsk_b on nsk_b.k = nsk_a.k where nsk_b.k is null;
 → [{"k":1}]
 
--- A projected test keeps its own text as the column name: the fold works beneath a
--- projection's expression, never on the expression itself.
+-- A projected test keeps its own text as the column name, though the fold replaces it.
 select k, k is null from nsk_a where k = 1;
 → [{"k":1,"k is null":false}]
 

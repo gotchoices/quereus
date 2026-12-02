@@ -129,7 +129,7 @@ Some expressions are decided by their operands' types or by a literal operand, t
 | `p and true`, `true and p`, `p or false`, `false or p` | `p` | `p`'s type is BOOLEAN (AND/OR always yield a boolean: `5 or false` is true, not 5) |
 | `Filter(x, true)` | `x` | — |
 
-A select-list or RETURNING item's own expression is not rewritten, only what lies beneath it: result column names are derived from the optimized plan, so replacing `select k is null` by `false` would rename its column `false`. (Runtime folding has no such guard: `select 1 + 1` returns a column named `2`.)
+Result column names do not change: an unaliased select-list or RETURNING item keeps the name its built node gave it when a rewrite replaces its expression (`ProjectNode` and `ReturningNode` take an unaliased column's name from the attributes they are rebuilt with), so `select k is null` stays the column `k is null` though its expression is now `false`, and `select 1 + 1` stays `1 + 1`.
 
 The literal operand is any literal holding a non-NULL plan-time value, read by SQL truthiness (`isTruthy`), so `1 = 0` folded to `false` by the pass itself takes part. A NULL literal is no identity element and is left alone; a literal still holding a pending Promise (§4) has no plan-time value and is left alone too. The three-valued logic holds for every `p`, NULL included: `false and NULL` is false and `true or NULL` is true. A dropped operand is no longer evaluated, so a runtime error it would have raised goes with it; SQL leaves evaluation order to the engine, and the runtime's own short-circuit already skips the right operand in the same cases.
 
