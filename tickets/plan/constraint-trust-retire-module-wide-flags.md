@@ -1,5 +1,5 @@
 description: Three switches let a storage module tell the optimizer never to rely on any NOT NULL, CHECK or foreign key on any of its tables. Once the engine records the same doubt per rule, the switches describe the same thing a second, cruder way. Remove them, so a module states its doubt only where it has one, and make sure a module that has not been updated cannot silently become trusted.
-prereq: constraint-trust-check-and-foreign-key-state
+prereq: constraint-trust-check-and-foreign-key-readers, constraint-trust-marks-unchecked-dml-writes, constraint-trust-marks-unchecked-maintenance-writes, constraint-trust-alter-carries-and-marks-state
 architecture: docs/module-capabilities.md#surface-inventory
 difficulty: hard
 files:

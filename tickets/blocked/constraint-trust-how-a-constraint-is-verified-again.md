@@ -1,5 +1,5 @@
 description: The engine is about to stop relying on a rule (a NOT NULL, a CHECK, a foreign key) once rows that were never checked against it have been let in. There is not yet any way to say "check the rows now, and if they all pass, rely on the rule again". Someone has to decide what that looks like to a user: a statement, something automatic, or a function only programs can call.
-prereq: constraint-trust-check-and-foreign-key-state
+prereq: constraint-trust-marks-unchecked-dml-writes, constraint-trust-marks-unchecked-maintenance-writes, constraint-trust-alter-carries-and-marks-state
 architecture: docs/sql-alter.md
 files:
   - packages/quereus/src/schema/constraint-builder.ts (`validateForeignKeyOverExistingRows` :717, `validateChecksOverExistingRows` :587 — the existing scans)
@@ -19,7 +19,7 @@ reversible: yes — before a release any of these can be swapped; afterwards a s
 confidence: low — the SQL spelling is a matter of taste, and option B's scan cost was not measured.
 checked: 2026-12-01
 ----
-**Blocked — category (a): the architecture is silent on a design question.** It unblocks when a maintainer picks an option or edits the proposed text. Answering sends this ticket to `plan/`, where it becomes the plan for the re-verification arm of `constraint-trust-check-and-foreign-key-state` (its `prereq:`).
+**Blocked — category (a): the architecture is silent on a design question.** It unblocks when a maintainer picks an option or edits the proposed text. Answering sends this ticket to `plan/`, where it becomes the plan for the re-verification arm of the per-constraint verification work (planned under `constraint-trust-check-and-foreign-key-state`, now split into the tickets in its `prereq:`).
 
 ## Background, for a reader with no context
 
@@ -48,3 +48,12 @@ The rest of the work still closes the wrong-result bug: an unverified foreign ke
 ## How reversible is this
 
 Before it ships, freely. After a release, a statement is public SQL surface: adding a second spelling is cheap, removing one is a breaking change. Option C can be extended to A later with no break.
+
+## Arm: the existing validators mark and re-verify (appended 2026-12-02 by the planner of `constraint-trust-check-and-foreign-key-state`)
+
+Whatever surface is chosen, the plan this becomes also covers the scans that already exist:
+
+- `validateForeignKeyOverExistingRows` and `validateChecksOverExistingRows` (`schema/constraint-builder.ts`), and the copies in `materialized-view-helpers.ts` (~:1074-1081) and `packages/quereus-bundle/src/import-verify.ts` (~:67-76), scan against a catalog record with the constraint stripped, so the optimizer cannot fold the scan away using the very constraint under test. With the state, a validator marks the constraint unverified, scans (an unverified constraint is not folded on), and marks it verified on success — the stripped-record swap goes away.
+- A maintained-table `refresh` (or attach) with `foreign_keys` on validates every row against every FK and CHECK (`rebuildBacking`'s constraint-bearing branch). On success it can mark them verified (`constraint-trust-marks-unchecked-maintenance-writes` leaves this out on purpose).
+- `importBundle`'s verify pass: with the option off while loading, every FK of every table that received rows is marked unverified (`constraint-trust-marks-unchecked-dml-writes`); a verify pass that finds no violation should restore trust through the same operation.
+- Scan and mark must sit inside one hold of the execution lock, so no unchecked write lands between them.
