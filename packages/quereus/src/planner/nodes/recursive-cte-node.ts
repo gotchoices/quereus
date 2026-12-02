@@ -1,5 +1,5 @@
 import { PlanNode, type RelationalPlanNode, type ScalarPlanNode, type Attribute, type TableDescriptor, isRelationalNode } from './plan-node.js';
-import type { RelationType } from '../../common/datatype.js';
+import { mergeNullability, withNullability, type RelationType } from '../../common/datatype.js';
 import { PlanNodeType } from './plan-node-type.js';
 import type { Scope } from '../scopes/scope.js';
 import { Cached } from '../../util/cached.js';
@@ -77,13 +77,15 @@ export class RecursiveCTENode extends PlanNode implements CTEPlanNode, CTEScopeN
 		// Use explicit column names if provided, otherwise use base case column names
 		const baseCaseType = this.baseCaseQuery.getType();
 		const columnNames = this.columns || baseCaseType.columns.map((c) => c.name);
+		const recursiveColumns = this.recursiveCaseQuery.getType().columns;
 
 		// The ids are the base case's. They are distinct even for `select id, id`, because a
-		// projection mints a fresh id for any repeat (`uniqueOutputId`).
+		// projection mints a fresh id for any repeat (`uniqueOutputId`). The type is the base
+		// case's, with the nullability of both cases merged: a row may come from either.
 		return baseCaseAttributes.map((attr, index) => ({
 			id: attr.id,
 			name: columnNames[index] || attr.name,
-			type: attr.type,
+			type: withNullability(attr.type, mergeNullability(attr.type, recursiveColumns[index]?.type ?? attr.type)),
 			sourceRelation: `recursive_cte:${this.cteName}`
 		}));
 	}

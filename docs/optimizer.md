@@ -97,8 +97,8 @@ The optimizer executes transformations through a series of **optimization passes
 #### Pass 0: Constant Folding (Bottom-up)
 - **Purpose**: Pre-evaluate constant expressions before other optimizations
 - **Traversal**: Bottom-up to evaluate from leaves to root
-- **Implementation**: Custom execution using runtime expression evaluator
-- **Result**: Simplified plan with literals replacing constant expressions
+- **Implementation**: Custom execution using runtime expression evaluator, plus type-driven rewrites the runtime cannot do (`x is null` over a never-NULL operand, AND/OR with a literal operand, `Filter(x, true)`) — see [optimizer-const.md § 5a](optimizer-const.md#5a-type-driven-scalar-simplification)
+- **Result**: Simplified plan with literals replacing constant expressions; a NULL-safe key equality over a verified NOT NULL key reduced to the plain `=` before join selection
 
 #### Pass 1: Structural Transformations (Top-down)
 - **Purpose**: Restructure the plan tree for optimal execution boundaries

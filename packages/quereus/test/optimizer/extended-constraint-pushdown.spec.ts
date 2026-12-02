@@ -178,7 +178,10 @@ describe('Extended constraint pushdown', () => {
 
 	// ---- Plan-level optimization verification ----
 
-	describe('IS NULL index-level optimization', () => {
+	// Constant folding rewrites `x IS NULL` over a verified NOT NULL column to false
+	// (`planner/analysis/scalar-simplify.ts`), so the filter folds to an EmptyRelation
+	// before the access layer's own IS NULL proof (EmptyResult) could see it.
+	describe('IS NULL on a NOT NULL column', () => {
 		async function getPlanNodeTypes(sql: string): Promise<string[]> {
 			const planRows: ResultRow[] = [];
 			for await (const r of db.eval(`SELECT node_type FROM query_plan('${sql.replace(/'/g, "''")}')`)) {
@@ -187,29 +190,30 @@ describe('Extended constraint pushdown', () => {
 			return planRows.map(r => String(r.node_type));
 		}
 
-		it('uses EmptyResult node for IS NULL on PK column', async () => {
+		it('reads nothing for IS NULL on PK column', async () => {
 			await setupTable();
 			const nodeTypes = await getPlanNodeTypes('SELECT * FROM items WHERE id IS NULL');
-			expect(nodeTypes).to.include('EmptyResult');
+			expect(nodeTypes).to.include('EmptyRelation');
 			expect(nodeTypes).not.to.include('SeqScan');
 		});
 
-		it('uses EmptyResult node for IS NULL on non-PK NOT NULL column', async () => {
+		it('reads nothing for IS NULL on non-PK NOT NULL column', async () => {
 			await setupTable();
 			const nodeTypes = await getPlanNodeTypes('SELECT * FROM items WHERE name IS NULL');
-			expect(nodeTypes).to.include('EmptyResult');
+			expect(nodeTypes).to.include('EmptyRelation');
 		});
 
-		it('does NOT use EmptyResult for IS NULL on nullable column', async () => {
+		it('keeps the read for IS NULL on nullable column', async () => {
 			await setupTable();
 			const nodeTypes = await getPlanNodeTypes('SELECT * FROM items WHERE category IS NULL');
 			expect(nodeTypes).not.to.include('EmptyResult');
+			expect(nodeTypes).not.to.include('EmptyRelation');
 		});
 
-		it('uses EmptyResult when IS NULL on NOT NULL is combined with AND', async () => {
+		it('reads nothing when IS NULL on NOT NULL is combined with AND', async () => {
 			await setupTable();
 			const nodeTypes = await getPlanNodeTypes('SELECT * FROM items WHERE value IS NULL AND id = 1');
-			expect(nodeTypes).to.include('EmptyResult');
+			expect(nodeTypes).to.include('EmptyRelation');
 		});
 
 		it('IS NOT NULL on NOT NULL column does not produce EmptyResult', async () => {

@@ -399,15 +399,18 @@ describe('A no-filter `rows: 0` is an estimate, not a proof', () => {
 		expect(await results(db, q)).to.deep.equal([{ id: 1 }, { id: 2 }]);
 	});
 
-	it('still folds when the module claimed the filter it was given', async () => {
-		// The memory module's own impossible-predicate arm: IS NULL on a NOT NULL column,
-		// reported as rows: 0 with that one filter claimed handled. Unaffected by the guard.
+	it('still folds an impossible filter over the live-count table', async () => {
+		// IS NULL on a verified NOT NULL column. Constant folding now rewrites the test to
+		// false before access planning (`planner/analysis/scalar-simplify.ts`), so the
+		// filter folds to an EMPTYRELATION instead of reaching the memory module's own
+		// impossible-predicate arm (EMPTYRESULT). Either way the guard must not keep the read.
 		await db.exec('create table nn (id integer primary key, v text not null) using live_count');
 		await db.exec("insert into nn values (1, 'a')");
 
 		const q = 'select id from nn where v is null';
 		const plan = await planRows(db, q);
-		expect(hasOp(plan, 'EMPTYRESULT'), `plan ops=${plan.map(r => r.op).join(',')}`).to.equal(true);
+		const ops = plan.map(r => r.op);
+		expect(ops.includes('EMPTYRELATION') || ops.includes('EMPTYRESULT'), `plan ops=${ops.join(',')}`).to.equal(true);
 		expect(await results(db, q)).to.have.lengthOf(0);
 	});
 });

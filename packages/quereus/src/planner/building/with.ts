@@ -13,6 +13,7 @@ import { QuereusError, quereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
+import { mergeNullability, withNullability, type ScalarType } from '../../common/datatype.js';
 
 /**
  * Builds plan nodes for Common Table Expressions (CTEs) within a WITH clause.
@@ -321,36 +322,52 @@ function buildRecursiveCTE(
 		offsetExpr
 	);
 
-		// For the recursive case, we need to create a special context where the CTE name
-	// references the working table (this will be handled at runtime)
-	const recursiveContext = { ...ctx };
+	// The recursive case reads the CTE's own rows, so a column's nullability is a fixpoint:
+	// type the self-reference, build the step, and widen the self-reference by what the
+	// CTE now announces (`RecursiveCTENode` merges both cases) until nothing widens. With
+	// the base case's types alone, `select n + 1, null from r` left the second column
+	// announced NOT NULL, and an `is null` over it folded to false. Each round widens at
+	// least one column one step (not null → declared, unverified → nullable), so the loop
+	// ends; the common case, where the step widens nothing, builds the step once.
+	let workingTypes = recursiveCTENode.getAttributes().map(attr => attr.type);
+	for (;;) {
+		const recursiveCaseQuery = buildRecursiveCase(ctx, cte.name, recursiveCaseStmt, existingCTEs, recursiveCTENode, workingTypes);
+		recursiveCTENode.setRecursiveCaseQuery(recursiveCaseQuery);
+		const widened = widenedTypes(workingTypes, recursiveCTENode.getAttributes());
+		if (!widened) break;
+		workingTypes = widened;
+	}
 
-	// Create an internal recursive reference node that will look up the working table at runtime
+	return recursiveCTENode;
+}
+
+/**
+ * The recursive case, planned with the CTE's name resolving to the working table whose
+ * columns have `workingTypes`.
+ */
+function buildRecursiveCase(
+	ctx: PlanningContext,
+	cteName: string,
+	recursiveCaseStmt: AST.SelectStmt,
+	existingCTEs: Map<string, CTEScopeNode>,
+	recursiveCTENode: RecursiveCTENode,
+	workingTypes: readonly ScalarType[],
+): RelationalPlanNode {
+	const attributes = workingTableAttributes(recursiveCTENode, workingTypes);
+	const cteType = recursiveCTENode.getType();
 	const internalRefNode = new InternalRecursiveCTERefNode(
 		ctx.scope,
-		cte.name,
-		workingTableAttributes(recursiveCTENode),
-		recursiveCTENode.getType(),
+		cteName,
+		attributes,
+		{ ...cteType, columns: attributes.map(attr => ({ name: attr.name, type: attr.type })) },
 		recursiveCTENode.tableDescriptor
 	);
 
-	// Build the recursive case query with a simple replacement strategy
-	// We'll replace CTE references with the internal recursive reference during the FROM clause processing
-	const recursiveCteMap = new Map<string, CTEScopeNode>();
-	// Include all existing CTEs so they're available in the recursive case
-	for (const [name, node] of existingCTEs) {
-		recursiveCteMap.set(name, node);
-	}
-	// Override the current CTE with the internal recursive reference
-	recursiveCteMap.set(cte.name.toLowerCase(), internalRefNode);
+	// Earlier CTEs stay visible; the CTE's own name now means the working table.
+	const recursiveCteMap = new Map<string, CTEScopeNode>(existingCTEs);
+	recursiveCteMap.set(cteName.toLowerCase(), internalRefNode);
 
-	// Build the recursive case query
-	const recursiveCaseQuery = buildSelectStmt(recursiveContext, recursiveCaseStmt, recursiveCteMap) as RelationalPlanNode;
-
-	// Now update the recursive CTE node with the actual recursive case query
-	recursiveCTENode.setRecursiveCaseQuery(recursiveCaseQuery);
-
-	return recursiveCTENode;
+	return buildSelectStmt(ctx, recursiveCaseStmt, recursiveCteMap) as RelationalPlanNode;
 }
 
 /**
@@ -358,10 +375,19 @@ function buildRecursiveCTE(
  * start row's ids; fresh ids keep the recursive step's reads from resolving to a slot
  * of the start row's scan.
  */
-function workingTableAttributes(recursiveCTENode: RecursiveCTENode): Attribute[] {
-	return recursiveCTENode.getAttributes().map((attr) => ({
+function workingTableAttributes(recursiveCTENode: RecursiveCTENode, types: readonly ScalarType[]): Attribute[] {
+	return recursiveCTENode.getAttributes().map((attr, index) => ({
 		id: PlanNode.nextAttrId(),
 		name: attr.name,
-		type: attr.type,
+		type: types[index],
 	}));
+}
+
+/**
+ * `current` joined with what `announced` says of each column's nullability, or
+ * `undefined` when that changes no column.
+ */
+function widenedTypes(current: readonly ScalarType[], announced: readonly Attribute[]): ScalarType[] | undefined {
+	const next = current.map((type, index) => withNullability(type, mergeNullability(type, announced[index].type)));
+	return next.some((type, index) => type !== current[index]) ? next : undefined;
 }

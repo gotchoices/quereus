@@ -1,7 +1,7 @@
 import type * as AST from '../../parser/ast.js';
 import type { Scope, ReferenceCallback } from '../scopes/scope.js';
 import type { Attribute } from '../nodes/plan-node.js';
-import type { ScalarType } from '../../common/datatype.js';
+import { withNullability, type ScalarType } from '../../common/datatype.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
 
@@ -48,8 +48,12 @@ export function buildRowDefaultScope(
 		// carries the declared collation), so a DEFAULT comparing a supplied sibling
 		// resolves collations identically to a read-path query — the source
 		// attribute's type reflects the supplied expression (e.g. a VALUES literal),
-		// which is collation-blind.
-		const refType = targetCol.type ?? sourceAttr.type;
+		// which is collation-blind. Nullability comes from the supplied value, not the
+		// declaration: a default is computed before NOT NULL is enforced, so a supplied
+		// NULL reaches it, and an `is null` over it must not fold.
+		const refType = targetCol.type
+			? withNullability(targetCol.type, { nullable: sourceAttr.type.nullable })
+			: sourceAttr.type;
 		const makeRef: ReferenceCallback = (exp, s) =>
 			new ColumnReferenceNode(s, exp as AST.ColumnExpr, refType, sourceAttr.id, columnIndex);
 		scope.registerSymbol(`new.${colNameLower}`, makeRef);

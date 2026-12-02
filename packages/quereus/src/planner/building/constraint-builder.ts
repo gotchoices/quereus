@@ -117,6 +117,9 @@ export function buildConstraintChecks(
         // Write-time CHECK comparisons must resolve the column's declared
         // collation, matching read-path queries, ALTER backfill validation,
         // and assertion enforcement (all compile plain SQL over the schema).
+        // The declared nullability is honest here: these checks read the row only
+        // after NOT NULL has passed (`evaluateRowConstraints`), so `is null` over a
+        // NOT NULL column may fold.
         const newColumnType = columnSchemaToScalarType(tableColumn);
 
         // NEW.column
@@ -283,7 +286,9 @@ export function buildNotNullDefaults(
     tableSchema.columns.forEach((col, idx) => {
       const attr = newAttributes[idx];
       if (!attr) return;
-      const colType = columnSchemaToScalarType(col);
+      // Nullable whatever the declaration: the substitution runs while NOT NULL is being
+      // enforced, so a sibling NOT NULL column may still hold the NULL it was given.
+      const colType = columnSchemaToScalarType(col, { nullable: true });
       const colKey = col.name.toLowerCase();
       if (!reservedKeys.has(colKey)) {
         scope.registerSymbol(colKey, (exp, s) =>

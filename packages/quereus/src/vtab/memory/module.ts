@@ -676,6 +676,10 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 					// A PROOF, not an estimate: no value satisfies `IS NULL` on a never-null
 					// column, whatever the table holds now or after this statement writes to
 					// it. `empty()` sets cost/rows/`provablyEmpty` together.
+					// NOTE: constant folding already rewrites an SQL `col is null` over such a
+					// column to false (`planner/analysis/scalar-simplify.ts`), so this arm sees
+					// only an IS NULL constraint that reaches the module without passing through
+					// that pass; if none ever does, it can go.
 					return AccessPlanBuilder
 						.empty(new Array(request.filters.length).fill(true))
 						.setExplanation('Empty result (IS NULL on never-null column)')

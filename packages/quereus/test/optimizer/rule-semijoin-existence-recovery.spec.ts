@@ -387,13 +387,16 @@ describe('ruleSemijoinExistenceRecovery', () => {
 			expect(out).to.deep.equal(await resultsNoRecovery(db, q));
 		});
 
-		it('`where hasP is not null` keeps the flag (constant true over the never-null flag, not a probe)', async () => {
+		it('`where hasP is not null` keeps the left join (constant true over the never-null flag, not a probe)', async () => {
 			await seedExisting();
 			const q =
 				'select c.cc as cc from exc c left join exp p on p.pp = c.pr exists right as hasP where hasP is not null order by c.cc';
 
+			// Constant folding rewrites the test to true over the never-null flag
+			// (`planner/analysis/scalar-simplify.ts`), so no probe reaches the rule and the
+			// unused flag is pruned; what must hold is that the join stays LEFT.
 			const rows = await planRows(db, q);
-			expect(joinExistence(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.deep.equal(['exists right as hasP']);
+			expect(joinExistence(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.equal(undefined);
 			expect(joinTypeOf(rows)).to.equal('left');
 
 			// Flag is never null ⇒ the filter is a constant true; all left rows survive.
@@ -402,14 +405,15 @@ describe('ruleSemijoinExistenceRecovery', () => {
 			expect(out).to.deep.equal(await resultsNoRecovery(db, q));
 		});
 
-		it('`where hasP is null` keeps the flag (constant false over the never-null flag, not a probe)', async () => {
+		it('`where hasP is null` is not taken as a probe (constant false over the never-null flag)', async () => {
 			await seedExisting();
 			const q =
 				'select c.cc as cc from exc c left join exp p on p.pp = c.pr exists right as hasP where hasP is null order by c.cc';
 
+			// Constant folding rewrites the test to false over the never-null flag, so the
+			// filter folds the query to an empty relation before the rule could see it.
 			const rows = await planRows(db, q);
-			expect(joinExistence(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.deep.equal(['exists right as hasP']);
-			expect(joinTypeOf(rows)).to.equal('left');
+			expect(rows.map(r => r.op), 'folded to an empty relation').to.include('EMPTYRELATION');
 
 			// Flag is never null ⇒ the filter is a constant false; no rows survive.
 			const out = await results(db, q);

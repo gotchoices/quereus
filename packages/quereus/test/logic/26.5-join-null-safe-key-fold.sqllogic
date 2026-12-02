@@ -1,0 +1,89 @@
+-- The NULL-safe key equality `r.k = l.k or (r.k is null and l.k is null)` in a join
+-- condition. Constant folding rewrites `x is null` to false when `x` is verified NOT NULL
+-- (planner/analysis/scalar-simplify.ts), so the condition reduces to the plain `=` and
+-- the join plans exactly as the plain `=` does. Over two nullable keys it stays as
+-- written, and a NULL key matches a NULL key.
+
+create table nsk_a (k integer primary key, v text null);
+create table nsk_b (k integer primary key, w text null);
+create table nsk_m (id integer primary key, k integer null, v text null);
+create table nsk_n (id integer primary key, k integer null, w text null);
+
+insert into nsk_a values (1, 'a1'), (2, 'a2'), (3, 'a3');
+insert into nsk_b values (2, 'b2'), (3, 'b3'), (4, 'b4');
+insert into nsk_m values (20, 2, 'm2'), (21, null, 'mnull'), (22, 5, 'm5');
+insert into nsk_n values (30, 2, 'n2'), (31, null, 'nnull');
+
+-- Both keys verified NOT NULL: the left join plans as the plain `=` does.
+select
+  (select group_concat(node_type, ',') from query_plan('select nsk_a.v, nsk_b.w from nsk_a left join nsk_b on nsk_b.k = nsk_a.k or (nsk_b.k is null and nsk_a.k is null)'))
+  = (select group_concat(node_type, ',') from query_plan('select nsk_a.v, nsk_b.w from nsk_a left join nsk_b on nsk_b.k = nsk_a.k'))
+  as same_plan;
+→ [{"same_plan":true}]
+
+select nsk_a.v, nsk_b.w from nsk_a left join nsk_b on nsk_b.k = nsk_a.k or (nsk_b.k is null and nsk_a.k is null) order by nsk_a.k;
+→ [{"v":"a1","w":null},{"v":"a2","w":"b2"},{"v":"a3","w":"b3"}]
+
+-- The same for an inner join.
+select
+  (select group_concat(node_type, ',') from query_plan('select nsk_a.v, nsk_b.w from nsk_a join nsk_b on nsk_b.k = nsk_a.k or (nsk_b.k is null and nsk_a.k is null)'))
+  = (select group_concat(node_type, ',') from query_plan('select nsk_a.v, nsk_b.w from nsk_a join nsk_b on nsk_b.k = nsk_a.k'))
+  as same_plan;
+→ [{"same_plan":true}]
+
+-- One key nullable: the NOT NULL side's `is null` folds, which kills the whole disjunct.
+select
+  (select group_concat(node_type, ',') from query_plan('select nsk_m.v, nsk_b.w from nsk_m left join nsk_b on nsk_b.k = nsk_m.k or (nsk_b.k is null and nsk_m.k is null)'))
+  = (select group_concat(node_type, ',') from query_plan('select nsk_m.v, nsk_b.w from nsk_m left join nsk_b on nsk_b.k = nsk_m.k'))
+  as same_plan;
+→ [{"same_plan":true}]
+
+select nsk_m.id, nsk_b.w from nsk_m left join nsk_b on nsk_b.k = nsk_m.k or (nsk_b.k is null and nsk_m.k is null) order by nsk_m.id;
+→ [{"id":20,"w":"b2"},{"id":21,"w":null},{"id":22,"w":null}]
+
+-- Both keys nullable: the disjunction is kept, and the NULL-keyed rows match each other.
+select count(*) as kept from query_plan('select nsk_m.v, nsk_n.w from nsk_m left join nsk_n on nsk_n.k = nsk_m.k or (nsk_n.k is null and nsk_m.k is null)')
+  where detail like '%OR%is null%';
+→ [{"kept":1}]
+
+select nsk_m.id, nsk_n.w from nsk_m left join nsk_n on nsk_n.k = nsk_m.k or (nsk_n.k is null and nsk_m.k is null) order by nsk_m.id;
+→ [{"id":20,"w":"n2"},{"id":21,"w":"nnull"},{"id":22,"w":null}]
+
+-- The anti-join idiom: above the left join `nsk_b.k` reads the padded side, typed
+-- nullable, so its `is null` is not folded and the unmatched rows come back.
+select nsk_a.k from nsk_a left join nsk_b on nsk_b.k = nsk_a.k where nsk_b.k is null;
+→ [{"k":1}]
+
+-- A projected test keeps its own text as the column name: the fold works beneath a
+-- projection's expression, never on the expression itself.
+select k, k is null from nsk_a where k = 1;
+→ [{"k":1,"k is null":false}]
+
+-- The fold is exactly as sound as the operand's type. These pin types that had to stop
+-- claiming NOT NULL where a NULL can reach the expression.
+
+-- A recursive CTE's column takes the nullability of both cases, to a fixpoint: q becomes
+-- NULL only on the third row, from p of the second.
+with recursive r(n, p, q) as (select 1, 1, 1 union all select n + 1, null, p from r where n < 4)
+select n, q is null as q_null from r;
+→ [{"n":1,"q_null":false},{"n":2,"q_null":false},{"n":3,"q_null":true},{"n":4,"q_null":true}]
+
+-- A DEFAULT runs before NOT NULL is enforced, so it can see a NULL supplied to a NOT NULL
+-- sibling (here replaced afterwards by that sibling's own default).
+create table nsk_d (id integer primary key, y integer not null default 7, x integer not null default (case when new.y is null then 1 else 2 end));
+insert or replace into nsk_d (id, y) values (1, null);
+select y, x from nsk_d;
+→ [{"y":7,"x":1}]
+
+-- A generated column likewise.
+create table nsk_g (id integer primary key, y integer not null default 5, gy integer generated always as (case when y is null then 100 else y end) stored);
+insert or replace into nsk_g (id, y) values (1, null);
+select y, gy from nsk_g;
+→ [{"y":5,"gy":100}]
+
+drop table nsk_g;
+drop table nsk_d;
+drop table nsk_n;
+drop table nsk_m;
+drop table nsk_b;
+drop table nsk_a;

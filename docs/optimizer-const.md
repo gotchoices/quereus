@@ -116,6 +116,30 @@ This keeps the optimizer synchronous while deferring actual execution to first r
 - Void-type nodes (e.g., `Block`) — border detection recurses through these to find inner foldable nodes
 
 ---
+## 5a. Type-driven scalar simplification
+
+Some expressions are decided by their operands' types or by a literal operand, though no operand is constant: `x is null` over a column that can never be NULL, or `p or false`. Runtime evaluation cannot fold them, so `planner/analysis/scalar-simplify.ts` rewrites them by rule. The pass applies it to every node on its way back up from replacing border nodes (`replaceBorderNodes`, post-order), so a node sees its children already folded and simplified, and later passes, including the equi-pair extraction that picks hash and merge joins, see only the result.
+
+| Shape | Becomes | Condition |
+|---|---|---|
+| `x is null` | `false` | `x`'s type is not nullable; `x` carries no write |
+| `x is not null` | `true` | same |
+| `p and false`, `false and p` | `false` | `p` carries no write |
+| `p or true`, `true or p` | `true` | same |
+| `p and true`, `true and p`, `p or false`, `false or p` | `p` | `p`'s type is BOOLEAN (AND/OR always yield a boolean: `5 or false` is true, not 5) |
+| `Filter(x, true)` | `x` | — |
+
+A select-list or RETURNING item's own expression is not rewritten, only what lies beneath it: result column names are derived from the optimized plan, so replacing `select k is null` by `false` would rename its column `false`. (Runtime folding has no such guard: `select 1 + 1` returns a column named `2`.)
+
+The literal operand is any literal holding a non-NULL plan-time value, read by SQL truthiness (`isTruthy`), so `1 = 0` folded to `false` by the pass itself takes part. A NULL literal is no identity element and is left alone; a literal still holding a pending Promise (§4) has no plan-time value and is left alone too. The three-valued logic holds for every `p`, NULL included: `false and NULL` is false and `true or NULL` is true. A dropped operand is no longer evaluated, so a runtime error it would have raised goes with it; SQL leaves evaluation order to the engine, and the runtime's own short-circuit already skips the right operand in the same cases.
+
+The motivating shape is the NULL-safe key equality `r.k = l.k or (r.k is null and l.k is null)`, which a decomposition lens's read body and the view-write correlations emit (`captureKeyEquality`, `planner/mutation/capture-correlation.ts`). When either key is verified NOT NULL, its `is null` folds to false, the conjunction folds to false, and the condition becomes the plain `r.k = l.k`, which plans as a merge or hash join instead of a nested loop. Over two nullable keys the condition is kept.
+
+**Soundness rests on the type.** `nullable: false` must mean that no evaluation of the expression yields NULL (docs/types-inference.md § Declared and verified nullability). A table column reads non-nullable only when `columnNeverNullOnRead` holds; the padded side of an outer join is nullable above the join; a filter narrows only what it proves. Row images built before NOT NULL is enforced type their columns by what was supplied, not by the declaration: DEFAULT expressions (`default-scope.ts`), generated columns (`generated-column-scope.ts`), the OR REPLACE default substitution (`buildNotNullDefaults`) and a view insert's envelope (`suppliedColumns` in `planner/mutation/decomposition.ts` and `multi-source.ts`). CHECK and foreign-key expressions keep the declared type, because they read the row only after NOT NULL has passed (`evaluateRowConstraints`). A recursive CTE's columns take the nullability of both its cases, computed to a fixpoint (`buildRecursiveCTE`). A type that claims NOT NULL where a NULL can reach the expression now yields a wrong answer rather than only a missed optimization.
+
+Plans are dropped when a table's verification state changes, so a plan folded on a verified NOT NULL never outlives that fact.
+
+---
 ## 6. API & integration points
 
 ### 6.1 Execution entry point

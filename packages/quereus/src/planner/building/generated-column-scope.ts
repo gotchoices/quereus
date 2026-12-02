@@ -13,6 +13,7 @@ import { validateDeterministicGenerated } from '../validation/determinism-valida
 import { OWN_ROW_QUALIFIER, stripSelfQualifierInSchemaExpression } from '../../schema/rename-rewriter.js';
 import { cloneExpr } from '../mutation/scope-transform.js';
 import { columnSchemaToScalarType } from '../type-utils.js';
+import { withNullability } from '../../common/datatype.js';
 
 /**
  * Compile one `generated always as (<expr>)` body against the row it is computed
@@ -113,8 +114,11 @@ export function buildGeneratedColumnExpr(
 		// Resolve against the column's DECLARED type (which carries its declared
 		// collation), so a generated expression comparing text resolves the same
 		// collation a read-path query and a CHECK would — the row attribute's type
-		// reflects whatever expression produced it.
-		const columnType = columnSchemaToScalarType(column);
+		// reflects whatever expression produced it. Nullability is the row attribute's:
+		// the value is computed before NOT NULL is enforced (or, at the add-column
+		// backfill, over stored rows that may not be verified), so it may be NULL
+		// despite the declaration, and an `is null` over it must not fold.
+		const columnType = withNullability(columnSchemaToScalarType(column), { nullable: attr.type.nullable });
 		const makeRef: ReferenceCallback = (exp, s) =>
 			new ColumnReferenceNode(s, exp as AST.ColumnExpr, columnType, attr.id, columnIndex);
 		const colNameLower = column.name.toLowerCase();

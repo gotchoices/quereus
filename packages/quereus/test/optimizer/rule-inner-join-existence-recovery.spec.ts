@@ -389,13 +389,16 @@ describe('ruleInnerJoinExistenceRecovery', () => {
 			expect(out).to.deep.equal(await resultsNoRecovery(db, q));
 		});
 
-		it('`where hasP is not null` keeps the flag (constant over the never-null flag, not a probe)', async () => {
+		it('`where hasP is not null` keeps the left join (constant over the never-null flag, not a probe)', async () => {
 			await seedExisting();
 			const q =
 				'select c.cc as cc, p.pv as pv from exc c left join exp p on p.pp = c.pr exists right as hasP where hasP is not null order by c.cc';
 
+			// Constant folding rewrites the test to true over the never-null flag
+			// (`planner/analysis/scalar-simplify.ts`), so no probe reaches the rule and the
+			// unused flag is pruned; what must hold is that the join stays LEFT.
 			const rows = await planRows(db, q);
-			expect(joinExistence(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.deep.equal(['exists right as hasP']);
+			expect(joinExistence(rows), `plan ops=${rows.map(r => r.op).join(',')}`).to.equal(undefined);
 			expect(joinTypeOf(rows)).to.equal('left');
 
 			const out = await results(db, q);

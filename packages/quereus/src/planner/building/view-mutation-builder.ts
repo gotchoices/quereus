@@ -1316,6 +1316,10 @@ function buildEnvelopeShape(
 		sourceRelation: 'envelope',
 	}));
 	if (hasMint) {
+		// NOTE: announced NOT NULL, though the key default could evaluate to NULL (a
+		// `max(id) + 1` over an empty table); harmless while nothing tests the minted key
+		// with `is null`, but such a test would fold to false (`scalar-simplify.ts`), so
+		// type it nullable before adding one.
 		envelopeAttrs.push({
 			id: PlanNode.nextAttrId(),
 			name: '__shared_key',

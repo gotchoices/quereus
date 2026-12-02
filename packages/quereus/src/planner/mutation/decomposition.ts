@@ -7,7 +7,7 @@ import { FilterNode } from '../nodes/filter.js';
 import { ProjectNode, type Projection } from '../nodes/project-node.js';
 import { buildTableReference } from '../building/table.js';
 import type { StorageShape, DecompositionMember } from '../../vtab/mapping-advertisement.js';
-import type { ScalarType } from '../../common/datatype.js';
+import { withNullability, type ScalarType } from '../../common/datatype.js';
 import type { TableSchema } from '../../schema/table.js';
 import type { ColumnSchema } from '../../schema/column.js';
 import type { SqlValue } from '../../common/types.js';
@@ -437,7 +437,10 @@ export function analyzeDecompositionInsert(
 	}
 
 	return {
-		suppliedColumns: routed.map(r => ({ name: r.name, type: r.type })),
+		// Nullable whatever the base declaration: the envelope holds the values as supplied,
+		// before any NOT NULL is enforced, and its presence gates and row-local NOT NULL
+		// checks test them with `is [not] null`, which must not fold.
+		suppliedColumns: routed.map(r => ({ name: r.name, type: withNullability(r.type, { nullable: true }) })),
 		ops,
 		keyDefault,
 		keyDefaultSchemaName,

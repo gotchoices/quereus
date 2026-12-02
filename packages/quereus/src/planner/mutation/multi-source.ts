@@ -5,7 +5,7 @@ import type { TableSchema, ForeignKeyConstraintSchema } from '../../schema/table
 import { resolveReferencedColumns } from '../../schema/table.js';
 import type { ColumnSchema } from '../../schema/column.js';
 import { PlanNode, type RelationalPlanNode, type Attribute, type TableDescriptor, type RelationalComponentRef } from '../nodes/plan-node.js';
-import type { RelationType, ScalarType } from '../../common/datatype.js';
+import { withNullability, type RelationType, type ScalarType } from '../../common/datatype.js';
 import type { SqlValue } from '../../common/types.js';
 import { sqlValueIdentical } from '../../util/comparison.js';
 import { TableReferenceNode, ColumnReferenceNode } from '../nodes/reference.js';
@@ -832,7 +832,9 @@ export function analyzeMultiSourceInsert(ctx: PlanningContext, view: MutableView
 
 	const order = orderSides(sides).filter(i => specByIndex.has(i));
 	return {
-		suppliedColumns: supplied.map(s => ({ name: s.name, type: s.type })),
+		// Nullable whatever the base declaration: the envelope holds the values as supplied,
+		// before any NOT NULL is enforced (the decomposition insert's `suppliedColumns` likewise).
+		suppliedColumns: supplied.map(s => ({ name: s.name, type: withNullability(s.type, { nullable: true }) })),
 		orderedSides: order.map(i => specByIndex.get(i)!),
 		absentSides: sides.filter((_, i) => !isActive(i)).map(s => s.schema),
 		keyDefault,
@@ -2418,11 +2420,11 @@ export function buildMultiSourceKeyCapture(
 		const pkCols = requireKeyColumns(view, side);
 		pkCols.forEach((pk, j) => {
 			const name = keyColumnName(i, j);
-			keyColumns.push({ name, type: columnSchemaToScalarType(columnByName(side.schema, pk.name)) });
-			projections.push({
-				node: buildExpression({ ...ctx, scope: analysis.joinScope }, { type: 'column', name: pk.name, table: side.alias }),
-				alias: name,
-			});
+			const node = buildExpression({ ...ctx, scope: analysis.joinScope }, { type: 'column', name: pk.name, table: side.alias });
+			// Nullable as read: a non-preserved side's key is NULL on a null-extended row.
+			const type = withNullability(columnSchemaToScalarType(columnByName(side.schema, pk.name)), { nullable: node.getType().nullable });
+			keyColumns.push({ name, type });
+			projections.push({ node, alias: name });
 		});
 	}
 
