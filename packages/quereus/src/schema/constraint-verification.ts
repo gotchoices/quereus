@@ -153,6 +153,9 @@ function visitLiveMatches<T extends VerifiableConstraint>(
 	sameBody: (a: T, b: T) => boolean,
 	visit: (index: number) => void,
 ): boolean {
+	// NOTE: a named target resolves by name only, so one renamed after the caller captured it is
+	// skipped. Safe while a rename is DDL that drops every plan and cannot interleave a running
+	// statement; if a caller ever holds a constraint across a rename, fall back to body matching.
 	if (target.name !== undefined) {
 		const index = indexOfNamed(live, target.name);
 		if (index >= 0) visit(index);
