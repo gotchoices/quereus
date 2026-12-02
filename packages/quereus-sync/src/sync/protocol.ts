@@ -590,12 +590,14 @@ export interface ApplyToStoreOptions {
    */
   readonly bootstrap?: boolean;
   /**
-   * Finalize a bootstrap: no data/schema changes carried. The adapter
-   * converges every MV (`refreshAllMaterializedViews`) and fires a coarse
-   * `notifyExternalChange` per bootstrapped table.
+   * Finalize a bootstrap: no data/schema changes carried. The adapter marks
+   * the constraints the bootstrapped tables' rows break
+   * (`markConstraintsBrokenByStoredRows`), converges every MV
+   * (`refreshAllMaterializedViews`) and fires a coarse `notifyExternalChange`
+   * per bootstrapped table.
    */
   readonly bootstrapFinalize?: boolean;
-  /** Bootstrapped base tables (for the finalize coarse watch notification). */
+  /** Bootstrapped base tables (for the finalize constraint check and coarse watch notification). */
   readonly bootstrapTables?: ReadonlyArray<{ schema: string; table: string }>;
   /**
    * Whether a local commit since the apply began makes an incoming change lose: with

@@ -3,6 +3,7 @@ import { StatusCode } from '../common/types.js';
 import type { TableSchema } from '../schema/table.js';
 import type { VirtualTable } from '../vtab/table.js';
 import type { RuntimeContext } from './types.js';
+import type { Database } from '../core/database.js';
 import type { VirtualTableConnection } from '../vtab/connection.js';
 import { createLogger } from '../common/logger.js';
 import type { RowDescriptor, Attribute } from '../planner/nodes/plan-node.js';
@@ -128,11 +129,20 @@ export async function getVTableConnection(ctx: RuntimeContext, tableSchema: Tabl
  * When reusing connections, this will also inject the existing connection into the VirtualTable.
  */
 export async function getVTable(ctx: RuntimeContext, tableSchema: TableSchema): Promise<VirtualTable> {
+	return connectVTable(ctx.db, tableSchema);
+}
+
+/**
+ * {@link getVTable} for a caller with no runtime context: a fresh, ephemeral instance of
+ * `tableSchema`'s table, handed the connection already registered for it, so it reads what
+ * the open transaction has written. The caller disconnects it.
+ */
+export async function connectVTable(db: Database, tableSchema: TableSchema): Promise<VirtualTable> {
 	// All tables are virtual, so vtabModuleName should always be present.
 	if (!tableSchema.vtabModuleName) {
 		throw new QuereusError(`Table schema for '${tableSchema.name}' is missing vtabModuleName.`, StatusCode.INTERNAL);
 	}
-	const moduleInfo = ctx.db._getVtabModule(tableSchema.vtabModuleName);
+	const moduleInfo = db._getVtabModule(tableSchema.vtabModuleName);
 	if (!moduleInfo) {
 		throw new QuereusError(`Virtual table module '${tableSchema.vtabModuleName}' not found for table '${tableSchema.name}'`, StatusCode.ERROR);
 	}
@@ -142,14 +152,14 @@ export async function getVTable(ctx: RuntimeContext, tableSchema: TableSchema): 
 	}
 	const vtabArgs = tableSchema.vtabArgs || {};
 	// Pass the full tableSchema to connect() so modules can use the primaryKeyDefinition
-	const vtabInstance = await module.connect(ctx.db, moduleInfo.auxData, tableSchema.vtabModuleName, tableSchema.schemaName, tableSchema.name, vtabArgs, tableSchema);
-	await assertCatalogMatchesModule(ctx.db, module, tableSchema.schemaName, tableSchema.name, vtabInstance);
+	const vtabInstance = await module.connect(db, moduleInfo.auxData, tableSchema.vtabModuleName, tableSchema.schemaName, tableSchema.name, vtabArgs, tableSchema);
+	await assertCatalogMatchesModule(db, module, tableSchema.schemaName, tableSchema.name, vtabInstance);
 
 	// If a connection for this table is already registered, offer it to the fresh instance
 	// via the module-neutral adoptConnection hook. The module owns the accept/reject
 	// decision (subtype + backing-state match); the runtime knows nothing about any module.
 	const qualifiedName = `${tableSchema.schemaName}.${tableSchema.name}`;
-	const existingConnections = ctx.db.getConnectionsForTable(qualifiedName);
+	const existingConnections = db.getConnectionsForTable(qualifiedName);
 	if (existingConnections.length > 0) {
 		// NOTE: getVTable adopts existingConnections[0]; if covering-connection semantics ever
 		// matter here (cf. isCovering in connection.ts / DeferredConstraintQueue), prefer the

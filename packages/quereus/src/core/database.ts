@@ -71,6 +71,7 @@ import {
 import { TransactionManager, type TransactionManagerContext } from './database-transaction.js';
 import { InternalStatementCache } from './internal-statement-cache.js';
 import { ingestExternalRowChangeBatch, ingestExternalRowWriteBatch } from './database-external-changes.js';
+import { markConstraintsBrokenByStoredRows, type StoredTableName } from './ingested-row-verification.js';
 import type { ExternalRowChange, IngestExternalChangesOptions, IngestExternalChangesResult } from './database-internal.js';
 import { AssertionEvaluator, type AssertionEvaluatorContext, type AssertionViolation } from './database-assertions.js';
 import { WatcherManager, type WatcherManagerContext } from './database-watchers.js';
@@ -3499,6 +3500,43 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			}
 		});
 		return refreshed;
+	}
+
+	/**
+	 * Check every row now stored in `tables` against their declared constraints, and mark
+	 * unverified each one the rows break, as the ingestion seam does for the rows it is
+	 * told of ({@link ingestExternalRowChanges}): each table's NOT NULL columns, row-invariant
+	 * CHECKs and own foreign keys, plus, for each table not listed that declares a foreign key
+	 * into a listed one, those keys. It refuses nothing and marks nothing verified. For a
+	 * host that wrote whole tables straight to storage without reporting them through the
+	 * seam: a snapshot bootstrap calls it once every table has landed, so a child loaded
+	 * before its parent is judged against the parent. An unknown table is skipped with a log
+	 * line, a maintained one is skipped (its refresh checks its rows), and a constraint
+	 * already unverified is not checked again, so a repeated call only adds doubt.
+	 *
+	 * Serialized via the exec mutex — do NOT call from within statement execution or a vtab
+	 * callback (deadlock). Runs inside the caller's active transaction when one exists,
+	 * otherwise in an implicit one it commits; the marks themselves are not transactional.
+	 * With no tables it is a no-op (no mutex, no transaction). See `docs/mv-ingestion.md`
+	 * § DML replay vs. the ingestion seam.
+	 */
+	public async markConstraintsBrokenByStoredRows(tables: readonly StoredTableName[]): Promise<void> {
+		this.checkOpen();
+		if (tables.length === 0) return;
+		await this._withMutex(async () => {
+			try {
+				await this._ensureTransaction();
+				await markConstraintsBrokenByStoredRows(this, tables);
+				if (this._isImplicitTransaction()) {
+					await this._commitTransaction();
+				}
+			} catch (err) {
+				if (this._isImplicitTransaction()) {
+					await this._rollbackTransaction();
+				}
+				throw err;
+			}
+		});
 	}
 
 	/** @internal Cheap synchronous guard for the per-row DML maintenance hook: true

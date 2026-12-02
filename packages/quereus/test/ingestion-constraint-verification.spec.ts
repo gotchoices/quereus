@@ -104,4 +104,17 @@ describe('Ingestion seam marks the constraints reported rows break', () => {
 		expect(await rows(`select verified from foreign_key_info('cc')`)).to.deep.equal([{ verified: 1 }]);
 		expect(await rows('select id from cc')).to.deep.equal([]);
 	});
+
+	it('the whole-table check judges every stored row, and the keys an unlisted table declares into a listed one', async () => {
+		await db.exec('create table p (id integer primary key, v text not null)');
+		await db.exec('create table c (id integer primary key, pid integer null references p(id))');
+
+		// Never reported to the seam: only the whole-table check sees these rows.
+		await directWrite(db, 'p', 'insert', [1, null]);
+		await directWrite(db, 'c', 'insert', [1, 99]);
+		await db.markConstraintsBrokenByStoredRows([{ tableName: 'p' }]);
+
+		expect(await rows(`select notnull_verified from table_info('p') where name = 'v'`)).to.deep.equal([{ notnull_verified: 0 }]);
+		expect(await rows(`select verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 0 }]);
+	});
 });

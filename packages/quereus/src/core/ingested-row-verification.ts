@@ -8,10 +8,17 @@
  *
  * Every row of the batch is in storage when this runs, so a parent reported later in the batch
  * than its child is found, and the parent-side probe sees the children as they now stand.
+ *
+ * The same check also runs over whole tables ({@link markConstraintsBrokenByStoredRows}): a
+ * snapshot bootstrap writes whole tables without passing through the seam, and checks them once
+ * every table has landed (docs/mv-ingestion.md § DML replay vs. the ingestion seam).
  */
 
 import type { Database } from './database.js';
-import type { Row } from '../common/types.js';
+import { QuereusError } from '../common/errors.js';
+import { StatusCode, type Row } from '../common/types.js';
+import { connectVTable } from '../runtime/utils.js';
+import { makeFullScanFilterInfo } from '../vtab/filter-info.js';
 import { createLogger } from '../common/logger.js';
 import type { ForeignKeyConstraintSchema, RowConstraintSchema, TableSchema } from '../schema/table.js';
 import type { ReferencingForeignKey } from '../schema/manager.js';
@@ -132,6 +139,103 @@ export async function markConstraintsBrokenByIngestedRows(
 	}
 }
 
+/** A table named by the caller of the whole-table check; the schema defaults to the current one. */
+export interface StoredTableName {
+	readonly schemaName?: string;
+	readonly tableName: string;
+}
+
+const NO_PRIOR_IMAGES: ReadonlyMap<Row, Row> = new Map();
+
+/**
+ * Marks unverified each constraint the rows now stored in `tables` break: each table's NOT NULL
+ * columns, CHECKs and own foreign keys over every row it holds, then, for each table not named
+ * that declares a foreign key into a named one, those keys over every row of that table. There
+ * is no parent-side pass: nothing was deleted, and a child of a named table is judged whole.
+ *
+ * An unknown table is skipped with a log line, and a maintained one is skipped: its rows are
+ * derived, and its refresh checks them. The caller holds the exec mutex and an open transaction.
+ */
+export async function markConstraintsBrokenByStoredRows(db: Database, tables: readonly StoredTableName[]): Promise<void> {
+	const named = resolveStoredTables(db, tables);
+	await markConstraintsBrokenByIngestedRows(
+		db,
+		[...named.values()].map(table => ({ table, images: storedRows(db, table), priorImages: NO_PRIOR_IMAGES, parentChanges: [] })),
+		false,
+	);
+	for (const { child, parentKeys } of childrenOutside(db, named)) {
+		const intoNamed = (fk: ForeignKeyConstraintSchema): boolean => parentKeys.has(referencedTableKey(child, fk));
+		await markOwnForeignKeysBroken(db, child, storedRows(db, child), NO_PRIOR_IMAGES, intoNamed);
+	}
+}
+
+/** The named tables that exist and are not maintained, by lowercased `schema.table`. */
+function resolveStoredTables(db: Database, tables: readonly StoredTableName[]): Map<string, TableSchema> {
+	const resolved = new Map<string, TableSchema>();
+	for (const { schemaName, tableName } of tables) {
+		const schema = schemaName ?? db.schemaManager.getCurrentSchemaName();
+		const table = db._findTable(tableName, schema);
+		if (!table) {
+			log('Not checking stored rows of %s.%s: no such table', schema, tableName);
+			continue;
+		}
+		if (isMaintainedTable(table)) continue;
+		resolved.set(tableKey(table.schemaName, table.name), table);
+	}
+	return resolved;
+}
+
+/**
+ * Each table outside `named` that declares a foreign key into one of them, with the named tables
+ * its keys reference. Read from the live catalog, after the named tables' own marks.
+ */
+function childrenOutside(
+	db: Database,
+	named: ReadonlyMap<string, TableSchema>,
+): Array<{ child: TableSchema; parentKeys: Set<string> }> {
+	const byChild = new Map<string, { child: TableSchema; parentKeys: Set<string> }>();
+	for (const [parentKey, parent] of named) {
+		for (const { childTable } of db.schemaManager.getReferencingForeignKeys(parent.schemaName, parent.name)) {
+			const childKey = tableKey(childTable.schemaName, childTable.name);
+			if (named.has(childKey) || isMaintainedTable(childTable)) continue;
+			let entry = byChild.get(childKey);
+			if (!entry) {
+				entry = { child: childTable, parentKeys: new Set() };
+				byChild.set(childKey, entry);
+			}
+			entry.parentKeys.add(parentKey);
+		}
+	}
+	return [...byChild.values()];
+}
+
+function tableKey(schemaName: string, tableName: string): string {
+	return `${schemaName}.${tableName}`.toLowerCase();
+}
+
+function referencedTableKey(child: TableSchema, fk: ForeignKeyConstraintSchema): string {
+	return tableKey(fk.referencedSchema ?? child.schemaName, fk.referencedTable);
+}
+
+/**
+ * Every row `table` stores, read afresh from its module on each call by a full scan. Read below
+ * the planner, so no declared constraint can fold a row out of the read, and no statement
+ * announces a column NOT NULL over rows that may break it.
+ */
+function storedRows(db: Database, table: TableSchema): RestorableRows {
+	return async function* () {
+		const vtab = await connectVTable(db, table);
+		try {
+			if (typeof vtab.query !== 'function') {
+				throw new QuereusError(`Table '${table.schemaName}.${table.name}' does not support query`, StatusCode.UNSUPPORTED);
+			}
+			yield* vtab.query(makeFullScanFilterInfo());
+		} finally {
+			await vtab.disconnect();
+		}
+	};
+}
+
 function liveRecord(db: Database, table: TableSchema): TableSchema | undefined {
 	return db.schemaManager.getTable(table.schemaName, table.name);
 }
@@ -193,15 +297,17 @@ async function markChecksBroken(db: Database, reported: TableSchema, images: Res
 	}
 }
 
+/** Judges `reported`'s own foreign keys over `images`: every key, or only those `include` accepts. */
 async function markOwnForeignKeysBroken(
 	db: Database,
 	reported: TableSchema,
 	images: RestorableRows,
 	priorImages: ReadonlyMap<Row, Row>,
+	include?: (fk: ForeignKeyConstraintSchema) => boolean,
 ): Promise<void> {
 	const table = liveRecord(db, reported);
 	if (!table) return;
-	const pending = (table.foreignKeys ?? []).filter(fk => fk.unverified !== true);
+	const pending = (table.foreignKeys ?? []).filter(fk => fk.unverified !== true && (include?.(fk) ?? true));
 	if (pending.length === 0) return;
 
 	const compiler = new ExistenceCheckCompiler(db, table);

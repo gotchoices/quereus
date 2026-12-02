@@ -380,6 +380,36 @@ describe('snapshot bootstrap defers MV maintenance', () => {
 		expect(states.map(s => s.status), 'no error state').to.not.include('error');
 	});
 
+	it('finalize marks a foreign key the loaded rows break, judging children against parents from later flushes', async () => {
+		await db.exec('create table pa (id text primary key, v text) using store');
+		await db.exec('create table pb (id text primary key, v text) using store');
+		await db.exec('create table c (id text primary key, a text references pa(id), b text references pb(id)) using store');
+
+		const syncManager = await makeSyncManager(new InMemoryKVStore(), new SyncEventEmitterImpl());
+		const remoteSiteId = generateSiteId();
+		const remoteHLC = new HLCManager(remoteSiteId);
+		// DATA_FLUSH_SIZE (100) child rows: they flush before pb's row arrives.
+		const ROWS = 100;
+		const childEntries: ColumnVersionEntry[] = [cvEntry(['c0'], 'a', remoteHLC.tick(), 'missing')];
+		for (let i = 0; i < ROWS; i++) childEntries.push(cvEntry([`c${i}`], 'b', remoteHLC.tick(), 'p1'));
+		const snapshotId = 'snap-fk-check-1';
+		const chunks: SnapshotChunk[] = [
+			{ type: 'header', siteId: remoteSiteId, hlc: remoteHLC.tick(), snapshotFormat: SNAPSHOT_WIRE_FORMAT_VERSION, tableCount: 2, migrationCount: 0, snapshotId },
+			{ type: 'table-start', schema: 'main', table: 'c', estimatedEntries: childEntries.length },
+			{ type: 'column-versions', schema: 'main', table: 'c', entries: childEntries },
+			{ type: 'table-end', schema: 'main', table: 'c', entriesWritten: childEntries.length },
+			{ type: 'table-start', schema: 'main', table: 'pb', estimatedEntries: 1 },
+			{ type: 'column-versions', schema: 'main', table: 'pb', entries: [cvEntry(['p1'], 'v', remoteHLC.tick(), 'x')] },
+			{ type: 'table-end', schema: 'main', table: 'pb', entriesWritten: 1 },
+			{ type: 'footer', snapshotId, totalTables: 2, totalEntries: childEntries.length + 1, totalMigrations: 0 },
+		];
+
+		await syncManager.applySnapshotStream(toStream(chunks));
+
+		expect(await collect(db, `select referenced_table, verified from foreign_key_info('c') order by referenced_table`))
+			.to.deep.equal([{ referenced_table: 'pa', verified: 0 }, { referenced_table: 'pb', verified: 1 }]);
+	});
+
 	it('post-bootstrap incremental write maintains the MV (seam runs; no stale row-time plan)', async () => {
 		await db.exec('create table t (id text primary key, v text) using store');
 		await db.exec('create materialized view mv as select distinct v from t');

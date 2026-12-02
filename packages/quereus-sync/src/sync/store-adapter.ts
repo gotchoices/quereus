@@ -80,7 +80,10 @@
  *     assertion sees children before parents. The remaining seam work for a
  *     wholesale load is otherwise deferred, so skipping the call also removes
  *     the per-flush transaction/savepoint and the per-flush full-rebuild.
- *   - `bootstrapFinalize` call (empty data/schema): converges every MV in
+ *   - `bootstrapFinalize` call (empty data/schema): checks the bootstrapped
+ *     tables' stored rows against their NOT NULL, CHECK and foreign-key
+ *     declarations via `db.markConstraintsBrokenByStoredRows()`, marking what
+ *     they break unverified (refusing nothing), then converges every MV in
  *     dependency order via `db.refreshAllMaterializedViews()`, then fires a
  *     coarse `db.notifyExternalChange` per bootstrapped base table and per
  *     refreshed MV — one whole-table watch invalidation instead of per-row
@@ -355,26 +358,42 @@ function withoutSupersededChanges(
 }
 
 /**
- * Finalize a snapshot bootstrap: the per-flush MV maintenance and watch capture
- * were deferred (each bootstrap flush skipped the seam), so converge every MV
- * in dependency order and fire a coarse whole-table watch invalidation for each
- * bootstrapped base table and each refreshed MV — base-table and MV watchers
- * re-read once instead of seeing per-row capture.
+ * Finalize a snapshot bootstrap: each bootstrap flush skipped the seam, so its
+ * constraint check, MV maintenance and watch capture were deferred. Check the
+ * bootstrapped tables' stored rows against their constraints, marking what
+ * they break, then converge every MV in dependency order and fire a coarse
+ * whole-table watch invalidation for each bootstrapped base table and each
+ * refreshed MV — base-table and MV watchers re-read once instead of seeing
+ * per-row capture.
  *
- * A throw from `refreshAllMaterializedViews` propagates to the caller, which
- * runs the finalize before clearing the snapshot checkpoint — so the checkpoint
- * survives and the transfer retries (the storage rows are already correct, so
- * the retry's finalize rebuilds cleanly).
+ * The check runs once, over complete tables, so a child flushed before its
+ * parent is judged against the parent; and before the refresh, so an MV whose
+ * body relied on a constraint the rows break is re-planned before it is rebuilt.
+ *
+ * A throw from either step propagates to the caller, which runs the finalize
+ * before clearing the snapshot checkpoint — so the checkpoint survives and the
+ * transfer retries (the storage rows are already correct, so the retry's
+ * finalize rebuilds cleanly, and its check only re-judges constraints still
+ * verified).
  */
 async function finalizeBootstrap(
   db: Database,
   options: ApplyToStoreOptions,
 ): Promise<ApplyToStoreResult> {
+  const bootstrapTables = options.bootstrapTables ?? [];
+  // NOTE: one full scan per bootstrapped table, one per CHECK, and one compiled
+  // parent lookup per child row per foreign key — the order of the bootstrap's own
+  // writes. Not measured; if finalize shows up slow on large snapshots, replace the
+  // per-row parent lookup with one set-based orphan scan per key (which needs a way
+  // to keep a self-referencing key's parent read off the row override).
+  await db.markConstraintsBrokenByStoredRows(
+    bootstrapTables.map(({ schema, table }) => ({ schemaName: schema, tableName: table })),
+  );
   const refreshed = await db.refreshAllMaterializedViews();
 
   // Coarse base-table invalidation per bootstrapped table (note the
   // table-then-schema argument order of `notifyExternalChange`)...
-  for (const { schema, table } of options.bootstrapTables ?? []) {
+  for (const { schema, table } of bootstrapTables) {
     await db.notifyExternalChange(table, schema);
   }
   // ...and per refreshed MV, so MV watchers re-read.
