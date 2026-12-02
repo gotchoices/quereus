@@ -578,7 +578,7 @@ function lensParentSideForeignKeyConstraints(
  */
 function lensSetLevelConstraints(ctx: PlanningContext, view: MutableViewLike): RowConstraintSchema[] {
 	const slot = ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name);
-	return slot ? collectLensSetLevelConstraints(slot, ctx.schemaManager) : [];
+	return slot ? collectLensSetLevelConstraints(slot, ctx.db) : [];
 }
 
 // --- Row-local CHECKs on the LOGICAL row (decomposition write paths) ---------
@@ -709,7 +709,7 @@ function lensRowLocalDecompositionUpdateConstraints(
 ): RowConstraintSchema[] {
 	const slot = ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name);
 	if (!slot) return [];
-	const checks = collectLensRowLocalLogicalChecks(slot);
+	const checks = collectLensRowLocalLogicalChecks(slot, ctx.db);
 	if (checks.length === 0) return [];
 	const { address } = requireLensLogicalRowAddress(ctx, view, slot, shape.storage, checks[0].name);
 
@@ -817,7 +817,7 @@ function buildDecompositionRowLocalChecks(
 	suppliedColumns: readonly { readonly name: string; readonly type: ScalarType }[],
 ): { rowChecks: EnvelopeRowCheck[]; rowCheckRowDescriptor: RowDescriptor; deferredConstraints: RowConstraintSchema[] } {
 	const slot = ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name);
-	const checks = slot ? collectLensRowLocalLogicalChecks(slot) : [];
+	const checks = slot ? collectLensRowLocalLogicalChecks(slot, ctx.db) : [];
 	if (!slot || checks.length === 0) return { rowChecks: [], rowCheckRowDescriptor: [], deferredConstraints: [] };
 
 	const supplied = new Set(suppliedColumns.map(c => c.name.toLowerCase()));
@@ -913,7 +913,7 @@ function compileEnvelopeRowChecks(
 function rejectUpsertOnCommitTimeSetLevelKey(ctx: PlanningContext, view: MutableViewLike, req: MutationRequest): void {
 	if (req.op !== 'insert' || !req.stmt.upsertClauses || req.stmt.upsertClauses.length === 0) return;
 	const slot = ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name);
-	if (!slot || !hasCommitTimeSetLevelObligation(slot)) return;
+	if (!slot || !hasCommitTimeSetLevelObligation(slot, ctx.db)) return;
 	raiseMutationDiagnostic({
 		reason: 'lens-set-level-conflict-resolution',
 		table: view.name,

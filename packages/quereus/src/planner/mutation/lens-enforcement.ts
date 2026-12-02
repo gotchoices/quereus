@@ -4,7 +4,8 @@ import type { RowConstraintSchema, ForeignKeyConstraintSchema, TableSchema, Refe
 import { RowOpFlag, writeRowRelationCorrelation } from '../../schema/table.js';
 import type { SchemaManager } from '../../schema/manager.js';
 import type { BasisRelationRef } from '../../vtab/mapping-advertisement.js';
-import { resolveSlotBasisSource, collectColumnRefNames, authoredForwardMap, type ConstraintObligation } from '../../schema/lens-prover.js';
+import { resolveSlotBasisSource, collectColumnRefNames, authoredForwardMap, currentLensVerdict, type ConstraintObligation } from '../../schema/lens-prover.js';
+import type { Database } from '../../core/database.js';
 import {
 	logicalToBasisColumnMap,
 	enforcedLogicalFks,
@@ -38,7 +39,9 @@ const log = createLogger('planner:lens-enforcement');
  *
  * The prover (`schema/lens-prover.ts`) classifies every logical constraint into a
  * {@link import('../../schema/lens-prover.js').ConstraintObligation} on
- * `LensSlot.obligations`. A scalar `check` over non-computed (reconstructible)
+ * `LensSlot.obligations`, which every collector here reads through `currentLensVerdict`
+ * (re-proved first when the basis has changed since the last proof). A scalar `check`
+ * over non-computed (reconstructible)
  * columns is `enforced-row-local`: it is evaluable on the projected row being
  * written, so a non-materialized lens enforces it for free at the write boundary.
  *
@@ -438,7 +441,8 @@ function rowLocalReferencedWriteRow(
  * row-local checks — the common case, so a non-lens / check-free write pays nothing.
  */
 export function collectLensRowLocalConstraints(ctx: PlanningContext, slot: LensSlot): RowConstraintSchema[] {
-	if (!slot.obligations || slot.obligations.length === 0) return [];
+	const { obligations } = currentLensVerdict(slot, ctx.db);
+	if (obligations.length === 0) return [];
 	const map = logicalToBasisColumnMap(slot);
 	const forwards = authoredForwardMap(slot);
 	const owningRelation = makeOwningRelationResolver(slot, ctx.schemaManager);
@@ -450,7 +454,7 @@ export function collectLensRowLocalConstraints(ctx: PlanningContext, slot: LensS
 	const relationQualify = !!members && members.length > 1;
 	const logicalTableName = slot.logicalTable.name;
 	const constraints: RowConstraintSchema[] = [];
-	for (const obligation of slot.obligations) {
+	for (const obligation of obligations) {
 		if (obligation.kind !== 'enforced-row-local') continue;
 		// The CHECK verbatim, or the synthesized `<col> is not null` for a NOT NULL
 		// obligation; an unhandled kind refuses loudly (see rowLocalObligationSource).
@@ -548,10 +552,9 @@ function rowLocalObligationSource(
  * terms — the raw material for the logical-row seam, before any basis rewrite.
  * Returns `[]` for an un-proved / check-free slot (the common case).
  */
-export function collectLensRowLocalLogicalChecks(slot: LensSlot): LensRowLocalLogicalCheck[] {
-	if (!slot.obligations || slot.obligations.length === 0) return [];
+export function collectLensRowLocalLogicalChecks(slot: LensSlot, db: Database): LensRowLocalLogicalCheck[] {
 	const checks: LensRowLocalLogicalCheck[] = [];
-	for (const obligation of slot.obligations) {
+	for (const obligation of currentLensVerdict(slot, db).obligations) {
 		if (obligation.kind !== 'enforced-row-local') continue;
 		checks.push(rowLocalObligationSource(slot, obligation));
 	}
@@ -1116,11 +1119,12 @@ function lensParentSideForeignKeyRedundant(
  * un-proved (`obligations` undefined) or carries no FK obligation — the common case.
  */
 export function collectLensForeignKeyConstraints(slot: LensSlot, schemaManager: SchemaManager): RowConstraintSchema[] {
-	if (!slot.obligations || slot.obligations.length === 0) return [];
+	const fks = [...enforcedLogicalFks(slot)];
+	if (fks.length === 0) return [];
 	const map = logicalToBasisColumnMap(slot);
 	const owningRelation = makeOwningRelationResolver(slot, schemaManager);
 	const constraints: RowConstraintSchema[] = [];
-	for (const fk of enforcedLogicalFks(slot)) {
+	for (const fk of fks) {
 		const referencedSchema = logicalFkReferencedSchema(fk, slot.logicalTable);
 		const name = fk.name ? `lens:fk:${fk.name}` : 'lens:fk';
 		// Rewrite each FK child column index → logical name → basis column. A column
@@ -1458,15 +1462,16 @@ function synthesizeUniqueCountExpr(
  * view / proved-key write pays nothing. DELETE never introduces a duplicate, so the
  * caller restricts this to insert/update.
  */
-export function collectLensSetLevelConstraints(slot: LensSlot, schemaManager?: SchemaManager): RowConstraintSchema[] {
-	if (!slot.obligations || slot.obligations.length === 0) return [];
+export function collectLensSetLevelConstraints(slot: LensSlot, db: Database): RowConstraintSchema[] {
+	const { obligations } = currentLensVerdict(slot, db);
+	if (obligations.length === 0) return [];
 	const map = logicalToBasisColumnMap(slot);
 	const forwards = authoredForwardMap(slot);
-	const owningRelation = makeOwningRelationResolver(slot, schemaManager);
+	const owningRelation = makeOwningRelationResolver(slot, db.schemaManager);
 	const logicalSchemaName = slot.logicalTable.schemaName;
 	const logicalTableName = slot.logicalTable.name;
 	const constraints: RowConstraintSchema[] = [];
-	for (const obligation of slot.obligations) {
+	for (const obligation of obligations) {
 		if (obligation.kind !== 'enforced-set-level' || obligation.mode !== 'commit-time') continue;
 		const c = obligation.constraint;
 		if (c.kind !== 'primaryKey' && c.kind !== 'unique') continue;
@@ -1547,6 +1552,6 @@ function setLevelCommitOnly(
  * `commitOnly`). Returns `false` for a non-lens / plain view / proved- or
  * row-time-keyed slot.
  */
-export function hasCommitTimeSetLevelObligation(slot: LensSlot): boolean {
-	return (slot.obligations ?? []).some(o => o.kind === 'enforced-set-level' && o.mode === 'commit-time');
+export function hasCommitTimeSetLevelObligation(slot: LensSlot, db: Database): boolean {
+	return currentLensVerdict(slot, db).obligations.some(o => o.kind === 'enforced-set-level' && o.mode === 'commit-time');
 }

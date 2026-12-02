@@ -3,6 +3,8 @@ import type { SchemaManager } from './manager.js';
 import type { TableSchema, UniqueConstraintSchema, DeclaredKeyMatch } from './table.js';
 import { resolvePkDefaultConflict, findDeclaredKey, findGoverningBasisKeys } from './table.js';
 import type { LensSlot, LogicalConstraint } from './lens.js';
+import type { ViewSchema } from './view.js';
+import type { SchemaDependency } from '../planner/planning-context.js';
 import type * as AST from '../parser/ast.js';
 import type { DomainConstraint, FunctionalDependency, GuardClause, GuardPredicate, PlanNode, RelationalPlanNode } from '../planner/nodes/plan-node.js';
 import { addFd, superkeyToFd } from '../planner/util/fd-utils.js';
@@ -29,6 +31,7 @@ import { columnNeverNullOnRead, permitsGrandfatheredNotNull } from '../vtab/capa
 import { collectTableReferences } from '../planner/analysis/relation-key.js';
 
 const log = createLogger('schema:lens-prover');
+const warnLog = log.extend('warn');
 
 /**
  * Lens prover — proves each logical table's compiled body realizes its logical
@@ -243,13 +246,46 @@ export interface LensProveResult {
 	readonly obligations: ConstraintObligation[];
 	/** Key not reconstructible ⇒ the table is read-only; mutations error at the lens. */
 	readonly readOnly: boolean;
+	/** The basis catalog records this proof read — see {@link currentLensVerdict}. */
+	readonly provedAgainst: LensBasisSnapshot;
+}
+
+/**
+ * One basis catalog record a proof read, as the catalog resolved it then. `record` is
+ * undefined when the name resolved to nothing, so an object appearing later is a change too.
+ */
+export interface LensBasisRecord {
+	readonly kind: 'table' | 'view';
+	readonly schemaName: string;
+	readonly name: string;
+	readonly record: TableSchema | ViewSchema | undefined;
+}
+
+/**
+ * The basis records one proof of a lens slot read, compared by identity at every
+ * later plan ({@link currentLensVerdict}). Registered records are immutable and
+ * replaced on every change — DDL, `apply schema` of the basis, a verification change
+ * (`SchemaManager.setConstraintVerification`), a tag edit — so identity is exact.
+ */
+export interface LensBasisSnapshot {
+	readonly records: ReadonlyArray<LensBasisRecord>;
+	/**
+	 * The body failed to plan, so the proof's reads are not all listed (it still read
+	 * the single basis source directly): the next consumer re-proves.
+	 */
+	readonly incomplete: boolean;
+}
+
+/** The part of a slot's prover result its plan-time consumers read. */
+export interface LensVerdict {
+	readonly obligations: ReadonlyArray<ConstraintObligation>;
+	readonly readOnly: boolean;
 }
 
 /**
  * Proves one lens slot and classifies its constraints. Pure analysis — does not
- * mutate the slot or the catalog; the caller (`lens-compiler.ts`) records the
- * `obligations` / `readOnly` on the slot and aggregates the diagnostics into the
- * deploy report.
+ * mutate the slot or the catalog; the caller records the result on the slot
+ * ({@link recordLensVerdict}) and aggregates the diagnostics into the deploy report.
  */
 export function proveLens(slot: LensSlot, db: Database): LensProveResult {
 	const ctx = buildProveContext(slot, db);
@@ -278,7 +314,115 @@ export function proveLens(slot: LensSlot, db: Database): LensProveResult {
 	checkAnsweringStructures(ctx, warnings);
 	checkPartialOverride(ctx, warnings);
 
-	return { errors, warnings, obligations, readOnly };
+	return { errors, warnings, obligations, readOnly, provedAgainst: snapshotProofBasis(ctx) };
+}
+
+/** Records a proof's verdict and the basis it was drawn from on the slot. */
+export function recordLensVerdict(slot: LensSlot, prove: LensProveResult): void {
+	slot.obligations = prove.obligations;
+	slot.readOnly = prove.readOnly;
+	slot.provedAgainst = prove.provedAgainst;
+}
+
+// ---------------------------------------------------------------------------
+// Verdict currency — re-prove a slot whose basis changed since its last proof.
+// See docs/lens-prover.md § When the verdict is recomputed.
+// ---------------------------------------------------------------------------
+
+/** Slots whose re-prove is on the stack; see {@link currentLensVerdict}. */
+const reprovingSlots = new WeakSet<LensSlot>();
+
+/**
+ * A lens slot's verdict, matching the basis as it is registered now. The single
+ * accessor every plan-time consumer reads (the read-side FD gate, the lens write
+ * collectors, the read-only gate): a proof can rest on basis state — a basis
+ * `NOT NULL UNIQUE` column, a basis UNIQUE / PK, the body's FD closure over basis
+ * keys — and that state changes outside `apply schema` of the logical schema.
+ *
+ * Compares every basis record the last proof read with what the catalog resolves now,
+ * by identity. Unchanged ⇒ the stored verdict. Changed, missing, or an incomplete
+ * snapshot ⇒ re-run {@link proveLens}, record its verdict on the slot, return it.
+ *
+ * Lazy by design: a verification change promises no module call and no query
+ * (docs/module-capabilities.md § Constraint verification state), and proving plans
+ * the body, which calls module methods — so the check runs at plan time, never in a
+ * change listener. Plans over the logical table record a dependency on the basis
+ * through the inlined body, so a basis change drops them and the re-plan lands here.
+ *
+ * Re-prove errors are logged, never thrown: the basis change has already happened, and
+ * the new verdict is what a deploy over the current basis would compute. Acknowledgment
+ * governance is not re-run — it shapes only the deploy report.
+ *
+ * Re-entry on a slot whose re-prove is on the stack returns the stored verdict without
+ * its `proved` obligations (no proved key facts). Proving plans only the body, which
+ * reads basis objects, so re-entry needs a body that reads its own logical table; the
+ * guard is a safety net.
+ */
+export function currentLensVerdict(slot: LensSlot, db: Database): LensVerdict {
+	if (reprovingSlots.has(slot)) {
+		return { obligations: (slot.obligations ?? []).filter(o => o.kind !== 'proved'), readOnly: slot.readOnly ?? false };
+	}
+	// A slot without a snapshot was never proved here (hand-built); its verdict stands as stored.
+	if (slot.provedAgainst !== undefined && !basisUnchanged(db.schemaManager, slot.provedAgainst)) {
+		reproveSlot(slot, db);
+	}
+	return { obligations: slot.obligations ?? [], readOnly: slot.readOnly ?? false };
+}
+
+/**
+ * Whether every basis record the snapshot holds is still the registered one.
+ * NOTE: trips on every replacement of a basis record — statistics refreshes (ANALYZE /
+ * auto-analyze) and tag edits included — and each trip costs one full `proveLens` (a
+ * body plan plus the round-trip enumeration) at the next plan. Fine at today's sizes; if
+ * re-proves show up in profiles, compare only the fields a proof reads (columns,
+ * constraints, indexes, `notNullUnverified`) instead of record identity.
+ */
+function basisUnchanged(schemaManager: SchemaManager, snapshot: LensBasisSnapshot): boolean {
+	if (snapshot.incomplete) return false;
+	return snapshot.records.every(r => resolveBasisRecord(schemaManager, r.kind, r.schemaName, r.name) === r.record);
+}
+
+function reproveSlot(slot: LensSlot, db: Database): void {
+	reprovingSlots.add(slot);
+	try {
+		const prove = proveLens(slot, db);
+		recordLensVerdict(slot, prove);
+		if (prove.errors.length > 0) {
+			warnLog(
+				'lens %s.%s re-proved over a changed basis with %d error(s) a deploy would refuse; the new verdict applies: %s',
+				slot.logicalTable.schemaName, slot.logicalTable.name, prove.errors.length,
+				prove.errors.map(e => `${e.code}: ${e.message}`).join('; '),
+			);
+		}
+	} finally {
+		reprovingSlots.delete(slot);
+	}
+}
+
+/**
+ * The basis records the proof read: every table and view the body plan resolved
+ * (`view_read` for an inlined basis view), plus the single basis source the proof reads
+ * from the catalog directly. A body that failed to plan leaves the snapshot incomplete.
+ */
+function snapshotProofBasis(ctx: ProveContext): LensBasisSnapshot {
+	const sm = ctx.db.schemaManager;
+	const records = new Map<string, LensBasisRecord>();
+	const add = (kind: LensBasisRecord['kind'], schemaName: string, name: string): void => {
+		const key = `${kind}:${schemaName.toLowerCase()}.${name.toLowerCase()}`;
+		if (!records.has(key)) records.set(key, { kind, schemaName, name, record: resolveBasisRecord(sm, kind, schemaName, name) });
+	};
+	for (const dep of ctx.bodyDependencies ?? []) {
+		if (dep.schemaName === undefined) continue;
+		if (dep.type === 'table') add('table', dep.schemaName, dep.objectName);
+		else if (dep.type === 'view' || dep.type === 'view_read') add('view', dep.schemaName, dep.objectName);
+	}
+	if (ctx.basisSource) add('table', ctx.basisSource.schemaName, ctx.basisSource.name);
+	return { records: [...records.values()], incomplete: ctx.bodyDependencies === undefined };
+}
+
+function resolveBasisRecord(sm: SchemaManager, kind: LensBasisRecord['kind'], schemaName: string, name: string): TableSchema | ViewSchema | undefined {
+	const schema = sm.getSchema(schemaName);
+	return kind === 'table' ? schema?.getTable(name) : schema?.getView(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +444,8 @@ interface ProveContext {
 	 * body failed to plan (graceful degradation — plan-derived checks are skipped).
 	 */
 	readonly root?: RelationalPlanNode;
+	/** The schema objects the body plan resolved; undefined when it failed to plan (or was not planned). */
+	readonly bodyDependencies?: readonly SchemaDependency[];
 	/** The single basis source table of the body, when single-source; else undefined. */
 	readonly basisSource?: TableSchema;
 	readonly basisSchemaName: string;
@@ -313,6 +459,7 @@ function buildProveContext(slot: LensSlot, db: Database): ProveContext {
 	const { outputIndex, outputColumns } = buildOutputIndex(slot);
 
 	const basisSchemaName = slot.defaultBasis.schemaName;
+	const body = planBody(db, slot.compiledBody);
 	return {
 		slot,
 		db,
@@ -320,7 +467,8 @@ function buildProveContext(slot: LensSlot, db: Database): ProveContext {
 		logicalColIndex,
 		outputColumns,
 		outputIndex,
-		root: planBody(db, slot.compiledBody),
+		root: body?.root,
+		bodyDependencies: body?.dependencies,
 		basisSource: resolveSingleBasisSource(db.schemaManager, slot.compiledBody),
 		basisSchemaName,
 	};
@@ -346,13 +494,15 @@ function buildOutputIndex(slot: LensSlot): { outputIndex: Map<string, number>; o
 
 /**
  * Plans + optimizes the compiled body so `physical.fds` and output column types
- * are available. Returns undefined (graceful) if planning throws — the body the
- * compiler produced should plan, but a prover that itself crashes the deploy is
- * worse than one that skips plan-derived checks.
+ * are available, along with the schema objects the build resolved (the proof's
+ * basis snapshot, {@link snapshotProofBasis}). Returns undefined (graceful) if
+ * planning throws — the body the compiler produced should plan, but a prover that
+ * itself crashes the deploy is worse than one that skips plan-derived checks.
  */
-function planBody(db: Database, body: AST.SelectStmt): RelationalPlanNode | undefined {
+function planBody(db: Database, body: AST.SelectStmt): { root: RelationalPlanNode | undefined; dependencies: SchemaDependency[] } | undefined {
 	try {
-		return db.getPlan(astToString(body)).getRelations()[0];
+		const { plan, schemaDependencies } = db._getPlanWithDependencies(astToString(body));
+		return { root: plan.getRelations()[0], dependencies: schemaDependencies.getDependencies() };
 	} catch (e) {
 		log('lens-prover: body failed to plan, skipping plan-derived checks: %O', e);
 		return undefined;
@@ -2021,11 +2171,6 @@ function classifyNotNullConstraint(
 	const oi = ctx.outputIndex.get(lc);
 	if (oi === undefined) return { constraint, kind: 'enforced-row-local' }; // uncovered — checkColumnCoverage owns the diagnostic
 	const outType = ctx.root?.getType().columns[oi]?.type;
-	// NOTE: classified once, at deploy. A basis column whose NOT NULL later loses verification
-	// (`SchemaManager.setConstraintVerification`) does not re-prove the lens, so `proved` then
-	// stands over a column that can read NULL. Reads stay correct (types are re-derived per plan)
-	// and a forward write is still held by the basis column's own NOT NULL. Revisit if a `proved`
-	// obligation is ever used to skip a read-side check.
 	if (outType && outType.typeClass === 'scalar' && outType.nullable !== true) {
 		return { constraint, kind: 'proved' };
 	}
@@ -2285,10 +2430,13 @@ function authoredPutTargetBasisColumn(ctx: ProveContext, logicalColumn: string, 
  * Soundness is gated by the prover's per-constraint {@link ConstraintObligation}
  * kind — a false key FD is a *correctness* defect (it can make
  * DISTINCT/join-elimination/order-by-pruning drop real rows), so the gate
- * under-claims exactly like every other FD-propagation rule:
+ * under-claims exactly like every other FD-propagation rule. The obligations are
+ * read through {@link currentLensVerdict}, so they match the basis as registered now:
  *
  *  - `proved`   — the body intrinsically guarantees the key (the same FD surface
- *    the optimizer derives locally); contribute the **unconditional** key FD.
+ *    the optimizer derives locally) over the current basis — a proof resting on a
+ *    basis key or NOT NULL that has since changed was re-run before this read;
+ *    contribute the **unconditional** key FD.
  *    Redundant-but-harmless when local propagation already surfaces it (`addFd`
  *    subsumes), load-bearing when the inlining context loses it.
  *  - `vacuous`  — the empty (singleton) key; contribute `∅ → all_cols` (≤1-row).
@@ -2310,14 +2458,15 @@ function authoredPutTargetBasisColumn(ctx: ProveContext, logicalColumn: string, 
  * keys produce none).
  */
 export function computeLensAssertedKeyFds(slot: LensSlot, db: Database): FunctionalDependency[] {
-	if (!slot.obligations || slot.obligations.length === 0) return [];
+	const { obligations } = currentLensVerdict(slot, db);
+	if (obligations.length === 0) return [];
 
 	const { outputIndex, outputColumns } = buildOutputIndex(slot);
 	const outColCount = outputColumns.length;
 	if (outColCount === 0) return [];
 
 	let fds: FunctionalDependency[] = [];
-	for (const ob of slot.obligations) {
+	for (const ob of obligations) {
 		const fd = assertedFdForObligation(ob, slot, db, outputIndex, outColCount);
 		if (fd) fds = addFd(fds, fd);
 	}
@@ -2417,8 +2566,10 @@ function buildNotNullGuard(
 /**
  * Re-confirm at plan time that a row-time obligation's covering structure is
  * still valid: a covering MV can be dropped or go stale out-of-band between
- * deploys (the basis is a physical schema whose DDL does not re-run the prover),
- * so the deploy-time snapshot must be re-validated. Also requires the backing
+ * deploys, and the MV is not among the basis records a proof snapshots (the body
+ * never reads it), so its drop or staleness does not re-prove the slot
+ * ({@link currentLensVerdict}) — the row-time classification must be re-validated
+ * here. Also requires the backing
  * basis UC to be **non-partial** — a partial UNIQUE (`… where P`) makes the
  * uniqueness scope `P`, not merely NULL-skip, which the IS-NOT-NULL guard would
  * not capture. Cheap: re-resolves the covering structure against the current

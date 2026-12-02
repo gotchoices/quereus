@@ -12,7 +12,7 @@ import { buildLogicalConstraints, type LensSlot, type LensColumnProvenance,
 import { computeSchemaHash } from './schema-hasher.js';
 import { validateReservedTags, type TagDiagnostic } from './reserved-tags.js';
 import { raiseReservedTagDiagnostics } from './reserved-tags-policy.js';
-import { proveLens, collectColumnRefNames, type LensDeployReport, type LensDiagnostic, type ConstraintObligation } from './lens-prover.js';
+import { proveLens, recordLensVerdict, collectColumnRefNames, type LensDeployReport, type LensDiagnostic, type ConstraintObligation } from './lens-prover.js';
 import { applyAckGovernance, resolveEscalationPolicy, type AcknowledgedAdvisory } from './lens-ack.js';
 import { unenforceableLogicalFkDiagnostics } from './lens-fk-discovery.js';
 import { createLogger } from '../common/logger.js';
@@ -196,13 +196,12 @@ export function deployLogicalSchema(
 		validateLensTags(slot);
 
 		// Prove the slot and classify its constraints (docs/lens-prover.md § Coverage
-		// checklist). The verdict is recorded on the slot (obligations + readOnly)
-		// and its diagnostics are aggregated into the deploy report. Errors are
-		// thrown atomically after every table is proved (below), preserving the
-		// atomic-deploy contract; warnings never block.
+		// checklist). The verdict is recorded on the slot (obligations + readOnly +
+		// the basis it was drawn from) and its diagnostics are aggregated into the
+		// deploy report. Errors are thrown atomically after every table is proved
+		// (below), preserving the atomic-deploy contract; warnings never block.
 		const prove = proveLens(slot, db);
-		slot.obligations = prove.obligations;
-		slot.readOnly = prove.readOnly;
+		recordLensVerdict(slot, prove);
 
 		// Acknowledgment + escalation governance (docs/lens-prover.md § Acknowledging
 		// advisories). Coded+sited advisories the prover emitted become

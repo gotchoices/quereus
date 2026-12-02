@@ -18,6 +18,7 @@ import { transformExpr, cloneExpr, substituteNewRefs, transformScopedExpr, trans
 import { isMaintainedTable } from '../../schema/derivation.js';
 import { bodyDefaults, isViewSchema } from '../../schema/view.js';
 import { bodyPlanningContext } from './body-context.js';
+import { currentLensVerdict } from '../../schema/lens-prover.js';
 
 /**
  * Single-source view-mediated DML rewriting (the single-source spine of the
@@ -491,13 +492,13 @@ export function makeViewColumnDescend(
  */
 function analyzeView(ctx: PlanningContext, view: MutableViewLike, correlationName?: string): ViewAnalysis {
 	// Lens read-only gate: a logical table whose primary key is not reconstructible
-	// at the lens boundary deploys read-only (the prover sets `LensSlot.readOnly`;
-	// docs/lens-prover.md § Coverage checklist). Reads still resolve through the registered
-	// view; any mutation errors here with a precise diagnostic. The lookup only
+	// at the lens boundary is read-only (the prover's verdict, read current against the
+	// basis; docs/lens-prover.md § Coverage checklist). Reads still resolve through the
+	// registered view; any mutation errors here with a precise diagnostic. The lookup only
 	// matches a logical schema's lens slot — a plain view / MV (physical schema) has
 	// none, so this never false-positives on ordinary view write-through.
 	const lensSlot = ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name);
-	if (lensSlot?.readOnly) {
+	if (lensSlot && currentLensVerdict(lensSlot, ctx.db).readOnly) {
 		raiseMutationDiagnostic({
 			reason: 'lens-read-only',
 			table: view.name,

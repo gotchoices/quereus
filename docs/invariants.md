@@ -1377,15 +1377,15 @@ clause is refused by the general rule (RT-002).
 
 ### LENS-005 — Asserted-key FDs come only from uniqueness the boundary guarantees
 
-- code: `packages/quereus/src/schema/lens-prover.ts` — `computeLensAssertedKeyFds`
+- code: `packages/quereus/src/schema/lens-prover.ts` — `computeLensAssertedKeyFds`, `currentLensVerdict`
 - guard: `packages/quereus/test/lens-fd-contribution.spec.ts` — `lens FD contribution: the soundness gate`
 - doc: [Lens Constraint Attachment](lens-constraints.md#fd-contribution-to-the-optimizer)
 
 A lens boundary asserts read-path FDs only for keys unique wherever a reader can look: a
 `proved` key gives `key → others`, an empty key `∅ → all`, and a row-time key only the guarded
 `[key IS NOT NULL]` FD, and only while a non-stale covering materialized view still answers its
-basis UNIQUE — re-checked at plan time, since basis DDL does not re-run the prover. A commit-time
-key, a row-local rule, and an FK give none.
+basis UNIQUE — re-checked at plan time. A commit-time key, a row-local rule, and an FK give none.
+A slot is re-proved at plan time once a basis record its proof read is replaced.
 
 ### LENS-006 — A writable lens column that fails its round-trip check blocks the deploy
 

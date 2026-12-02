@@ -822,7 +822,7 @@ describe('lens enforcement: set-level (unique / PK) commit-time at the write bou
 			await db.exec('declare lens for x over y { view u as select id, mail as email from y.u }');
 			await db.exec('apply schema x');
 
-			const routed = collectLensSetLevelConstraints(slot(db, 'u'));
+			const routed = collectLensSetLevelConstraints(slot(db, 'u'), db);
 			expect(routed.length, 'one routed set-level check').to.equal(1);
 			expect(routed[0].tags?.[LENS_BOUNDARY_ATTACHED_TAG], 'boundary marker present').to.equal(true);
 			expect(routed[0].name, 'an unnamed unique routes under its stored auto-name').to.equal('lens:unique:_uc_email');
@@ -963,7 +963,7 @@ describe('lens enforcement: set-level (unique / PK) commit-time at the write bou
 			await db.exec('apply schema y');
 			await db.exec('declare logical schema x { table t (id integer primary key, val integer) }');
 			await db.exec('apply schema x');
-			expect(collectLensSetLevelConstraints(slot(db, 't')), 'proved PK ⇒ []').to.deep.equal([]);
+			expect(collectLensSetLevelConstraints(slot(db, 't'), db), 'proved PK ⇒ []').to.deep.equal([]);
 			await db.exec('insert into x.t (id, val) values (1, 7)');
 			expect(await rows(db, 'select val from x.t where id = 1')).to.deep.equal([{ val: 7 }]);
 		} finally {
@@ -980,7 +980,7 @@ describe('lens enforcement: set-level (unique / PK) commit-time at the write bou
 			await db.exec('create materialized view y.ix_u_email as select email, id from y.u where email is not null order by email');
 			await db.exec('declare logical schema x { table u (id integer primary key, email text null, unique (email)) }');
 			await db.exec('apply schema x');
-			expect(collectLensSetLevelConstraints(slot(db, 'u')), 'row-time unique ⇒ []').to.deep.equal([]);
+			expect(collectLensSetLevelConstraints(slot(db, 'u'), db), 'row-time unique ⇒ []').to.deep.equal([]);
 		} finally {
 			await db.close();
 		}
@@ -1031,8 +1031,8 @@ describe('lens enforcement: logical UNIQUE over a bijective authored inverse', (
 				(slot(db, 't').obligations ?? []).some(o => o.kind === 'proved' && o.constraint.kind === 'unique'),
 				'the UNIQUE is classified proved',
 			).to.be.true;
-			expect(collectLensSetLevelConstraints(slot(db, 't')), 'proved UNIQUE ⇒ []').to.deep.equal([]);
-			expect(hasCommitTimeSetLevelObligation(slot(db, 't')), 'no commit-time obligation').to.be.false;
+			expect(collectLensSetLevelConstraints(slot(db, 't'), db), 'proved UNIQUE ⇒ []').to.deep.equal([]);
+			expect(hasCommitTimeSetLevelObligation(slot(db, 't'), db), 'no commit-time obligation').to.be.false;
 		} finally {
 			await db.close();
 		}
@@ -1051,8 +1051,8 @@ describe('lens enforcement: logical UNIQUE over a bijective authored inverse', (
 			await db.exec('apply schema x');
 
 			expect(setLevelModes(slot(db, 't')), 'bijective UNIQUE with no basis key ⇒ commit-time').to.deep.equal(['commit-time']);
-			expect(hasCommitTimeSetLevelObligation(slot(db, 't')), 'commit-time obligation present').to.be.true;
-			expect(collectLensSetLevelConstraints(slot(db, 't')).length, 'one count-scan set-level constraint').to.equal(1);
+			expect(hasCommitTimeSetLevelObligation(slot(db, 't'), db), 'commit-time obligation present').to.be.true;
+			expect(collectLensSetLevelConstraints(slot(db, 't'), db).length, 'one count-scan set-level constraint').to.equal(1);
 
 			// And it enforces: a logical-key duplicate (grp 11 → code 1) ABORTs via the
 			// commit-time count scan over the forward image (the basis has no UNIQUE).
@@ -1140,7 +1140,7 @@ describe('lens enforcement: conflict action on a transport-proved key', () => {
 				(slot(db, 't').obligations ?? []).some(o => o.kind === 'proved' && o.constraint.kind === 'unique'),
 				'matching action ⇒ still classified proved',
 			).to.be.true;
-			expect(collectLensSetLevelConstraints(slot(db, 't')), 'proved ⇒ no set-level obligation').to.deep.equal([]);
+			expect(collectLensSetLevelConstraints(slot(db, 't'), db), 'proved ⇒ no set-level obligation').to.deep.equal([]);
 		} finally {
 			await db.close();
 		}
@@ -1213,7 +1213,7 @@ describe('lens enforcement: conflict action on a transport-proved key', () => {
 				(slot(db, 't').obligations ?? []).some(o => o.kind === 'proved' && o.constraint.kind === 'unique'),
 				'matching governing action ⇒ still classified proved',
 			).to.be.true;
-			expect(collectLensSetLevelConstraints(slot(db, 't')), 'proved ⇒ no set-level obligation').to.deep.equal([]);
+			expect(collectLensSetLevelConstraints(slot(db, 't'), db), 'proved ⇒ no set-level obligation').to.deep.equal([]);
 		} finally {
 			await db.close();
 		}
@@ -1257,7 +1257,7 @@ describe('lens enforcement: conflict action on a transport-proved key', () => {
 				(slot(db, 'v').obligations ?? []).some(o => o.kind === 'proved' && o.constraint.kind === 'primaryKey'),
 				'distinct proves the key',
 			).to.be.true;
-			expect(collectLensSetLevelConstraints(slot(db, 'v')), 'proved ⇒ no set-level obligation').to.deep.equal([]);
+			expect(collectLensSetLevelConstraints(slot(db, 'v'), db), 'proved ⇒ no set-level obligation').to.deep.equal([]);
 		} finally {
 			await db.close();
 		}
@@ -1312,8 +1312,8 @@ describe('lens enforcement: set-level (unique / PK) row-time at the write bounda
 			expect(setLevelModes(slot(db, 'u')), 'unique classifies row-time').to.deep.equal(['row-time']);
 			// The commit-time count-subquery collector is the wrong class for a row-time
 			// key: detection + resolution ride the basis UC's covering-MV path, not this.
-			expect(collectLensSetLevelConstraints(slot(db, 'u')), 'row-time unique ⇒ []').to.deep.equal([]);
-			expect(hasCommitTimeSetLevelObligation(slot(db, 'u')), 'no commit-time obligation').to.be.false;
+			expect(collectLensSetLevelConstraints(slot(db, 'u'), db), 'row-time unique ⇒ []').to.deep.equal([]);
+			expect(hasCommitTimeSetLevelObligation(slot(db, 'u'), db), 'no commit-time obligation').to.be.false;
 		} finally {
 			await db.close();
 		}
@@ -1438,7 +1438,7 @@ describe('lens enforcement: set-level (unique / PK) row-time at the write bounda
 
 			// No commit-time obligation — the row-time covering MV over `mail` answers it.
 			expect(setLevelModes(slot(db, 'u')), 'rename classifies row-time').to.deep.equal(['row-time']);
-			expect(collectLensSetLevelConstraints(slot(db, 'u')), 'rename row-time ⇒ []').to.deep.equal([]);
+			expect(collectLensSetLevelConstraints(slot(db, 'u'), db), 'rename row-time ⇒ []').to.deep.equal([]);
 
 			await db.exec(`insert into x.u (id, email) values (1, 'a@x')`);
 			// Detection fires in basis terms; the single-source re-plan maps email→mail.
@@ -1476,7 +1476,7 @@ describe('lens enforcement: set-level (unique / PK) row-time at the write bounda
 				(slot(db, 't').obligations ?? []).some(o => o.kind === 'proved' && o.constraint.kind === 'primaryKey'),
 				'the PK is classified proved',
 			).to.be.true;
-			expect(collectLensSetLevelConstraints(slot(db, 't')), 'proved PK ⇒ []').to.deep.equal([]);
+			expect(collectLensSetLevelConstraints(slot(db, 't'), db), 'proved PK ⇒ []').to.deep.equal([]);
 
 			await db.exec(`insert into x.t (code, id) values ('A', 1)`);
 			await db.exec(`insert into x.t (code, id) values ('B', 2)`);
@@ -1581,7 +1581,7 @@ describe('lens enforcement: set-level (unique / PK) row-time at the write bounda
 			// The commit-time `code` key's count CHECK rides the insert and is commit-only, so
 			// any non-ABORT conflict clause is refused — the commit-time key genuinely cannot
 			// replace-resolve, even though `email` alone is row-time-capable.
-			expect(hasCommitTimeSetLevelObligation(slot(db, 'u')), 'commit-time obligation present').to.be.true;
+			expect(hasCommitTimeSetLevelObligation(slot(db, 'u'), db), 'commit-time obligation present').to.be.true;
 			// Both classes genuinely co-exist on the slot (email row-time, code commit-time).
 			expect(setLevelModes(slot(db, 'u')).slice().sort(), 'one row-time + one commit-time key').to.deep.equal(['commit-time', 'row-time']);
 			await expectThrows(() => db.exec(`insert or replace into x.u (id, email, code) values (1, 'a@x', 'A')`), /checked only at commit/i);

@@ -140,7 +140,14 @@ export function unenforceableLogicalFkDiagnostics(
 	return diagnostics;
 }
 
-/** The FKs a slot's prover verdict marked `enforced-fk` (every declared logical FK on a proved slot). */
+/**
+ * The FKs a slot's prover verdict marked `enforced-fk` (every declared logical FK on a proved slot).
+ *
+ * Reads the stored verdict, not `currentLensVerdict`: the prover classifies every logical FK
+ * `enforced-fk` without reading the basis, so a re-prove cannot change this set. That keeps
+ * proving out of the callers that must not plan — the runtime cascade walker
+ * (`runtime/foreign-key-actions.ts`) and the lens FK gate built on basis writes.
+ */
 export function* enforcedLogicalFks(slot: LensSlot): Iterable<ForeignKeyConstraintSchema> {
 	for (const obligation of slot.obligations ?? []) {
 		if (obligation.kind === 'enforced-fk' && obligation.constraint.kind === 'foreignKey') {

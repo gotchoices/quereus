@@ -7,7 +7,7 @@ import type {
 	PrimaryKeyColumnDefinition,
 } from './table.js';
 import type { MappingAdvertisement } from '../vtab/mapping-advertisement.js';
-import type { ConstraintObligation } from './lens-prover.js';
+import type { ConstraintObligation, LensBasisSnapshot } from './lens-prover.js';
 import type { InclusionDependency } from '../planner/nodes/plan-node.js';
 
 /**
@@ -108,23 +108,27 @@ export interface LensSlot {
 	attachedConstraints: ReadonlyArray<LogicalConstraint>;
 	/**
 	 * Per-constraint enforcement classification, produced by `proveLens` and
-	 * populated post-prove in the lens compiler. `undefined` before the prover
-	 * runs. 1:1 with {@link attachedConstraints} in order. The *live* per-write
-	 * enforcement that consumes these is `lens-constraint-enforcement-wiring`: the
-	 * row-local check pipeline and child-side FK existence check are shipped
-	 * (`planner/mutation/lens-enforcement.ts` — the FK obligation becomes a deferred
-	 * basis-term `EXISTS` against the logical parent, gated by the `foreign_keys`
-	 * pragma); set-level existence routing remains a pending follow-up.
+	 * recorded by `recordLensVerdict` (at deploy, and again whenever the basis the
+	 * proof read has changed). `undefined` before the prover runs. 1:1 with
+	 * {@link attachedConstraints} in order. Plan-time consumers read it through
+	 * `currentLensVerdict` (`lens-prover.ts`), which re-proves a stale slot first.
 	 */
 	obligations?: ReadonlyArray<ConstraintObligation>;
 	/**
 	 * Whether the logical table is read-only — its primary key is not
 	 * reconstructible at the lens boundary, so reads work but any mutation errors
-	 * at the lens (`planner/mutation/single-source.ts` `analyzeView` raises). Set by `proveLens`;
-	 * `undefined`/`false` ⇒ writable. See `docs/lens-prover.md` § Coverage checklist
-	 * (Key reconstructibility).
+	 * at the lens (`planner/mutation/single-source.ts` `analyzeView` raises). Set
+	 * with {@link obligations} and read the same way; `undefined`/`false` ⇒ writable.
+	 * See `docs/lens-prover.md` § Coverage checklist (Key reconstructibility).
 	 */
 	readOnly?: boolean;
+	/**
+	 * The basis catalog records the proof behind {@link obligations} / {@link readOnly}
+	 * read, by identity — what `currentLensVerdict` compares against the catalog to
+	 * decide whether the verdict still matches the basis. `undefined` before the
+	 * prover runs.
+	 */
+	provedAgainst?: LensBasisSnapshot;
 	/**
 	 * The resolved primary-storage advertisement, when a module advertised a
 	 * decomposition for this logical table (see {@link MappingAdvertisement}).

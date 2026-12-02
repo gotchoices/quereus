@@ -330,3 +330,59 @@ describe('lens FD contribution: end-to-end optimizer behavior', () => {
 		}
 	});
 });
+
+describe('lens verdict follows the current basis (re-proved when a basis the proof read changes)', () => {
+	/** Logical `unique (email)` proved over a basis `not null unique` column. */
+	async function deployEmailLens(db: Database): Promise<void> {
+		await db.exec('declare schema y { table u (id integer primary key, email text not null, label text null, constraint uq_email unique (email)) }');
+		await db.exec('apply schema y');
+		await db.exec('declare logical schema x { table u (id integer primary key, email text not null, label text null, unique (email)) }');
+		await db.exec('apply schema x');
+		const emailFd = fdByDeterminants(fds(db, 'u'), [1]);
+		expect(emailFd, 'email key FD at deploy').to.not.be.undefined;
+		expect(emailFd!.guard, 'proved at deploy, so unguarded').to.be.undefined;
+	}
+
+	it('a basis NOT NULL losing verification withdraws the key FD it proved', async () => {
+		const db = new Database();
+		try {
+			await deployEmailLens(db);
+			db.schemaManager.setConstraintVerification('y', 'u', { notNull: { email: false } });
+
+			const list = fds(db, 'u');
+			expect(fdByDeterminants(list, [1]), 'no email FD once the basis NOT NULL is unverified').to.be.undefined;
+			expect(fdByDeterminants(list, [0]), 'the PK FD stays').to.not.be.undefined;
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('a dropped basis UNIQUE stops DISTINCT elimination over the logical key', async () => {
+		const db = new Database();
+		try {
+			await deployEmailLens(db);
+			await db.exec('alter table y.u drop constraint uq_email');
+			await db.exec(`insert into y.u values (1, 'a', 'L'), (2, 'a', 'L')`);
+
+			const out: unknown[] = [];
+			for await (const r of db.eval('select distinct email, label from x.u')) out.push(r);
+			expect(out).to.deep.equal([{ email: 'a', label: 'L' }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('a dropped basis UNIQUE puts the logical unique key back under lens enforcement', async () => {
+		const db = new Database();
+		try {
+			await deployEmailLens(db);
+			await db.exec('alter table y.u drop constraint uq_email');
+
+			const error = await db.exec(`insert into x.u values (1, 'a', 'L'), (2, 'a', 'L')`).then(() => undefined, (e: unknown) => e);
+			expect(error, 'duplicate email through the lens is refused').to.be.instanceOf(Error);
+			expect((error as Error).message).to.match(/lens:unique:_uc_email/);
+		} finally {
+			await db.close();
+		}
+	});
+});
