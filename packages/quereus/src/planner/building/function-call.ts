@@ -11,7 +11,7 @@ import { coerceComparisonGroup, coerceTextArgs } from "./coercion.js";
 import { ScalarFunctionCallNode, inferScalarCallType } from "../nodes/function.js";
 import { resolveFunctionSchema } from "./schema-resolution.js";
 import { CapabilityDetectors } from '../framework/characteristics.js';
-import type { ScalarType } from "../../common/datatype.js";
+import { withoutDeclaredNotNull, type ScalarType } from "../../common/datatype.js";
 import { expressionToIdentityString } from "../../emit/ast-stringify.js";
 import type { LogicalType } from "../../types/logical-type.js";
 import type { DeepReadonly } from "../../common/types.js";
@@ -118,7 +118,8 @@ export function buildFunctionCall(ctx: PlanningContext, expr: AST.FunctionExpr, 
 
 		const argTypes = args.map(arg => arg.getType().logicalType);
 		assertArgTypesAccepted(functionSchema.validateArgTypes, argTypes, `aggregate function ${expr.name}`, expr);
-		const inferredType = functionSchema.inferReturnType?.(argTypes);
+		const inferred = functionSchema.inferReturnType?.(argTypes);
+		const inferredType = inferred && withoutDeclaredNotNull(inferred);
 
 		return new AggregateFunctionCallNode(
 			ctx.scope,

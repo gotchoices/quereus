@@ -11,6 +11,9 @@ import { expect } from 'chai';
 import { Database } from '../src/index.js';
 import { MemoryTableModule } from '../src/vtab/memory/module.js';
 import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
+import { createScalarFunction } from '../src/func/registration.js';
+import { TEXT_TYPE } from '../src/types/builtin-types.js';
+import type { ScalarType } from '../src/common/datatype.js';
 
 class GrandfatheringMemoryModule extends MemoryTableModule {
 	override getCapabilities(): ModuleCapabilities {
@@ -46,6 +49,10 @@ describe('Declared-but-unverified NOT NULL in announced column types', () => {
 		await db.exec(`create table plain (id integer primary key, v text not null, n text null) using memory`);
 		await db.exec(`create view flagged_view as select v from flagged`);
 		await db.exec(`create view plain_view as select v from plain`);
+		// A plugin type claiming the state, through the registered type and through inference.
+		const claimed: ScalarType = { typeClass: 'scalar', logicalType: TEXT_TYPE, nullable: true, declaredNotNull: true };
+		db.registerFunction(createScalarFunction({ name: 'claims_declared', numArgs: 0, returnType: claimed }, () => 'x'));
+		db.registerFunction(createScalarFunction({ name: 'infers_declared', numArgs: 1, inferReturnType: () => claimed }, v => v));
 	});
 
 	after(async () => {
@@ -98,6 +105,13 @@ describe('Declared-but-unverified NOT NULL in announced column types', () => {
 			['select (select v from flagged where id = 1)', 0, true, undefined],
 			// Expressions build a fresh type until ticket declared-vs-verified-expressions-carry-declared-nullability.
 			[`select v || 'x' from flagged`, 0, true, undefined],
+		]);
+	});
+
+	it('a function type cannot create the state', async () => {
+		await expectAnnounced([
+			['select claims_declared()', 0, true, undefined],
+			['select infers_declared(v) from flagged', 0, true, undefined],
 		]);
 	});
 });

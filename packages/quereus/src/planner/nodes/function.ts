@@ -1,4 +1,4 @@
-import type { ScalarType } from '../../common/datatype.js';
+import { withoutDeclaredNotNull, type ScalarType } from '../../common/datatype.js';
 import type * as AST from '../../parser/ast.js';
 import type { Scope } from '../scopes/scope.js';
 import { PlanNode, type NaryScalarNode, type ScalarPlanNode, type PhysicalProperties, type InjectivityResult, type MonotonicityResult, type Monotonicity, type RangeRewrite, addMonotonicity } from './plan-node.js';
@@ -12,14 +12,17 @@ import { ColumnReferenceNode } from './reference.js';
 /**
  * The return type a scalar function schema infers for these operands, or undefined when
  * it declares no `inferReturnType`. Reads the operands as built — after any
- * comparison-group coercion has wrapped them in casts.
+ * comparison-group coercion has wrapped them in casts. A `declaredNotNull` mark the
+ * schema returns is dropped: only a table column read creates it (types-inference.md
+ * § Declared and verified nullability).
  */
 export function inferScalarCallType(schema: FunctionSchema, operands: readonly ScalarPlanNode[]): ScalarType | undefined {
 	if (!isScalarFunctionSchema(schema)) return undefined;
-	return schema.inferReturnType?.(
+	const inferred = schema.inferReturnType?.(
 		operands.map(arg => arg.getType().logicalType),
 		operands.map(arg => arg.getType().nullable),
 	);
+	return inferred && withoutDeclaredNotNull(inferred);
 }
 
 export class ScalarFunctionCallNode extends PlanNode implements NaryScalarNode {

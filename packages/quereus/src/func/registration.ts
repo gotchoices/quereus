@@ -1,7 +1,7 @@
 import type { AggregateFinalizer, AggregateReducer, IntegratedTableValuedFunc, ScalarFunc, TableValuedFunc, ScalarFunctionSchema,
 	TableValuedFunctionSchema, AggregateFunctionSchema, AggregateAlgebra, AggregateArgBinding, ArgTypeValidator, TVFAdvertisement, FunctionSchema } from '../schema/function.js';
 import { FunctionFlags } from '../common/constants.js';
-import { withNullability, type ScalarType, type RelationType, type BaseType, type ColumnDef, type ColRef } from '../common/datatype.js';
+import { withNullability, withoutDeclaredNotNull, type ScalarType, type RelationType, type BaseType, type ColumnDef, type ColRef } from '../common/datatype.js';
 import type { LogicalType } from '../types/logical-type.js';
 import type { DeepReadonly } from '../common/types.js';
 import { MisuseError } from '../common/errors.js';
@@ -192,16 +192,18 @@ function isLogicalTypeObject(value: unknown): boolean {
  * easy to leave off a hand-built declaration, and it has one safe answer —
  * nullable — so an absent one is filled rather than rejected. Everything that
  * reads it today treats `undefined` as nullable already; filling it keeps the
- * stored type honest to its own declared shape.
+ * stored type honest to its own declared shape. A `declaredNotNull` mark is
+ * dropped: only a table column read creates it (types-inference.md § Declared
+ * and verified nullability).
  *
- * Returns the input unchanged when nothing needed filling, or `null` when the
- * value is not a scalar type object at all.
+ * Returns the input unchanged when nothing needed filling or dropping, or `null`
+ * when the value is not a scalar type object at all.
  */
 function normalizeScalarType(value: unknown): ScalarType | null {
 	if (typeof value !== 'object' || value === null) return null;
 	const candidate = value as Partial<ScalarType>;
 	if (candidate.typeClass !== 'scalar' || !isLogicalTypeObject(candidate.logicalType)) return null;
-	if (typeof candidate.nullable === 'boolean') return candidate as ScalarType;
+	if (typeof candidate.nullable === 'boolean') return withoutDeclaredNotNull(candidate as ScalarType);
 	return withNullability(candidate as ScalarType, { nullable: true });
 }
 

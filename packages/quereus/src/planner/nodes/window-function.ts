@@ -44,6 +44,8 @@ export class WindowFunctionCallNode extends PlanNode implements ZeroAryScalarNod
 			if (schema) {
 				// Polymorphic windows (MIN/MAX) derive their type from the argument
 				// type when one is available; otherwise fall back to the fixed type.
+				// NOTE: not passed through `withoutDeclaredNotNull` (unlike scalar and aggregate
+				// inference) because only built-ins register window functions; if plugins ever can, strip it here.
 				if (schema.inferReturnType && this.argTypes && this.argTypes.length > 0) {
 					return schema.inferReturnType(this.argTypes);
 				}

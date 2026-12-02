@@ -289,9 +289,9 @@ A column's NOT NULL is two facts: what the declaration requires (the obligation)
 | declared, unverified | `true` | `true` |
 | nullable | `true` | absent |
 
-`nullable` keeps its meaning, "a read may yield NULL", and every planner conclusion reads it alone: IS NULL folds, `count(x)`, UNIQUE promoted to a key, foreign-key and join reasoning, access paths, and the strict-mode check on announced types. `declaredNotNull` is the obligation, read as `declaresNotNull(type)`. It exists for a check that compares a declaration against a derived type (the maintained-table and materialized-view shape checks, the lens prover); none of them reads it yet. Only the helpers in `common/datatype.ts` (`nullSupplied`, `withNullability`, `mergeNullability`, `declaresNotNull`, `isUnverifiedNotNull`) touch the field.
+`nullable` keeps its meaning, "a read may yield NULL", and every planner conclusion reads it alone: IS NULL folds, `count(x)`, UNIQUE promoted to a key, foreign-key and join reasoning, access paths, and the strict-mode check on announced types. `declaredNotNull` is the obligation, read as `declaresNotNull(type)`. It exists for a check that compares a declaration against a derived type (the maintained-table and materialized-view shape checks, the lens prover); none of them reads it yet. Only the helpers in `common/datatype.ts` (`nullSupplied`, `withNullability`, `withoutDeclaredNotNull`, `mergeNullability`, `declaresNotNull`, `isUnverifiedNotNull`) touch the field.
 
-**Where it starts.** `tableColumnReadType` (`planner/type-utils.ts`) is the only source: a column declared NOT NULL that `columnNeverNullOnRead` says may read NULL. Write-side row images (`columnSchemaToScalarType`) never carry it.
+**Where it starts.** `tableColumnReadType` (`planner/type-utils.ts`) is the only source: a column declared NOT NULL that `columnNeverNullOnRead` says may read NULL. Write-side row images (`columnSchemaToScalarType`) never carry it. A function's type cannot create it either: a registered return type or relation column (`normalizeScalarType`, `func/registration.ts`) and a scalar or aggregate `inferReturnType` result have the mark removed (`withoutDeclaredNotNull`).
 
 **How it propagates.**
 

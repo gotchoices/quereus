@@ -135,6 +135,15 @@ export function nullSupplied(type: ScalarType): ScalarType {
 }
 
 /**
+ * `type` without a declared-unverified NOT NULL, its `nullable` unchanged: for a type that comes
+ * from somewhere other than a table column read (a function's registered or inferred type), which
+ * may not create the state. Returns `type` itself when it carries no mark.
+ */
+export function withoutDeclaredNotNull(type: ScalarType): ScalarType {
+	return withNullability(type, { nullable: type.nullable });
+}
+
+/**
  * `type` with both readings replaced by `state` (`declaredNotNull` counts only when `state` is
  * nullable). Returns `type` itself when nothing changes.
  */
