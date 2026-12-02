@@ -317,10 +317,12 @@ async function parentChangesOrphanChildren(
 ): Promise<boolean> {
 	for (const { oldRow, newRow } of parentChanges) {
 		if (fkActionsRepairChildren && foreignKeyActionPropagates(fk, newRow === undefined ? 'delete' : 'update')) continue;
-		// NOTE: a batch that deletes a parent and re-inserts the same key finds the child here and
-		// marks, though a parent holds the key again. Errs toward marking, and the sync adapter
-		// collapses that pair to one update; if another reporter sends it often, skip an old key
-		// some image of the batch holds again.
+		// NOTE: the probe asks whether a child holds the old key, not whether some parent still
+		// does, so it marks a key another parent row satisfies: a delete and re-insert of the same
+		// key in one batch, or (as RESTRICT does) a second parent row equal to the old key under
+		// the key's collation. Errs toward marking, and the sync adapter collapses the first to
+		// one update; if another reporter sends it often, skip an old key some image of the batch
+		// holds again.
 		if (await childStillReferencesOldKey(db, parent, child, fk, oldRow, newRow)) return true;
 	}
 	return false;

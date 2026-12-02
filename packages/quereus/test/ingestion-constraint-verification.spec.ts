@@ -56,6 +56,19 @@ describe('Ingestion seam marks the constraints reported rows break', () => {
 		expect(await rows('select id from broken where a >= b')).to.deep.equal([{ id: 1 }]);
 	});
 
+	it('judges a CHECK without the conjuncts that read a mutation-context variable', async () => {
+		await db.exec('create table t (id integer primary key, a integer, check (a > 0 and who > 0)) with context (who integer)');
+
+		await directWrite(db, 't', 'insert', [1, 5]);
+		await db.ingestExternalRowChanges([chg('t', { op: 'insert', newRow: [1, 5] })]);
+		expect(await rows(`select verified from check_constraint_info('t')`)).to.deep.equal([{ verified: 1 }]);
+
+		await directWrite(db, 't', 'insert', [2, -1]);
+		await db.ingestExternalRowChanges([chg('t', { op: 'insert', newRow: [2, -1] })]);
+		expect(await rows(`select verified from check_constraint_info('t')`)).to.deep.equal([{ verified: 0 }]);
+		expect(await rows('select id from t where a <= 0')).to.deep.equal([{ id: 2 }]);
+	});
+
 	it('judges a child row against the parents in storage after the whole batch', async () => {
 		await db.exec('create table p (id integer primary key)');
 		await db.exec('create table c (id integer primary key, pid integer references p(id))');
