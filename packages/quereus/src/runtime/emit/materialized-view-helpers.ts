@@ -32,7 +32,8 @@ import { createLogger } from '../../common/logger.js';
 import type { BackingHost, BackingRowChange } from '../../vtab/backing-host.js';
 import type { ResidualKeyBatch } from '../../core/database-materialized-views.js';
 import type { VirtualTableConnection } from '../../vtab/connection.js';
-import type { SchemaChangeInfo } from '../../vtab/module.js';
+import type { AnyVirtualTableModule, SchemaChangeInfo } from '../../vtab/module.js';
+import { carryConstraintVerification } from '../../schema/constraint-verification.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../../util/comparison.js';
 import type { CollationResolver } from '../../types/logical-type.js';
 
@@ -1368,7 +1369,9 @@ export async function attachMaintainedDerivation(
 
 	let live: MaintainedTableSchema = maintained;
 	let changes: BackingRowChange[];
-	let current: TableSchema = table;
+	// The record each reshape op applies to, and so the base its answer's verification state is
+	// carried from (`reshapeThroughModule`); a module answer once an op has run.
+	let current: TableSchema = maintained;
 	let moduleMutated = false;
 	let reconcileCommitted = false;
 	try {
@@ -1378,7 +1381,7 @@ export async function attachMaintainedDerivation(
 			// the reconcile resolves the reshaped backing. Mirrors
 			// reshapeBackingInPlace's pre batch; ops address columns by name.
 			for (const op of reshapePlan.preReconcileOps) {
-				current = await module.alterTable!(db, schemaName, name, reshapeOpToChange(op));
+				current = await reshapeThroughModule(db, module, schemaName, name, current, op);
 				moduleMutated = true;
 			}
 			live = schema.addTable(graftReshapedRecord(current, maintained));
@@ -1456,7 +1459,7 @@ export async function attachMaintainedDerivation(
 			// EACH op so a mid-batch throw cannot strand catalog/module divergence.
 			await db._commitConnectionEarly(conn, () => { reconcileCommitted = true; });
 			for (const op of reshapePlan.postReconcileOps) {
-				current = await module.alterTable!(db, schemaName, name, reshapeOpToChange(op));
+				current = await reshapeThroughModule(db, module, schemaName, name, current, op);
 				live = schema.addTable(graftReshapedRecord(current, maintained));
 			}
 		}
@@ -2654,6 +2657,29 @@ function reshapeOpToChange(op: ReshapeColumnOp): SchemaChangeInfo {
 }
 
 /**
+ * Runs one reshape op through the backing module and returns its answer with the verification
+ * state of `before` (the record the op applied to) carried onto it, as every ALTER arm does
+ * (`carryConstraintVerification`). The maintained table's own CHECK and foreign-key state rides
+ * the record; its NOT NULL doubt is the derivation's (`unverifiedNotNull`), which the caller
+ * grafts back. A retype or recollation here marks nothing: the reshape re-checks the declared
+ * constraints over the rebuilt rows under the new attributes (`previewReshapedColumns`).
+ */
+async function reshapeThroughModule(
+	db: Database,
+	module: AnyVirtualTableModule,
+	schemaName: string,
+	name: string,
+	before: TableSchema,
+	op: ReshapeColumnOp,
+): Promise<TableSchema> {
+	if (!module.alterTable) {
+		throw new QuereusError(`Internal error: backing module of '${schemaName}.${name}' lost its alterTable hook mid-reshape`, StatusCode.INTERNAL);
+	}
+	const change = reshapeOpToChange(op);
+	return carryConstraintVerification(before, await module.alterTable(db, schemaName, name, change), change);
+}
+
+/**
  * Rebuild a maintained-table catalog record from the backing module's post-reshape
  * `TableSchema`. `module.alterTable` returns ONLY the physical column shape — it
  * tracks neither the catalog-only `derivation` nor the catalog-only `tags`, so a
@@ -2846,7 +2872,7 @@ async function reshapeBackingInPlace(
 	// not be threaded by index; track only the latest.
 	let current: TableSchema = backing;
 	for (const op of plan.preReconcileOps) {
-		current = await module.alterTable(db, mv.schemaName, mv.name, reshapeOpToChange(op));
+		current = await reshapeThroughModule(db, module, mv.schemaName, mv.name, current, op);
 	}
 
 	// Re-register the reshaped schema with the (shape-updated) derivation BEFORE the
@@ -2890,7 +2916,7 @@ async function reshapeBackingInPlace(
 	// the commit, with nothing written. A tighten-NOT-NULL is deliberately NOT
 	// previewed and keeps validating right here — see previewReshapedColumns.
 	for (const op of plan.postReconcileOps) {
-		current = await module.alterTable(db, mv.schemaName, mv.name, reshapeOpToChange(op));
+		current = await reshapeThroughModule(db, module, mv.schemaName, mv.name, current, op);
 		live = schema.addTable(graftReshapedRecord(current, mv));
 	}
 
@@ -3467,12 +3493,13 @@ async function renameShiftedBackingColumns(
 				StatusCode.UNSUPPORTED,
 			);
 		}
-		current = await module.alterTable(db, mv.schemaName, backing.name, {
+		const change: SchemaChangeInfo = {
 			type: 'renameColumn',
 			oldName: liveCol.name,
 			newName,
 			newColumnDefAst: columnSchemaToColumnDef(liveCol, newName),
-		});
+		};
+		current = carryConstraintVerification(current, await module.alterTable(db, mv.schemaName, backing.name, change), change);
 	}
 	if (current !== backing) {
 		// The module's alterTable returns a fresh TableSchema that does NOT carry

@@ -15,7 +15,9 @@ import { assertDdlTransactionPolicy } from './ddl-transaction-policy.js';
 import { describeAddCheck } from '../../vtab/rollback-states.js';
 import { emitAlterSchemaEvent } from './alter-schema-event.js';
 import { withStatementScopedSchemaEvents } from './ddl-event-scope.js';
-import { withEngineGeneratedColumnGraph } from './alter-table.js';
+import { carryOntoAlterResult, unscannedAddedConstraint, withEngineGeneratedColumnGraph } from './alter-table.js';
+import { carryConstraintVerification } from '../../schema/constraint-verification.js';
+import type { SchemaChangeInfo } from '../../vtab/module.js';
 
 const log = createLogger('runtime:emit:add-constraint');
 
@@ -119,10 +121,12 @@ async function runAddCheckEngineSide(
 	await rejectCheckViolatedByExistingRows(rctx.db, tableSchema, constraintSchema, describeAddCheck(declaredName));
 
 	const updatedConstraints = [...tableSchema.checkConstraints, constraintSchema];
-	const updatedTableSchema: TableSchema = {
+	// Built from the registered record, so the state of every other constraint is already
+	// here; the carry only adds the mark for a CHECK an unwind put back unscanned.
+	const updatedTableSchema = carryConstraintVerification(tableSchema, {
 		...tableSchema,
 		checkConstraints: Object.freeze(updatedConstraints),
-	};
+	}, undefined, unscannedAddedConstraint(rctx.db, 'check', constraintSchema.name, rctx.db._isSchemaUnwinding()));
 
 	const registeredSchema = schema.addTable(updatedTableSchema);
 
@@ -271,14 +275,14 @@ async function runAddConstraintViaModule(
 
 	// `ddl` marks this call as the statement's own action — unlike the per-inline-constraint
 	// installs `runAddColumn` makes through the same arm, which pass none and stay silent.
-	const updatedTableSchema = await module.alterTable(
-		rctx.db,
-		tableSchema.schemaName,
-		tableSchema.name,
-		{ type: 'addConstraint', constraint, ddl: sql, ...(rctx.db._isSchemaUnwinding() ? { restoring: true as const } : {}) },
-	);
+	const restoring = rctx.db._isSchemaUnwinding();
+	const change: SchemaChangeInfo = { type: 'addConstraint', constraint, ddl: sql, ...(restoring ? { restoring: true as const } : {}) };
+	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change);
 
-	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db, updatedTableSchema));
+	// What the module's scan did not judge — a foreign key with `foreign_keys` off, anything an
+	// unwind restores — is registered unverified.
+	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db, carryOntoAlterResult(
+		rctx.db, tableSchema, updatedTableSchema, change, unscannedAddedConstraint(rctx.db, constraint.type, constraint.name, restoring))));
 
 	rctx.db.schemaManager.getChangeNotifier().notifyChange({
 		type: 'table_modified',

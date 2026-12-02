@@ -218,13 +218,20 @@ describe('ALTER TABLE ADD CONSTRAINT', () => {
 			await db.exec('insert into child values (3, 77)');
 		});
 
-		it('skips validation when pragma foreign_keys = false', async () => {
+		it('skips validation when pragma foreign_keys = false, and registers the key unverified', async () => {
 			await db.exec('pragma foreign_keys = false');
 			await db.exec('create table child (id integer primary key, pa integer)');
 			await db.exec('insert into child values (1, 99)'); // orphan, but unvalidated
 
-			// The add succeeds despite the orphan (no validating scan).
+			// The add succeeds despite the orphan (no validating scan)...
 			await db.exec('alter table child add constraint fk_pa foreign key (pa) references parent(pid)');
+
+			// ...so nothing is known about the stored rows, and with enforcement back on the
+			// anti-join still finds the orphan rather than folding to empty through the key.
+			await db.exec('pragma foreign_keys = true');
+			expect(await db.get(`select verified from foreign_key_info('child')`)).to.deep.equal({ verified: 0 });
+			expect(await db.get('select count(*) as n from child where not exists (select 1 from parent where parent.pid = child.pa)'))
+				.to.deep.equal({ n: 1 });
 		});
 	});
 

@@ -103,3 +103,49 @@ select name from t_idem order by name;
 → [{"name":"a"},{"name":"B"}]
 
 drop table t_idem;
+
+-- ===================================
+-- 6. A recollated column's CHECK is no longer known to hold.
+-- ===================================
+-- 'A' satisfies the CHECK under NOCASE and breaks it under BINARY, and SET COLLATE
+-- re-checks no CHECK. Were the CHECK still trusted, `x = 'A'` would contradict its
+-- domain and fold to an empty result although the row is there.
+
+create table t_ck (id integer primary key, x text collate nocase check (x in ('a', 'b')));
+insert into t_ck values (1, 'A');
+
+select verified from check_constraint_info('t_ck');
+→ [{"verified":1}]
+
+alter table t_ck alter column x set collate binary;
+
+select verified from check_constraint_info('t_ck');
+→ [{"verified":0}]
+
+select count(*) as n from t_ck where x = 'A';
+→ [{"n":1}]
+
+drop table t_ck;
+
+-- A foreign key on another table that references the recollated column is no longer
+-- known to hold either: 'A' had a parent under NOCASE and has none under BINARY. Were
+-- the key still trusted, the anti-join would fold to empty through it.
+
+create table p_rc (id integer primary key, k text collate nocase unique);
+create table c_rc (id integer primary key, k text null references p_rc(k));
+insert into p_rc values (1, 'a');
+insert into c_rc values (1, 'A');
+
+select verified from foreign_key_info('c_rc');
+→ [{"verified":1}]
+
+alter table p_rc alter column k set collate binary;
+
+select verified from foreign_key_info('c_rc');
+→ [{"verified":0}]
+
+select count(*) as n from c_rc where not exists (select 1 from p_rc where p_rc.k = c_rc.k);
+→ [{"n":1}]
+
+drop table c_rc;
+drop table p_rc;

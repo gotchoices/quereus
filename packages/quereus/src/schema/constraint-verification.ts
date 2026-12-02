@@ -2,6 +2,10 @@ import { QuereusError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
 import { createLogger } from '../common/logger.js';
 import { expressionToString } from '../emit/ast-stringify.js';
+import { normalizeCollationName } from '../util/comparison.js';
+import { traverseAst } from '../parser/visitor.js';
+import type { Expression } from '../parser/ast.js';
+import type { SchemaChangeInfo } from '../vtab/module.js';
 import type { ColumnSchema } from './column.js';
 import type { ForeignKeyConstraintSchema, RowConstraintSchema, TableSchema } from './table.js';
 
@@ -30,6 +34,24 @@ export interface ConstraintVerificationChange {
 export interface UnverifiedConstraintTargets {
 	readonly checks?: readonly RowConstraintSchema[];
 	readonly foreignKeys?: readonly ForeignKeyConstraintSchema[];
+}
+
+/**
+ * What one ALTER let past the stored rows unchecked — the marks
+ * {@link carryConstraintVerification} adds on top of the state it carries. Names are stored
+ * names, matched case-insensitively against the module's answer.
+ */
+export interface UnscannedByChange {
+	/** CHECKs the change installed without scanning the stored rows. */
+	readonly checks?: readonly string[];
+	/** Foreign keys the change installed without scanning the stored rows. */
+	readonly foreignKeys?: readonly string[];
+	/**
+	 * Columns whose stored values or comparison the change altered with nothing re-checked (a
+	 * converting retype, a recollation): every CHECK whose expression names one, and every
+	 * foreign key whose child columns include one, is marked.
+	 */
+	readonly recomparedColumns?: readonly string[];
 }
 
 /** A CHECK or a foreign key: the constraint kinds whose state is the `unverified` field. */
@@ -91,6 +113,150 @@ export function foreignKeyMarkPending(table: TableSchema, fk: ForeignKeyConstrai
 		if (live[index].unverified !== true) pending = true;
 	});
 	return pending;
+}
+
+/**
+ * The record to register after `change`: `result` (the module's `alterTable` answer) with the
+ * verification state of `live` (the record registered before the change) carried onto it, plus
+ * the marks `unscanned` names. A NOT NULL column, CHECK or foreign key of `result` is unverified
+ * when `result` says so (a module may always add doubt), when its counterpart in `live` — the
+ * same name, through the change's own rename for `renameColumn` / `renameConstraint` — is
+ * declared and unverified, or when `unscanned` covers it. An item with no declared counterpart
+ * takes `result`'s state: that is what a change re-establishes (the constraint `addConstraint`
+ * added and scanned, the column `addColumn` added, the NOT NULL `alterColumn { setNotNull }`
+ * newly set). An item the change dropped is not in `result`, so it vanishes.
+ *
+ * So a module's answer cannot clear doubt the engine holds for an item the change did not
+ * re-establish; a module that validated one calls `SchemaManager.setConstraintVerification`
+ * (inside its `alterTable` is fine: `live` is read after it returns). Returns `result` itself
+ * when nothing differs. See docs/module-capabilities.md § Constraint verification state.
+ *
+ * NOTE: declined alternative — each module adopting the registered record into its own copy
+ * (the store already refreshes its copy on `table_modified`). That needs the same code in every
+ * module, third-party ones included, and one that forgets it fails toward a wrong result; one
+ * carry at the registration seam covers them all.
+ */
+export function carryConstraintVerification(
+	live: TableSchema,
+	result: TableSchema,
+	change?: SchemaChangeInfo,
+	unscanned?: UnscannedByChange,
+): TableSchema {
+	const recompared = recomparedColumnsOf(result, unscanned?.recomparedColumns);
+	const readsRecompared = (check: RowConstraintSchema): boolean =>
+		recompared !== undefined && recompared.names.some(name => expressionNamesColumn(check.expr, name));
+	const includesRecompared = (fk: ForeignKeyConstraintSchema): boolean =>
+		recompared !== undefined && fk.columns.some(index => recompared.indices.has(index));
+	const constraintRename = change?.type === 'renameConstraint' ? change : undefined;
+	return applyPositionalChange(result, {
+		notNull: carriedNotNullEdits(live, result, change?.type === 'renameColumn' ? change : undefined),
+		checks: carriedEdits(live.checkConstraints, result.checkConstraints, constraintRename, sameCheckBody,
+			lowerNameSet(unscanned?.checks), readsRecompared),
+		foreignKeys: carriedEdits(live.foreignKeys ?? NO_FOREIGN_KEYS, result.foreignKeys ?? NO_FOREIGN_KEYS, constraintRename,
+			foreignKeyBodyMatcher(live), lowerNameSet(unscanned?.foreignKeys), includesRecompared),
+	}) ?? result;
+}
+
+/**
+ * Whether a column's stored values or the way they compare differ between `before` and `after`
+ * (a retype to another logical type, a recollation). An alias retype (`varchar(50)` over TEXT)
+ * resolves to the same logical type and changes neither.
+ */
+export function columnRecompared(before: ColumnSchema, after: ColumnSchema): boolean {
+	return before.logicalType !== after.logicalType || normalizeCollationName(before.collation) !== normalizeCollationName(after.collation);
+}
+
+/** What a rename change maps: the name in `result` → the name the item had in `live`. */
+interface RenameMapping {
+	readonly oldName: string;
+	readonly newName: string;
+}
+
+function liveNameOf(name: string, rename: RenameMapping | undefined): string {
+	return rename && rename.newName.toLowerCase() === name.toLowerCase() ? rename.oldName : name;
+}
+
+function carriedNotNullEdits(live: TableSchema, result: TableSchema, rename: RenameMapping | undefined): StateEdit[] | undefined {
+	let edits: StateEdit[] | undefined;
+	result.columns.forEach((column, index) => {
+		if (!column.notNull || column.notNullUnverified === true) return;
+		const liveIndex = live.columnIndexMap.get(liveNameOf(column.name, rename).toLowerCase());
+		const before = liveIndex === undefined ? undefined : live.columns[liveIndex];
+		if (before?.notNull && before.notNullUnverified === true) (edits ??= []).push([index, false]);
+	});
+	return edits;
+}
+
+function carriedEdits<T extends VerifiableConstraint>(
+	live: ReadonlyArray<T>,
+	result: ReadonlyArray<T>,
+	rename: RenameMapping | undefined,
+	sameBody: (a: T, b: T) => boolean,
+	unscanned: ReadonlySet<string> | undefined,
+	readsRecompared: (constraint: T) => boolean,
+): StateEdit[] | undefined {
+	let edits: StateEdit[] | undefined;
+	result.forEach((constraint, index) => {
+		if (constraint.unverified === true) return;
+		const unscannedHere = constraint.name !== undefined && unscanned?.has(constraint.name.toLowerCase()) === true;
+		if (unscannedHere || readsRecompared(constraint) || heldUnverified(live, constraint, rename, sameBody)) {
+			(edits ??= []).push([index, false]);
+		}
+	});
+	return edits;
+}
+
+/** Whether `constraint` (from the module's answer) is unverified on the live record. */
+function heldUnverified<T extends VerifiableConstraint>(
+	live: ReadonlyArray<T>,
+	constraint: T,
+	rename: RenameMapping | undefined,
+	sameBody: (a: T, b: T) => boolean,
+): boolean {
+	if (constraint.name !== undefined) {
+		const index = indexOfNamed(live, liveNameOf(constraint.name, rename));
+		return index >= 0 && live[index].unverified === true;
+	}
+	// NOTE: every stored CHECK and foreign key is named (the auto-name mints), so this body match
+	// is a fallback only. It compares a foreign key's child columns by position, which a column
+	// added or dropped by the same change shifts; if unnamed stored constraints ever appear,
+	// compare child columns by name.
+	let unverified = false;
+	visitLiveMatches(live, constraint, sameBody, index => {
+		if (live[index].unverified === true) unverified = true;
+	});
+	return unverified;
+}
+
+function lowerNameSet(names: readonly string[] | undefined): ReadonlySet<string> | undefined {
+	return names && names.length > 0 ? new Set(names.map(name => name.toLowerCase())) : undefined;
+}
+
+/** The columns of `table` that `names` resolves to, by position and by stored name. */
+function recomparedColumnsOf(table: TableSchema, names: readonly string[] | undefined): { readonly indices: ReadonlySet<number>; readonly names: readonly string[] } | undefined {
+	if (!names || names.length === 0) return undefined;
+	const indices = new Set<number>();
+	for (const name of names) {
+		const index = table.columnIndexMap.get(name.toLowerCase());
+		if (index !== undefined) indices.add(index);
+	}
+	return { indices, names: [...indices].map(index => table.columns[index].name) };
+}
+
+/**
+ * Whether `expr` names `columnName` anywhere, by bare name alone. Errs toward yes — a like-named
+ * column of a subquery's own source, or a context variable of that name, counts — which only
+ * marks an extra CHECK unverified; a miss would leave one trusted that no longer holds.
+ */
+function expressionNamesColumn(expr: Expression, columnName: string): boolean {
+	const lower = columnName.toLowerCase();
+	let found = false;
+	traverseAst(expr, {
+		enterNode: () => !found,
+		visitColumn: column => { if (column.name.toLowerCase() === lower) found = true; },
+		visitIdentifier: identifier => { if (identifier.name.toLowerCase() === lower) found = true; },
+	});
+	return found;
 }
 
 function applyPositionalChange(table: TableSchema, change: PositionalChange): TableSchema | undefined {

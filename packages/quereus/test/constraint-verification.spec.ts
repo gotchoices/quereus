@@ -211,6 +211,19 @@ describe('Constraint verification state', () => {
 		expect(isStale('mk')).to.equal(false);
 	});
 
+	it('keeps a set state across later ALTERs the memory module answers from its own copy', async () => {
+		await db.exec('create table p (id integer primary key)');
+		await db.exec('create table c (id integer primary key, pid integer not null, n integer null, constraint fk_p foreign key (pid) references p(id))');
+		db.schemaManager.setConstraintVerification('main', 'c', { notNull: { pid: false }, foreignKeys: { fk_p: false } });
+		await db.exec('alter table c add column z integer null');
+		await db.exec('alter table c rename constraint fk_p to fk_parent');
+		await db.exec('alter table c rename column pid to parent_id');
+		await db.exec('alter table c alter column n set not null');
+		expect(await rows(`select name, verified from foreign_key_info('c')`)).to.deep.equal([{ name: 'fk_parent', verified: 0 }]);
+		expect(await rows(`select name, notnull_verified from table_info('c') where name in ('parent_id', 'n') order by name`))
+			.to.deep.equal([{ name: 'n', notnull_verified: 1 }, { name: 'parent_id', notnull_verified: 0 }]);
+	});
+
 	it('registers the state a module returns from alterTable', async () => {
 		db.registerModule('unfilled', new UnfilledAddColumnModule());
 		await db.exec('create table u (id integer primary key) using unfilled');

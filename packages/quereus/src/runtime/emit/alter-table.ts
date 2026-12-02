@@ -7,8 +7,9 @@ import { createRowSlot } from '../context-helpers.js';
 import { QuereusError, RelationNotFoundError } from '../../common/errors.js';
 import { type SqlValue, type Row, type SubProgram, StatusCode } from '../../common/types.js';
 import { createLogger } from '../../common/logger.js';
-import type { TableSchema, PrimaryKeyColumnDefinition, IndexSchema } from '../../schema/table.js';
-import type { AnyVirtualTableModule, TagChangeInfo, TagChangeTarget, TagEdit } from '../../vtab/module.js';
+import type { TableSchema, PrimaryKeyColumnDefinition, IndexSchema, ForeignKeyConstraintSchema } from '../../schema/table.js';
+import type { AnyVirtualTableModule, SchemaChangeInfo, TagChangeInfo, TagChangeTarget, TagEdit } from '../../vtab/module.js';
+import { carryConstraintVerification, columnRecompared, type UnscannedByChange } from '../../schema/constraint-verification.js';
 import { tagChangeEventShape } from '../../vtab/alter-event-shape.js';
 import { buildColumnIndexMap, withGeneratedColumnGraph, requireVtabModule, resolveNamedConstraintClass, namedConstraintExists, assertConstraintNameFree, validateCollationForType, columnDefToSchema, columnSchemaToColumnDef, collectTableConstraintNames, isAutoConstraintName } from '../../schema/table.js';
 import { validateForeignKeyCollations, buildForeignKeyConstraintSchema, buildCheckConstraintSchema, extractColumnLevelCheckConstraints, extractColumnLevelForeignKeys, extractColumnLevelUniqueConstraints, validateRowInvariantChecksOverExistingRows } from '../../schema/constraint-builder.js';
@@ -74,6 +75,50 @@ function qualifyTableName(schemaName: string | undefined, tableName: string): st
  */
 export function withEngineGeneratedColumnGraph(db: Database, returned: TableSchema): TableSchema {
 	return withGeneratedColumnGraph(returned, buildColumnSourceResolver(db));
+}
+
+/**
+ * A module's `alterTable` answer for `change` with the constraint verification state of the
+ * record registered for `tableSchema` carried onto it ({@link carryConstraintVerification}).
+ * Every arm registers an `alterTable` answer through this, or through the carry itself where
+ * it threads several answers before registering. The registered record is read after the module
+ * returned, so a state the module set from inside its `alterTable` counts.
+ */
+export function carryOntoAlterResult(
+	db: Database,
+	tableSchema: TableSchema,
+	returned: TableSchema,
+	change: SchemaChangeInfo | undefined,
+	unscanned?: UnscannedByChange,
+): TableSchema {
+	const live = db.schemaManager.getTable(tableSchema.schemaName, tableSchema.name) ?? tableSchema;
+	return carryConstraintVerification(live, returned, change, unscanned);
+}
+
+/**
+ * The constraint an `addConstraint` call installs with no scan of the stored rows, in the form
+ * {@link carryConstraintVerification} takes: a foreign key added while `foreign_keys` is off
+ * (neither the engine's key-arity gate nor the module's orphan scan runs), and any CHECK or
+ * foreign key put back by a failed `apply schema`'s unwind (`restoring`), which judges nothing.
+ *
+ * NOTE: accepted tradeoff — a constraint restored by a failed apply comes back unverified even if
+ * it was verified before. Its pre-apply state is not in the undo journal (the undo is SQL rendered
+ * from the catalog, which excludes the state); capturing it there was weighed against how rarely
+ * an apply fails after dropping a constraint. Revisit if that shows up in practice, or if a way to
+ * verify a constraint again is not built.
+ */
+export function unscannedAddedConstraint(
+	db: Database,
+	kind: AST.TableConstraint['type'],
+	storedName: string | undefined,
+	restoring: boolean,
+): UnscannedByChange | undefined {
+	if (storedName === undefined) return undefined;
+	if (kind === 'foreignKey' && (restoring || !db.options.getBooleanOption('foreign_keys'))) {
+		return { foreignKeys: [storedName] };
+	}
+	if (kind === 'check' && restoring) return { checks: [storedName] };
+	return undefined;
 }
 
 export function emitAlterTable(plan: AlterTableNode, ctx: EmissionContext): Instruction {
@@ -446,13 +491,9 @@ async function runRenameColumn(
 	let updatedTableSchema: TableSchema;
 
 	if (module.alterTable) {
-		updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, {
-			type: 'renameColumn',
-			oldName,
-			newName,
-			newColumnDefAst: newColumnDef,
-			ddl: sql,
-		});
+		const change: SchemaChangeInfo = { type: 'renameColumn', oldName, newName, newColumnDefAst: newColumnDef, ddl: sql };
+		updatedTableSchema = carryOntoAlterResult(rctx.db, tableSchema,
+			await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change), change);
 	} else {
 		// Schema-only rename (no data-level changes needed for rename)
 		const updatedCols = tableSchema.columns.map((c, i) =>
@@ -888,12 +929,9 @@ async function runAddColumn(
 		// failed one announces any: this call is not the end of the statement, so a failure in
 		// the inline-constraint installs below leaves this announcement already batched. The
 		// statement-scoped retraction wrapped around the whole arm dispatch is what removes it.
-		updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, {
-			type: 'addColumn',
-			columnDef,
-			backfillEvaluator,
-			ddl: sql,
-		});
+		const change: SchemaChangeInfo = { type: 'addColumn', columnDef, backfillEvaluator, ddl: sql };
+		updatedTableSchema = carryOntoAlterResult(rctx.db, tableSchema,
+			await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change), change);
 
 		// Events this transaction already batched for the table still describe the
 		// pre-ADD column set; insert the backfilled value at the new slot so a listener
@@ -1025,11 +1063,15 @@ async function runAddColumn(
 			// Deliberately NO `ddl`: this is an engine-internal sub-step of the ADD COLUMN
 			// statement, so an emitter-backed module must announce nothing for it — the
 			// statement's one event rode the `addColumn` call above.
-			const withConstraint = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, {
-				type: 'addConstraint',
-				constraint,
-			});
-			current = withEngineGeneratedColumnGraph(rctx.db, withConstraint);
+			//
+			// Each answer is built from the module's own copy, so the verification state `current`
+			// holds (the registered record's, carried onto the column-only answer) is carried
+			// forward too. The module scans each install (none is an unwind restore), except a
+			// foreign key while `foreign_keys` is off.
+			const change: SchemaChangeInfo = { type: 'addConstraint', constraint };
+			const withConstraint = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change);
+			current = withEngineGeneratedColumnGraph(rctx.db, carryConstraintVerification(current, withConstraint, change,
+				unscannedAddedConstraint(rctx.db, constraint.type, installedName, false)));
 			if (installedName !== undefined) installedConstraintNames.push(installedName);
 		}
 
@@ -1333,11 +1375,9 @@ async function runDropColumn(
 		);
 	}
 
-	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, {
-		type: 'dropColumn',
-		columnName,
-		ddl: sql,
-	});
+	const change: SchemaChangeInfo = { type: 'dropColumn', columnName, ddl: sql };
+	const updatedTableSchema = carryOntoAlterResult(rctx.db, tableSchema,
+		await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change), change);
 
 	// Events this transaction already batched for the table still carry the pre-drop
 	// arity; drop the slot so a listener at commit pairs value i with column i of the
@@ -1415,13 +1455,11 @@ async function runDropConstraint(
 		);
 	}
 
-	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, {
-		type: 'dropConstraint',
-		constraintName,
-		ddl: sql,
-	});
+	const change: SchemaChangeInfo = { type: 'dropConstraint', constraintName, ddl: sql };
+	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change);
 
-	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db, updatedTableSchema));
+	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db,
+		carryOntoAlterResult(rctx.db, tableSchema, updatedTableSchema, change)));
 
 	rctx.db.schemaManager.getChangeNotifier().notifyChange({
 		type: 'table_modified',
@@ -1496,14 +1534,11 @@ async function runRenameConstraint(
 		);
 	}
 
-	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, {
-		type: 'renameConstraint',
-		oldName,
-		newName,
-		ddl: sql,
-	});
+	const change: SchemaChangeInfo = { type: 'renameConstraint', oldName, newName, ddl: sql };
+	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change);
 
-	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db, updatedTableSchema));
+	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db,
+		carryOntoAlterResult(rctx.db, tableSchema, updatedTableSchema, change)));
 
 	rctx.db.schemaManager.getChangeNotifier().notifyChange({
 		type: 'table_modified',
@@ -1634,7 +1669,7 @@ async function runAlterColumn(
 		);
 	}
 
-	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, {
+	const change: SchemaChangeInfo = {
 		type: 'alterColumn',
 		columnName: action.columnName,
 		setNotNull: action.setNotNull,
@@ -1642,7 +1677,8 @@ async function runAlterColumn(
 		setDefault: action.setDefault,
 		setCollation: action.setCollation,
 		ddl: sql,
-	});
+	};
+	const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change);
 
 	// Events this transaction already batched still carry the PRE-conversion value at
 	// the altered column (`SET DATA TYPE`'s normalization, `SET NOT NULL`'s null →
@@ -1661,7 +1697,15 @@ async function runAlterColumn(
 		);
 	}
 
-	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db, updatedTableSchema));
+	// A converting retype or a recollation changes what the stored values are or how they
+	// compare, and nothing above re-ran a CHECK or a foreign key over the result, so every one
+	// that reads the column is no longer known to hold.
+	const alteredIndex = updatedTableSchema.columnIndexMap.get(action.columnName.toLowerCase());
+	const recompared = alteredIndex !== undefined
+		&& columnRecompared(tableSchema.columns[colIndex], updatedTableSchema.columns[alteredIndex]);
+	const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db,
+		carryOntoAlterResult(rctx.db, tableSchema, updatedTableSchema, change,
+			recompared ? { recomparedColumns: [action.columnName] } : undefined)));
 
 	rctx.db.schemaManager.getChangeNotifier().notifyChange({
 		type: 'table_modified',
@@ -1670,6 +1714,7 @@ async function runAlterColumn(
 		oldObject: tableSchema,
 		newObject: registeredSchema,
 	});
+	if (recompared) markForeignKeysReferencingColumn(rctx.db, registeredSchema, alteredIndex);
 
 	// All four attribute forms (SET/DROP NOT NULL, SET DATA TYPE, SET/DROP DEFAULT,
 	// SET COLLATE) report the same `alter`/`column` shape — the event says which column
@@ -1683,6 +1728,22 @@ async function runAlterColumn(
 
 	log('Altered column %s.%s.%s', tableSchema.schemaName, tableSchema.name, action.columnName);
 	return null;
+}
+
+/**
+ * Marks unverified every foreign key whose parent columns include column `columnIndex` of
+ * `parent` (its registered record), on whichever table holds it — another table, or `parent`
+ * itself for a self-reference from another of its columns. For a key column whose values or
+ * comparison changed with no child re-checked against it.
+ */
+function markForeignKeysReferencingColumn(db: Database, parent: TableSchema, columnIndex: number): void {
+	const name = parent.columns[columnIndex].name.toLowerCase();
+	const referencesColumn = (fk: ForeignKeyConstraintSchema): boolean =>
+		fk.referencedColumnNames && fk.referencedColumnNames.length > 0
+			? fk.referencedColumnNames.some(referenced => referenced.toLowerCase() === name)
+			: parent.primaryKeyDefinition.some(pk => pk.index === columnIndex);
+	db.schemaManager._markForeignKeysUnverified(
+		db.schemaManager.getReferencingForeignKeys(parent.schemaName, parent.name).filter(({ fk }) => referencesColumn(fk)));
 }
 
 /**
@@ -1762,8 +1823,9 @@ async function runTagEdit(
 
 	// A tag edit moves no value, so `ANALYZE`'s numbers stay correct, and a module that builds
 	// its return from its own stored view must not discard them and change query plans.
+	// A tag edit re-establishes nothing, so every verification state carries.
 	const registered = schema.addTable({
-		...withEngineGeneratedColumnGraph(rctx.db, returned),
+		...withEngineGeneratedColumnGraph(rctx.db, carryOntoAlterResult(rctx.db, live, returned, undefined)),
 		statistics: returned.statistics ?? live.statistics,
 	});
 
@@ -1985,10 +2047,8 @@ async function runAlterPrimaryKey(
 	if (module.alterTable) {
 		try {
 			const schemaChangePk = newPkDef.map(pk => ({ index: pk.index, desc: pk.desc ?? false }));
-			const updatedTableSchema = await module.alterTable(
-				rctx.db, tableSchema.schemaName, tableSchema.name,
-				{ type: 'alterPrimaryKey', newPkColumns: schemaChangePk, ddl: sql },
-			);
+			const change: SchemaChangeInfo = { type: 'alterPrimaryKey', newPkColumns: schemaChangePk, ddl: sql };
+			const updatedTableSchema = await module.alterTable(rctx.db, tableSchema.schemaName, tableSchema.name, change);
 
 			// Events this transaction already recorded identify their rows by the RETIRED
 			// key; re-derive each from its own row image so the commit delivers every event
@@ -2007,7 +2067,8 @@ async function runAlterPrimaryKey(
 			rctx.db._getEventEmitter().rekeyBatchedDataEvents(
 				tableSchema.schemaName, tableSchema.name, oldPkIndices, newPkIndices);
 
-			const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db, updatedTableSchema));
+			const registeredSchema = schema.addTable(withEngineGeneratedColumnGraph(rctx.db,
+				carryOntoAlterResult(rctx.db, tableSchema, updatedTableSchema, change)));
 			rctx.db.schemaManager.getChangeNotifier().notifyChange({
 				type: 'table_modified',
 				schemaName: tableSchema.schemaName,
@@ -2133,16 +2194,21 @@ async function rebuildTableWithNewShape(
 
 	await rebuildViaShadowTable(rctx, tableSchema, newPkDef);
 
-	const finalSchema = schema.getTable(tableName);
-	if (finalSchema) {
-		rctx.db.schemaManager.getChangeNotifier().notifyChange({
-			type: 'table_modified',
-			schemaName,
-			objectName: tableName,
-			oldObject: tableSchema,
-			newObject: finalSchema,
-		});
-	}
+	// The rebuilt table was created from DDL, so it starts with every constraint verified, and
+	// its row copy (`skipRowChecks`) marked nothing; but its rows are the original's rows, so
+	// they are known to satisfy exactly what the original's were. Matched by name: the shadow's
+	// DDL renders the original's columns and constraints under their own names.
+	const rebuilt = schema.getTable(tableName);
+	if (!rebuilt) return;
+	const carried = carryConstraintVerification(tableSchema, rebuilt);
+	const finalSchema = carried === rebuilt ? rebuilt : schema.addTable(carried);
+	rctx.db.schemaManager.getChangeNotifier().notifyChange({
+		type: 'table_modified',
+		schemaName,
+		objectName: tableName,
+		oldObject: tableSchema,
+		newObject: finalSchema,
+	});
 }
 
 /**

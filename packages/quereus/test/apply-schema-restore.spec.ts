@@ -882,6 +882,8 @@ describe('apply schema restores the catalog when a migration fails partway', () 
 			await db.exec('pragma foreign_keys = false');
 			await db.exec('insert into t values (1, 10, 1), (2, 20, 1)');
 			await db.exec('pragma foreign_keys = true');
+			// What the unchecked insert leaves known about the rows (idempotent once such writes mark it).
+			db.schemaManager.setConstraintVerification('main', 't', { foreignKeys: { fk: false } });
 			await db.exec(`declare schema main { table p { id INTEGER PRIMARY KEY } ${rekeyedT(`, ${fk}`)} }`);
 			expect(await planOf(db)).to.have.length(1);
 
@@ -889,6 +891,8 @@ describe('apply schema restores the catalog when a migration fails partway', () 
 
 			await expectAllRows();
 			expect(await planOf(db), 'the key did change').to.deep.equal([]);
+			expect(await rows(db, `select verified from foreign_key_info('t')`), 'the rebuilt table holds the same orphans')
+				.to.deep.equal([{ verified: 0 }]);
 		});
 	});
 
