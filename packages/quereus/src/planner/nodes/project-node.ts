@@ -38,12 +38,12 @@ export interface Projection {
  * For a bare {@link ColumnReferenceNode}, honor the type the SOURCE relation
  * publishes for that attribute id — `sourceTypeById` is built from
  * `source.getAttributes()` — rather than the column-ref's own captured
- * `columnType`. The captured type is stamped at *build* time from the base-table
- * column scope, so over an outer join it is stale: it ignores the null-extension
- * the join applied to the lookup side (`p.name` reads NOT NULL even though the
- * left-join output attribute is nullable). Trusting the source attribute makes
- * the projection's output nullability correct, which is what `deriveBackingShape`
- * stamps onto a materialized-view backing column.
+ * `columnType`. The captured type is stamped when the reference is resolved; a
+ * reference resolved through an outer join's output scope is already widened
+ * (`scopes/null-supplying.ts`), but one built against a source whose attributes a
+ * rule changed afterwards is not, and would announce a stale nullability. Trusting
+ * the source attribute keeps the projection's output nullability correct, which is
+ * what `deriveBackingShape` stamps onto a materialized-view backing column.
  *
  * Falls back to `projNode.getType()` when the attribute id is not present in the
  * source (e.g. a correlated reference to an outer relation) or for any non
