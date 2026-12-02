@@ -8,7 +8,7 @@ import type { ConstraintCheck } from '../nodes/constraint-check-node.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import { buildExpression } from './expression.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
-import { columnSchemaToScalarType } from '../type-utils.js';
+import { columnSchemaToScalarType, tableColumnReadType } from '../type-utils.js';
 import { foreignKeyColumnComparison } from '../analysis/comparison-collation.js';
 import { basisFksOverriddenByDivergentLensFk } from '../../schema/lens-fk-discovery.js';
 import * as AST from '../../parser/ast.js';
@@ -421,7 +421,8 @@ export function buildParentSideFKChecks(
 
 			const oldAttr = oldAttributes[tableColIndex];
 			if (oldAttr) {
-				const oldColumnType = columnSchemaToScalarType(tableColumn);
+				// OLD is a stored parent row, typed as a read of it (an unverified NOT NULL may hold NULL).
+				const oldColumnType = tableColumnReadType(tableSchema, tableColIndex);
 
 				constraintScope.registerSymbol(`old.${colNameLower}`, (exp, s) =>
 					new ColumnReferenceNode(s, exp as AST.ColumnExpr, oldColumnType, oldAttr.id, tableColIndex));

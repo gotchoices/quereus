@@ -678,7 +678,7 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 					// it. `empty()` sets cost/rows/`provablyEmpty` together.
 					return AccessPlanBuilder
 						.empty(new Array(request.filters.length).fill(true))
-						.setExplanation('Empty result (IS NULL on NOT NULL column)')
+						.setExplanation('Empty result (IS NULL on never-null column)')
 						.build();
 				}
 			}

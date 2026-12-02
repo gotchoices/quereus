@@ -108,6 +108,19 @@ describe('Maintained table over an unverified NOT NULL source', () => {
 		expect(await announced('select v from mt')).to.deep.equal([[true, true]]);
 	});
 
+	it('drop maintained on a stale table whose body no longer plans still finds the violating row', async () => {
+		await db.exec('create table mt (id integer primary key, v text) maintained as select id, v from src');
+		await reportViolator();
+		await db.exec('alter table src drop column v');
+		let error: unknown;
+		try {
+			await db.exec('alter table mt drop maintained');
+		} catch (e) {
+			error = e;
+		}
+		expect(String(error)).to.match(/column 'v' .*holds rows with no value/);
+	});
+
 	it('drop maintained over rows that keep the declaration leaves a verified table', async () => {
 		await db.exec('create table mt (id integer primary key, v text) maintained as select id, v from src');
 		await db.exec('alter table mt drop maintained');

@@ -110,7 +110,7 @@ The table's rows are its body's rows, so whether its NOT NULL holds over them is
 
 **A source that becomes NOT NULL later.** A source `alter column … set not null` on a module permitting grandfathered NULLs makes the body declare NOT NULL where it did not. The table goes stale like any shape change, and the next refresh tightens the column with the module's validating `setNotNull`. If stored rows hold NULL there, that refresh fails with the module's error and the table stays stale; dropping and recreating it succeeds.
 
-**Strict-lane backstop.** Under `QUEREUS_REPR_STRICT` every row image a maintenance write produces is checked for a NULL in a column the table declares NOT NULL and its body verifies (`assertDerivedNotNullHolds`). Such a NULL means the body's type promised more than its rows hold, which is a planner inference defect.
+**Strict-lane backstop.** Under `QUEREUS_REPR_STRICT` every row image a row-time or flush maintenance apply produces is checked (the create fill, refresh and attach reconcile are not) for a NULL in a column the table declares NOT NULL and its body verifies (`assertDerivedNotNullHolds`). Such a NULL means the body's type promised more than its rows hold, which is a planner inference defect.
 
 
 ### Backing-host capability
