@@ -1,4 +1,4 @@
-import type { RelationType, ScalarType } from '../../common/datatype.js';
+import { mergeNullability, withNullability, type NullabilityState, type RelationType, type ScalarType } from '../../common/datatype.js';
 import type { Scope } from '../scopes/scope.js';
 import { mergeSetOpAdvertisedType } from '../analysis/set-op-type-merge.js';
 import { PlanNode, type ScalarPlanNode, type ZeroAryRelationalNode, type Attribute, type PhysicalProperties } from './plan-node.js';
@@ -79,17 +79,16 @@ export class ValuesNode extends PlanNode implements ZeroAryRelationalNode {
   private mergedColumnType(index: number): ScalarType {
     const first = this.rows[0][index].getType();
     let logicalType = first.logicalType;
-    let nullable = first.nullable;
+    let nullability: NullabilityState = first;
     for (let r = 1; r < this.rows.length; r++) {
       // A ragged row is a user error, but `emitValues` is what reports it (with a
       // location); typing must not crash on the way there.
       const rowType = this.rows[r][index]?.getType();
       if (!rowType) continue;
       logicalType = mergeSetOpAdvertisedType(logicalType, rowType.logicalType);
-      nullable ||= rowType.nullable;
+      nullability = mergeNullability(nullability, rowType);
     }
-    if (logicalType === first.logicalType && nullable === first.nullable) return first;
-    return { ...first, logicalType, nullable };
+    return withNullability(logicalType === first.logicalType ? first : { ...first, logicalType }, nullability);
   }
 
   private buildAttributes(): Attribute[] {

@@ -1,7 +1,7 @@
 import type { Attribute, ConstantBinding, DomainConstraint, FunctionalDependency, InclusionDependency, MonotonicOnInfo, PhysicalProperties } from './plan-node.js';
 import type { JoinType, ExistenceColumnSpec } from './join-node.js';
 import { PlanNodeType } from './plan-node-type.js';
-import type { RelationType, ColRef, ColumnDef, ScalarType } from '../../common/datatype.js';
+import { nullSupplied, type RelationType, type ColRef, type ColumnDef, type ScalarType } from '../../common/datatype.js';
 import { BOOLEAN_TYPE } from '../../types/builtin-types.js';
 import {
 	addEquivalence, addFd,
@@ -120,6 +120,16 @@ export const EXISTENCE_FLAG_TYPE: ScalarType = {
 	isReadOnly: true,
 };
 
+/**
+ * An attribute or column as read from a side the operator pads with NULLs (an outer join's
+ * padded side, a zip branch absent for a key): its type made plainly nullable, dropping any
+ * declared NOT NULL (`nullSupplied`). The same object when nothing changes.
+ */
+export function nullSuppliedColumn<C extends { readonly type: ScalarType }>(column: C): C {
+	const type = nullSupplied(column.type);
+	return type === column.type ? column : { ...column, type };
+}
+
 /** Whether the join pads the left side with NULLs on an unmatched row (`right` / `full`). */
 export function leftIsNullSupplied(joinType: JoinType): boolean {
 	return joinType === 'right' || joinType === 'full';
@@ -143,11 +153,11 @@ export function buildJoinAttributes(
 	const attributes: Attribute[] = [];
 	const leftNullable = leftIsNullSupplied(joinType);
 	for (const attr of leftAttrs) {
-		attributes.push(leftNullable ? { ...attr, type: { ...attr.type, nullable: true } } : attr);
+		attributes.push(leftNullable ? nullSuppliedColumn(attr) : attr);
 	}
 	const rightNullable = rightIsNullSupplied(joinType);
 	for (const attr of rightAttrs) {
-		attributes.push(rightNullable ? { ...attr, type: { ...attr.type, nullable: true } } : attr);
+		attributes.push(rightNullable ? nullSuppliedColumn(attr) : attr);
 	}
 	// Existence flags are appended AFTER both sides — boolean NOT NULL, never
 	// marked nullable (the clean-boolean point), with their pre-minted stable ids.
@@ -191,8 +201,8 @@ export function buildJoinRelationType(
 	const leftNullable = leftIsNullSupplied(joinType);
 	const rightNullable = rightIsNullSupplied(joinType);
 	const combinedColumns = [
-		...leftType.columns.map(col => leftNullable ? { ...col, type: { ...col.type, nullable: true } } : col),
-		...rightType.columns.map(col => rightNullable ? { ...col, type: { ...col.type, nullable: true } } : col),
+		...leftType.columns.map(col => leftNullable ? nullSuppliedColumn(col) : col),
+		...rightType.columns.map(col => rightNullable ? nullSuppliedColumn(col) : col),
 		// Existence flags appended after both sides; never part of any join key.
 		...existenceColumns,
 	];

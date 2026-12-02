@@ -270,7 +270,7 @@ The narrowing touches announced nullability only. Keys, `isSet`, row constraints
 
 **Why it holds through optimization.** A statement's result type (`Statement.getColumnDefs`) and a materialized view's or maintained table's backing shape (`deriveBackingShape`) are read from the optimized plan. Rules move a filter (pushdown to one side of a join, merging two filters into one `and`) but keep it above the rows it filters, and nothing is pushed to the side an outer join pads. When a module claims `c is not null` handled, `rule-select-access-path` uses it for no seek key, so `reattachUnconsumedConstraints` puts it back in a filter above the scan. It drops the filter only when the column is declared NOT NULL on a module that does not grandfather NULLs (`columnNeverNullOnRead`), and then the column's type is already not null. A change that turns `is not null` into a seek bound must keep the announcement; a `NOTE:` at `reattachUnconsumedConstraints` says so.
 
-**Modules that grandfather NULLs.** Over a module declaring `permitsGrandfatheredNotNullViolators`, every column reads nullable, including one declared NOT NULL. A body that has to derive NOT NULL columns over such a module needs one `is not null` conjunct per copied column (`where id is not null and required is not null`). The same body derives the same shape over a module that does not grandfather, so one maintained-table declaration is accepted over both.
+**Modules that grandfather NULLs.** Over a module declaring `permitsGrandfatheredNotNullViolators`, every column reads nullable, including one declared NOT NULL (which keeps its declaration as `declaredNotNull`, see [§ Declared and verified nullability](#declared-and-verified-nullability); the shape check does not read it yet). A body that has to derive NOT NULL columns over such a module needs one `is not null` conjunct per copied column (`where id is not null and required is not null`). The same body derives the same shape over a module that does not grandfather, so one maintained-table declaration is accepted over both.
 
 #### Rejected alternatives
 
@@ -278,3 +278,34 @@ The narrowing touches announced nullability only. Keys, `isSet`, row constraints
 - `coalesce(c, …)` in the body. It narrows the type, but the projection is then a computed column rather than a pass-through one, so the derived key is lost.
 - Resolve select-list references through a scope narrowed by the `where` clause, so that `lower(s.name)` narrows too. Broader, but it changes the type captured by every reference above a `where`. Revisit when comparisons such as `c = 3` are recognized as rejecting NULL.
 - Announce result types from the plan as built rather than as optimized. Not needed while `is not null` is never consumed as a seek key; it becomes needed once a NULL-rejecting predicate can be consumed that way.
+
+## Declared and verified nullability
+
+A column's NOT NULL is two facts: what the declaration requires (the obligation), and whether the stored rows are known to meet it (verification). A module declaring `permitsGrandfatheredNotNullViolators` has the first without the second. `ScalarType` (`common/datatype.ts`) records both:
+
+| State | `nullable` | `declaredNotNull` |
+| --- | --- | --- |
+| declared and verified | `false` | ignored |
+| declared, unverified | `true` | `true` |
+| nullable | `true` | absent |
+
+`nullable` keeps its meaning, "a read may yield NULL", and every planner conclusion reads it alone: IS NULL folds, `count(x)`, UNIQUE promoted to a key, foreign-key and join reasoning, access paths, and the strict-mode check on announced types. `declaredNotNull` is the obligation, read as `declaresNotNull(type)`. It exists for a check that compares a declaration against a derived type (the maintained-table and materialized-view shape checks, the lens prover); none of them reads it yet. Only the helpers in `common/datatype.ts` (`nullSupplied`, `withNullability`, `mergeNullability`, `declaresNotNull`, `isUnverifiedNotNull`) touch the field.
+
+**Where it starts.** `tableColumnReadType` (`planner/type-utils.ts`) is the only source: a column declared NOT NULL that `columnNeverNullOnRead` says may read NULL. Write-side row images (`columnSchemaToScalarType`) never carry it.
+
+**How it propagates.**
+
+- Pass-through keeps it. A relational node that forwards its source's column type forwards the same object: filter, sort, limit, distinct, alias, CTE and CTE reference, view, subquery in FROM, window source columns, the preserved side of a join, a bare column in a projection, `x collate c`.
+- Null supply drops it. On the padded side of an outer join (and references resolved above it, `NullSupplyingScope`), in a scalar subquery that may find no row, and in a zip or fan-out branch that may be absent, NULL comes from the query's structure rather than a broken declaration, so each site calls `nullSupplied()`.
+- Merges combine both readings (`mergeNullability`). A set operation, VALUES rows, a union-all gather and a zip key are nullable when any input is, and declared NOT NULL only when every input declares it, verified or not.
+- Expressions drop it. Operators, `case`, `cast`, function calls, aggregates and window functions build a fresh type, so `v || 'x'` over an unverified `v` is plainly nullable. Sound, but stricter than necessary.
+- A filter that narrows `c` (§ Filters above) sets `nullable: false`, where the field is ignored: the filter removed the violating rows, so `c` is verified for that relation.
+- A recursive CTE types its columns from the base case, so the base case's state stands for the whole CTE. Copies that name fields one by one (the portable types in `planner/analysis/change-scope.ts`) drop it.
+
+**Why a propagation mistake cannot change a query answer.** No planner conclusion reads `declaredNotNull`. A site that wrongly keeps it can only make a later NOT NULL declaration compared against it pass, and the column derived that way reads "declared, unverified" itself, so the planner still treats it as nullable. A site that wrongly drops it only makes that comparison stricter.
+
+**Guard.** A `no-restricted-syntax` rule in `packages/quereus/eslint.config.mjs` refuses, outside `common/datatype.ts`, an object literal that spreads a value and sets `nullable` to anything but `false`. Widening a type by hand would keep the spread type's `declaredNotNull`; the rule makes that a lint failure.
+
+**Announced types.** `Statement.getColumnDefs()` and `getColumnType()` hand out the planner's `ScalarType`, so a caller sees `declaredNotNull: true` beside `nullable: true` on such a column ([usage-types.md](usage-types.md)).
+
+Rejected: a three-valued `nullable`, which breaks every plugin's type literal and forces a decision at each of the hundreds of sites that read the field, where keeping the boolean leaves every unexamined reader on the verified answer; and a side table keyed by attribute id, a second carrier for one fact that is lost wherever a type is copied without its attribute.

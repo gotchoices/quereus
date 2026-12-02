@@ -293,6 +293,8 @@ const hasEmail = await db.prepare(
 ).get();
 ```
 
+A prepared statement announces each result column's type (`stmt.getColumnDefs()[i].type`, or `stmt.getColumnType(i)`). `nullable: false` promises the column never yields NULL. A column declared NOT NULL on a module that does not verify its stored rows against that declaration (`permitsGrandfatheredNotNullViolators`) announces `nullable: true` together with `declaredNotNull: true`: the schema requires a value, but a stored row may still lack one. Trust `nullable` for what a read can return ([types-inference.md § Declared and verified nullability](types-inference.md#declared-and-verified-nullability)).
+
 ## Type Coercion
 
 Quereus follows SQL type coercion rules:

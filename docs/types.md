@@ -331,6 +331,8 @@ export interface ScalarType {
   typeClass: 'scalar';
   logicalType: LogicalType;
   nullable: boolean;
+  /** With nullable: true only — declared NOT NULL at the source, stored rows unverified. */
+  declaredNotNull?: boolean;
   collationName?: string;
   /** Provenance of collationName: 'explicit' | 'declared' | 'default' (absent = 'default'). */
   collationSource?: CollationSource;
@@ -339,6 +341,7 @@ export interface ScalarType {
 ```
 
 This ensures type information flows through the entire planning and execution pipeline.
+Planner conclusions read `nullable` alone; `declaredNotNull` keeps a declaration that is not verified against the stored rows, and is dropped wherever the query itself supplies NULL ([types-inference.md § Declared and verified nullability](types-inference.md#declared-and-verified-nullability)).
 
 ---
 

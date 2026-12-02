@@ -127,7 +127,7 @@ import type { PlanNode, RelationalPlanNode, ScalarPlanNode, Attribute } from '..
 import { isRelationalNode } from '../../nodes/plan-node.js';
 import type { OptContext } from '../../framework/context.js';
 import type { Scope } from '../../scopes/scope.js';
-import type { ScalarType } from '../../../common/datatype.js';
+import { nullSupplied } from '../../../common/datatype.js';
 import type { SqlValue } from '../../../common/types.js';
 import { FunctionFlags } from '../../../common/constants.js';
 import { ProjectNode } from '../../nodes/project-node.js';
@@ -549,7 +549,6 @@ function decorrelateOne(
 	const join = new JoinNode(cand.scope, leftSource, groupedAgg, 'left', joinCondition);
 
 	const leftWidth = leftSource.getAttributes().length;
-	const nullable = (t: ScalarType): ScalarType => (t.nullable ? t : { ...t, nullable: true });
 	// NOTE: in the CASE form below the ELSE read happens only on a match, yet it is typed
 	// nullable, so a correlated `(select count(*) …)` announces nullable after this rewrite
 	// though `ScalarSubqueryNode` announced it non-null before (sound, just loose). If a
@@ -557,7 +556,7 @@ function decorrelateOne(
 	const valueColRef = new ColumnReferenceNode(
 		cand.scope,
 		{ type: 'column', name: valueAttr.name },
-		nullable(valueAttr.type),
+		nullSupplied(valueAttr.type),
 		valueAttr.id,
 		leftWidth + groupAttrs.length,
 	);
@@ -573,7 +572,7 @@ function decorrelateOne(
 		const keyColRef = new ColumnReferenceNode(
 			cand.scope,
 			{ type: 'column', name: keyAttr.name },
-			nullable(keyAttr.type),
+			nullSupplied(keyAttr.type),
 			keyAttr.id,
 			leftWidth,
 		);

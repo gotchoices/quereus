@@ -1,6 +1,6 @@
 import { isRelationalNode, PlanNode } from './plan-node.js';
 import type { RelationalPlanNode, Attribute, BinaryRelationalNode, PhysicalProperties, FunctionalDependency, DomainConstraint, ConstantBinding, UpdateSite } from './plan-node.js';
-import type { RelationType, ColumnDef, CollationSource, ScalarType } from '../../common/datatype.js';
+import { mergeNullability, withNullability, type NullabilityState, type RelationType, type ColumnDef, type CollationSource, type ScalarType } from '../../common/datatype.js';
 import type * as AST from '../../parser/ast.js';
 import type { Expression } from '../../parser/ast.js';
 import type { LogicalType } from '../../types/logical-type.js';
@@ -25,7 +25,7 @@ import { CastNode } from './scalar.js';
  */
 interface ResolvedDataColumn {
   readonly logicalType: LogicalType;
-  readonly nullable: boolean;
+  readonly nullability: NullabilityState;
   readonly collationName?: string;
   readonly collationSource?: CollationSource;
 }
@@ -123,7 +123,8 @@ export class SetOperationNode extends PlanNode implements BinaryRelationalNode {
    * advertised type, so it must describe BOTH branches' rows.
    *
    * **Nullability** — OR across the two inputs (a nullable right branch must not
-   * be masked by a NOT NULL left branch; same merge `AsyncGatherNode` applies).
+   * be masked by a NOT NULL left branch; same merge `AsyncGatherNode` applies),
+   * declared NOT NULL only when both inputs declare it (`mergeNullability`).
    *
    * **Collation** — the shared comparison lattice (`resolveSetOpColumnCollation`).
    * The conflict policy is keyed on set-ness:
@@ -149,13 +150,13 @@ export class SetOperationNode extends PlanNode implements BinaryRelationalNode {
       const leftType = leftColumns[i].type;
       const rightType = rightColumns[i].type;
       const logicalType = mergeSetOpAdvertisedType(leftType.logicalType, rightType.logicalType);
-      const nullable = leftType.nullable || rightType.nullable;
+      const nullability = mergeNullability(leftType, rightType);
       const res = resolveSetOpColumnCollation(leftType, rightType);
       if (res.kind === 'conflict') {
         if (isSet) throw collationConflictError(res);
-        resolved.push({ logicalType, nullable }); // union all: no comparison, carry no collation forward
+        resolved.push({ logicalType, nullability }); // union all: no comparison, carry no collation forward
       } else {
-        resolved.push({ logicalType, nullable, collationName: res.collationName, collationSource: res.collationSource });
+        resolved.push({ logicalType, nullability, collationName: res.collationName, collationSource: res.collationSource });
       }
     }
     return resolved;
@@ -163,8 +164,8 @@ export class SetOperationNode extends PlanNode implements BinaryRelationalNode {
 
   /**
    * Data column `i`'s `ScalarType` rebased onto the cross-input-resolved output
-   * metadata: `logicalType` is the symmetric cross-branch merge, `nullable` the
-   * OR of both inputs, `collationName`/`collationSource` the comparison-lattice
+   * metadata: `logicalType` is the symmetric cross-branch merge, nullability the
+   * merge of both inputs, `collationName`/`collationSource` the comparison-lattice
    * resolution (both possibly `undefined` for the BINARY floor); the left
    * operand's type stays the base for everything else (`isReadOnly`). Callers map
    * this over the first `dataColumnCount()` attrs/columns, preserving attribute
@@ -173,13 +174,12 @@ export class SetOperationNode extends PlanNode implements BinaryRelationalNode {
    */
   private resolvedDataType(baseType: ScalarType, i: number): ScalarType {
     const c = this.dataColumnsCache.value[i];
-    return {
+    return withNullability({
       ...baseType,
       logicalType: c.logicalType,
-      nullable: c.nullable,
       collationName: c.collationName,
       collationSource: c.collationSource,
-    };
+    }, c.nullability);
   }
 
   /** True when this set operation exposes its OWN membership flags. */

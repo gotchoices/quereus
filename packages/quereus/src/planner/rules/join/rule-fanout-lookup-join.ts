@@ -68,7 +68,7 @@ import {
 	type RelationalPlanNode,
 	type ScalarPlanNode,
 } from '../../nodes/plan-node.js';
-import type { ScalarType } from '../../../common/datatype.js';
+import { nullSupplied } from '../../../common/datatype.js';
 import type * as AST from '../../../parser/ast.js';
 import { ProjectNode } from '../../nodes/project-node.js';
 import { FilterNode } from '../../nodes/filter.js';
@@ -87,6 +87,7 @@ import { collectScalarSubqueries, substituteSubqueries } from '../../analysis/sc
 import { CapabilityDetectors, PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { isAndOfColumnEqualities } from './rule-join-elimination.js';
 import { FanOutLookupJoinNode, isCrossBranchMode, isLeftBranchMode, type FanOutBranchSpec, type FanOutBranchMode } from '../../nodes/fanout-lookup-join-node.js';
+import { nullSuppliedColumn } from '../../nodes/join-utils.js';
 
 const log = createLogger('optimizer:rule:fanout-lookup-join');
 
@@ -317,13 +318,7 @@ export function ruleFanOutLookupJoin(node: PlanNode, context: OptContext): PlanN
 	for (const a of outerAttrs) preserveAttrs.push(a);
 	for (const spec of branchSpecs) {
 		const nullable = isLeftBranchMode(spec.mode);
-		for (const a of spec.outputAttrs) {
-			if (nullable && !a.type.nullable) {
-				preserveAttrs.push({ ...a, type: { ...a.type, nullable: true } });
-			} else {
-				preserveAttrs.push(a);
-			}
-		}
+		for (const a of spec.outputAttrs) preserveAttrs.push(nullable ? nullSuppliedColumn(a) : a);
 	}
 
 	const fanout = new FanOutLookupJoinNode(
@@ -346,9 +341,7 @@ export function ruleFanOutLookupJoin(node: PlanNode, context: OptContext): PlanN
 		const outAttr = b.valueAttr;
 		// atMostOne-left can null-fill (empty children), so the read type is
 		// nullable; this matches the wide-row widening in `preserveAttrs`.
-		const colType: ScalarType = outAttr.type.nullable
-			? outAttr.type
-			: { ...outAttr.type, nullable: true };
+		const colType = nullSupplied(outAttr.type);
 		const colRef = new ColumnReferenceNode(
 			node.scope,
 			columnExprFor(outAttr.name),

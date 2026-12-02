@@ -33,6 +33,18 @@ export type ScalarType = DeepReadonly<BaseType & {
 	collationSource?: CollationSource;
 	/** If nullable, null values are allowed and may be encountered in inference contexts too. */
 	nullable: boolean;
+	/**
+	 * Set only together with `nullable: true`: the value is declared NOT NULL at its source, and
+	 * it is nullable only because the stored rows are not verified against that declaration.
+	 * Ignored when `nullable` is false. Absent ⇒ no such declaration.
+	 *
+	 * No planner conclusion reads this field; they read `nullable` alone. A site that wrongly
+	 * keeps it can only make a NOT NULL declaration compared against it pass (and the column
+	 * derived that way is itself nullable to the planner); a site that wrongly drops it only
+	 * makes that comparison stricter. Neither changes a query answer. Read and write it only
+	 * through the helpers below. See docs/types-inference.md § Declared and verified nullability.
+	 */
+	declaredNotNull?: boolean;
 	/** Indicates that it is inferred const, computed, or otherwise immutable.  Missing assumes false. */
 	isReadOnly?: boolean;
 	/** TODO: Based on integrity constraints, in some cases we can know of further restrictions on the set of values, which may enabled certain optimizations. */
@@ -95,4 +107,53 @@ export function isScalarType(type: BaseType): type is ScalarType {
 
 export function isListType(type: BaseType): type is ListType {
 	return type.typeClass === 'list';
+}
+
+/** Both readings of a value's nullability: `nullable` (verified) and `declaredNotNull` (the obligation). */
+export type NullabilityState = {
+	readonly nullable: boolean;
+	readonly declaredNotNull?: boolean;
+};
+
+/** Whether the value's source declares it NOT NULL, verified or not: what a declaration is compared against. */
+export function declaresNotNull(state: NullabilityState): boolean {
+	return !state.nullable || state.declaredNotNull === true;
+}
+
+/** Whether the value is declared NOT NULL but nullable because its stored rows are unverified. */
+export function isUnverifiedNotNull(state: NullabilityState): boolean {
+	return state.nullable && state.declaredNotNull === true;
+}
+
+/**
+ * The type made nullable by the query's structure (the padded side of an outer join, a scalar
+ * subquery that may find no row): NULL there breaks no declaration, so the obligation goes too.
+ * Returns `type` itself when it already is plainly nullable.
+ */
+export function nullSupplied(type: ScalarType): ScalarType {
+	return withNullability(type, { nullable: true });
+}
+
+/**
+ * `type` with both readings replaced by `state` (`declaredNotNull` counts only when `state` is
+ * nullable). Returns `type` itself when nothing changes.
+ */
+export function withNullability(type: ScalarType, state: NullabilityState): ScalarType {
+	const declared = isUnverifiedNotNull(state);
+	if (type.nullable === state.nullable && (!state.nullable || isUnverifiedNotNull(type) === declared)) {
+		return type;
+	}
+	const { declaredNotNull: _replaced, ...rest } = type;
+	return declared ? { ...rest, nullable: true, declaredNotNull: true } : { ...rest, nullable: state.nullable };
+}
+
+/**
+ * The nullability of a value that may come from either input (set operations, VALUES rows, a
+ * merged key): nullable when either is, and declared NOT NULL only when both are.
+ */
+export function mergeNullability(a: NullabilityState, b: NullabilityState): NullabilityState {
+	const nullable = a.nullable || b.nullable;
+	return nullable && declaresNotNull(a) && declaresNotNull(b)
+		? { nullable, declaredNotNull: true }
+		: { nullable };
 }

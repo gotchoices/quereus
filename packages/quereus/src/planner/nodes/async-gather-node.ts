@@ -7,7 +7,7 @@ import type {
 	ConstantBinding,
 	DomainConstraint,
 } from './plan-node.js';
-import type { RelationType, ColRef } from '../../common/datatype.js';
+import { mergeNullability, withNullability, type NullabilityState, type RelationType, type ColRef } from '../../common/datatype.js';
 import { PlanNodeType } from './plan-node-type.js';
 import type { Scope } from '../scopes/scope.js';
 import { Cached } from '../../util/cached.js';
@@ -26,6 +26,7 @@ import {
 	shiftFds,
 } from '../util/fd-utils.js';
 import { mergeSetOpAdvertisedType } from '../analysis/set-op-type-merge.js';
+import { nullSuppliedColumn } from './join-utils.js';
 import { gatherRowsFrom, physicalSourceRows } from '../util/row-estimates.js';
 
 /**
@@ -377,22 +378,15 @@ export class AsyncGatherNode extends PlanNode implements RelationalPlanNode {
 		// across branches, id from the gather-minted outputKeyAttrs.
 		for (let k = 0; k < outputKeyAttrs.length; k++) {
 			const baseAttr = childAttrs[0][branchKeyIndices[0][k]];
-			let nullable = baseAttr.type.nullable;
+			let nullability: NullabilityState = baseAttr.type;
 			for (let b = 1; b < this.children.length; b++) {
-				nullable = nullable || childAttrs[b][branchKeyIndices[b][k]].type.nullable;
+				nullability = mergeNullability(nullability, childAttrs[b][branchKeyIndices[b][k]].type);
 			}
-			out.push({
-				...baseAttr,
-				id: outputKeyAttrs[k],
-				type: nullable === baseAttr.type.nullable ? baseAttr.type : { ...baseAttr.type, nullable: true },
-			});
+			out.push({ ...baseAttr, id: outputKeyAttrs[k], type: withNullability(baseAttr.type, nullability) });
 		}
 		// Non-key attributes per branch, forced nullable.
 		for (let b = 0; b < this.children.length; b++) {
-			for (const ix of branchNonKeyIndices[b]) {
-				const attr = childAttrs[b][ix];
-				out.push(attr.type.nullable ? attr : { ...attr, type: { ...attr.type, nullable: true } });
-			}
+			for (const ix of branchNonKeyIndices[b]) out.push(nullSuppliedColumn(childAttrs[b][ix]));
 		}
 		return out;
 	}
@@ -412,15 +406,15 @@ export class AsyncGatherNode extends PlanNode implements RelationalPlanNode {
 			const baseType = types[0];
 			const columns = baseType.columns.map((baseCol, i) => {
 				let logicalType = baseCol.type.logicalType;
-				let nullable = baseCol.type.nullable;
+				let nullability: NullabilityState = baseCol.type;
 				for (let j = 1; j < types.length; j++) {
 					const childType = types[j].columns[i].type;
 					logicalType = mergeSetOpAdvertisedType(logicalType, childType.logicalType);
-					nullable = nullable || childType.nullable;
+					nullability = mergeNullability(nullability, childType);
 				}
-				return logicalType === baseCol.type.logicalType && nullable === baseCol.type.nullable
-					? baseCol
-					: { ...baseCol, type: { ...baseCol.type, logicalType, nullable } };
+				const retyped = logicalType === baseCol.type.logicalType ? baseCol.type : { ...baseCol.type, logicalType };
+				const type = withNullability(retyped, nullability);
+				return type === baseCol.type ? baseCol : { ...baseCol, type };
 			});
 			return {
 				typeClass: 'relation',
@@ -498,20 +492,16 @@ export class AsyncGatherNode extends PlanNode implements RelationalPlanNode {
 		// Key columns from children[0], nullability OR'd across branches.
 		for (let k = 0; k < outputKeyAttrs.length; k++) {
 			const baseCol = types[0].columns[branchKeyIndices[0][k]];
-			let nullable = baseCol.type.nullable;
+			let nullability: NullabilityState = baseCol.type;
 			for (let b = 1; b < this.children.length; b++) {
-				nullable = nullable || types[b].columns[branchKeyIndices[b][k]].type.nullable;
+				nullability = mergeNullability(nullability, types[b].columns[branchKeyIndices[b][k]].type);
 			}
-			columns.push(nullable === baseCol.type.nullable
-				? baseCol
-				: { ...baseCol, type: { ...baseCol.type, nullable: true } });
+			const type = withNullability(baseCol.type, nullability);
+			columns.push(type === baseCol.type ? baseCol : { ...baseCol, type });
 		}
 		// Non-key columns per branch, forced nullable.
 		for (let b = 0; b < this.children.length; b++) {
-			for (const ix of branchNonKeyIndices[b]) {
-				const col = types[b].columns[ix];
-				columns.push(col.type.nullable ? col : { ...col, type: { ...col.type, nullable: true } });
-			}
+			for (const ix of branchNonKeyIndices[b]) columns.push(nullSuppliedColumn(types[b].columns[ix]));
 		}
 		const k = outputKeyAttrs.length;
 		const keys: ColRef[][] = [Array.from({ length: k }, (_v, i) => ({ index: i }))];

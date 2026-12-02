@@ -1,7 +1,7 @@
 import type { AggregateFinalizer, AggregateReducer, IntegratedTableValuedFunc, ScalarFunc, TableValuedFunc, ScalarFunctionSchema,
 	TableValuedFunctionSchema, AggregateFunctionSchema, AggregateAlgebra, AggregateArgBinding, ArgTypeValidator, TVFAdvertisement, FunctionSchema } from '../schema/function.js';
 import { FunctionFlags } from '../common/constants.js';
-import type { ScalarType, RelationType, BaseType, ColumnDef, ColRef } from '../common/datatype.js';
+import { withNullability, type ScalarType, type RelationType, type BaseType, type ColumnDef, type ColRef } from '../common/datatype.js';
 import type { LogicalType } from '../types/logical-type.js';
 import type { DeepReadonly } from '../common/types.js';
 import { MisuseError } from '../common/errors.js';
@@ -202,7 +202,7 @@ function normalizeScalarType(value: unknown): ScalarType | null {
 	const candidate = value as Partial<ScalarType>;
 	if (candidate.typeClass !== 'scalar' || !isLogicalTypeObject(candidate.logicalType)) return null;
 	if (typeof candidate.nullable === 'boolean') return candidate as ScalarType;
-	return { ...candidate, nullable: true } as ScalarType;
+	return withNullability(candidate as ScalarType, { nullable: true });
 }
 
 function malformedReturnType(schema: FunctionSchema, problem: string): never {

@@ -1,7 +1,7 @@
 import type { TableSchema, UniqueConstraintSchema } from '../schema/table.js';
 import type { ColumnSchema } from '../schema/column.js';
 import { collationRefines } from '../util/comparison.js';
-import type { RelationType, ColumnDef, ScalarType, ColRef } from '../common/datatype.js';
+import { withNullability, type RelationType, type ColumnDef, type ScalarType, type ColRef } from '../common/datatype.js';
 import { StatusCode, type DeepReadonly } from '../common/types.js';
 import type { AstNode } from '../parser/ast.js';
 import { QuereusError } from '../common/errors.js';
@@ -149,15 +149,19 @@ export function columnSchemaToScalarType(
  * declared type, nullable unless {@link columnNeverNullOnRead} holds. Use this,
  * not {@link columnSchemaToScalarType}, for a table scan's output — the latter
  * also builds write-side row images, where the declared NOT NULL is enforced.
+ *
+ * A column declared NOT NULL whose stored rows are not verified against it reads
+ * nullable and keeps the declaration as `declaredNotNull` (the only place that
+ * state is created; docs/types-inference.md § Declared and verified nullability).
  */
 export function tableColumnReadType(
 	tableSchema: TableSchema,
 	columnIndex: number,
 	vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
 ): ScalarType {
-	return columnSchemaToScalarType(tableSchema.columns[columnIndex], {
-		nullable: !columnNeverNullOnRead(tableSchema, columnIndex, vtabModule),
-	});
+	const column = tableSchema.columns[columnIndex];
+	const nullable = !columnNeverNullOnRead(tableSchema, columnIndex, vtabModule);
+	return withNullability(columnSchemaToScalarType(column, { nullable }), { nullable, declaredNotNull: column.notNull });
 }
 
 export function columnSchemaToDef(colName: string, colDef: ColumnSchema): ColumnDef {

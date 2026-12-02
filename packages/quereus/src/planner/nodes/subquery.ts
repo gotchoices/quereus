@@ -1,5 +1,5 @@
 import { PlanNode, type ScalarPlanNode } from "./plan-node.js";
-import type { ScalarType } from "../../common/datatype.js";
+import { nullSupplied, type ScalarType } from "../../common/datatype.js";
 import type { RelationalPlanNode } from "./plan-node.js";
 import { PlanNodeType } from "./plan-node-type.js";
 import type { Scope } from "../scopes/scope.js";
@@ -28,8 +28,7 @@ export class ScalarSubqueryNode extends PlanNode implements ScalarPlanNode {
 		const subqueryType = this.subquery.getType();
 		if (subqueryType.typeClass === 'relation' && subqueryType.columns.length > 0) {
 			const columnType = subqueryType.columns[0].type;
-			if (columnType.nullable || alwaysYieldsARow(this.subquery)) return columnType;
-			return { ...columnType, nullable: true };
+			return alwaysYieldsARow(this.subquery) ? columnType : nullSupplied(columnType);
 		}
 		// Fallback to nullable BLOB if we can't determine type
 		return {

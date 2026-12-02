@@ -154,7 +154,9 @@ describe('ALTER TABLE ADD COLUMN NOT NULL backfill delegation', () => {
 		// The planner must not announce the grandfathered column as never-null.
 		const stmt = db.prepare(`select required from t`);
 		try {
-			expect(stmt.getColumnDefs()[0].type.nullable, 'announced nullable on read').to.equal(true);
+			const type = stmt.getColumnDefs()[0].type;
+			expect(type.nullable, 'announced nullable on read').to.equal(true);
+			expect(type.declaredNotNull, 'keeps the declared NOT NULL').to.equal(true);
 		} finally {
 			await stmt.finalize();
 		}

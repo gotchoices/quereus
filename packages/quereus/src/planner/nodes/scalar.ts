@@ -1,4 +1,4 @@
-import type { ScalarType } from "../../common/datatype.js";
+import { withNullability, type ScalarType } from "../../common/datatype.js";
 import { OutputValue } from "../../common/types.js";
 import { PlanNode, type ScalarPlanNode, type UnaryScalarNode, type NaryScalarNode, type ZeroAryScalarNode, type BinaryScalarNode, PhysicalProperties, type ConstantNode, type TernaryScalarNode, type InjectivityResult, type MonotonicityResult, addMonotonicity, negateMonotonicity } from "./plan-node.js";
 import type * as AST from "../../parser/ast.js";
@@ -887,7 +887,7 @@ export class WriteCoercionNode extends PlanNode implements UnaryScalarNode {
 		// Conversion maps NULL→NULL and throws rather than yielding NULL, so
 		// nullability follows the operand. NOT NULL stays enforced by the
 		// constraint check, not asserted here.
-		return { ...this.targetType, nullable: this.operand.getType().nullable };
+		return withNullability(this.targetType, { nullable: this.operand.getType().nullable });
 	}
 
 	getChildren(): readonly [ScalarPlanNode] {

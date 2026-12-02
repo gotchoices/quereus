@@ -15,7 +15,7 @@ import type { Scope } from '../scopes/scope.js';
 import { Cached } from '../../util/cached.js';
 import { StatusCode } from '../../common/types.js';
 import { quereusError } from '../../common/errors.js';
-import { propagateJoinFds, propagateJoinInds } from './join-utils.js';
+import { nullSuppliedColumn, propagateJoinFds, propagateJoinInds } from './join-utils.js';
 import { physicalSourceRows } from '../util/row-estimates.js';
 
 /**
@@ -216,13 +216,7 @@ export class FanOutLookupJoinNode extends PlanNode implements RelationalPlanNode
 		for (const a of this.outer.getAttributes()) out.push(a);
 		for (const b of this.branches) {
 			const nullable = isLeftBranchMode(b.mode);
-			for (const a of b.outputAttrs) {
-				if (nullable && !a.type.nullable) {
-					out.push({ ...a, type: { ...a.type, nullable: true } });
-				} else {
-					out.push(a);
-				}
-			}
+			for (const a of b.outputAttrs) out.push(nullable ? nullSuppliedColumn(a) : a);
 		}
 		return out;
 	}
@@ -238,11 +232,7 @@ export class FanOutLookupJoinNode extends PlanNode implements RelationalPlanNode
 			...outerType.columns.map(col => col),
 			...this.branches.flatMap(b => {
 				const nullable = isLeftBranchMode(b.mode);
-				return b.child.getType().columns.map(col =>
-					nullable && !col.type.nullable
-						? { ...col, type: { ...col.type, nullable: true } }
-						: col,
-				);
+				return b.child.getType().columns.map(col => nullable ? nullSuppliedColumn(col) : col);
 			}),
 		];
 		const rowConstraints = [
