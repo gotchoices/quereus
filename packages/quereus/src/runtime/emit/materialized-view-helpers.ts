@@ -1026,16 +1026,23 @@ function hasApplicableConstraints(db: Database, mt: TableSchema): boolean {
  * The bulk scan checks no foreign key while `foreign_keys` is off
  * ({@link validateDeclaredConstraintsOverContents}, {@link hasApplicableConstraints}), so a
  * create-fill, attach reconcile or refresh run then leaves every foreign key of `mt` unchecked
- * over the rows the table now holds: marks them unverified (announcing `table_modified`) and
- * returns the table's live record — `mt` itself when the option is on or there is nothing to mark.
+ * over the rows it wrote (`changes`, the operation's realized diff): when it wrote at least one
+ * row, marks them unverified (announcing `table_modified`) and returns the table's live record —
+ * `mt` itself when the option is on, the table has no foreign key, or the operation only deleted.
+ * A row the diff leaves alone keeps the state it had, as for a statement that writes no row.
  *
  * Call it once the table's final record is registered — a reshape re-registers the record after
  * the scan from module answers that would not carry a mark made earlier — and before the
  * operation's changes cascade, so a consumer joining through one of these keys re-plans first.
  */
-export function markForeignKeysUnscanned(db: Database, mt: MaintainedTableSchema): MaintainedTableSchema {
+export function markForeignKeysUnscanned(
+	db: Database,
+	mt: MaintainedTableSchema,
+	changes: readonly BackingRowChange[],
+): MaintainedTableSchema {
 	const foreignKeys = mt.foreignKeys;
 	if (!foreignKeys?.length || db.options.getBooleanOption('foreign_keys')) return mt;
+	if (!changes.some(change => change.op !== 'delete')) return mt;
 	db.schemaManager._markConstraintsUnverified(mt.schemaName, mt.name, { foreignKeys });
 	return db.schemaManager.getMaintainedTable(mt.schemaName, mt.name) ?? mt;
 }
@@ -1531,7 +1538,7 @@ export async function attachMaintainedDerivation(
 
 	// After the reshape event, so consumers it marked stale skip the recompile this mark
 	// would otherwise trigger. An unwind ran no scan, so it changes no verification state.
-	if (!db._isSchemaUnwinding()) live = markForeignKeysUnscanned(db, live);
+	if (!db._isSchemaUnwinding()) live = markForeignKeysUnscanned(db, live, changes);
 
 	// Cascade the GENUINE reconcile changes to consumer maintained tables: the
 	// reconcile wrote this table through the privileged surface, so the DML

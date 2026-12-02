@@ -118,6 +118,18 @@ select id from mfk2 order by id;
 select id from mjoin order by id;
 → [{"id":1}]
 
+-- a create-fill with the pragma off checks no foreign key: it marks the table's
+-- keys unverified when it wrote a row, and leaves them alone when it wrote none
+create table csrc3 (id integer primary key, ref integer null);
+pragma foreign_keys = false;
+create table mfk3 (id integer primary key, ref integer null references parent(pid)) maintained as select id, ref from csrc3;
+create table mfk4 (id integer primary key, ref integer not null references parent(pid)) maintained as select id, ref from csrc2;
+pragma foreign_keys = true;
+select verified from foreign_key_info('mfk3');
+→ [{"verified":1}]
+select verified from foreign_key_info('mfk4');
+→ [{"verified":0}]
+
 -- ===================================
 -- 4. subquery-bearing CHECK defers to commit with maintained-table attribution
 -- ===================================

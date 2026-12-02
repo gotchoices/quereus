@@ -315,7 +315,7 @@ async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Pro
 
 	// With `foreign_keys` off the rebuild checked no foreign key. Marked before the diff goes
 	// downstream, so a maintained table joining through one re-plans before it reads the diff.
-	live = markForeignKeysUnscanned(db, live);
+	live = markForeignKeysUnscanned(db, live, changes);
 
 	// The rebuild wrote the table through the privileged surface, which the DML boundary
 	// never sees: send its diff downstream (change log, referential actions, the cascade to
