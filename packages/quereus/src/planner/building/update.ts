@@ -14,13 +14,14 @@ import { AliasedScope } from '../scopes/aliased.js';
 import { ColumnReferenceNode, type TableReferenceNode } from '../nodes/reference.js';
 import { SinkNode } from '../nodes/sink-node.js';
 import { ConstraintCheckNode } from '../nodes/constraint-check-node.js';
-import { RowOpFlag, type RowConstraintSchema, type TableSchema } from '../../schema/table.js';
+import { RowOpFlag, tableDeclaresReplaceConflict, type RowConstraintSchema, type TableSchema } from '../../schema/table.js';
 import { ReturningNode, type ReturningProjection } from '../nodes/returning-node.js';
 import { expandReturningStar } from './returning-star.js';
 import { buildOldNewRowDescriptors } from '../../util/row-descriptor.js';
 import { buildConstraintChecks, buildNotNullDefaults } from './constraint-builder.js';
 import { columnSchemaToScalarType, tableColumnReadType } from '../type-utils.js';
 import { buildChildSideFKChecks, buildParentSideFKChecks, getBatchableRestrictFks } from './foreign-key-builder.js';
+import { breakableForeignKeys } from './breakable-foreign-keys.js';
 import { isCommittedSchemaRef } from './schema-resolution.js';
 import { buildGeneratedColumnExpr } from './generated-column-scope.js';
 import { buildViewMutation } from './view-mutation-builder.js';
@@ -275,13 +276,15 @@ export function buildUpdateStmt(
   );
 
   // Build FK constraint checks if foreign_keys pragma is enabled
-  if (ctx.db.options.getBooleanOption('foreign_keys')) {
+  const foreignKeysChecked = ctx.db.options.getBooleanOption('foreign_keys');
+  const assignedColumns = assignedColumnIndices(tableReference.tableSchema, assignments);
+  if (foreignKeysChecked) {
     // Child-side: check new FK values reference valid parent rows — only for keys
     // whose columns this statement assigns (the generated-column assignments count).
     const childFKChecks = buildChildSideFKChecks(
       schemaAuthoredCtx, tableReference.tableSchema, RowOpFlag.UPDATE,
       oldAttributes, newAttributes, contextAttributes,
-      assignedColumnIndices(tableReference.tableSchema, assignments)
+      assignedColumns
     );
     constraintChecks.push(...childFKChecks);
     // Parent-side: check no children reference old values being changed.
@@ -299,6 +302,12 @@ export function buildUpdateStmt(
       constraintChecks.push(...parentFKChecks);
     }
   }
+  // UPDATE has no statement-level OR clause, so only a declared REPLACE can evict a row.
+  const breakable = breakableForeignKeys(ctx.schemaManager, tableReference.tableSchema, {
+    operation: 'update',
+    assignedColumns,
+    displacesRows: tableDeclaresReplaceConflict(tableReference.tableSchema),
+  });
 
   // Pre-build DEFAULT evaluators for NOT NULL columns (used by REPLACE substitution).
   const notNullDefaults = buildNotNullDefaults(
@@ -430,7 +439,9 @@ export function buildUpdateStmt(
       undefined, // upsertClauses — UPDATE has none
       lensRouted,
       undefined, // upsertUpdateValidation — INSERT only
-      updateWriteSite(constraintCheckNode, tableReference)
+      updateWriteSite(constraintCheckNode, tableReference),
+      foreignKeysChecked,
+      breakable,
     );
 
     // Return the RETURNING results from the executed update
@@ -481,7 +492,9 @@ export function buildUpdateStmt(
     undefined, // upsertClauses — UPDATE has none
     lensRouted,
     undefined, // upsertUpdateValidation — INSERT only
-    updateWriteSite(constraintCheckNode, tableReference)
+    updateWriteSite(constraintCheckNode, tableReference),
+    foreignKeysChecked,
+    breakable,
   );
 
   return new SinkNode(updateCtx.scope, updateExecutorNode, 'update');

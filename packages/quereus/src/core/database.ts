@@ -485,7 +485,9 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			type: 'boolean',
 			defaultValue: true,
 			aliases: ['fk_enforcement'],
-			description: 'Enable foreign key constraint enforcement. When omitted, ON DELETE / ON UPDATE default to RESTRICT.',
+			description: 'Enable foreign key constraint enforcement. When omitted, ON DELETE / ON UPDATE default to RESTRICT. ' +
+				'A statement that writes while it is off marks the foreign keys it could break unverified, ' +
+				'so the optimizer stops relying on them (foreign_key_info(t).verified).',
 		});
 
 		this.options.registerOption('strict_type_names', {

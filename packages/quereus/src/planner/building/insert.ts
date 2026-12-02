@@ -23,7 +23,7 @@ import { buildCellCoercion } from '../../types/validation.js';
 import type { ColumnSchema } from '../../schema/column.js';
 import { SinkNode } from '../nodes/sink-node.js';
 import { ConstraintCheckNode } from '../nodes/constraint-check-node.js';
-import { RowOpFlag, type TableSchema, type RowConstraintSchema } from '../../schema/table.js';
+import { RowOpFlag, tableDeclaresReplaceConflict, type TableSchema, type RowConstraintSchema } from '../../schema/table.js';
 import { uniqueEnforcementCollations } from '../../schema/unique-enforcement.js';
 import { ReturningNode, type ReturningProjection } from '../nodes/returning-node.js';
 import { expandReturningStar } from './returning-star.js';
@@ -33,6 +33,9 @@ import { DmlExecutorNode, type UpsertClausePlan, type UpsertUpdateValidation } f
 import { WriteSiteAnalysis } from '../analysis/write-site-analysis.js';
 import { buildConstraintChecks, buildNotNullDefaults, rejectConflictClauseForCommitOnlyChecks } from './constraint-builder.js';
 import { buildChildSideFKChecks, buildParentSideFKChecks, getBatchableRestrictFks } from './foreign-key-builder.js';
+import { breakableForeignKeys } from './breakable-foreign-keys.js';
+import type { ReferencingForeignKey } from '../../schema/manager.js';
+import { ConflictResolution } from '../../common/constants.js';
 import { schemaAuthoredContext } from './schema-authored-context.js';
 import { validateDeterministicDefault } from '../validation/determinism-validator.js';
 import { validateReturningQualifiers } from '../validation/returning-qualifier-validator.js';
@@ -451,6 +454,25 @@ function appendGeneratedRecomputes(
 }
 
 /**
+ * The foreign keys an INSERT can break when nothing checks them (`breakableForeignKeys`): none
+ * for the ALTER PRIMARY KEY row copy (`skipRowChecks`), which moves rows already in the table and
+ * whose rebuilt record takes the original's state instead. The statement displaces stored rows
+ * under REPLACE — its own OR clause, or with none a declared action — or through a `do update` arm.
+ */
+function insertBreakableForeignKeys(
+	ctx: PlanningContext,
+	stmt: AST.InsertStmt,
+	tableSchema: TableSchema,
+	hasUpdateArm: boolean,
+): readonly ReferencingForeignKey[] {
+	if (stmt.skipRowChecks) return [];
+	const displacesRows = hasUpdateArm
+		|| stmt.onConflict === ConflictResolution.REPLACE
+		|| (stmt.onConflict === undefined && tableDeclaresReplaceConflict(tableSchema));
+	return breakableForeignKeys(ctx.schemaManager, tableSchema, { operation: 'insert', displacesRows });
+}
+
+/**
  * Build the UPDATE-shaped row validation an INSERT's `on conflict … do update` arm
  * runs against the row it composes — see {@link UpsertUpdateValidation}.
  *
@@ -467,6 +489,8 @@ function buildUpsertUpdateValidation(
 	tableReference: TableReferenceNode,
 	contextAttributes: ReadonlyArray<MutationContextAttribute>,
 	lensRouted: boolean,
+	/** The statement's one read of `foreign_keys` (see `DmlExecutorNode.foreignKeysCheckedAtBuild`). */
+	foreignKeysChecked: boolean,
 ): UpsertUpdateValidation {
 	const tableSchema = tableReference.tableSchema;
 
@@ -497,7 +521,7 @@ function buildUpsertUpdateValidation(
 		contextAttributes
 	);
 
-	if (ctx.db.options.getBooleanOption('foreign_keys')) {
+	if (foreignKeysChecked) {
 		// NOTE: unlike buildUpdateStmt, every child-side FK is checked, not just those whose
 		// columns are assigned: this one validation serves every `do update` clause of the
 		// statement, so there is no single assignment set to filter by. Over-checking only
@@ -1000,7 +1024,8 @@ export function buildInsertStmt(
 	);
 
 	// Build FK constraint checks if foreign_keys pragma is enabled
-	if (!stmt.skipRowChecks && ctx.db.options.getBooleanOption('foreign_keys')) {
+	const foreignKeysChecked = ctx.db.options.getBooleanOption('foreign_keys');
+	if (!stmt.skipRowChecks && foreignKeysChecked) {
 		const fkChecks = buildChildSideFKChecks(
 			schemaAuthoredCtx, tableReference.tableSchema, RowOpFlag.INSERT,
 			oldAttributes, newAttributes, contextAttributes
@@ -1062,7 +1087,7 @@ export function buildInsertStmt(
 	// exactly what buildUpdateStmt would build for the equivalent plain UPDATE, so the
 	// two spellings of the same write are refused (or accepted) identically.
 	const upsertUpdateValidation = upsertClausePlans?.some(clause => clause.action === 'update')
-		? buildUpsertUpdateValidation(ctx, schemaAuthoredCtx, tableReference, contextAttributes, lensRouted)
+		? buildUpsertUpdateValidation(ctx, schemaAuthoredCtx, tableReference, contextAttributes, lensRouted, foreignKeysChecked)
 		: undefined;
 
 	// Add DML executor node to perform the actual database insert operations
@@ -1084,7 +1109,9 @@ export function buildInsertStmt(
 			operation: 'insert',
 			onConflict: stmt.onConflict,
 			upsertClauses: upsertClausePlans,
-		})
+		}),
+		foreignKeysChecked,
+		insertBreakableForeignKeys(ctx, stmt, tableReference.tableSchema, upsertUpdateValidation !== undefined),
 	);
 
 	const resultNode: RelationalPlanNode = dmlExecutorNode;

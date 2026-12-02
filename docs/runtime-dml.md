@@ -406,7 +406,7 @@ external-change ingestion fire.
 **Flush.** `flushFkActionBatch` runs in `runWithStatementSavepoints` after the RESTRICT flush
 and before the deferred-maintenance flush and the statement savepoint release — maintenance
 last, so a full-rebuild view over parent and child rebuilds once, against the post-cascade
-state. It re-checks `foreign_keys`, then for each key with collected keys, in the order
+state. It re-checks `foreign_keys` (off: it marks the keys it skips unverified and stops — [module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state)), then for each key with collected keys, in the order
 `getReferencingForeignKeys` lists them, issues the statement the per-row action issues
 (`fkChildWriteHead`: `DELETE FROM child`, `UPDATE child SET fk = NULL`, or `SET fk =
 (<default>)`) with the per-row `where` replaced by the RESTRICT probe's batched one —

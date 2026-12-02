@@ -252,6 +252,8 @@ pragma foreign_keys = on;   -- enable FK enforcement (default)
 pragma foreign_keys = off;  -- parse but don't enforce
 ```
 
+A statement that writes while enforcement is off marks every foreign key it could break as unverified (`foreign_key_info(t).verified` reads 0), so queries keep counting rows that lost their parent; the optimizations that assume a foreign key holds stop for that key. See [module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state).
+
 When no `ON DELETE` or `ON UPDATE` clause is specified, the default action is `RESTRICT`. `NO ACTION` is currently treated as a synonym for `RESTRICT`.
 
 A foreign key records its **child** columns by position but its **parent** columns by *name*, re-resolving them on every write. So `ALTER TABLE ... DROP COLUMN` treats the two sides differently: dropping a child column removes the key along with it, while dropping a column some key points **at** as a parent column is **rejected** — drop the referencing key first (`ALTER TABLE <child> DROP CONSTRAINT <name>`). The rejection does not depend on `pragma foreign_keys`, since a schema left in that state breaks the referencing table as soon as enforcement is switched on. See [sql-alter.md § 2.7](sql-alter.md#27-alter-table-statement) under *DROP COLUMN*.

@@ -1329,6 +1329,26 @@ export interface ForeignKeyConstraintSchema {
 }
 
 /**
+ * Whether `fk`'s parent columns include any column of `parent` whose index is in `columns`: by
+ * the stored parent column names, or the parent's primary key for a key declared without them.
+ * Never raises; a stored name the parent lacks matches nothing.
+ */
+export function foreignKeyReferencesAnyColumn(
+	fk: ForeignKeyConstraintSchema,
+	parent: TableSchema,
+	columns: ReadonlySet<number>,
+): boolean {
+	const names = fk.referencedColumnNames;
+	if (names && names.length > 0) {
+		return names.some(name => {
+			const index = parent.columnIndexMap.get(name.toLowerCase());
+			return index !== undefined && columns.has(index);
+		});
+	}
+	return parent.primaryKeyDefinition.some(pk => columns.has(pk.index));
+}
+
+/**
  * Resolves referenced column indices in the parent table from a FK schema.
  * Uses stored column names or falls back to the parent's primary key.
  */

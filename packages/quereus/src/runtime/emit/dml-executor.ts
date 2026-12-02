@@ -465,6 +465,24 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 	}
 
 	/**
+	 * Marks unverified the foreign keys this statement can break (`plan.breakableForeignKeys`)
+	 * when this execution writes without checking them: the plan was built with `foreign_keys`
+	 * off, so its own checks are missing, or the option is off now, so the cascades and the
+	 * runtime RESTRICT walk skip. Called once per execution, before its first row reaches the
+	 * module, so every plan that relied on those keys — a maintained table's included — is
+	 * dropped before a row that may break one lands. See docs/module-capabilities.md
+	 * § Constraint verification state.
+	 *
+	 * NOTE: accepted tradeoff — a plan built with the option on and run with it off did run its
+	 * own child-side checks, and its keys are marked anyway: one rule for both directions of a
+	 * toggle between prepare and run, weighed over tracking which side each key's check ran on.
+	 */
+	function markForeignKeysWrittenUnchecked(rctx: RuntimeContext): void {
+		if (plan.foreignKeysCheckedAtBuild && rctx.db.options.getBooleanOption('foreign_keys')) return;
+		rctx.db.schemaManager._markForeignKeysUnverified(plan.breakableForeignKeys);
+	}
+
+	/**
 	 * The `UpdateArgs.writeScope` for one execution: this write site's memoized analysis
 	 * with the execution's parameters bound, or `undefined` unless the target table opted in
 	 * (`wantWriteScope`). Resolved once per execution; every row of it shares the object.
@@ -1112,8 +1130,14 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 			// pull's checks and nothing that row's own write or its consumer queued.
 			const statementStart = deferredQueue.lastQueuedSeq();
 			let queuedBeforePull = statementStart;
+			// Cleared at the first row, so an execution that writes no row marks nothing.
+			let foreignKeyMarkPending = plan.breakableForeignKeys.length > 0;
 			try {
 				for await (const flatRow of source.rows) {
+					if (foreignKeyMarkPending) {
+						foreignKeyMarkPending = false;
+						markForeignKeysWrittenUnchecked(ctx);
+					}
 					const checks: RowCheckWindow = { rowStart: source.drained ? undefined : queuedBeforePull, statementStart };
 					// Cooperative cancellation checkpoint for scan-less / output-less
 					// mutations. A bulk INSERT/UPDATE/DELETE whose source is not a table

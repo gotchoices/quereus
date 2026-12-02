@@ -46,3 +46,5 @@ Detach (`alter table … drop maintained`) needs nothing for FK and CHECK state:
 - Mark at the three sites with the shared helper; confirm ordering against the backing write and the MV-over-MV cascade.
 - Extend the two existing tests; add the child-side row-time case.
 - Docs above; `corepack yarn lint` (packages/quereus), `corepack yarn test`.
+
+Note from `constraint-trust-marks-unchecked-dml-writes` (implemented 2026-12-02): the runtime helper it added, `parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict' | 'actions')` in `runtime/foreign-key-actions.ts`, returns whether `foreign_keys` is on and, when it is off, marks the inbound keys that kind of work covers. `assertTransitiveRestrictsForParentMutation` and `executeForeignKeyActions` already call it at their option early-returns, so site 2 may only need its own early return (`database-materialized-views-apply.ts` ~:252) to go through it. `_markForeignKeysUnverified(refs, include?)` now takes an optional per-key filter.

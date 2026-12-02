@@ -7,11 +7,11 @@ import { createRowSlot } from '../context-helpers.js';
 import { QuereusError, RelationNotFoundError } from '../../common/errors.js';
 import { type SqlValue, type Row, type SubProgram, StatusCode } from '../../common/types.js';
 import { createLogger } from '../../common/logger.js';
-import type { TableSchema, PrimaryKeyColumnDefinition, IndexSchema, ForeignKeyConstraintSchema } from '../../schema/table.js';
+import type { TableSchema, PrimaryKeyColumnDefinition, IndexSchema } from '../../schema/table.js';
 import type { AnyVirtualTableModule, SchemaChangeInfo, TagChangeInfo, TagChangeTarget, TagEdit } from '../../vtab/module.js';
 import { carryConstraintVerification, columnRecompared, type UnscannedByChange } from '../../schema/constraint-verification.js';
 import { tagChangeEventShape } from '../../vtab/alter-event-shape.js';
-import { buildColumnIndexMap, withGeneratedColumnGraph, requireVtabModule, resolveNamedConstraintClass, namedConstraintExists, assertConstraintNameFree, validateCollationForType, columnDefToSchema, columnSchemaToColumnDef, collectTableConstraintNames, isAutoConstraintName } from '../../schema/table.js';
+import { buildColumnIndexMap, foreignKeyReferencesAnyColumn, withGeneratedColumnGraph, requireVtabModule, resolveNamedConstraintClass, namedConstraintExists, assertConstraintNameFree, validateCollationForType, columnDefToSchema, columnSchemaToColumnDef, collectTableConstraintNames, isAutoConstraintName } from '../../schema/table.js';
 import { validateForeignKeyCollations, buildForeignKeyConstraintSchema, buildCheckConstraintSchema, extractColumnLevelCheckConstraints, extractColumnLevelForeignKeys, extractColumnLevelUniqueConstraints, validateRowInvariantChecksOverExistingRows } from '../../schema/constraint-builder.js';
 import type * as AST from '../../parser/ast.js';
 import type { ColumnDef, Expression, QueryExpr } from '../../parser/ast.js';
@@ -1737,13 +1737,9 @@ async function runAlterColumn(
  * comparison changed with no child re-checked against it.
  */
 function markForeignKeysReferencingColumn(db: Database, parent: TableSchema, columnIndex: number): void {
-	const name = parent.columns[columnIndex].name.toLowerCase();
-	const referencesColumn = (fk: ForeignKeyConstraintSchema): boolean =>
-		fk.referencedColumnNames && fk.referencedColumnNames.length > 0
-			? fk.referencedColumnNames.some(referenced => referenced.toLowerCase() === name)
-			: parent.primaryKeyDefinition.some(pk => pk.index === columnIndex);
-	db.schemaManager._markForeignKeysUnverified(
-		db.schemaManager.getReferencingForeignKeys(parent.schemaName, parent.name).filter(({ fk }) => referencesColumn(fk)));
+	const column = new Set([columnIndex]);
+	db.schemaManager._markForeignKeysUnverified(db.schemaManager.getReferencingForeignKeys(parent.schemaName, parent.name)
+		.filter(({ fk }) => foreignKeyReferencesAnyColumn(fk, parent, column)));
 }
 
 /**

@@ -12,7 +12,7 @@ import { createCollationRowComparator, resolveCollationFunctions } from '../util
 import { canonicalJsonString } from '../util/json-canonical.js';
 import { conflictAdmitsStatementEndFkWork, type BatchableRestrictFk } from '../planner/building/foreign-key-builder.js';
 import { type FkColumnMatch, physicalFkColumnMatches, fkMatchWhere, anyReferencedColumnChanged } from './fk-column-match.js';
-import { fkChildWriteHead, fkCascadeUpdateHead, withFkCascadeReentry, type FkChildWrite, type FkKeyMove } from './foreign-key-actions.js';
+import { fkChildWriteHead, fkCascadeUpdateHead, parentSideForeignKeysEnforced, withFkCascadeReentry, type FkChildWrite, type FkKeyMove } from './foreign-key-actions.js';
 
 const log = createLogger('runtime:fk-batch');
 
@@ -266,7 +266,7 @@ export async function flushParentRestrictBatch(
 	batch: ParentRestrictBatch,
 ): Promise<void> {
 	if (db._isFkRestrictSuppressed()) return;
-	if (!db.options.getBooleanOption('foreign_keys')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict')) return;
 
 	for (const entry of batch) {
 		if (entry.keys.size === 0) continue;
@@ -327,7 +327,7 @@ export async function flushFkActionBatch(
 	batch: FkActionBatch,
 	signal?: AbortSignal,
 ): Promise<void> {
-	if (!db.options.getBooleanOption('foreign_keys')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'actions')) return;
 
 	for (const entry of batch) {
 		if (entry.keys.size === 0) continue;

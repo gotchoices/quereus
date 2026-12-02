@@ -48,6 +48,44 @@ function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkC
 	});
 }
 
+/** Which inbound foreign keys a parent-side site enforces: RESTRICT keys, or the propagating ones (cascade, set null, set default). */
+export type ParentSideFkWork = 'restrict' | 'actions';
+
+function isRestrictOnDelete(fk: ForeignKeyConstraintSchema): boolean { return fk.onDelete === 'restrict'; }
+function isRestrictOnUpdate(fk: ForeignKeyConstraintSchema): boolean { return fk.onUpdate === 'restrict'; }
+function propagatesOnDelete(fk: ForeignKeyConstraintSchema): boolean { return fk.onDelete !== 'restrict'; }
+function propagatesOnUpdate(fk: ForeignKeyConstraintSchema): boolean { return fk.onUpdate !== 'restrict'; }
+
+/**
+ * Whether `foreign_keys` is on, for a parent-side site about to skip its `work` when it is not.
+ * When it is off, first marks unverified each foreign key referencing `parentTable` that `work`
+ * covers for `operation`, since the rows this mutation leaves may orphan its children. When those
+ * keys are already unverified it costs the reverse-index lookup and a scan of its entries, so
+ * per-row sites can call it.
+ *
+ * With the option off when an execution starts, the executor has already marked every key the
+ * statement can break (`DmlExecutorNode.breakableForeignKeys`), so this only matters when the
+ * option is switched off between pulls of a statement already running.
+ *
+ * NOTE: the cascade sites run after the row's write, so for a mid-execution toggle the mark lands
+ * after the write (still inside the statement's lock hold). If that path ever matters, make the
+ * runtime sites read the execution's own value of the option instead of the live one.
+ */
+export function parentSideForeignKeysEnforced(
+	db: Database,
+	parentTable: TableSchema,
+	operation: 'delete' | 'update',
+	work: ParentSideFkWork,
+): boolean {
+	if (db.options.getBooleanOption('foreign_keys')) return true;
+	const covers = work === 'restrict'
+		? (operation === 'delete' ? isRestrictOnDelete : isRestrictOnUpdate)
+		: (operation === 'delete' ? propagatesOnDelete : propagatesOnUpdate);
+	const sm = db.schemaManager;
+	sm._markForeignKeysUnverified(sm.getReferencingForeignKeys(parentTable.schemaName, parentTable.name), covers);
+	return false;
+}
+
 /**
  * Executes cascading foreign key actions when a parent row is deleted or updated.
  *
@@ -71,7 +109,7 @@ export async function executeForeignKeyActions(
 	lensRouted = false,
 	visitedTables?: Set<string>,
 ): Promise<void> {
-	if (!db.options.getBooleanOption('foreign_keys')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'actions')) return;
 
 	const visited = visitedTables ?? new Set<string>();
 	const parentKey = `${parentTable.schemaName}.${parentTable.name}`.toLowerCase();
@@ -219,7 +257,7 @@ export async function assertTransitiveRestrictsForParentMutation(
 	// Trust-the-origin apply path: RESTRICT is enforced by the origin at its own commit,
 	// so the receiver skips it (gating cascade-action propagation is intentionally NOT here).
 	if (db._isFkRestrictSuppressed()) return;
-	if (!db.options.getBooleanOption('foreign_keys')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict')) return;
 	// The schema shows no RESTRICT anywhere along the propagation chain, so every read
 	// below would be wasted. Basis graph only: a lens-routed write adds the logical
 	// RESTRICT pre-check and divergent-key suppression, which that graph does not see.
@@ -391,7 +429,7 @@ export async function assertNoRestrictedChildrenForParentMutation(
 	// Trust-the-origin apply path: RESTRICT is enforced by the origin at its own commit,
 	// so the receiver skips it (gating cascade-action propagation is intentionally NOT here).
 	if (db._isFkRestrictSuppressed()) return;
-	if (!db.options.getBooleanOption('foreign_keys')) return;
+	if (!parentSideForeignKeysEnforced(db, parentTable, operation, 'restrict')) return;
 
 	// Basis RESTRICT FKs a divergent non-RESTRICT logical FK overrides — their RESTRICT
 	// pre-check is suppressed so the parent mutation a logical cascade must complete is
@@ -650,6 +688,8 @@ export async function executeLensForeignKeyActions(
 	oldRow: Row,
 	newRow?: Row,
 ): Promise<void> {
+	// Nothing to mark when skipping: a logical FK is never read by the optimizer (a logical
+	// table is a view; reads plan over its basis), and the basis keys mark at their own sites.
 	if (!db.options.getBooleanOption('foreign_keys')) return;
 
 	const sm = db.schemaManager;
@@ -903,6 +943,7 @@ export async function assertLensRestrictsForParentMutation(
 	// Trust-the-origin apply path: RESTRICT is enforced by the origin at its own commit,
 	// so the receiver skips it (gating cascade-action propagation is intentionally NOT here).
 	if (db._isFkRestrictSuppressed()) return;
+	// Nothing to mark when skipping — see executeLensForeignKeyActions.
 	if (!db.options.getBooleanOption('foreign_keys')) return;
 
 	const sm = db.schemaManager;

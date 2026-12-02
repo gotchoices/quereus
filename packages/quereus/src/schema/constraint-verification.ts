@@ -104,10 +104,14 @@ export function tableAfterMarkingUnverified(table: TableSchema, targets: Unverif
 /**
  * Whether marking `fk` unverified on `table` (the live record) would change anything: it resolves
  * (as {@link tableAfterMarkingUnverified} resolves it) to a constraint that is verified now. The
- * cheap pre-check for callers that mark per row; allocates nothing.
+ * cheap pre-check for callers that mark per row; allocates nothing for an object of `table`'s own
+ * list.
  */
 export function foreignKeyMarkPending(table: TableSchema, fk: ForeignKeyConstraintSchema): boolean {
 	const live = table.foreignKeys ?? NO_FOREIGN_KEYS;
+	// The live object itself (what `getReferencingForeignKeys` hands out) resolves to itself
+	// either way; answering here keeps the per-row callers free of the matcher's closures.
+	if (live.includes(fk)) return fk.unverified !== true;
 	let pending = false;
 	visitLiveMatches(live, fk, foreignKeyBodyMatcher(table), index => {
 		if (live[index].unverified !== true) pending = true;

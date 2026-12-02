@@ -1092,14 +1092,15 @@ export class SchemaManager {
 	/**
 	 * Marks each foreign key unverified on its child table, one {@link _markConstraintsUnverified}
 	 * call per child table that has something to change. Takes the shape
-	 * {@link getReferencingForeignKeys} returns. Allocates nothing when every foreign key is
-	 * already unverified (callers may run it per row).
+	 * {@link getReferencingForeignKeys} returns, narrowed by `include` when given. Allocates
+	 * nothing when every foreign key is already unverified (callers may run it per row).
 	 *
 	 * @internal
 	 */
-	_markForeignKeysUnverified(refs: Iterable<ReferencingForeignKey>): void {
+	_markForeignKeysUnverified(refs: Iterable<ReferencingForeignKey>, include?: (fk: ForeignKeyConstraintSchema) => boolean): void {
 		let byChild: Map<TableSchema, ForeignKeyConstraintSchema[]> | undefined;
 		for (const { childTable, fk } of refs) {
+			if (include && !include(fk)) continue;
 			const live = this.getTable(childTable.schemaName, childTable.name);
 			if (!live || !foreignKeyMarkPending(live, fk)) continue;
 			byChild ??= new Map();

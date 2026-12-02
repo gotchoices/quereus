@@ -55,8 +55,10 @@ async function checkForeignKey(db: Database, child: TableSchema, fk: ForeignKeyC
 }
 
 /**
- * The optimizer treats a declared foreign key as proven, and would fold the orphan scan's
- * `not exists` away (`ruleAntiJoinFkEmpty`) when the child is non-null. So, as
+ * The optimizer treats a declared, verified foreign key as proven, and would fold the orphan
+ * scan's `not exists` away (`ruleAntiJoinFkEmpty`) when the child is non-null. The load marks
+ * the keys of tables it wrote unverified, but a key whose parent alone received rows can still
+ * be verified. So, as
  * `validateForeignKeyOverExistingRows` requires of a caller whose child already declares
  * the key, the scan runs while the catalog holds the child without its foreign keys.
  *

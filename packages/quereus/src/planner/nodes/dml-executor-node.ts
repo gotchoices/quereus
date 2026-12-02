@@ -8,6 +8,7 @@ import type { ConflictResolution } from '../../common/constants.js';
 import { RowOp } from '../../common/types.js';
 import type { ConstraintCheck, NotNullDefaultPlan } from './constraint-check-node.js';
 import type { WriteSiteAnalysis } from '../analysis/write-site-analysis.js';
+import type { ReferencingForeignKey } from '../../schema/manager.js';
 
 /**
  * Represents a planned UPSERT clause for INSERT operations.
@@ -96,11 +97,11 @@ export class DmlExecutorNode extends PlanNode implements RelationalPlanNode {
     public readonly source: RelationalPlanNode,
     public readonly table: TableReferenceNode,
     public readonly operation: RowOp,
-    public readonly onConflict?: ConflictResolution, // Used for INSERT operations (legacy OR clause)
-    public readonly mutationContextValues?: Map<string, ScalarPlanNode>, // Mutation context value expressions
-    public readonly contextAttributes?: Attribute[], // Mutation context attributes
-    public readonly contextDescriptor?: RowDescriptor, // Mutation context row descriptor
-    public readonly upsertClauses?: UpsertClausePlan[], // UPSERT clause plans for INSERT operations
+    public readonly onConflict: ConflictResolution | undefined, // Used for INSERT operations (legacy OR clause)
+    public readonly mutationContextValues: Map<string, ScalarPlanNode> | undefined, // Mutation context value expressions
+    public readonly contextAttributes: Attribute[] | undefined, // Mutation context attributes
+    public readonly contextDescriptor: RowDescriptor | undefined, // Mutation context row descriptor
+    public readonly upsertClauses: UpsertClausePlan[] | undefined, // UPSERT clause plans for INSERT operations
     /**
      * Plan-time marker: this executor is the basis-table spine of a write *routed
      * through a lens view* (set by the view-mutation builder when the target view
@@ -109,18 +110,18 @@ export class DmlExecutorNode extends PlanNode implements RelationalPlanNode {
      * suppression — fires ONLY when this is true, so a basis-direct write bears solely
      * its physical (basis-declared) FK semantics. This makes the runtime side
      * consistent with the plan-time lens RESTRICT collector and the logical CHECK
-     * collector, which already attach at the lens boundary only. Default `false`:
+     * collector, which already attach at the lens boundary only. `false` for
      * ordinary base-table DML, a plain updatable view / MV write-through (no lens
      * slot), and the multi-source / decomposition insert fan-out (no single basis
-     * spine) all leave it unset.
+     * spine).
      */
-    public readonly lensRouted: boolean = false,
+    public readonly lensRouted: boolean,
     /**
      * UPDATE-shaped validation for the `on conflict … do update` arm — see
      * {@link UpsertUpdateValidation}. Set only on an INSERT whose statement has at
      * least one `update`-action clause.
      */
-    public readonly upsertUpdateValidation?: UpsertUpdateValidation,
+    public readonly upsertUpdateValidation: UpsertUpdateValidation | undefined,
     /**
      * Memo of this write site's `WriteScope` analysis over the LOGICAL shape the
      * builder captured (the constraint-check node and the DML prep node under it),
@@ -128,7 +129,20 @@ export class DmlExecutorNode extends PlanNode implements RelationalPlanNode {
      * optimized copy of the node shares the one analysis. See
      * `analysis/write-site-analysis.ts`.
      */
-    public readonly writeSite?: WriteSiteAnalysis,
+    public readonly writeSite: WriteSiteAnalysis | undefined,
+    /**
+     * The `foreign_keys` option as the builder read it, once: whether the plan carries the
+     * statement's own child-side and parent-side RESTRICT checks. Those are built into the plan,
+     * while cascades and the runtime RESTRICT walk read the live option at run time.
+     */
+    public readonly foreignKeysCheckedAtBuild: boolean,
+    /**
+     * The foreign keys this statement can break when nothing checks them, each with the table
+     * that declares it (`breakableForeignKeys` in `building/breakable-foreign-keys.ts`), computed
+     * whatever the option said. The executor marks them unverified before the first row of an
+     * execution reaches the module unless the option was on both at build and at execution.
+     */
+    public readonly breakableForeignKeys: readonly ReferencingForeignKey[],
   ) {
     super(scope);
   }
@@ -244,7 +258,8 @@ export class DmlExecutorNode extends PlanNode implements RelationalPlanNode {
 
     // Create new instance. lensRouted and upsertUpdateValidation MUST be carried
     // forward, or the optimizer drops the lens-routed parent-side FK semantics — and
-    // the DO UPDATE arm's row validation — on any node rebuild.
+    // the DO UPDATE arm's row validation — on any node rebuild; the foreign-key facts,
+    // or an unchecked write stops marking what it breaks.
     return new DmlExecutorNode(
       this.scope,
       newSource,
@@ -257,7 +272,9 @@ export class DmlExecutorNode extends PlanNode implements RelationalPlanNode {
       newUpsertClauses,
       this.lensRouted,
       newValidation,
-      this.writeSite
+      this.writeSite,
+      this.foreignKeysCheckedAtBuild,
+      this.breakableForeignKeys,
     );
   }
 

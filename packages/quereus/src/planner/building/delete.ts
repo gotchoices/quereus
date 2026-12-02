@@ -21,6 +21,7 @@ import { WriteSiteAnalysis } from '../analysis/write-site-analysis.js';
 import { buildConstraintChecks } from './constraint-builder.js';
 import { columnSchemaToScalarType, tableColumnReadType } from '../type-utils.js';
 import { buildParentSideFKChecks, getBatchableRestrictFks } from './foreign-key-builder.js';
+import { breakableForeignKeys } from './breakable-foreign-keys.js';
 import { validateReturningQualifiers } from '../validation/returning-qualifier-validator.js';
 import { isCommittedSchemaRef } from './schema-resolution.js';
 import { buildViewMutation } from './view-mutation-builder.js';
@@ -221,7 +222,8 @@ export function buildDeleteStmt(
   // correlated NOT EXISTS per row (see getBatchableRestrictFks). DELETE has no
   // statement-level OR clause, so the effective conflict resolution is the
   // ABORT default (matching the `undefined` onConflict on the DmlExecutorNode).
-  if (ctx.db.options.getBooleanOption('foreign_keys')
+  const foreignKeysChecked = ctx.db.options.getBooleanOption('foreign_keys');
+  if (foreignKeysChecked
     && getBatchableRestrictFks(ctx.db, tableReference.tableSchema, 'delete', undefined, lensRouted) === undefined) {
     const parentFKChecks = buildParentSideFKChecks(
       schemaAuthoredCtx, tableReference.tableSchema, RowOpFlag.DELETE,
@@ -278,7 +280,9 @@ export function buildDeleteStmt(
       operation: 'delete',
       onConflict: undefined,
       upsertClauses: undefined,
-    })
+    }),
+    foreignKeysChecked,
+    breakableForeignKeys(ctx.schemaManager, tableReference.tableSchema, { operation: 'delete' }),
   );
 
   const resultNode: RelationalPlanNode = dmlExecutorNode;

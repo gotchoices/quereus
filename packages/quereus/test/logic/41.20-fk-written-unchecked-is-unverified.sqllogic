@@ -1,0 +1,57 @@
+-- 41.20-fk-written-unchecked-is-unverified.sqllogic - a write made with foreign_keys off marks
+-- the foreign keys it could break unverified, so the optimizer stops folding through them and
+-- queries count the orphan. See docs/module-capabilities.md § Constraint verification state.
+
+create table p (id integer primary key);
+create table c (id integer primary key, pid integer references p(id));
+insert into p values (1);
+insert into c values (1, 1);
+
+-- Checked on both sides of the write: nothing is marked.
+select verified from foreign_key_info('c');
+→ [{"verified":1}]
+
+-- Child side: an orphan inserted unchecked.
+pragma foreign_keys = false;
+insert into c values (2, 7);
+pragma foreign_keys = true;
+
+select verified from foreign_key_info('c');
+→ [{"verified":0}]
+
+select count(*) as n from c where not exists (select 1 from p where p.id = c.pid);
+→ [{"n":1}]
+
+-- Parent side: a parent deleted unchecked.
+create table p2 (id integer primary key);
+create table c2 (id integer primary key, pid integer references p2(id));
+insert into p2 values (1), (2);
+insert into c2 values (1, 1);
+
+pragma foreign_keys = false;
+delete from p2 where id = 1;
+pragma foreign_keys = true;
+
+select verified from foreign_key_info('c2');
+→ [{"verified":0}]
+
+select count(*) as n from c2 where not exists (select 1 from p2 where p2.id = c2.pid);
+→ [{"n":1}]
+
+-- A maintained table whose body joins through the foreign key: the mark lands before the
+-- unchecked row is written, so the row's maintenance runs on a body that keeps the join.
+create table p3 (id integer primary key);
+create table c3 (id integer primary key, pid integer references p3(id));
+insert into p3 values (1);
+insert into c3 values (1, 1);
+create table mt3 (id integer primary key) maintained as select c3.id from c3 join p3 on p3.id = c3.pid;
+
+pragma foreign_keys = false;
+insert into c3 values (2, 99);
+pragma foreign_keys = true;
+
+select id from mt3 order by id;
+→ [{"id":1}]
+
+select c3.id from c3 join p3 on p3.id = c3.pid order by c3.id;
+→ [{"id":1}]

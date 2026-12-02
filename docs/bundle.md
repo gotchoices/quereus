@@ -174,7 +174,7 @@ For each data document:
 
 When `foreign_keys` was on before the import, then once it is back on, every foreign key whose child **or** parent table received rows is checked with the engine's existing-row scan. The parent matters too: `onConflict: 'update'` can change a parent's unique non-key column and orphan rows in a table the bundle never touched. Each violation is a `foreign-key` error naming the child table and the constraint. Nothing is rolled back: the rows stay committed. Verification is skipped when the run was cancelled or `onError` answered `'abort'`, and `onProgress` reports phase `verify` per foreign key checked.
 
-**Fix a reported violation before relying on queries over that foreign key.** The optimizer treats a declared foreign key as holding, so while orphaned rows exist a query whose answer depends on them (`not exists (select … from parent …)`, or a join it can prove redundant) can leave them out.
+**The load leaves foreign keys unverified.** Rows written with `foreign_keys` off mark the keys they could break ([module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state)): every foreign key of a table that received rows, and under `onConflict: 'update'` every key that references one. Queries stay correct with orphaned rows present, but the optimizations that rely on a foreign key holding (join elimination, the `exists` / `not exists` folds) stop for those keys, even when verification finds no violation, until something marks them verified again (`tickets/blocked/constraint-trust-how-a-constraint-is-verified-again.md`). The state is not persisted, so a store database reopened after the import trusts them again.
 
 ### Known limits
 

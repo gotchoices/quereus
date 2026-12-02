@@ -264,7 +264,8 @@ accepted afterwards. Consequences of routing through the module:
   shared `validateAddedForeignKeyOverExistingRows`, so the ADD COLUMN and ADD CONSTRAINT
   paths cannot drift. FK validation is MATCH SIMPLE (a fully-non-NULL backfilled
   value with no matching parent aborts; NULL satisfies) and pragma-gated (`pragma
-  foreign_keys = false` skips the scan and defers enforcement to later writes). It is
+  foreign_keys = false` skips the scan, leaves the new key unverified, and defers
+  enforcement to later writes). It is
   correct for a self-referential FK and for the parent-absent case, both of which
   make every fully-non-NULL backfilled row an orphan.
 - The engine still rejects a **conflicting child/parent collation** on the FK itself,
