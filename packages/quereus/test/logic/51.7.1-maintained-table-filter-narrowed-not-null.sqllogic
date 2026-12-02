@@ -56,7 +56,19 @@ select * from T5 order by entity_id;
 → [{"entity_id":5,"tag":"n"}]
 
 -- ===================================
--- 5. RETURNING is not narrowed by the statement's WHERE
+-- 5. The negated spellings narrow too: `not (c is null)` and `not c`
+-- ===================================
+
+create table T6 (entity_id integer primary key) maintained as select id as entity_id from Src where not (id is null);
+select * from T6 order by entity_id;
+→ [{"entity_id":5}]
+
+create table T7 (entity_id integer primary key) maintained as select id as entity_id from Src where not id;
+select * from T7 order by entity_id;
+→ []
+
+-- ===================================
+-- 6. RETURNING is not narrowed by the statement's WHERE
 -- ===================================
 
 delete from Src where id is null;

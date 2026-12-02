@@ -281,7 +281,7 @@ export class FilterNode extends PlanNode implements UnaryRelationalNode, Predica
 		// that shape appears, also drop selectivity when `newSource !== this.source`.
 		const preservedSelectivity = newPredicate === this.predicate ? this.selectivity : undefined;
 
-		// Create new instance preserving attributes (filter preserves source attributes)
+		// The new instance re-derives its narrowed attributes from the new source and predicate
 		return new FilterNode(
 			this.scope,
 			newSource as RelationalPlanNode,

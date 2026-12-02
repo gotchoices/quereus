@@ -81,7 +81,7 @@
  *     source is an AggregateNode); the join stack lands between the Filter and
  *     its source, and the subquery reference in the predicate is substituted with
  *     the guarded value read. A FilterNode publishes its source's attributes
- *     verbatim, so the LEFT join's appended grouped-aggregate columns would leak
+ *     (ids unchanged), so the LEFT join's appended grouped-aggregate columns would leak
  *     to whatever consumes the filter — and a HAVING filter is frequently the
  *     query's output node itself (the SELECT projection is fused into the
  *     Aggregate below it, leaving no capping Project). The rule therefore caps its
@@ -226,7 +226,8 @@ export function ruleScalarAggDecorrelationAggregate(node: PlanNode, _context: Op
  * byte-for-byte), so three-valued predicate logic is preserved with no new code.
  *
  * The rewritten Filter's source gains the grouped join's columns; a FilterNode
- * publishes its source's attributes verbatim, so the result is capped with a bare
+ * publishes its source's attributes (ids unchanged; nullability narrowed by its
+ * predicate, which the rewrite keeps), so the result is capped with a bare
  * pass-through Project (see `capToAttributes`) that re-exposes exactly the
  * original Filter attributes — without it the extra columns leak to the query
  * output whenever the Filter is not already under a projection (the common HAVING
@@ -239,7 +240,7 @@ export function ruleScalarAggDecorrelationFilter(node: PlanNode, _context: OptCo
 	const candidates = collectCandidates([node.predicate]);
 	if (candidates.length === 0) return null;
 
-	// Original Filter attributes (= its source's) — the signature the cap restores.
+	// Original Filter attributes (its source's, nullability narrowed) — the signature the cap restores.
 	const filterAttrs = node.getAttributes();
 
 	const rewrite = decorrelateAll(candidates, node.source);
