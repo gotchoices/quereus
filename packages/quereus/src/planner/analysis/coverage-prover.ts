@@ -83,11 +83,12 @@
  * **Referential-integrity soundness (load-bearing).** Obligation (2) is sound
  * only because Quereus *enforces* referential integrity: `pragma foreign_keys`
  * defaults on, and the optimizer treats a declared FK as a hard inclusion
- * dependency (`child.fk ⊆ parent.pk` — see `util/ind-utils.ts`) — unless either
- * side's owning vtab module declares the `permitsOrphanedForeignKeyRows`
- * capability (invariant OPT-059), in which case both FK-existence producers
- * (`lookupCoveringFK` and `seedTableForeignKeyInds`) return the empty answer
- * and this prover's IND-derived and structural paths both decline. The INNER
+ * dependency (`child.fk ⊆ parent.pk` — see `util/ind-utils.ts`) — unless the FK
+ * is marked unverified or either side's owning vtab module declares the
+ * `permitsOrphanedForeignKeyRows` capability (`foreignKeyTrusted`, invariant
+ * OPT-059), in which case both FK-existence producers (`lookupCoveringFK` and
+ * `seedTableForeignKeyInds`) skip it and this prover's IND-derived and
+ * structural paths both decline. The INNER
  * branch of `rule-join-elimination` relies on exactly the same gated invariant
  * to drop an FK→PK join, so admitting the same shape here introduces no *new*
  * assumption; the residual exposure — orphans inserted with `pragma

@@ -524,6 +524,7 @@ select name, json_extract(tags, '$.error_message') as msg
 | `tags` | TEXT? | Column tags as JSON object (`NULL` if no tags) |
 | `collation` | TEXT | Declared collation (defaults to `'BINARY'`) |
 | `generated` | INTEGER | 0 = not generated, 1 = virtual generated, 2 = stored generated |
+| `notnull_verified` | INTEGER? | For a NOT NULL column, 1 if reads may rely on it (the stored rows are known to satisfy it), 0 if not; `NULL` for a nullable column. See [constraint verification state](module-capabilities.md#constraint-verification-state) |
 
 ### `function_info()` columns
 
@@ -552,6 +553,7 @@ select name, json_extract(tags, '$.error_message') as msg
 | `deferred` | INTEGER | 1 if enforcement is deferred to COMMIT |
 | `seq` | INTEGER | Column sequence within FK (0-based) |
 | `tags` | TEXT? | FK tags as JSON object (repeated across `seq` rows) |
+| `verified` | INTEGER | 1 if the optimizer may rely on the FK (every child row is known to have a parent), 0 if not (repeated across `seq` rows). See [constraint verification state](module-capabilities.md#constraint-verification-state) |
 
 ### `index_info(table_name)` columns
 
@@ -581,6 +583,7 @@ The implicit covering structure backing a plain `UNIQUE` constraint is not a use
 | `deferrable` | INTEGER | 0/1 |
 | `initially_deferred` | INTEGER | 0/1 |
 | `tags` | TEXT? | Constraint tags as JSON object |
+| `verified` | INTEGER | 1 if the optimizer may rely on the CHECK (every stored row is known to satisfy it), 0 if not. See [constraint verification state](module-capabilities.md#constraint-verification-state) |
 
 ### `unique_constraint_info(table_name)` columns
 

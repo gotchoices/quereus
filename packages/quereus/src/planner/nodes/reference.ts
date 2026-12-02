@@ -131,7 +131,8 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 			fds = addFd(fds, { determinants: det, dependents: dep, kind: 'unique' });
 		}
 
-		// Merge in CHECK-derived FDs/ECs/bindings/domains. Cached per-schema.
+		// Merge in CHECK-derived FDs/ECs/bindings/domains, from verified CHECKs
+		// only (a CHECK marked `unverified` contributes nothing). Cached per-schema.
 		//
 		// Skipped wholesale when the owning vtab module declares the
 		// `permitsGrandfatheredCheckViolators` capability: under that contract
@@ -214,10 +215,10 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 		// the schema manager to resolve parent tables; when absent (isolated test
 		// construction) no INDs are seeded.
 		//
-		// Skipped wholesale when the owning vtab module declares the
-		// `permitsOrphanedForeignKeyRows` capability (and per-FK when a resolved
-		// parent's module does): an orphan-permitting backend can hold child rows
-		// no parent matches, so a declared FK is not an inclusion dependency there
+		// Seeds only for a trusted FK (`foreignKeyTrusted`): skipped when the FK
+		// is marked unverified, or either side's owning module declares the
+		// `permitsOrphanedForeignKeyRows` capability — the child rows may then
+		// include ones no parent matches, so the FK is not an inclusion dependency
 		// (invariant OPT-059). The gate lives centrally in `seedTableForeignKeyInds`;
 		// the node's own module reference is passed explicitly (it is resolved at
 		// construction, independent of the schema — same as the CHECK gate above).

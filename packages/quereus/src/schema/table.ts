@@ -1222,6 +1222,15 @@ export interface RowConstraintSchema {
 	 * write-plan-time constraint, never persisted to the catalog.
 	 */
 	commitOnly?: ConstraintCheckCommitOnly;
+	/**
+	 * True when the rows stored now are NOT known to satisfy this CHECK, so the planner draws
+	 * nothing from it (`checkTrusted`). Absent ⇒ verified. A fact about one install's stored rows,
+	 * not part of the declaration: never emitted as DDL, never compared by the schema differ or
+	 * the catalog comparison, never hashed, never sent to a peer. Changes only through
+	 * `SchemaManager.setConstraintVerification` / `_markConstraintsUnverified`. See
+	 * docs/module-capabilities.md § Constraint verification state.
+	 */
+	readonly unverified?: true;
 }
 
 /**
@@ -1310,6 +1319,13 @@ export interface ForeignKeyConstraintSchema {
 	defaultConflict?: ConflictResolution;
 	/** Arbitrary metadata tags (informational only) */
 	tags?: Readonly<Record<string, SqlValue>>;
+	/**
+	 * True when the child rows stored now are NOT known to each have a parent row, so the planner
+	 * draws no existence fact from this foreign key (`foreignKeyTrusted`). Absent ⇒ verified. Held
+	 * on the child's constraint whichever side made the orphan. Same exclusions and mutators as
+	 * {@link RowConstraintSchema.unverified}.
+	 */
+	readonly unverified?: true;
 }
 
 /**

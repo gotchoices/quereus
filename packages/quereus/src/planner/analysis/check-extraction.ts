@@ -45,15 +45,19 @@ const cache = new WeakMap<TableSchema, CheckExtraction>();
 const allDeterministic = (): boolean => true;
 
 /**
- * Raw (capability-blind) CHECK extraction. **Module-internal**: every external
- * consumer must go through {@link getTrustedCheckExtraction} so the
+ * Capability-blind CHECK extraction over the table's verified CHECKs (a CHECK
+ * marked `unverified` contributes nothing — the per-constraint half of
+ * {@link checkTrusted}). **Module-internal**: every external consumer must go
+ * through {@link getTrustedCheckExtraction} so the
  * `permitsGrandfatheredCheckViolators` gate cannot be forgotten. Not exported.
+ * The cache stays sound across state changes because every change registers a
+ * new table record.
  */
 function getCheckExtraction(tableSchema: TableSchema): CheckExtraction {
 	let cached = cache.get(tableSchema);
 	if (!cached) {
 		cached = extractCheckConstraints(
-			tableSchema.checkConstraints,
+			tableSchema.checkConstraints.filter(isVerifiedCheck),
 			tableSchema.columnIndexMap,
 			allDeterministic,
 			tableSchema.columns,
@@ -74,7 +78,33 @@ export const EMPTY_CHECK_EXTRACTION: CheckExtraction = {
 };
 
 /**
- * Capability-gated accessor over {@link getCheckExtraction}: returns
+ * Whether the planner may treat `check` (declared on `tableSchema`) as true of
+ * every stored row — the test behind {@link getTrustedCheckExtraction} and the
+ * `verified` column of `check_constraint_info`. It holds when the CHECK itself
+ * is verified (`check.unverified` absent, docs/module-capabilities.md
+ * § Constraint verification state) and the owning module does not declare
+ * `permitsGrandfatheredCheckViolators`. Whether the CHECK's shape yields any
+ * fact is a separate question ({@link extractCheckConstraints}).
+ */
+export function checkTrusted(
+	tableSchema: TableSchema,
+	check: RowConstraintSchema,
+	vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
+): boolean {
+	return isVerifiedCheck(check) && !permitsCheckViolators(vtabModule);
+}
+
+function isVerifiedCheck(check: RowConstraintSchema): boolean {
+	return check.unverified !== true;
+}
+
+function permitsCheckViolators(vtabModule: CapabilityProvider | undefined): boolean {
+	return vtabModule?.getCapabilities?.().permitsGrandfatheredCheckViolators === true;
+}
+
+/**
+ * Trust-gated accessor over {@link getCheckExtraction}, which already reads
+ * only verified CHECKs: returns
  * {@link EMPTY_CHECK_EXTRACTION} when the table's owning vtab module declares
  * `permitsGrandfatheredCheckViolators` (see `vtab/capabilities.ts`). Under that
  * contract `ALTER TABLE … ADD CHECK` against non-conforming rows succeeds and
@@ -92,8 +122,7 @@ export function getTrustedCheckExtraction(
 	tableSchema: TableSchema,
 	vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
 ): CheckExtraction {
-	const permitsViolators = vtabModule?.getCapabilities?.().permitsGrandfatheredCheckViolators === true;
-	return permitsViolators ? EMPTY_CHECK_EXTRACTION : getCheckExtraction(tableSchema);
+	return permitsCheckViolators(vtabModule) ? EMPTY_CHECK_EXTRACTION : getCheckExtraction(tableSchema);
 }
 
 /**

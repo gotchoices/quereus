@@ -47,25 +47,51 @@ export interface CoveringFKMatch {
 }
 
 /**
- * True when `module` declares `permitsOrphanedForeignKeyRows` — the shared
- * predicate behind both FK-existence producers in this file (invariant
- * OPT-059). An orphan-permitting backend can hold a child row whose FK value
- * matches no parent row, so a declared FK on (or into) such a module is not an
- * inclusion dependency and must not produce the ≥1-match existence claim.
- * Undefined module (logical lens-slot tables) ⇒ not gated, same as the CHECK
- * precedent in `analysis/check-extraction.ts`.
- *
- * NOTE: the two producers can read the capability off *different* module
- * objects — `lookupCoveringFK`'s callers all take the schema's `vtabModule`,
- * while `TableReferenceNode` hands `seedTableForeignKeyInds` the module it
- * resolved by name at construction. Both come from `SchemaManager.getModule`,
- * so they are the same object unless a module is re-registered under a live
- * name after its tables were created; if that ever becomes reachable, thread
- * the node-resolved module into `lookupCoveringFK`'s callers too, or the
- * structural path can still trust an FK the IND path has already declined.
+ * True when `module` declares `permitsOrphanedForeignKeyRows`. An
+ * orphan-permitting backend can hold a child row whose FK value matches no
+ * parent row, so a declared FK on (or into) such a module is not an inclusion
+ * dependency. Undefined module (logical lens-slot tables) ⇒ not gated, same as
+ * the CHECK precedent in `analysis/check-extraction.ts`.
  */
 function permitsOrphans(module: CapabilityProvider | undefined): boolean {
 	return module?.getCapabilities?.().permitsOrphanedForeignKeyRows === true;
+}
+
+/**
+ * Whether the planner may treat `fk` (declared on `childSchema`) as an
+ * inclusion dependency — every child row whose FK columns are non-null has a
+ * parent row — the existence claim behind both FK-existence producers in this
+ * file (invariant OPT-059) and the `verified` column of `foreign_key_info`. It
+ * holds when the FK itself is verified (`fk.unverified` absent, docs/
+ * module-capabilities.md § Constraint verification state) and neither side's
+ * owning module declares `permitsOrphanedForeignKeyRows`: an orphan-permitting
+ * child backend can hold rows the parent never matched, and an
+ * orphan-permitting *parent* backend can delete a parent row through a path the
+ * engine never sees (e.g. replication), orphaning the child either way.
+ *
+ * `parentSchema` is the resolved parent, or `undefined` when it does not
+ * resolve (introspection of a malformed schema; no producer gets that far).
+ * The module parameters default to each schema's own `vtabModule`; pass them
+ * explicitly only at sites that resolve the module independently of the
+ * schema.
+ *
+ * NOTE: the producers can read the capability off *different* module objects —
+ * `lookupCoveringFK`'s callers all take the schema's `vtabModule`, while
+ * `TableReferenceNode` hands `seedTableForeignKeyInds` the module it resolved
+ * by name at construction. Both come from `SchemaManager.getModule`, so they
+ * are the same object unless a module is re-registered under a live name after
+ * its tables were created; if that ever becomes reachable, thread the
+ * node-resolved module into `lookupCoveringFK`'s callers too, or the structural
+ * path can still trust an FK the IND path has already declined.
+ */
+export function foreignKeyTrusted(
+	childSchema: TableSchema,
+	fk: ForeignKeyConstraintSchema,
+	parentSchema: TableSchema | undefined,
+	childModule: CapabilityProvider | undefined = childSchema.vtabModule,
+	parentModule: CapabilityProvider | undefined = parentSchema?.vtabModule,
+): boolean {
+	return fk.unverified !== true && !permitsOrphans(childModule) && !permitsOrphans(parentModule);
 }
 
 /**
@@ -92,13 +118,10 @@ function permitsOrphans(module: CapabilityProvider | undefined): boolean {
  * parent column to be a PK column so a malformed FK referencing non-PK
  * columns never produces an IND on the PK.
  *
- * **Capability gate (OPT-059).** Returns `undefined` when either side's owning
- * module declares `permitsOrphanedForeignKeyRows`: an orphan-permitting child
- * backend can hold rows the parent never matched, and an orphan-permitting
- * *parent* backend can delete a parent row through a path the engine never
- * sees (e.g. replication), orphaning the child either way. The module
- * parameters default to each schema's own `vtabModule`; pass explicitly only
- * at sites that resolve the module independently of the schema.
+ * **Trust gate (OPT-059).** Considers only an FK {@link foreignKeyTrusted}
+ * accepts: a verified FK between modules that do not permit orphans. The
+ * module parameters default to each schema's own `vtabModule`; pass explicitly
+ * only at sites that resolve the module independently of the schema.
  */
 export function lookupCoveringFK(
 	childSchema: TableSchema,
@@ -108,7 +131,6 @@ export function lookupCoveringFK(
 	childModule: CapabilityProvider | undefined = childSchema.vtabModule,
 	parentModule: CapabilityProvider | undefined = parentSchema.vtabModule,
 ): CoveringFKMatch | undefined {
-	if (permitsOrphans(childModule) || permitsOrphans(parentModule)) return undefined;
 	if (!childSchema.foreignKeys) return undefined;
 	if (childEquiCols.length !== parentEquiCols.length) return undefined;
 	if (childEquiCols.length === 0) return undefined;
@@ -122,6 +144,7 @@ export function lookupCoveringFK(
 
 	for (const fk of childSchema.foreignKeys) {
 		if (fk.referencedTable.toLowerCase() !== parentSchema.name.toLowerCase()) continue;
+		if (!foreignKeyTrusted(childSchema, fk, parentSchema, childModule, parentModule)) continue;
 		if (parentSchema.primaryKeyDefinition.length === 0) continue;
 		if (fk.columns.length !== parentSchema.primaryKeyDefinition.length) continue;
 		if (fk.columns.length !== childEquiCols.length) continue;
@@ -197,12 +220,10 @@ export function fkChildNullable(
  * whose parent cannot be resolved, has no PK, or has a mismatched PK seeds
  * nothing.
  *
- * **Capability gate (OPT-059).** Seeds nothing when the child's owning module
- * declares `permitsOrphanedForeignKeyRows` (whole-function short-circuit), and
- * skips any FK whose *resolved parent's* module declares it (per-FK) — same
- * both-sides rationale as `lookupCoveringFK`. `childModule` defaults to the
- * schema's own `vtabModule`; `TableReferenceNode` passes its
- * construction-resolved module explicitly.
+ * **Trust gate (OPT-059).** Seeds only for an FK {@link foreignKeyTrusted}
+ * accepts against its resolved parent — the same test as `lookupCoveringFK`.
+ * `childModule` defaults to the schema's own `vtabModule`;
+ * `TableReferenceNode` passes its construction-resolved module explicitly.
  */
 export function seedTableForeignKeyInds(
 	childSchema: TableSchema,
@@ -211,14 +232,13 @@ export function seedTableForeignKeyInds(
 ): InclusionDependency[] {
 	const fks = childSchema.foreignKeys;
 	if (!fks || fks.length === 0) return [];
-	if (permitsOrphans(childModule)) return [];
 
 	const inds: InclusionDependency[] = [];
 	for (const fk of fks) {
 		const parentSchemaName = fk.referencedSchema ?? childSchema.schemaName;
 		const parent = findParent(fk.referencedTable, parentSchemaName);
 		if (!parent) continue;
-		if (permitsOrphans(parent.vtabModule)) continue;
+		if (!foreignKeyTrusted(childSchema, fk, parent, childModule)) continue;
 
 		const pkDef = parent.primaryKeyDefinition;
 		if (pkDef.length === 0) continue;

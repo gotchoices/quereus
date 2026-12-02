@@ -114,6 +114,10 @@ export interface ModuleCapabilities {
 	 *
 	 * Note: assertion-hoist (CREATE ASSERTION) and partial-UNIQUE FDs are
 	 * lifted by separate paths and are NOT gated by this flag.
+	 *
+	 * The blanket form of the per-CHECK `RowConstraintSchema.unverified`, which
+	 * says the same for one CHECK and can change; `checkTrusted` ORs the two
+	 * (docs/module-capabilities.md § Constraint verification state).
 	 */
 	permitsGrandfatheredCheckViolators?: boolean;
 
@@ -131,8 +135,8 @@ export interface ModuleCapabilities {
 	 * folds, the fan-out lookup join's `atMostOne-inner` mode, and the coverage
 	 * prover's no-row-loss obligation.
 	 *
-	 * When true, both producers return the empty answer whenever this module owns
-	 * the child OR the parent side of the FK, so no consumer can conclude
+	 * When true, both producers skip every FK whose child OR parent side this
+	 * module owns (`foreignKeyTrusted`), so no consumer can conclude
 	 * existence (≥1 parent match) from the declaration. The at-most-one claim
 	 * (`checkFkPkAlignment`) is unaffected — it follows from the parent's key
 	 * being unique, not from inclusion — so LEFT/RIGHT join elimination,
@@ -140,6 +144,10 @@ export interface ModuleCapabilities {
 	 * enforcement is likewise unchanged. Native modules (memory, store) leave
 	 * this off, so their behavior — and Quereus's own conformance suite — is
 	 * unchanged. See invariant OPT-059.
+	 *
+	 * The blanket form of the per-FK `ForeignKeyConstraintSchema.unverified`,
+	 * which says the same for one foreign key and can change; `foreignKeyTrusted`
+	 * ORs the two (docs/module-capabilities.md § Constraint verification state).
 	 */
 	permitsOrphanedForeignKeyRows?: boolean;
 

@@ -1,8 +1,9 @@
 /**
- * Per-column NOT NULL verification state (`ColumnSchema.notNullUnverified`) and its one
- * mutator, `SchemaManager.setConstraintVerification`: a column whose stored rows are not known
- * to satisfy its NOT NULL reads as declared-unverified, a change drops every plan that relied
- * on the old answer, and derived tables follow their sources.
+ * Constraint verification state — per-column NOT NULL (`ColumnSchema.notNullUnverified`),
+ * per-CHECK and per-foreign-key (`unverified`) — and its mutators,
+ * `SchemaManager.setConstraintVerification` and `_markConstraintsUnverified`: a constraint
+ * whose stored rows are not known to satisfy it gives the planner nothing, a change drops every
+ * plan that relied on the old answer, and derived tables follow their sources.
  * See docs/module-capabilities.md § Constraint verification state.
  */
 
@@ -81,6 +82,22 @@ describe('Constraint verification state', () => {
 		return db.schemaManager.setConstraintVerification('main', table, { notNull });
 	}
 
+	function expectMisuse(action: () => unknown): void {
+		let error: unknown;
+		try {
+			action();
+		} catch (e) {
+			error = e;
+		}
+		expect(error).to.be.instanceOf(QuereusError);
+		expect((error as QuereusError).code).to.equal(StatusCode.MISUSE);
+	}
+
+	/** Whether `stmt`'s current plan was folded to an empty relation. */
+	function foldsToEmpty(stmt: Statement): boolean {
+		return (stmt.getPlanShape().nodeTypes.EmptyRelation ?? 0) > 0;
+	}
+
 	function isStale(name: string): boolean | undefined {
 		return db.schemaManager.getMaintainedTable('main', name)?.derivation.stale;
 	}
@@ -103,7 +120,7 @@ describe('Constraint verification state', () => {
 		}
 	});
 
-	it('announces nothing for a no-op, and refuses a column not declared NOT NULL', async () => {
+	it('announces nothing for a no-op, and refuses a constraint the table does not declare', async () => {
 		await db.exec('create table n (id integer primary key, c text null)');
 		let modified = 0;
 		const off = db.schemaManager.getChangeNotifier().addListener(e => {
@@ -116,14 +133,53 @@ describe('Constraint verification state', () => {
 			off();
 		}
 		expect(modified).to.equal(1);
-		let error: unknown;
+		expectMisuse(() => setNotNull('n', { c: false }));
+		expectMisuse(() => db.schemaManager.setConstraintVerification('main', 't', { checks: { no_such_check: false } }));
+		expectMisuse(() => db.schemaManager.setConstraintVerification('main', 't', { foreignKeys: { no_such_fk: false } }));
+	});
+
+	it('an unverified foreign key stops the anti-join fold', async () => {
+		await db.exec('create table p (id integer primary key)');
+		await db.exec('create table c (id integer primary key, pid integer not null references p(id))');
+		const fk = db.schemaManager.getTable('main', 'c')!.foreignKeys![0].name!;
+		const stmt = db.prepare('select count(*) as n from c where not exists (select 1 from p where p.id = c.pid)');
 		try {
-			setNotNull('n', { c: false });
-		} catch (e) {
-			error = e;
+			expect(foldsToEmpty(stmt)).to.equal(true);
+			db.schemaManager.setConstraintVerification('main', 'c', { foreignKeys: { [fk]: false } });
+			expect(foldsToEmpty(stmt)).to.equal(false);
+			expect(await rows(`select distinct verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 0 }]);
+			db.schemaManager.setConstraintVerification('main', 'c', { foreignKeys: { [fk]: true } });
+			expect(foldsToEmpty(stmt)).to.equal(true);
+		} finally {
+			await stmt.finalize();
 		}
-		expect(error).to.be.instanceOf(QuereusError);
-		expect((error as QuereusError).code).to.equal(StatusCode.MISUSE);
+	});
+
+	it('an unverified CHECK no longer folds a contradicting filter', async () => {
+		await db.exec('create table k (id integer primary key, n integer check (n > 0))');
+		const check = db.schemaManager.getTable('main', 'k')!.checkConstraints[0].name!;
+		const stmt = db.prepare('select * from k where n <= 0');
+		try {
+			expect(foldsToEmpty(stmt)).to.equal(true);
+			db.schemaManager.setConstraintVerification('main', 'k', { checks: { [check]: false } });
+			expect(foldsToEmpty(stmt)).to.equal(false);
+			expect(await rows(`select verified from check_constraint_info('k')`)).to.deep.equal([{ verified: 0 }]);
+		} finally {
+			await stmt.finalize();
+		}
+	});
+
+	it('marks a stale or unnamed foreign key on the live record, and skips one that was dropped', async () => {
+		await db.exec('create table p (id integer primary key)');
+		await db.exec('create table c (id integer primary key, pid integer not null references p(id))');
+		const stale = db.schemaManager.getTable('main', 'c')!.foreignKeys![0];
+		await db.exec('alter table c set tags (note = 1)');
+		const fkState = (): boolean | undefined => db.schemaManager.getTable('main', 'c')!.foreignKeys![0].unverified;
+		db.schemaManager._markConstraintsUnverified('main', 'c', { foreignKeys: [{ ...stale, name: undefined }] });
+		expect(fkState()).to.equal(true);
+		db.schemaManager.setConstraintVerification('main', 'c', { foreignKeys: { [stale.name!]: true } });
+		db.schemaManager._markConstraintsUnverified('main', 'c', { foreignKeys: [{ ...stale, name: 'dropped_fk' }] });
+		expect(fkState()).to.equal(undefined);
 	});
 
 	it('a maintained table and a materialized view over it follow the source', async () => {

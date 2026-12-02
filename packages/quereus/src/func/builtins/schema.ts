@@ -17,6 +17,9 @@ import { resolveReferencedColumns, RowOpFlag, type ForeignKeyConstraintSchema, t
 import { jsonStringify } from "../../util/serialization.js";
 import { expressionToString } from "../../emit/ast-stringify.js";
 import { createLogger } from "../../common/logger.js";
+import { columnNeverNullOnRead } from "../../vtab/capabilities.js";
+import { foreignKeyTrusted } from "../../planner/util/ind-utils.js";
+import { checkTrusted } from "../../planner/analysis/check-extraction.js";
 import type * as AST from "../../parser/ast.js";
 import { firstDataModifyingCte } from "../../parser/utils.js";
 import type { RelationalPlanNode, UpdateSite } from "../../planner/nodes/plan-node.js";
@@ -213,7 +216,9 @@ export const tableInfoFunc = createIntegratedTableValuedFunction(
 				{ name: 'pk', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
 				{ name: 'tags', type: { typeClass: 'scalar', logicalType: TEXT_TYPE, nullable: true, isReadOnly: true }, generated: true },
 				{ name: 'collation', type: { typeClass: 'scalar', logicalType: TEXT_TYPE, nullable: false, isReadOnly: true }, generated: true },
-				{ name: 'generated', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true }
+				{ name: 'generated', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
+				// 1/0 for a NOT NULL column: whether reads can rely on it (`columnNeverNullOnRead`); NULL for a nullable column.
+				{ name: 'notnull_verified', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: true, isReadOnly: true }, generated: true }
 			],
 			keys: [],
 			rowConstraints: []
@@ -254,7 +259,8 @@ export const tableInfoFunc = createIntegratedTableValuedFunction(
 				isPrimaryKey ? 1 : 0,               // pk
 				tagsToJson(column.tags),            // tags
 				column.collation || 'BINARY',       // collation
-				generatedFlag                       // generated
+				generatedFlag,                      // generated
+				column.notNull ? (columnNeverNullOnRead(table, i) ? 1 : 0) : null, // notnull_verified
 			];
 		}
 	}
@@ -267,19 +273,14 @@ export const tableInfoFunc = createIntegratedTableValuedFunction(
  * than raising — introspection must stay printable for malformed schemas.
  */
 function resolveForeignKeyParentColumnNames(
-	db: Database,
-	childTable: TableSchema,
 	fk: ForeignKeyConstraintSchema,
+	parentTable: TableSchema | undefined,
 ): ReadonlyArray<string | null> {
 	// Declared names are reported verbatim, even if the parent (or the named
-	// column) can't be resolved — no parent lookup needed.
+	// column) can't be resolved.
 	if (fk.referencedColumnNames && fk.referencedColumnNames.length > 0) {
 		return fk.referencedColumnNames;
 	}
-
-	// An absent referencedSchema means the child's own schema, matching how
-	// enforcement resolves the parent.
-	const parentTable = db._findTable(fk.referencedTable, fk.referencedSchema ?? childTable.schemaName);
 	if (!parentTable) return [];
 
 	// With no declared names, resolveReferencedColumns takes the primary-key
@@ -310,6 +311,8 @@ export const foreignKeyInfoFunc = createIntegratedTableValuedFunction(
 				{ name: 'deferred', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
 				{ name: 'seq', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
 				{ name: 'tags', type: { typeClass: 'scalar', logicalType: TEXT_TYPE, nullable: true, isReadOnly: true }, generated: true },
+				// 1/0: whether the planner may rely on the FK (`foreignKeyTrusted`); the same on every `seq` row of one FK.
+				{ name: 'verified', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
 			],
 			keys: [],
 			rowConstraints: []
@@ -337,8 +340,11 @@ export const foreignKeyInfoFunc = createIntegratedTableValuedFunction(
 			const fk = foreignKeys[fkIdx];
 			const fkTagJson = tagsToJson(fk.tags);
 
-			// Resolve parent column names once per FK, not per seq.
-			const toColNames = resolveForeignKeyParentColumnNames(db, table, fk);
+			// Resolved once per FK, not per seq. An absent referencedSchema means the
+			// child's own schema, matching how enforcement resolves the parent.
+			const parentTable = db._findTable(fk.referencedTable, fk.referencedSchema ?? table.schemaName);
+			const toColNames = resolveForeignKeyParentColumnNames(fk, parentTable);
+			const verified = foreignKeyTrusted(table, fk, parentTable) ? 1 : 0;
 
 			for (let seq = 0; seq < fk.columns.length; seq++) {
 				const fromCol = table.columns[fk.columns[seq]];
@@ -357,6 +363,7 @@ export const foreignKeyInfoFunc = createIntegratedTableValuedFunction(
 					fk.deferred ? 1 : 0,                // deferred
 					seq,                                // seq
 					fkTagJson,                          // tags
+					verified,                           // verified
 				];
 			}
 		}
@@ -449,6 +456,8 @@ export const checkConstraintInfoFunc = createIntegratedTableValuedFunction(
 				{ name: 'deferrable', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
 				{ name: 'initially_deferred', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
 				{ name: 'tags', type: { typeClass: 'scalar', logicalType: TEXT_TYPE, nullable: true, isReadOnly: true }, generated: true },
+				// 1/0: whether the planner may rely on the CHECK (`checkTrusted`).
+				{ name: 'verified', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true }, generated: true },
 			],
 			keys: [],
 			rowConstraints: []
@@ -480,6 +489,7 @@ export const checkConstraintInfoFunc = createIntegratedTableValuedFunction(
 				cc.deferrable ? 1 : 0,              // deferrable
 				cc.initiallyDeferred ? 1 : 0,       // initially_deferred
 				tagsToJson(cc.tags),                // tags
+				checkTrusted(table, cc) ? 1 : 0,    // verified
 			];
 		}
 	}

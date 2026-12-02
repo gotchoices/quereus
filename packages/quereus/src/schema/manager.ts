@@ -30,7 +30,7 @@ import { traverseAst } from '../parser/visitor.js';
 import { findUnbuildableCall, isQueryBoundary, resolveCallSchema } from './declaration-calls.js';
 import { FunctionFlags } from '../common/constants.js';
 import { assertAnnouncedTableIsRegistered, SchemaChangeNotifier } from './change-events.js';
-import { columnsAfterVerificationChange, type ConstraintVerificationChange } from './constraint-verification.js';
+import { foreignKeyMarkPending, tableAfterMarkingUnverified, tableAfterVerificationChange, type ConstraintVerificationChange, type UnverifiedConstraintTargets } from './constraint-verification.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
 import { buildExpression } from '../planner/building/expression.js';
 import type { PlanningContext } from '../planner/planning-context.js';
@@ -1042,9 +1042,9 @@ export class SchemaManager {
 
 	/**
 	 * Records a change in what is known about the rows a table stores now, and drops every
-	 * plan that relied on the old answer. Today that is per-column NOT NULL verification
-	 * (`ColumnSchema.notNullUnverified`). The declaration, write enforcement, generated DDL
-	 * and the schema hash never vary with it.
+	 * plan that relied on the old answer: per-column NOT NULL (`ColumnSchema.notNullUnverified`),
+	 * per-CHECK and per-foreign-key (`unverified` on the constraint). The declaration, write
+	 * enforcement, generated DDL and the schema hash never vary with it.
 	 *
 	 * Synchronous, lock-free, module-free and silent toward the application (no module call,
 	 * no query, no `db.onSchemaChange` event, nothing a peer receives), so a module may call it
@@ -1058,16 +1058,63 @@ export class SchemaManager {
 	 *   (then nothing is announced).
 	 * @throws QuereusError (`NOTFOUND`) for an unknown table.
 	 * @throws QuereusError (`MISUSE`) for a named column that does not exist or is not
-	 *   declared NOT NULL.
+	 *   declared NOT NULL, or a named CHECK or foreign key the table does not have.
 	 */
 	setConstraintVerification(schemaName: string, tableName: string, change: ConstraintVerificationChange): TableSchema {
 		const table = this.getTable(schemaName, tableName);
 		if (!table) {
 			throw new QuereusError(`Table '${tableName}' not found in schema '${schemaName}'`, StatusCode.NOTFOUND);
 		}
-		const columns = columnsAfterVerificationChange(table, change);
-		if (!columns) return table;
-		return this.commitCatalogOnlyTableSwap(table.schemaName, table, { ...table, columns });
+		return this.commitVerificationChange(table, tableAfterVerificationChange(table, change));
+	}
+
+	/**
+	 * Marks the given CHECKs and foreign keys of the live record of `schemaName.tableName`
+	 * unverified: the engine's own entry to {@link setConstraintVerification}, for callers that
+	 * hold constraint objects (from a plan, or from {@link getReferencingForeignKeys}) rather
+	 * than names. The objects may come from an older record of the table, or carry no name;
+	 * each resolves against the live record (`tableAfterMarkingUnverified`), and one that no
+	 * longer resolves, or a table that no longer exists, is skipped. Same commit as the public
+	 * call: one swap and one `table_modified` per call, nothing when every resolved target is
+	 * already unverified.
+	 *
+	 * @internal
+	 */
+	_markConstraintsUnverified(schemaName: string, tableName: string, targets: UnverifiedConstraintTargets): void {
+		const table = this.getTable(schemaName, tableName);
+		if (!table) {
+			log('Not marking constraints unverified: table %s.%s no longer exists', schemaName, tableName);
+			return;
+		}
+		this.commitVerificationChange(table, tableAfterMarkingUnverified(table, targets));
+	}
+
+	/**
+	 * Marks each foreign key unverified on its child table, one {@link _markConstraintsUnverified}
+	 * call per child table that has something to change. Takes the shape
+	 * {@link getReferencingForeignKeys} returns. Allocates nothing when every foreign key is
+	 * already unverified (callers may run it per row).
+	 *
+	 * @internal
+	 */
+	_markForeignKeysUnverified(refs: Iterable<ReferencingForeignKey>): void {
+		let byChild: Map<TableSchema, ForeignKeyConstraintSchema[]> | undefined;
+		for (const { childTable, fk } of refs) {
+			const live = this.getTable(childTable.schemaName, childTable.name);
+			if (!live || !foreignKeyMarkPending(live, fk)) continue;
+			byChild ??= new Map();
+			const pending = byChild.get(live);
+			if (pending) pending.push(fk);
+			else byChild.set(live, [fk]);
+		}
+		for (const [live, foreignKeys] of byChild ?? []) {
+			this._markConstraintsUnverified(live.schemaName, live.name, { foreignKeys });
+		}
+	}
+
+	/** Registers and announces `next` in place of `table`, or returns `table` when there is nothing to change. */
+	private commitVerificationChange(table: TableSchema, next: TableSchema | undefined): TableSchema {
+		return next ? this.commitCatalogOnlyTableSwap(table.schemaName, table, next) : table;
 	}
 
 	/** The live table a tag edit applies to, read afresh so back-to-back ALTERs and prepared-statement reuse see the prior result. */
