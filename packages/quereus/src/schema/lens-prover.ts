@@ -17,6 +17,7 @@ import { ProjectNode } from '../planner/nodes/project-node.js';
 import { PlanNodeType } from '../planner/nodes/plan-node-type.js';
 import { astToString, expressionToString } from '../emit/ast-stringify.js';
 import { PhysicalType } from '../types/logical-type.js';
+import { isUnverifiedNotNull } from '../common/datatype.js';
 import { getReservedTagByTemplate, LENS_WRITABLE_INTENT_TAG } from './reserved-tags.js';
 import type { AcknowledgedAdvisory } from './lens-ack.js';
 import { createLogger } from '../common/logger.js';
@@ -77,9 +78,8 @@ const log = createLogger('schema:lens-prover');
  * before ack/escalation governance runs, so they are *not* valid escalation
  * policy targets (see `docs/lens-prover.md` § Coverage checklist). One code is
  * dual-severity: `lens.nullability-mismatch` is a hard error by default but is
- * demoted to a governable advisory when every basis module the body reads
- * declares `permitsGrandfatheredNotNullViolators` (see
- * {@link basisPermitsGrandfatheredNotNull}), so it also appears in
+ * demoted to a governable advisory where the column's stored rows are merely
+ * unverified (see {@link nullabilityDemotion}), so it also appears in
  * {@link ADVISORY_CODE_LIST}.
  */
 export type LensErrorCode =
@@ -106,8 +106,8 @@ const ADVISORY_CODE_LIST = [
 	'lens.partial-override',
 	'lens.getput-lossy',
 	'lens.over-restrictive-basis-key',
-	// Dual-severity: a hard error by default, an advisory only over a basis
-	// module declaring `permitsGrandfatheredNotNullViolators` — listed here so
+	// Dual-severity: a hard error by default, an advisory where the column's
+	// stored rows are merely unverified (`nullabilityDemotion`) — listed here so
 	// the demoted form is ack/escalation-governable like any other advisory.
 	'lens.nullability-mismatch',
 ] as const;
@@ -456,41 +456,66 @@ function familiesCompatible(a: AffinityFamily, b: AffinityFamily): boolean {
  *
  * Read off the plan, not the AST: building has already resolved basis views,
  * subqueries (scalar ones included) and CTEs down to the table references that
- * supply rows. The LOGICAL plan ({@link planLogicalBody}), not the optimized
- * `ctx.root`: the materialized-view rewrite can swap a declaring basis scan for an
- * MV's backing table on another module, whose columns are nullable only because the
- * declarant's were — reading `ctx.root` would make the verdict depend on which MVs
- * exist and on the cost gate. A body that did not plan, reads no table, or reads any
- * one table of a non-declaring module keeps the strict error.
+ * supply rows. A body that reads no table, or reads any one table of a
+ * non-declaring module, keeps the strict error.
  */
-// NOTE: the demotion is per body, so in a mixed-module body every `not null` logical column
-// sourced from a declaring module (its key included) is the strict error, and in an
+// NOTE: a pass-through of a declaring table's column is demoted per column by its own
+// declared-unverified state (`nullabilityDemotion`), mixed-module bodies included. This
+// per-body rule remains for the optional decomposition member the body outer-joins: that
+// column is nullable by the join, carries no mark, and is demoted only here — so in an
 // all-declaring body a column made nullable by something else (a `nullif`, a table-valued
-// function source) is demoted too; if either shows up in practice, demote per column by the
-// source module.
-function basisPermitsGrandfatheredNotNull(ctx: ProveContext): boolean {
-	const root = planLogicalBody(ctx);
-	if (!root) return false;
-	const refs = [...collectTableReferences(root).values()];
+// function source) is demoted too. What replaces this rule once the module flag is retired is
+// open in `constraint-trust-retire-module-wide-flags`.
+function basisPermitsGrandfatheredNotNull(logicalRoot: RelationalPlanNode): boolean {
+	const refs = [...collectTableReferences(logicalRoot).values()];
 	return refs.length > 0 && refs.every(ref => permitsGrandfatheredNotNull(ref.node.vtabModule));
+}
+
+/**
+ * Decides, per body-output column index, whether a `lens.nullability-mismatch`
+ * there is the advisory rather than the blocking error. Either reason suffices:
+ *  - the column is declared NOT NULL at its source but unverified
+ *    (`isUnverifiedNotNull`): the basis declares a value, its stored rows are
+ *    just not checked to have one;
+ *  - every table the body reads permits grandfathered NOT NULL violators
+ *    ({@link basisPermitsGrandfatheredNotNull}).
+ *
+ * Both are read off the LOGICAL plan ({@link planLogicalBody}), not the optimized
+ * `ctx.root`: the materialized-view rewrite can answer the body from an MV's
+ * backing table on another module, whose columns are plainly nullable — they
+ * carry no declared-unverified mark, and the backing table is not a declaring
+ * table — so reading `ctx.root` would make the verdict depend on which MVs exist
+ * and on the cost gate. The logical plan is built on the first call only, since
+ * only a mismatch needs it; a body that does not plan logically demotes nothing.
+ */
+function nullabilityDemotion(ctx: ProveContext): (outputIndex: number) => boolean {
+	let decide: ((outputIndex: number) => boolean) | undefined;
+	return outputIndex => (decide ??= buildNullabilityDemotion(ctx))(outputIndex);
+}
+
+function buildNullabilityDemotion(ctx: ProveContext): (outputIndex: number) => boolean {
+	const root = planLogicalBody(ctx);
+	if (!root) return () => false;
+	const perBody = basisPermitsGrandfatheredNotNull(root);
+	const columns = root.getType().columns;
+	return outputIndex => {
+		const column = columns[outputIndex];
+		return perBody || (column !== undefined && isUnverifiedNotNull(column.type));
+	};
 }
 
 /**
  * Each mapped column's basis-derived type & nullability satisfy the logical
  * declaration. A nullable basis expression under a `not null` logical column
- * errors unless the logical column supplies a total default — except when every
- * table the body reads belongs to a module declaring
- * `permitsGrandfatheredNotNullViolators`
- * ({@link basisPermitsGrandfatheredNotNull}), where the same diagnostic is
- * demoted to a warning-severity advisory (governable, non-blocking): the
- * declarant has told us grandfathered/older-epoch rows may lack the value, so
- * a read may yield NULL there by design. Nullability is read off the optimized
- * body's output relation; skipped when the body did not plan.
+ * errors unless the logical column supplies a total default — except where
+ * {@link nullabilityDemotion} finds that the stored rows are merely unverified,
+ * where the same diagnostic is demoted to a warning-severity advisory
+ * (governable, non-blocking). Nullability is read off the optimized body's
+ * output relation; skipped when the body did not plan.
  */
 function checkTypeAndNullability(ctx: ProveContext, errors: LensDiagnostic[], warnings: LensDiagnostic[]): void {
 	if (!ctx.root) return;
-	// Lazy: it plans the body a second time, which only a mismatch needs.
-	let grandfatheredNotNull: boolean | undefined;
+	const demoted = nullabilityDemotion(ctx);
 	const outCols = ctx.root.getType().columns;
 	for (const col of ctx.table.columns) {
 		const oi = ctx.outputIndex.get(col.name.toLowerCase());
@@ -514,16 +539,15 @@ function checkTypeAndNullability(ctx: ProveContext, errors: LensDiagnostic[], wa
 
 		// Nullability: not-null logical column over a nullable basis expression with
 		// no total default is unsound (a NULL could be read into a not-null column) —
-		// unless the basis module declared it may grandfather NOT NULL violators,
-		// where the read-side NULL is the declared, expected shape: advisory only.
+		// unless the NULL can come only from stored rows not verified to have a value,
+		// where it is the declared, expected shape: advisory only.
 		if (col.notNull && outType.nullable === true && col.defaultValue === null) {
-			grandfatheredNotNull ??= basisPermitsGrandfatheredNotNull(ctx);
-			if (grandfatheredNotNull) {
+			if (demoted(oi)) {
 				warnings.push({
 					code: 'lens.nullability-mismatch',
 					severity: 'warning',
 					site: { table: ctx.table.name, column: col.name },
-					message: `lens: logical column '${ctx.table.name}.${col.name}' is declared NOT NULL but its basis-derived expression is nullable (the basis module permits grandfathered NOT NULL violators — rows predating the declaration, or replicated from an older schema epoch, may read NULL here). Forward writes through the lens still enforce the declared NOT NULL; only already-stored rows read NULL.`,
+					message: `lens: logical column '${ctx.table.name}.${col.name}' is declared NOT NULL, but the stored rows it reads are not verified to have a value (the basis declares NOT NULL without checking existing rows, or its module permits grandfathered NOT NULL violators), so a read may yield NULL. Forward writes through the lens still enforce the declared NOT NULL.`,
 				});
 			} else {
 				errors.push({
@@ -778,7 +802,7 @@ function intentWritable(ctx: ProveContext, column: string): boolean {
  * — survives (the optimizer degrades a structure-rewriting node's lineage to
  * `computed`; `docs/view-updateability.md` § surface authority), and so do the
  * table references the body names (the optimizer may substitute an MV's backing
- * table for one — see {@link basisPermitsGrandfatheredNotNull}). Guarded with the
+ * table for one — see {@link nullabilityDemotion}). Guarded with the
  * same graceful-degradation `try/catch` as {@link planBody}.
  */
 function planLogicalBody(ctx: ProveContext): RelationalPlanNode | undefined {

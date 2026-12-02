@@ -715,6 +715,37 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 		}
 	});
 
+	it('in a mixed-module body each column is judged by its own state: advisory for a pass-through of the declaring table, strict for one the other table declares nullable', async () => {
+		const db = new Database();
+		try {
+			db.registerModule('gfmem', new GrandfatheredMemoryModule());
+			await db.exec('create table CarCore (id integer primary key, speed integer) using gfmem');
+			await db.exec('create table M (id integer primary key, n integer null)');
+			const lensBody = 'view Car as select c.id, c.speed, m.n as note from main.CarCore c join main.M m on m.id = c.id';
+
+			await db.exec('declare logical schema okapp { table Car { id integer primary key, speed integer, note integer null } }');
+			await db.exec(`declare lens for okapp over main { ${lensBody} }`);
+			await db.exec('apply schema okapp');
+			const warnings = db.declaredSchemaManager.getDeployedLensReport('okapp')?.warnings ?? [];
+			for (const column of ['id', 'speed']) {
+				expect(
+					warnings.some(w => w.code === 'lens.nullability-mismatch' && w.site.column === column),
+					`advisory for Car.${column}`,
+				).to.equal(true);
+			}
+
+			await db.exec('declare logical schema badapp { table Car { id integer primary key, speed integer, note integer } }');
+			await db.exec(`declare lens for badapp over main { ${lensBody} }`);
+			const blocked = await db.exec('apply schema badapp').then(() => undefined, (e: unknown) => e);
+			expect(blocked, 'the deploy blocks').to.be.instanceOf(Error);
+			const message = (blocked as Error).message;
+			expect(message).to.match(/\[lens\.nullability-mismatch\][^\n]*'Car\.note'/);
+			expect(message, 'only note is the error').to.not.match(/'Car\.(id|speed)'/);
+		} finally {
+			await db.close();
+		}
+	});
+
 	it('a covering materialized view does not undo the demotion: the tables the body names decide, not the MV backing the optimizer reads', async () => {
 		const db = new Database();
 		try {
