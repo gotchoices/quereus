@@ -436,17 +436,18 @@ discarded by `ROLLBACK TO` along with the backing write they describe.
 
 Two DDL-scale writers record a whole-table diff:
 
-- **`REFRESH MATERIALIZED VIEW`** lands the recomputed rows with `applyMaintenance('replace-all')`
-  and sends the realized keyed diff through `propagateRefreshChanges` — change-log
-  recording, parent-side referential enforcement, and the cascade to consumer maintained
-  tables (see [materialized-views.md § REFRESH](materialized-views.md#refresh-materialized-view)).
-  A refresh that re-derives violating content therefore fails its commit on the assertion.
-  The diff scales with how far the stored rows had drifted: an unchanged refresh records
-  nothing, and one that rewrites most of the table records O(table) entries.
-- **`attachMaintainedDerivation`** (`alter table … set maintained as …`) writes the attached
-  table directly (unrecorded), but cascades its whole-set reconcile delta to consumer
-  maintained tables, so a consumer records one entry per reconciled row in that single
-  statement — O(consumer rows) in one transaction.
+- **`REFRESH MATERIALIZED VIEW`** lands the recomputed rows with `applyMaintenance('replace-all')`.
+- **`attachMaintainedDerivation`** (`alter table … set maintained as …`, and the fill behind
+  `create table … maintained as`) reconciles the table's rows to the body's the same way.
+
+Both run parent-side referential enforcement over the realized keyed diff right after their
+bulk constraint scan, before anything commits early (`enforceParentSideActions`), and once
+the table's plan is registered send the diff through `propagateBulkWriteChanges` — change-log
+recording, then the cascade to consumer maintained tables (see
+[materialized-views.md § REFRESH](materialized-views.md#refresh-materialized-view)). A rewrite
+that derives content an assertion rejects therefore fails its commit. The diff scales with how
+far the stored rows differed from the body's: an unchanged refresh records nothing, and one that
+rewrites most of the table, or fills a new one, records O(table) entries.
 
 Both are intended: the content really did change, so an assertion over it should see the
 statement.

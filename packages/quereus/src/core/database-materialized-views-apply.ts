@@ -233,13 +233,18 @@ export function assertDerivedNotNullHolds(
  * {@link maintainRowTime} → the DML executor → the statement, rolling back the source write
  * attributed to `M`.
  *
+ * Takes `M`'s names rather than its plan: the two whole-table writers (`alter table … set
+ * maintained` and `refresh materialized view`) call it through `Database._enforceParentSideActions`
+ * after their bulk constraint scan and before anything commits early, when their row-time plan
+ * is not yet the final one (docs/mv-constraints.md § bulk paths).
+ *
  * Gate: with `foreign_keys` off each delete/update change skips both engine calls through
  * {@link parentSideForeignKeysEnforced} (`'all'`), which first marks unverified the inbound
  * keys the change can orphan (for an update, those whose referenced values changed). This runs
  * before the cascade, so a maintained table reading a child table re-plans before it is
  * maintained from the change; once the keys are unverified it is the reverse-index lookup.
- * NOT gated on `plan.derivedRowValidator` — that gate is child-side (constraints *on* `M`);
- * an inbound FK lives on `C` and leaves `M`'s plan untouched. Beyond the gate it fires
+ * NOT gated on the plan's `derivedRowValidator` — that gate is child-side (constraints *on*
+ * `M`); an inbound FK lives on `C` and leaves `M`'s plan untouched. Beyond the gate it fires
  * unconditionally per delete/update change, but the engine no longer pays an `O(catalog)`
  * scan: both calls route through `SchemaManager.getReferencingForeignKeys`, the precomputed
  * reverse-FK index, so an `M` that nothing references resolves to the shared empty bucket and
@@ -248,13 +253,14 @@ export function assertDerivedNotNullHolds(
  */
 export async function enforceParentSideReferentialActions(
 	ctx: MaterializedViewManagerContext,
-	plan: MaintenancePlan,
+	parentSchema: string,
+	parentName: string,
 	changes: readonly BackingRowChange[],
 ): Promise<void> {
 	const db = ctx as unknown as Database;
 	// The backing `TableSchema` — same object validateDerivedChanges resolves; its `.name`
 	// equals `M`'s, so an FK on `C` (`references M`) matches the engine's referencing scan.
-	const parent = ctx.schemaManager.getTable(plan.backingSchema, plan.backingTableName);
+	const parent = ctx.schemaManager.getTable(parentSchema, parentName);
 	if (!parent) return; // backing gone ⇒ MV already broken
 	for (const change of changes) {
 		if (change.op === 'insert') continue; // inserts have no parent-side actions

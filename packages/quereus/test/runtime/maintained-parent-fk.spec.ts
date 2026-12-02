@@ -596,4 +596,78 @@ describe('Parent-side referential enforcement for maintained-table maintenance w
 			expect(await count('c'), 'cascade fired for each deleted parent across the bulk').to.equal(20);
 		});
 	});
+
+	/* ──────────────────── whole-table writers (attach reconcile, refresh rebuild) ──────────────────── */
+
+	describe('whole-table writers enforce before anything commits', () => {
+		// `alter table … set maintained` rewrites a plain table to the body's rows, deleting the
+		// rows the body does not derive. Row 2 here is referenced by c(10) and the body drops it.
+		async function seedPlainParent(onDelete = ''): Promise<void> {
+			await db.exec(`
+				create table src (id integer primary key, v integer);
+				insert into src values (1, 1);
+				create table m (id integer primary key, v integer);
+				insert into m values (1, 1), (2, 2);
+				create table c (cid integer primary key, m_id integer references m(id) ${onDelete});
+				insert into c values (10, 2);
+			`);
+		}
+		const orphans = 'select count(*) as n from c where not exists (select 1 from m where m.id = c.m_id)';
+
+		it('attach: RESTRICT fails the attach and leaves the table plain with its rows', async () => {
+			await seedPlainParent();
+			await expectError(
+				() => db.exec('alter table m set maintained as select id, v from src'),
+				`DELETE on 'm' violates RESTRICT from 'c'`,
+			);
+			expect(db.schemaManager.getMaintainedTable('main', 'm'), 'derivation not attached').to.equal(undefined);
+			expect(await readAll('select * from m order by id')).to.deep.equal([{ id: 1, v: 1 }, { id: 2, v: 2 }]);
+			expect(await readAll('select * from c')).to.deep.equal([{ cid: 10, m_id: 2 }]);
+		});
+
+		it('attach: CASCADE removes the child of a row the reconcile deletes', async () => {
+			await seedPlainParent('on delete cascade');
+			await db.exec('alter table m set maintained as select id, v from src');
+			expect(await readAll('select * from m')).to.deep.equal([{ id: 1, v: 1 }]);
+			expect(await count('c')).to.equal(0);
+		});
+
+		it('attach with foreign_keys off marks the referencing key unverified', async () => {
+			await seedPlainParent();
+			// After the inserts: with the option off, the insert into c would mark the key itself.
+			await db.exec('pragma foreign_keys = off');
+			await db.exec('alter table m set maintained as select id, v from src');
+			expect(await readAll(`select verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 0 }]);
+			expect(await readAll(orphans), 'the anti-join is not folded away').to.deep.equal([{ n: 1 }]);
+		});
+
+		it('refresh reshape arm: RESTRICT fails before the early commit, keeping the pre-refresh rows', async () => {
+			await db.exec(`
+				create table src (id integer primary key, v integer);
+				insert into src values (1, 1), (2, 2);
+				create table m (id integer primary key, v integer) maintained as select id, v from src;
+				create table c (cid integer primary key, m_id integer references m(id));
+				insert into c values (10, 2);
+			`);
+			// The retype stales m and makes its refresh take the reshape arm, which commits the
+			// rebuilt rows early so the post-reconcile retype can read them.
+			await db.exec('alter table src alter column v set data type text');
+			await db.exec('delete from src where id = 2'); // unmaintained while stale
+			await expectError(() => db.exec('refresh materialized view m'), `DELETE on 'm' violates RESTRICT from 'c'`);
+			expect(await readAll('select * from m order by id')).to.deep.equal([{ id: 1, v: 1 }, { id: 2, v: 2 }]);
+			expect(db.schemaManager.getMaintainedTable('main', 'm')!.derivation.stale).to.equal(true);
+			expect(await readAll(orphans)).to.deep.equal([{ n: 0 }]);
+		});
+
+		it('attach records its diff, so an assertion over the table sees the attach', async () => {
+			await db.exec(`
+				create table src (id integer primary key, v integer);
+				insert into src values (1, 1), (2, 100);
+				create table m (id integer primary key, v integer);
+				insert into m values (1, 1);
+				create assertion m_small check (not exists (select 1 from m where v > 50));
+			`);
+			await expectError(() => db.exec('alter table m set maintained as select id, v from src'), 'm_small');
+		});
+	});
 });

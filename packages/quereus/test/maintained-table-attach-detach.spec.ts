@@ -45,18 +45,18 @@ describe('Maintained-table attach/detach verbs', () => {
 		return t;
 	}
 
-	/** Capture every change the attach cascade dispatches while `fn` runs. */
+	/** Capture every change the attach sends downstream (change log and consumer cascade) while `fn` runs. */
 	async function captureDispatch(fn: () => Promise<void>): Promise<BackingRowChange[]> {
 		const dispatched: BackingRowChange[] = [];
-		const orig = db._maintainRowTimeCoveringStructures.bind(db);
-		db._maintainRowTimeCoveringStructures = async (base, change, cache, deferred, residualBatch) => {
-			dispatched.push(change);
-			return orig(base, change, cache, deferred, residualBatch);
+		const orig = db._propagateBulkWriteChanges.bind(db);
+		db._propagateBulkWriteChanges = async (mv, changes) => {
+			dispatched.push(...changes);
+			return orig(mv, changes);
 		};
 		try {
 			await fn();
 		} finally {
-			db._maintainRowTimeCoveringStructures = orig;
+			db._propagateBulkWriteChanges = orig;
 		}
 		return dispatched;
 	}

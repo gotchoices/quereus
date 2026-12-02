@@ -3418,13 +3418,22 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		this.transactionManager.onUndo(action);
 	}
 
-	/** @internal Send a refresh's realized backing diff through the pipeline every other
-	 *  maintained write takes: change-log recording, parent-side referential enforcement,
-	 *  and the cascade to maintained tables built on this one. Call after the refreshed
-	 *  MV's row-time plan is re-registered. See `database-materialized-views.ts` §
-	 *  propagateRefreshChanges. */
-	public async _propagateRefreshChanges(mv: MaintainedTableSchema, changes: readonly BackingRowChange[]): Promise<void> {
-		await this.materializedViewManager.propagateRefreshChanges(mv, changes);
+	/** @internal Parent-side referential enforcement over a whole-table writer's realized
+	 *  diff (attach reconcile, refresh rebuild): RESTRICT walk then declared actions, or with
+	 *  `foreign_keys` off the marks. Call after the writer's bulk constraint scan and before
+	 *  anything commits early, so a failure still undoes the write. See
+	 *  `database-materialized-views.ts` § enforceParentSideActions. */
+	public async _enforceParentSideActions(schemaName: string, name: string, changes: readonly BackingRowChange[]): Promise<void> {
+		await this.materializedViewManager.enforceParentSideActions(schemaName, name, changes);
+	}
+
+	/** @internal Send a whole-table writer's realized diff through the rest of the pipeline
+	 *  every other maintained write takes: change-log recording and the cascade to maintained
+	 *  tables built on this one. The writer has already run {@link _enforceParentSideActions}
+	 *  over it. Call once the table's row-time plan is registered for its final record. See
+	 *  `database-materialized-views.ts` § propagateBulkWriteChanges. */
+	public async _propagateBulkWriteChanges(mv: MaintainedTableSchema, changes: readonly BackingRowChange[]): Promise<void> {
+		await this.materializedViewManager.propagateBulkWriteChanges(mv, changes);
 	}
 
 	/**

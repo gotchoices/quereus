@@ -30,7 +30,6 @@ import type { ResolveObjectRef, TableRenameTarget } from '../../schema/rename-re
 import type { ResolveColumnInSource } from '../../schema/rename-rewriter.js';
 import { createLogger } from '../../common/logger.js';
 import type { BackingHost, BackingRowChange } from '../../vtab/backing-host.js';
-import type { ResidualKeyBatch } from '../../core/database-materialized-views.js';
 import type { VirtualTableConnection } from '../../vtab/connection.js';
 import type { AnyVirtualTableModule, SchemaChangeInfo } from '../../vtab/module.js';
 import { carryConstraintVerification } from '../../schema/constraint-verification.js';
@@ -1466,6 +1465,15 @@ export async function attachMaintainedDerivation(
 		if (!db._isSchemaUnwinding()) {
 			await validateDeclaredConstraintsOverContents(db, live,
 				reshapePlan ? previewReshapedColumns(live, shape) : undefined);
+			// Referential actions for tables whose foreign keys reference this one, over the
+			// rows the reconcile deleted or re-keyed — here, before the early commit below, so a
+			// RESTRICT failure lands in the catch with the reconcile still pending.
+			// NOTE: on the reshape arm the registered row-time plan is still the interim gate
+			// plan (the final registration is below), so a CASCADE / SET NULL that writes one of
+			// this table's own sources is maintained into it through that plan. Needs a
+			// referencing child that is also a source plus a reshaping attach; if that shape
+			// matters, register the final plan before this call.
+			await db._enforceParentSideActions(schemaName, name, changes);
 		}
 
 		if (reshapePlan && reshapePlan.postReconcileOps.length > 0) {
@@ -1540,20 +1548,15 @@ export async function attachMaintainedDerivation(
 	// would otherwise trigger. An unwind ran no scan, so it changes no verification state.
 	if (!db._isSchemaUnwinding()) live = markForeignKeysUnscanned(db, live, changes);
 
-	// Cascade the GENUINE reconcile changes to consumer maintained tables: the
-	// reconcile wrote this table through the privileged surface, so the DML
-	// boundary never saw the writes. Identical content produced zero changes and
-	// therefore zero dispatch. Full-rebuild and residual-arm consumers defer +
-	// drain once, mirroring the statement flush.
-	if (changes.length > 0) {
-		const base = `${schemaName}.${name}`;
-		const deferred = new Set<string>();
-		const residualBatch: ResidualKeyBatch = new Map();
-		for (const change of changes) {
-			await db._maintainRowTimeCoveringStructures(base, change, undefined, deferred, residualBatch);
-		}
-		await db._flushDeferredMaintenance(deferred, residualBatch);
-	}
+	// The reconcile wrote this table through the privileged surface, so the DML boundary
+	// never saw the writes: record the GENUINE reconcile changes in the change log and cascade
+	// them to consumer maintained tables (the referential actions ran inside the try above).
+	// Identical content produced zero changes and therefore zero dispatch. An unwind's
+	// re-attach records and cascades too; only its enforcement and scan stand down.
+	// NOTE: a `create table … maintained as` fill records one change-log entry per row of a
+	// table nothing can yet reference or assert over; if create-fill volume ever matters,
+	// skip the recording when the attach found the table empty.
+	await db._propagateBulkWriteChanges(live, changes);
 
 	sm.getChangeNotifier().notifyChange(priorMaintained
 		? {
@@ -1835,11 +1838,15 @@ export interface RebuildBackingOptions {
  * record is final ({@link markForeignKeysUnscanned}), not here, because the reshape arm
  * re-registers the record after this returns.
  *
- * The caller sends the returned diff downstream (`Database._propagateRefreshChanges`).
+ * After the scan it runs parent-side referential enforcement over the diff
+ * (`Database._enforceParentSideActions`: RESTRICT walk and declared actions for tables whose
+ * foreign keys reference this one, or with the option off the marks), and the caller sends
+ * the diff on to the change log and the cascade (`Database._propagateBulkWriteChanges`).
  * Being pending, the rows commit or roll back with the transaction — except under
  * `commitEarly` (the reshape arm), which commits this one connection ahead of the
  * transaction (`Database._commitConnectionEarly`, which re-begins it so the
- * transaction's own commit or rollback still closes it exactly once) after the scan.
+ * transaction's own commit or rollback still closes it exactly once) after the scan and
+ * the enforcement.
  *
  * The real-world trigger for the scan is a STALE table: a body-relevant source
  * change released the MV's row-time plan, subsequent source writes drifted
@@ -1892,6 +1899,15 @@ export async function rebuildBacking(
 		// call site, so both arms reject identically.
 		await validateDeclaredConstraintsOverContents(db, backing, options.validationColumns);
 	}
+	// Before the early commit, so a RESTRICT failure finds the rebuilt rows still pending and
+	// the refresh's savepoint takes them back.
+	// NOTE: a stale table has no row-time plan yet (the refresh registers it afterwards), so a
+	// CASCADE / SET NULL that writes one of this table's own sources is not maintained into
+	// the rebuilt rows. Needs a referencing child that is also a source, plus a stale refresh
+	// that deletes or re-keys a referenced row; if that shape matters, register the plan
+	// before this call on the non-reshape arm (the reshape arm's plan is not final until its
+	// post-reconcile ops ran).
+	await db._enforceParentSideActions(mv.schemaName, mv.name, changes);
 	if (options.commitEarly) await db._commitConnectionEarly(conn);
 	return changes;
 }

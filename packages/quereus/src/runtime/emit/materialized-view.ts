@@ -318,10 +318,11 @@ async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Pro
 	live = markForeignKeysUnscanned(db, live, changes);
 
 	// The rebuild wrote the table through the privileged surface, which the DML boundary
-	// never sees: send its diff downstream (change log, referential actions, the cascade to
-	// maintained tables reading this one). After registration, so it binds the live record;
-	// before the `stale` clear, so a failure here leaves the MV stale.
-	await db._propagateRefreshChanges(live, changes);
+	// never sees: send its diff downstream (change log, the cascade to maintained tables
+	// reading this one; `rebuildBacking` already ran the referential actions, before any early
+	// commit). After registration, so it binds the live record; before the `stale` clear, so
+	// a failure here leaves the MV stale.
+	await db._propagateBulkWriteChanges(live, changes);
 	return { live, reshaped };
 }
 

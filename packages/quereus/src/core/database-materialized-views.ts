@@ -823,8 +823,8 @@ export class MaterializedViewManager {
 
 	/**
 	 * The tail of {@link postApplyBackingChanges}, for changes `M`'s own image has already
-	 * been validated against: parent-side referential enforcement, change-log recording,
-	 * then the MV-over-MV cascade.
+	 * been validated against: parent-side referential enforcement, then
+	 * {@link recordAndCascade}.
 	 */
 	private async enforceRecordAndCascade(
 		plan: MaintenancePlan,
@@ -834,7 +834,20 @@ export class MaterializedViewManager {
 		residualBatch: ResidualKeyBatch | undefined,
 		depth: number,
 	): Promise<void> {
-		await enforceParentSideReferentialActions(this.ctx, plan, backingChanges);
+		await enforceParentSideReferentialActions(this.ctx, plan.backingSchema, plan.backingTableName, backingChanges);
+		await this.recordAndCascade(plan, backingChanges, cache, deferred, residualBatch, depth);
+	}
+
+	/** Change-log recording, then the MV-over-MV cascade, for changes that have already been
+	 *  through parent-side referential enforcement. */
+	private async recordAndCascade(
+		plan: MaintenancePlan,
+		backingChanges: readonly BackingRowChange[],
+		cache: BackingConnectionCache | undefined,
+		deferred: Set<string> | undefined,
+		residualBatch: ResidualKeyBatch | undefined,
+		depth: number,
+	): Promise<void> {
 		const backingBase = `${plan.backingSchema}.${plan.backingTableName}`.toLowerCase();
 		this.recordMaintenanceChanges(plan, backingChanges);
 		if (!this.rowTimeBySource.has(backingBase)) return; // leaf — no dependents
@@ -845,39 +858,56 @@ export class MaterializedViewManager {
 	}
 
 	/**
-	 * Route a `refresh materialized view` rebuild's realized diff (the `replace-all`
-	 * keyed diff `rebuildBacking` returns) through the same pipeline a maintenance write
-	 * takes, so a refresh is visible to everything downstream: assertions and watchers
-	 * (the change log), tables whose foreign keys reference `mv` (parent-side actions),
-	 * and maintained tables built on `mv` (the cascade, drained here like a statement's
-	 * end-of-statement flush). Called once the refreshed MV's plan is re-registered, so
-	 * the plan binds the live (possibly reshaped) record.
+	 * Parent-side referential enforcement over a whole-table writer's realized diff —
+	 * `alter table … set maintained` (attach / re-attach, and the attach-to-empty behind
+	 * `create table … maintained as`) and `refresh materialized view`, each of which rewrites
+	 * `schemaName.name` with one `'replace-all'` reconcile. Called by the writer right after its
+	 * bulk constraint scan and before anything commits early, so a surviving RESTRICT fails the
+	 * writer while its reconcile is still pending and the failure undoes it, and with
+	 * `foreign_keys` off the keys referencing the table that the diff can orphan are marked
+	 * unverified. The writer then hands the same diff to {@link propagateBulkWriteChanges}.
+	 */
+	async enforceParentSideActions(schemaName: string, name: string, changes: readonly BackingRowChange[]): Promise<void> {
+		await enforceParentSideReferentialActions(this.ctx, schemaName, name, changes);
+	}
+
+	/**
+	 * Route a whole-table writer's realized diff (the `replace-all` keyed diff of an attach
+	 * reconcile or of `rebuildBacking`) through the rest of the pipeline a maintenance write
+	 * takes, so the write is visible to everything downstream: assertions and watchers (the
+	 * change log) and maintained tables built on `mv` (the cascade, drained here like a
+	 * statement's end-of-statement flush). Called once `mv`'s plan is registered for its final
+	 * record, so the plan binds the live (possibly reshaped) record.
+	 *
+	 * The writer has already run parent-side referential enforcement over the diff
+	 * ({@link enforceParentSideActions}), at a point where its failure still undoes the
+	 * reconcile; it is not repeated here.
 	 *
 	 * The front half of {@link postApplyBackingChanges} is skipped. Its per-row
-	 * validation: the refresh's bulk declared CHECK/FK scan over the reconciled contents
+	 * validation: the writer's bulk declared CHECK/FK scan over the reconciled contents
 	 * already checked every stored row, a superset of this diff. Re-checking would also be
-	 * wrong on the reshape arm, whose diff images predate the post-reconcile retype. Its coarsening
+	 * wrong on a reshape arm, whose diff images predate the post-reconcile retype. Its coarsening
 	 * collision telemetry: a refresh rejects colliding coarsened keys outright
-	 * (`assertRefreshRowsAreSet`), so an `update` in its diff is a row replaced over
-	 * time, not two source identities merged — reporting it would be a false collision
-	 * (docs/materialized-views.md § Coarsened backing keys).
+	 * (`assertRefreshRowsAreSet`, and the attach's `assertDerivedRowsAreSet`), so an `update`
+	 * in its diff is a row replaced over time, not two source identities merged — reporting it
+	 * would be a false collision (docs/materialized-views.md § Coarsened backing keys).
 	 *
 	 * Cost is bounded by the diff, which scales with how far the stored rows had
 	 * drifted: an unchanged refresh yields no changes and does nothing here.
 	 */
-	async propagateRefreshChanges(mv: MaintainedTableSchema, changes: readonly BackingRowChange[]): Promise<void> {
+	async propagateBulkWriteChanges(mv: MaintainedTableSchema, changes: readonly BackingRowChange[]): Promise<void> {
 		if (changes.length === 0) return;
 		const key = mvKey(mv.schemaName, mv.name);
 		const plan = this.rowTime.get(key);
 		if (!plan) {
 			throw new QuereusError(
-				`Internal error: materialized view '${mv.schemaName}.${mv.name}' has no row-time plan after its refresh re-registered it`,
+				`Internal error: maintained table '${mv.schemaName}.${mv.name}' has no row-time plan after its rewrite registered it`,
 				StatusCode.INTERNAL,
 			);
 		}
 		const deferred = new Set<string>();
 		const residualBatch: ResidualKeyBatch = new Map();
-		await this.enforceRecordAndCascade(plan, changes, undefined, deferred, residualBatch, 0);
+		await this.recordAndCascade(plan, changes, undefined, deferred, residualBatch, 0);
 		await this.flushDeferredMaintenance(deferred, residualBatch);
 	}
 
@@ -915,16 +945,14 @@ export class MaterializedViewManager {
 	 * maintenance records nothing. Savepoints need no special handling — `_record*` writes
 	 * the current change-log layer, which `ROLLBACK TO` discards.
 	 *
-	 * Two whole-table writers record their realized diff, both DDL-scale:
-	 *  - `refresh materialized view` ({@link propagateRefreshChanges}) records the refreshed
-	 *    table's keyed diff — one entry per row that changed, so O(drift), and O(table) for
-	 *    a refresh that rewrites most of it.
-	 *  - `attachMaintainedDerivation` writes the ATTACHED table directly (unrecorded) but
-	 *    cascades its whole-set reconcile delta onward (`materialized-view-helpers.ts` §
-	 *    "Cascade the GENUINE reconcile changes"), so a CONSUMER maintained table records
-	 *    one entry per reconciled row for that one statement.
-	 * Both are the intent — the content genuinely changed, so an assertion over it should
-	 * see the statement.
+	 * Two whole-table writers record their realized diff through
+	 * {@link propagateBulkWriteChanges}, both DDL-scale: `refresh materialized view` and
+	 * `attachMaintainedDerivation` (`alter table … set maintained`, and the attach-to-empty
+	 * behind `create table … maintained as`). Each records the rewritten table's keyed diff —
+	 * one entry per row that changed, so O(drift), and O(table) for a rewrite that replaces
+	 * most of it or fills a new table — and cascades it onward, so a CONSUMER maintained
+	 * table records its own reconciled rows for that one statement. Both are the intent —
+	 * the content genuinely changed, so an assertion over it should see the statement.
 	 *
 	 * Deliberately NOT gated on the ingestion seam's `captureChanges` facet
 	 * (`Database.ingestExternalRowChanges`): that flag governs the rows the CALLER reports
@@ -932,10 +960,11 @@ export class MaterializedViewManager {
 	 * writes, which no external caller can have captured. See `docs/mv-ingestion.md`.
 	 */
 	// NOTE: change-log entries here are bounded by the REALIZED delta, which for a
-	// bounded-delta arm is O(rows touched). Two sources realize a wide diff: a full-rebuild
+	// bounded-delta arm is O(rows touched). Three sources realize a wide diff: a full-rebuild
 	// MV whose body reshuffles many rows on a small source write (a window-function
-	// ranking, say), and a `refresh materialized view` over a table that drifted far (or
-	// whose body now derives mostly different rows). Each records a wide change-log slice
+	// ranking, say), a `refresh materialized view` over a table that drifted far (or
+	// whose body now derives mostly different rows), and an attach over a table whose rows
+	// differ from the body's (every row of a `create table … maintained as` fill). Each records a wide change-log slice
 	// in one transaction. Fine at current shapes; if that volume ever shows up as a memory
 	// or COMMIT-dispatch cost, record a single table-granular invalidation for those
 	// writers instead of per-row entries (assertions would then re-evaluate globally,
