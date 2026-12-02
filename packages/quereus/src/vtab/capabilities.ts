@@ -162,23 +162,20 @@ export interface ModuleCapabilities {
 	 * When true, the planner reads every column of this module's tables as
 	 * nullable (`columnNeverNullOnRead`, below): announced types say nullable, a
 	 * NOT NULL UNIQUE is no longer a key, and no NOT-NULL-derived optimizer fact
-	 * is drawn. In the lens prover (checked against every table the built body
-	 * reads before optimization, through basis views, subqueries and CTEs — mixed-module bodies stay
-	 * strict), the nullability diagnostic is demoted to a
-	 * non-blocking warning-severity advisory: still emitted, surfaced in the
-	 * deploy report and `quereus_lens_advisories`, and ack-governable
-	 * (`quereus.lens.ack.nullability-mismatch`), but it no longer blocks the
-	 * deploy. Reads through the lens may then yield NULL in a declared NOT NULL
-	 * column for grandfathered rows. This flag changes NOTHING about writes: it
-	 * neither adds nor removes enforcement. Note that a logical column's NOT NULL
-	 * is not attached to the basis write by the lens enforcement rewrite in the
-	 * first place (`planner/mutation/lens-enforcement.ts
-	 * collectLensRowLocalConstraints` rewrites CHECK obligations only), so a write
-	 * through a deployed lens is NOT-NULL-enforced only to the extent the BASIS
-	 * columns it decomposes onto declare it — do not read this flag's advisory as
-	 * a promise that forward writes are guarded. Native modules (memory, store)
-	 * leave this off, so their behavior — and Quereus's own conformance suite — is
-	 * unchanged.
+	 * is drawn; such a column keeps its declaration as "declared, unverified"
+	 * (`isUnverifiedNotNull`). In the lens prover the nullability diagnostic is
+	 * demoted to a non-blocking warning-severity advisory for a column carrying
+	 * that state (in a body over any mix of modules), and for every column when
+	 * every table the built body reads belongs to a declaring module
+	 * (`nullabilityDemotion` in `schema/lens-prover.ts`). The advisory is still
+	 * emitted, surfaced in the deploy report and `quereus_lens_advisories`, and
+	 * ack-governable (`quereus.lens.ack.nullability-mismatch`), but it no longer
+	 * blocks the deploy. Reads through the lens may then yield NULL in a declared
+	 * NOT NULL column for grandfathered rows. This flag changes NOTHING about
+	 * writes: a forward write through the lens still enforces the logical NOT
+	 * NULL (`planner/mutation/lens-enforcement.ts`). Native modules (memory,
+	 * store) leave this off, so their behavior — and Quereus's own conformance
+	 * suite — is unchanged.
 	 */
 	permitsGrandfatheredNotNullViolators?: boolean;
 
