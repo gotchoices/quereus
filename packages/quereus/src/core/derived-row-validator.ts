@@ -68,7 +68,7 @@ import { PlanNode, type RowDescriptor, type ScalarPlanNode } from '../planner/no
 import { GlobalScope } from '../planner/scopes/global.js';
 import { ParameterScope } from '../planner/scopes/param.js';
 import { BuildTimeDependencyTracker, type PlanningContext } from '../planner/planning-context.js';
-import { columnSchemaToScalarType } from '../planner/type-utils.js';
+import { columnSchemaToScalarType, tableColumnReadType } from '../planner/type-utils.js';
 import { buildOldNewRowDescriptors } from '../util/row-descriptor.js';
 import { EmissionContext } from '../runtime/emission-context.js';
 import { emitPlanNode } from '../runtime/emitters.js';
@@ -240,10 +240,12 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 		type: columnSchemaToScalarType(col, { nullable: true }),
 		sourceRelation: `OLD.${mv.name}`,
 	}));
-	const newAttributes = mv.columns.map(col => ({
+	// NEW is a stored derived row, typed as a read of it: a declared NOT NULL the body does
+	// not verify may hold NULL here, and must not let a CHECK fold as if it could not.
+	const newAttributes = mv.columns.map((col, i) => ({
 		id: PlanNode.nextAttrId(),
 		name: col.name,
-		type: columnSchemaToScalarType(col),
+		type: tableColumnReadType(mv, i),
 		sourceRelation: `NEW.${mv.name}`,
 	}));
 	const { flatRowDescriptor } = buildOldNewRowDescriptors(oldAttributes, newAttributes);

@@ -93,6 +93,14 @@
  * + the engine's bulk `validateDeclaredConstraintsOverContents` scan, so
  * `replaceContents` never has constraints to validate.
  *
+ * NOT NULL is not validated on this surface at all, by the host or the engine: a
+ * host stores derived rows as given, a NULL in a NOT NULL column included, and
+ * must not add a NOT NULL check to `applyMaintenance` or `replaceContents`. A
+ * body over a source whose NOT NULL is declared but not verified yields such
+ * rows, and the table must stay equal to its body; the engine reads those
+ * columns as nullable instead (`TableDerivation.unverifiedNotNull`,
+ * docs/materialized-views.md § Declared and verified NOT NULL).
+ *
  * ## Concurrency
  *
  * The engine adds no latching around the privileged surface: each host owns

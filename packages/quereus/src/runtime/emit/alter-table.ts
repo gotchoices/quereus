@@ -39,6 +39,7 @@ import {
 	restoreUnaffectedMaterializedViews,
 	attachMaintainedDerivation,
 	detachMaintainedDerivation,
+	assertDetachKeepsNotNullTrue,
 	assertNoMutationContextOnMaintainedTable,
 } from './materialized-view-helpers.js';
 import {
@@ -2284,7 +2285,8 @@ async function runSetMaintained(
  * {@link detachMaintainedDerivation}: catalog-only, rows intact, maintenance
  * stops, the table becomes ordinary and user-writable). Allowed on a STALE
  * maintained table too — the flag leaves with the derivation. Resolved against
- * the LIVE table.
+ * the LIVE table. Refused while a column whose NOT NULL the body does not verify
+ * holds a NULL ({@link assertDetachKeepsNotNullTrue}).
  */
 async function runDropMaintained(
 	rctx: RuntimeContext,
@@ -2298,6 +2300,7 @@ async function runDropMaintained(
 			StatusCode.ERROR,
 		);
 	}
+	await assertDetachKeepsNotNullTrue(rctx.db, live);
 	const plain = detachMaintainedDerivation(rctx.db, live);
 	// Retire the durable backing store the attach materialized, migrating its
 	// rows back into ordinary storage so the detached table stays readable and

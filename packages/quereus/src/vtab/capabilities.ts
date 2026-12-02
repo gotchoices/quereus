@@ -210,9 +210,11 @@ export interface CapabilityProvider {
 
 /**
  * True iff a read of column `columnIndex` of `table` can never yield NULL: the
- * column is declared NOT NULL **and** the owning module does not declare
+ * column is declared NOT NULL, the owning module does not declare
  * `permitsGrandfatheredNotNullViolators` (under which stored rows may hold NULL
- * there). Every read-side consumer of a table column's NOT NULL — announced
+ * there), **and**, for a maintained table, its body verifies the NOT NULL it
+ * declares (`TableDerivation.unverifiedNotNull` — maintenance stores the body's
+ * rows as given). Every read-side consumer of a table column's NOT NULL — announced
  * column types, UNIQUE→key promotion, FK child nullability, partial-UNIQUE and
  * coverage reasoning, access-path shortcuts — goes through this; write-side
  * enforcement reads `column.notNull` directly, since forward writes still enforce
@@ -223,11 +225,12 @@ export interface CapabilityProvider {
  * Logical tables carry no module and fall back to the declaration.
  */
 export function columnNeverNullOnRead(
-	table: Pick<TableSchema, 'columns' | 'vtabModule'>,
+	table: Pick<TableSchema, 'columns' | 'vtabModule' | 'derivation'>,
 	columnIndex: number,
 	module: CapabilityProvider | undefined = table.vtabModule,
 ): boolean {
 	if (table.columns[columnIndex]?.notNull !== true) return false;
+	if (table.derivation?.unverifiedNotNull?.includes(columnIndex)) return false;
 	return !permitsGrandfatheredNotNull(module);
 }
 

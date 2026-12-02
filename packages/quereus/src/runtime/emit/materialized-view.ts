@@ -25,7 +25,7 @@ import {
 	backingShapeMatches,
 	revalidateBody,
 	unlinkCoveredUniqueConstraints,
-	adoptShapeSources,
+	adoptShapeFacts,
 } from './materialized-view-helpers.js';
 
 /**
@@ -284,7 +284,7 @@ async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Pro
 		// FAST PATH: shape unchanged — data-only swap, table identity + caches preserved.
 		// The sources may still have moved (a view the body reads was dropped and
 		// recreated over other tables), and registration below keys off the record.
-		adoptShapeSources(d, shape);
+		adoptShapeFacts(d, shape);
 		changes = await rebuildBacking(db, mv, { commitEarly: false });
 	} else {
 		// RESHAPE: the shape shifted — reconcile the live table to the re-planned

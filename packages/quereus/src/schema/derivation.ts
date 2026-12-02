@@ -63,6 +63,14 @@ export interface TableDerivation {
 	 */
 	sourceViews: ReadonlyArray<string>;
 	/**
+	 * Indices of the table's columns whose declared NOT NULL the body declares but does not
+	 * verify (a source module that permits grandfathered NULLs): maintenance stores the body's
+	 * rows as given, so such a column may hold NULL, and `columnNeverNullOnRead` reads it as
+	 * nullable. Absent when every NOT NULL is verified. Runtime state, re-derived wherever
+	 * `sourceTables` is (`adoptShapeFacts`), never serialized.
+	 */
+	unverifiedNotNull?: ReadonlyArray<number>;
+	/**
 	 * Staleness flag set by the schema-change subscription when a source table is
 	 * modified/removed in a way that may break the body, or a view the body reads is
 	 * dropped. Runtime state, never serialized.

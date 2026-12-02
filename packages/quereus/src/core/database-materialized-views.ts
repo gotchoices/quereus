@@ -63,6 +63,7 @@ import {
 	isBinaryCollation,
 } from './database-materialized-views-analysis.js';
 import { Scheduler } from '../runtime/scheduler.js';
+import { REPR_STRICT } from '../runtime/strict-flags.js';
 import { shouldDegradeToRebuild } from '../planner/cost/index.js';
 import type {
 	MaterializedViewManagerContext,
@@ -88,6 +89,7 @@ import {
 	resolveBackingApplyTarget,
 	runScheduler,
 	validateDerivedChanges,
+	assertDerivedNotNullHolds,
 	enforceParentSideReferentialActions,
 } from './database-materialized-views-apply.js';
 
@@ -803,6 +805,7 @@ export class MaterializedViewManager {
 		depth: number,
 	): Promise<void> {
 		if (backingChanges.length === 0) return;
+		if (REPR_STRICT) assertDerivedNotNullHolds(this.ctx, plan, backingChanges);
 		this.detectAndReportCoarseningCollisions(plan, backingChanges);
 		if (plan.derivedRowValidator) {
 			await validateDerivedChanges(this.ctx, plan, plan.derivedRowValidator, backingChanges, cache);

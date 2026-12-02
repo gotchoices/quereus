@@ -1,8 +1,9 @@
 import type { Database } from '../../core/database.js';
 import { QuereusError } from '../../common/errors.js';
 import { StatusCode, type Row, type SqlValue } from '../../common/types.js';
+import { declaresNotNull, isUnverifiedNotNull } from '../../common/datatype.js';
 import type * as AST from '../../parser/ast.js';
-import { astToString, expressionToString, viewDefinitionToCanonicalString } from '../../emit/ast-stringify.js';
+import { astToString, expressionToString, quoteIdentifier, viewDefinitionToCanonicalString } from '../../emit/ast-stringify.js';
 import type { PlanNode, RelationalPlanNode } from '../../planner/nodes/plan-node.js';
 import type { BuildTimeDependencyTracker } from '../../planner/planning-context.js';
 import { TableReferenceNode, ColumnReferenceNode } from '../../planner/nodes/reference.js';
@@ -72,6 +73,11 @@ export interface BackingShape {
 	sourceTables: string[];
 	/** Qualified (lowercased `schema.view`) plain views the body reads, transitively. */
 	sourceViews: string[];
+	/** Indices of columns whose NOT NULL the body declares but does not verify
+	 *  (`isUnverifiedNotNull` of the body's output type). Such a column is `notNull` in
+	 *  `columns` — the declaration is the obligation — and the derivation lists it in
+	 *  `TableDerivation.unverifiedNotNull`. Empty for a body over verified sources. */
+	unverifiedNotNull: ReadonlyArray<number>;
 	/** Present when `primaryKey` is a **collation-coarsened lineage key** — the body
 	 *  has no provable key and the backing identity was derived from source-key
 	 *  lineage with at least one collation-weakened column (the parallel-migration
@@ -145,11 +151,14 @@ function deriveBackingShapeUnguarded(
 		? explicitColumns
 		: bodyColumns.map((c, i) => c.name || `col${i}`);
 
+	// A column is NOT NULL when the body DECLARES it so, verified or not: a table's
+	// declaration says what should hold, and whether its stored rows are known to hold it
+	// travels separately (`unverifiedNotNull` below → `TableDerivation.unverifiedNotNull`).
 	const columns: ColumnSchema[] = bodyColumns.map((c, i) => {
 		const col: ColumnSchema = {
 			name: names[i] ?? `col${i}`,
 			logicalType: c.type.logicalType,
-			notNull: c.type.nullable === false,
+			notNull: declaresNotNull(c.type),
 			primaryKey: false,
 			pkOrder: 0,
 			defaultValue: null,
@@ -213,6 +222,7 @@ function deriveBackingShapeUnguarded(
 		ordering: ordering && ordering.length > 0 ? ordering : undefined,
 		sourceTables: collectSourceTables(plan),
 		sourceViews: collectSourceViews(schemaDependencies),
+		unverifiedNotNull: bodyColumns.flatMap((c, i) => isUnverifiedNotNull(c.type) ? [i] : []),
 		coarsenedKey,
 		allProvedKeys: keys.length > 0 ? keys.map(k => Array.from(k)) : undefined,
 	};
@@ -394,8 +404,8 @@ export function buildBackingTableSchema(
  * agreement test looks only at the attributes the hook actually rewrote — see
  * {@link rawReadingIsTheLiveOne}.
  *
- * Only `columns` can change; `primaryKey`, `ordering`, `sourceTables`, `coarsenedKey`,
- * and `allProvedKeys` pass through untouched.
+ * Only `columns` can change; `primaryKey`, `ordering`, `sourceTables`, `unverifiedNotNull`,
+ * `coarsenedKey`, and `allProvedKeys` pass through untouched.
  */
 function normalizeBackingShape(
 	db: Database,
@@ -591,8 +601,7 @@ function buildTableDerivation(def: MaterializeViewDefinition, shape: BackingShap
 		coarsenedKey: shape.coarsenedKey,
 		bodyHash: computeBodyHash(viewDefinitionToCanonicalString(def.columns, def.selectAst)),
 		ordering: shape.ordering,
-		sourceTables: shape.sourceTables,
-		sourceViews: shape.sourceViews,
+		...shapeFacts(shape),
 		stale: false,
 	};
 }
@@ -1571,6 +1580,64 @@ export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSche
 }
 
 /**
+ * Refuses `drop maintained` while a column whose NOT NULL the body declares but does not
+ * verify (`TableDerivation.unverifiedNotNull`) holds a NULL. Detaching makes the table
+ * ordinary, and the planner trusts an ordinary table's NOT NULL as a fact about every stored
+ * row: such a row would be folded out of `is null` and counted as a value. Scans only the
+ * listed columns, so a table over verified sources pays nothing. The caller runs this before
+ * {@link detachMaintainedDerivation}, which stays synchronous.
+ *
+ * The scan reads the table's stored rows, with the read-side rewrite suppressed. A stale
+ * table's reads re-plan its body first and fail when it no longer plans, yet detaching a
+ * stale table is allowed, so a stale record is swapped for a copy marked current while the
+ * scan runs. The copy keeps `unverifiedNotNull`, so the column still reads as unverified and
+ * `is null` is not folded away.
+ *
+ * Stands down during a schema unwind, which returns to a state that already existed
+ * (docs/schema-undo-plan.md § Guards during an unwind).
+ */
+export async function assertDetachKeepsNotNullTrue(db: Database, mv: MaintainedTableSchema): Promise<void> {
+	const unverified = mv.derivation.unverifiedNotNull;
+	if (!unverified || unverified.length === 0 || db._isSchemaUnwinding()) return;
+	const scanAll = async (): Promise<void> => {
+		for (const i of unverified) {
+			const column = mv.columns[i];
+			if (await storedColumnHoldsNull(db, mv, column.name)) {
+				throw new QuereusError(
+					`cannot drop maintained on '${mv.name}': column '${column.name}' is declared not null but holds rows `
+						+ `with no value, copied from a source whose NOT NULL is not verified; remove those rows from `
+						+ `the source, or filter them out in the body, before detaching`,
+					StatusCode.CONSTRAINT,
+				);
+			}
+		}
+	};
+	if (!mv.derivation.stale) return scanAll();
+	const schema = db.schemaManager.getSchemaOrFail(mv.schemaName);
+	schema.addTable({ ...mv, derivation: { ...mv.derivation, stale: false } });
+	try {
+		await scanAll();
+	} finally {
+		schema.addTable(mv);
+	}
+}
+
+/** Whether any stored row of `table` holds NULL in `columnName`. */
+async function storedColumnHoldsNull(db: Database, table: TableSchema, columnName: string): Promise<boolean> {
+	const sql = `select 1 from ${quoteIdentifier(table.schemaName)}.${quoteIdentifier(table.name)} `
+		+ `where ${quoteIdentifier(columnName)} is null limit 1`;
+	return db.schemaManager.withSuppressedMaterializedViewRewriteAsync(async () => {
+		const stmt = db.prepare(sql);
+		try {
+			for await (const _row of stmt._iterateRowsRaw()) return true;
+			return false;
+		} finally {
+			await stmt.finalize();
+		}
+	});
+}
+
+/**
  * Reject a declared mutation-context variable on a maintained table. A maintained
  * table's rows are derived by the engine — nobody ever writes to it directly — so no
  * statement can ever carry a `with context` clause for one, and a declared variable
@@ -2274,6 +2341,14 @@ export function tryRecompileMaterializedViewLive(
 			log('Recompiling materialized view %s.%s after a value-semantics ALTER (type/collation) on column(s) the body does not read (%s)',
 				mv.schemaName, mv.name, [...valueChanged].join(', '));
 		}
+		// The source sets already agree (gate 2); this refreshes which declared NOT NULLs
+		// the body verifies.
+		// NOTE: plans cached over this table are not invalidated when that set changes. It
+		// cannot change today without the column's declaration changing too, which fails the
+		// shape gate above; if a source change can ever alter what the body verifies but not
+		// what it declares, invalidate them here (ticket
+		// `constraint-trust-not-null-state-per-column`).
+		adoptShapeFacts(d, shape);
 		// Body-function drift gate: registration already marked the MV stale and released
 		// the plan it had just built, so there is nothing left to keep live. Decline, so
 		// the caller's stale path re-asserts the same state and no log claims a live view.
@@ -2401,6 +2476,11 @@ function classifyBackingReshape(current: TableSchema, shape: BackingShape): Resh
 		if (!backingTypeMatches(from, to)) postReconcileOps.push({ kind: 'retype', name, newTypeName: to.logicalType.name });
 		if (!backingCollationMatches(from, to)) postReconcileOps.push({ kind: 'recollate', name, collation: to.collation ?? 'BINARY' });
 		if (!backingNotNullMatches(from, to)) {
+			// NOTE: the module's tighten validates, so a body that now DECLARES NOT NULL over a
+			// source that does not verify it (`alter column … set not null` on a module permitting
+			// grandfathered NULLs) fails here on a stored NULL and the table stays stale; drop and
+			// recreate works. If that refusal starts to matter, tighten without validating and keep
+			// the column in `unverifiedNotNull` (backlog `feat-constraint-trust-refresh-declares-unverified-not-null`).
 			if (to.notNull === true) postReconcileOps.push({ kind: 'tightenNotNull', name });
 			else loosens.push({ kind: 'loosenNotNull', name });
 		}
@@ -2441,7 +2521,8 @@ function classifyBackingReshape(current: TableSchema, shape: BackingShape): Resh
 		const sc = sh[j];
 		if (!curNames.has(sc.name.toLowerCase())) {
 			// Added NULLABLE pre-reconcile (the reconcile fills it); any NOT NULL is
-			// asserted post-reconcile against the filled rows, joining the tighten batch.
+			// asserted post-reconcile against the filled rows, joining the tighten batch
+			// (and failing like a tightened survivor over an unverified NOT NULL — see above).
 			adds.push({ kind: 'add', col: sc });
 			if (sc.notNull === true) postReconcileOps.push({ kind: 'tightenNotNull', name: sc.name });
 		} else {
@@ -2745,7 +2826,7 @@ async function reshapeBackingInPlace(
 	mv.derivation.logicalKey = shape.primaryKey;
 	mv.derivation.coarsenedKey = shape.coarsenedKey;
 	mv.derivation.ordering = shape.ordering;
-	adoptShapeSources(mv.derivation, shape);
+	adoptShapeFacts(mv.derivation, shape);
 	let live = schema.addTable(graftReshapedRecord(current, mv));
 
 	// Data reconcile: re-run the body and swap contents (the identity-preserving
@@ -3253,6 +3334,7 @@ export async function restoreUnaffectedMaterializedViews(
 					mv.schemaName, mv.name, mismatch);
 				continue;
 			}
+			adoptShapeFacts(d, shape);   // the source sets already agree (drift check above)
 			await restoreMaterializedViewLive(db, schema, mv, { bodySql, shape });
 		} catch (e) {
 			log('Could not restore materialized view %s.%s after rename; leaving it stale: %s',
@@ -3274,11 +3356,22 @@ function describeSourceDrift(d: TableDerivation, shape: BackingShape): string | 
 	return null;
 }
 
-/** Records `shape`'s source sets on the derivation — the two travel together, since
- *  the schema-change listener stales a table off either one. */
-export function adoptShapeSources(d: TableDerivation, shape: BackingShape): void {
-	d.sourceTables = shape.sourceTables;
-	d.sourceViews = shape.sourceViews;
+/** The derivation fields that are facts about the body's current plan, read off a freshly
+ *  derived `shape`: the source sets (the schema-change listener stales a table off either
+ *  one) and the columns whose NOT NULL the body declares but does not verify (read by
+ *  `columnNeverNullOnRead`, so a stored NULL there is never folded away). */
+function shapeFacts(shape: BackingShape): Pick<TableDerivation, 'sourceTables' | 'sourceViews' | 'unverifiedNotNull'> {
+	return {
+		sourceTables: shape.sourceTables,
+		sourceViews: shape.sourceViews,
+		unverifiedNotNull: shape.unverifiedNotNull.length > 0 ? shape.unverifiedNotNull : undefined,
+	};
+}
+
+/** Records {@link shapeFacts} of a freshly derived `shape` on an existing derivation. Every
+ *  site that re-derives a live derivation's shape calls this, so none of the facts drifts. */
+export function adoptShapeFacts(d: TableDerivation, shape: BackingShape): void {
+	Object.assign(d, shapeFacts(shape));
 }
 
 /** Set-equality over qualified (already-lowercased) name lists. Order is irrelevant —

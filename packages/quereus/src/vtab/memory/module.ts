@@ -5,6 +5,7 @@ import { type TableSchema, type IndexSchema, IndexColumnSchema } from '../../sch
 import { generateTableDDL, generateDropTableDDL } from '../../schema/ddl-generator.js';
 import { MemoryTable } from './table.js';
 import type { VirtualTableModule, SchemaChangeInfo, IssuerRowSources } from '../module.js';
+import { columnNeverNullOnRead } from '../capabilities.js';
 import { MemoryTableManager } from './layer/manager.js';
 import type { BackingHost, BackingScanRequest, MaintenanceOp, BackingRowChange } from '../backing-host.js';
 import type { VirtualTableConnection } from '../connection.js';
@@ -665,12 +666,14 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 		request: BestAccessPlanRequest,
 		estimatedTableSize: number
 	): BestAccessPlanResult {
-		// Pre-pass: IS NULL on NOT NULL column → impossible predicate, empty result
+		// Pre-pass: IS NULL on a never-null column → impossible predicate, empty result.
+		// "Never null" is the read-side answer, not the declaration: a declared NOT NULL may
+		// be unverified (a module permitting grandfathered NULLs, a maintained table copying
+		// such a column), and stored rows may then hold NULL there.
 		for (const filter of request.filters) {
 			if (filter.op === 'IS NULL') {
-				const col = tableInfo.columns[filter.columnIndex];
-				if (col?.notNull) {
-					// A PROOF, not an estimate: no value satisfies `IS NULL` on a NOT NULL
+				if (columnNeverNullOnRead(tableInfo, filter.columnIndex)) {
+					// A PROOF, not an estimate: no value satisfies `IS NULL` on a never-null
 					// column, whatever the table holds now or after this statement writes to
 					// it. `empty()` sets cost/rows/`provablyEmpty` together.
 					return AccessPlanBuilder
@@ -744,14 +747,13 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 			bestPlan = { ...bestPlan, cost: bestPlan.cost + 0.01, explains: `${bestPlan.explains} (no filters handled)` };
 		}
 
-		// Post-pass: mark tautological IS NOT NULL on NOT NULL columns as handled
+		// Post-pass: mark tautological IS NOT NULL on never-null columns as handled
 		const mergedHandled = [...bestPlan.handledFilters];
 		let anyMerged = false;
 		for (let i = 0; i < request.filters.length; i++) {
 			const filter = request.filters[i];
 			if (filter.op === 'IS NOT NULL' && !mergedHandled[i]) {
-				const col = tableInfo.columns[filter.columnIndex];
-				if (col?.notNull) {
+				if (columnNeverNullOnRead(tableInfo, filter.columnIndex)) {
 					mergedHandled[i] = true;
 					anyMerged = true;
 				}

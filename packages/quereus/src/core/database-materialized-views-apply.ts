@@ -14,6 +14,8 @@ import { StatusCode, type SqlValue, type Row } from '../common/types.js';
 import { Scheduler } from '../runtime/scheduler.js';
 import { createStrictRowContextMap, wrapTableContextsStrict } from '../runtime/strict-fork.js';
 import { isAsyncIterable } from '../runtime/utils.js';
+import { assertAnnouncedNonNull } from '../runtime/strict-representation.js';
+import { columnNeverNullOnRead } from '../vtab/capabilities.js';
 import type { RuntimeContext } from '../runtime/types.js';
 import { resolveBackingHost } from '../runtime/emit/materialized-view-helpers.js';
 import { assertTransitiveRestrictsForParentMutation, executeForeignKeyActionsAndLens } from '../runtime/foreign-key-actions.js';
@@ -174,6 +176,31 @@ export async function validateDerivedChanges(
 	for (const change of changes) {
 		if (change.op === 'delete') continue;
 		await validateDerivedRowImage(ctx as unknown as Database, validator, change.newRow, connectionId, changeLogKey);
+	}
+}
+
+/**
+ * The `QUEREUS_REPR_STRICT` backstop for wrong nullability inference: no row image a
+ * maintenance apply wrote may hold NULL in a column whose NOT NULL the backing verifies
+ * (`columnNeverNullOnRead`). The body's type said its rows never hold NULL there, and the
+ * planner folds on that. A column the body declares NOT NULL but does not verify
+ * (`TableDerivation.unverifiedNotNull`) may hold NULL and is exempt. Runs only in the
+ * strict lane; the caller guards it.
+ */
+export function assertDerivedNotNullHolds(
+	ctx: MaterializedViewManagerContext,
+	plan: MaintenancePlan,
+	changes: readonly BackingRowChange[],
+): void {
+	const backing = ctx.schemaManager.getTable(plan.backingSchema, plan.backingTableName);
+	if (!backing) return;
+	const verified = backing.columns.flatMap((_c, i) => columnNeverNullOnRead(backing, i) ? [i] : []);
+	if (verified.length === 0) return;
+	const types = backing.columns.map(c => c.logicalType);
+	const names = backing.columns.map(c => c.name);
+	const where = `maintenance write of ${backing.schemaName}.${backing.name}`;
+	for (const change of changes) {
+		if (change.op !== 'delete') assertAnnouncedNonNull(change.newRow, verified, types, where, names);
 	}
 }
 
