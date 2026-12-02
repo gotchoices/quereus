@@ -2191,6 +2191,9 @@ async function rebuildTableWithNewShape(
 ): Promise<void> {
 	const tableName = tableSchema.name;
 	const schemaName = tableSchema.schemaName;
+	// The registered record, as `carryOntoAlterResult` reads it: it holds any state set since the
+	// plan was built, including by the module's refused `alterTable` call.
+	const original = schema.getTable(tableName) ?? tableSchema;
 
 	await rebuildViaShadowTable(rctx, tableSchema, newPkDef);
 
@@ -2200,7 +2203,7 @@ async function rebuildTableWithNewShape(
 	// DDL renders the original's columns and constraints under their own names.
 	const rebuilt = schema.getTable(tableName);
 	if (!rebuilt) return;
-	const carried = carryConstraintVerification(tableSchema, rebuilt);
+	const carried = carryConstraintVerification(original, rebuilt);
 	const finalSchema = carried === rebuilt ? rebuilt : schema.addTable(carried);
 	rctx.db.schemaManager.getChangeNotifier().notifyChange({
 		type: 'table_modified',

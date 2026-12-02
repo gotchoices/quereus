@@ -161,6 +161,12 @@ export function carryConstraintVerification(
  * Whether a column's stored values or the way they compare differ between `before` and `after`
  * (a retype to another logical type, a recollation). An alias retype (`varchar(50)` over TEXT)
  * resolves to the same logical type and changes neither.
+ *
+ * NOTE: logical types compare by object identity (the type registry's design). A module that
+ * resolves its answer's type through a second copy of the engine package — the `--store` logic
+ * tests load the store against the built engine — answers an alias retype with an equal but
+ * distinct object, which marks; over-marking only costs the optimizer a fact. If a supported
+ * deployment ever loads two engine copies, compare by registered name instead.
  */
 export function columnRecompared(before: ColumnSchema, after: ColumnSchema): boolean {
 	return before.logicalType !== after.logicalType || normalizeCollationName(before.collation) !== normalizeCollationName(after.collation);

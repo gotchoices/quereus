@@ -124,6 +124,10 @@ describe('apply schema restores the catalog when a migration fails partway', () 
 			expect(err.message, 'a verified restore rethrows the step error unchanged').to.not.match(/could not be restored/);
 
 			await assertRestoredUpToConstraintOrder(before, 't', order);
+			expect(await rows(db, `select name, verified from check_constraint_info('t') order by name`),
+				'the unwind judged no row, so the restored CHECK is not known to hold').to.deep.equal([
+				{ name: 'ck_v', verified: 0 }, { name: 'ck_w', verified: 1 },
+			]);
 			await rejection(db.exec('insert into t values (2, -1, 5)'));
 			await db.exec('insert into t values (2, 7, 5)');
 			expect(await rows(db, 'select id from t order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
