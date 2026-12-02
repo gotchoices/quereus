@@ -618,7 +618,7 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		const catalog = await provider.getCatalogStore();
 		await catalog.put(
 			buildMaterializedViewCatalogKey('main', 'mv'),
-			new TextEncoder().encode('create materialized view main.mv using store as select id, v from src where random() is not null'),
+			new TextEncoder().encode('create materialized view main.mv using store as select id, v from src where random() <> 0'),
 		);
 		await plantSentinel('main.mv', [99, 990]);
 
