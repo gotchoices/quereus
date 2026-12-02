@@ -303,9 +303,9 @@ See [Derived-Row Constraints and Covering Structures](mv-constraints.md#derived-
 
 ## External row-change ingestion
 
-> **Invariant:** [MV-021](invariants.md#mv-021--the-ingestion-seam-trusts-its-origin-and-refuses-no-row)
+> **Invariant:** [MV-021](invariants.md#mv-021--the-ingestion-seam-trusts-its-origin-and-re-validates-nothing)
 
-`Database.ingestExternalRowChanges(changes, options?)` is the batch seam by which a host that has applied row changes **directly to module storage** — sync-inbound replication, a direct row-store write — reports them so the post-write pipeline (materialized-view maintenance, watch capture, optional foreign-key actions) runs anyway, inside the coordinated transaction. The seam trusts the origin and refuses no row; it marks unverified the constraints the reported rows break.
+`Database.ingestExternalRowChanges(changes, options?)` is the batch seam by which a host that has applied row changes **directly to module storage** — sync-inbound replication, a direct row-store write — reports them so the post-write pipeline (materialized-view maintenance, watch capture, optional foreign-key actions) runs anyway, inside the coordinated transaction. The seam re-validates nothing: it trusts the origin.
 
 See [External row-change ingestion](mv-ingestion.md) for the facets, the trust boundary, the transaction and visibility contract, and when to prefer DML replay instead.
 

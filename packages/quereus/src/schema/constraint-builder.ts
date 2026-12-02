@@ -25,7 +25,7 @@ import type * as AST from '../parser/ast.js';
 import { quoteIdentifier, expressionToString } from '../emit/ast-stringify.js';
 import { createLogger } from '../common/logger.js';
 import { resolveForeignKeyColumnCollation } from '../planner/analysis/comparison-collation.js';
-import { containsContextVariableRef, containsOldRowImageRef, isRowInvariantCheck } from '../planner/analysis/check-extraction.js';
+import { containsOldRowImageRef, isRowInvariantCheck } from '../planner/analysis/check-extraction.js';
 import { cloneExpr } from '../planner/mutation/scope-transform.js';
 import { requalifyOwnRowRefsInSchemaExpression, type OwnRowContextVariables } from './rename-rewriter.js';
 import { rowSourceOverrideKey, type RowSourceOverrides } from '../planner/planning-context.js';
@@ -470,10 +470,6 @@ function topLevelConjuncts(expr: AST.Expression): AST.Expression[] {
  * here though the optimizer lifts nothing from it, since it constrains a per-statement
  * value. It is judged as a statement with no envelope would judge it, which is how a
  * read of a NOT NULL variable gets rejected. See {@link scanContextVariables}.
- * `skipContextReads` drops such conjuncts instead, with the optimizer's own screen
- * ({@link containsContextVariableRef}): the ingestion seam judges what the optimizer may
- * rely on, not whether to admit the CHECK, and the value a variable held when a replicated
- * row was written is not known.
  *
  * Returns fresh AST (the stored constraint is never mutated).
  */
@@ -481,12 +477,10 @@ export function storedRowPredicate(
 	check: RowConstraintSchema,
 	tableSchema: TableSchema,
 	contextVariables?: OwnRowContextVariables,
-	skipContextReads = false,
 ): AST.Expression | undefined {
 	const kept: AST.Expression[] = [];
 	for (const conjunct of topLevelConjuncts(check.expr)) {
 		if (containsOldRowImageRef(conjunct)) continue;
-		if (skipContextReads && contextVariables && containsContextVariableRef(conjunct, contextVariables.names)) continue;
 		const clone = cloneExpr(conjunct);
 		requalifyOwnRowRefsInSchemaExpression(clone, tableSchema.name, tableSchema.schemaName, STORED_ROW_ALIAS, contextVariables);
 		kept.push(clone);
@@ -613,53 +607,33 @@ async function scanChecksOverRows(
 	onViolation?: (check: RowConstraintSchema, exprSql: string) => QuereusError,
 	rows?: RestorableRows,
 ): Promise<void> {
-	for (const check of checks) {
-		if (!await rowsViolateCheck(db, tableSchema, check, rows)) continue;
-		const exprSql = expressionToString(check.expr);
-		throw onViolation?.(check, exprSql) ?? new QuereusError(
-			`CHECK constraint failed: ${check.name ?? exprSql} — existing rows in '${tableSchema.name}' violate the constraint`,
-			StatusCode.CONSTRAINT,
-		);
-	}
-}
-
-/**
- * Whether some row breaks `check`: the scan behind {@link validateChecksOverExistingRows}, over
- * the table's effective rows or over `rows` in the table's place (see `scanChecksOverRows`),
- * reporting the outcome instead of raising it. False when nothing in the CHECK can be judged
- * from a row sitting still ({@link storedRowPredicate}, which `skipContextReads` is passed to).
- * Errors in planning or evaluating the scan propagate. The ingestion seam's check calls it
- * directly (`core/ingested-row-verification.ts`), with the caution about declared-constraint
- * folding on {@link validateChecksOverExistingRows} met by `rows`: a scan of supplied rows lifts
- * no fact.
- */
-export async function rowsViolateCheck(
-	db: Database,
-	tableSchema: TableSchema,
-	check: RowConstraintSchema,
-	rows?: RestorableRows,
-	skipContextReads = false,
-): Promise<boolean> {
 	const contextVariables = scanContextVariables(tableSchema);
-	const predicate = storedRowPredicate(check, tableSchema, contextVariables, skipContextReads);
-	if (!predicate) return false;
 	const source = storedRowSourceSql(tableSchema, contextVariables);
-	const sql = `select 1 from ${source} where not (${expressionToString(predicate)}) limit 1`;
-	log('CHECK existing-row validation for %s.%s: %s', tableSchema.schemaName, tableSchema.name, sql);
-	const stmt = db.prepare(sql);
-	// The CHECK is SCHEMA-AUTHORED, so a bare relation name inside it means the OWNING
-	// table's schema — not the session path this freshly-prepared scan would otherwise
-	// inherit. Owning schema only, matching `schemaAuthoredContext`
-	// (planner/building/schema-authored-context.ts), which decides the same thing for
-	// every CHECK the DML builders compile.
-	stmt._schemaPathOverride = [tableSchema.schemaName];
-	if (contextVariables) stmt._noEnvelopeContextTable = tableSchema;
-	if (rows) stmt._rowSourceOverrides = new Map([[rowSourceOverrideKey(tableSchema.schemaName, tableSchema.name), rows]]);
-	try {
-		for await (const _row of stmt._iterateRowsRaw()) return true;
-		return false;
-	} finally {
-		await stmt.finalize();
+	for (const check of checks) {
+		const predicate = storedRowPredicate(check, tableSchema, contextVariables);
+		if (!predicate) continue;
+		const exprSql = expressionToString(check.expr);
+		const sql = `select 1 from ${source} where not (${expressionToString(predicate)}) limit 1`;
+		log('CHECK existing-row validation for %s.%s: %s', tableSchema.schemaName, tableSchema.name, sql);
+		const stmt = db.prepare(sql);
+		// The CHECK is SCHEMA-AUTHORED, so a bare relation name inside it means the OWNING
+		// table's schema — not the session path this freshly-prepared scan would otherwise
+		// inherit. Owning schema only, matching `schemaAuthoredContext`
+		// (planner/building/schema-authored-context.ts), which decides the same thing for
+		// every CHECK the DML builders compile.
+		stmt._schemaPathOverride = [tableSchema.schemaName];
+		if (contextVariables) stmt._noEnvelopeContextTable = tableSchema;
+		if (rows) stmt._rowSourceOverrides = new Map([[rowSourceOverrideKey(tableSchema.schemaName, tableSchema.name), rows]]);
+		try {
+			for await (const _row of stmt._iterateRowsRaw()) {
+				throw onViolation?.(check, exprSql) ?? new QuereusError(
+					`CHECK constraint failed: ${check.name ?? exprSql} — existing rows in '${tableSchema.name}' violate the constraint`,
+					StatusCode.CONSTRAINT,
+				);
+			}
+		} finally {
+			await stmt.finalize();
+		}
 	}
 }
 

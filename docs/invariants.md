@@ -964,20 +964,18 @@ declared CASCADE / SET NULL / SET DEFAULT propagation through the *same* referen
 engine the DML executor and the ingestion seam use — one engine, a third entry point. A
 surviving RESTRICT rolls the source write back.
 
-### MV-021 — The ingestion seam trusts its origin and refuses no row
+### MV-021 — The ingestion seam trusts its origin and re-validates nothing
 
 - code: `packages/quereus/src/core/database-external-changes.ts` — `ingestExternalRowChanges`
-- code: `packages/quereus/src/core/ingested-row-verification.ts` — `markConstraintsBrokenByIngestedRows`
 - guard: `packages/quereus/test/external-row-change-ingestion.spec.ts` — `explicit: rollback discards the backing delta and capture in lockstep`
 - doc: [External row-change ingestion § Trust boundary](mv-ingestion.md#trust-boundary)
 
 A host that has already applied row changes directly to module storage reports them through
-this seam so the post-write pipeline still runs. The seam refuses no row for a CHECK, NOT
-NULL, UNIQUE, or FK violation; an origin-unenforced UNIQUE collision degrades to
-last-writer-wins in the backing. Each NOT NULL, row-invariant CHECK, or foreign key a
-reported row breaks is marked unverified before maintenance runs. The derived effects
-(backing deltas, capture entries, cascade DML) unwind with the batch savepoint, while
-externally-applied storage rows are the caller's to reconcile.
+this seam so the post-write pipeline still runs. The seam re-checks no CHECK, NOT NULL,
+UNIQUE, or child-side FK — the origin enforced them, and an origin-unenforced UNIQUE
+collision degrades to last-writer-wins in the backing. What it *does* owe is transactional
+lockstep: the derived effects (backing deltas, capture entries, cascade DML) unwind with the
+batch savepoint, while externally-applied storage rows are the caller's to reconcile.
 Reporting a change against a maintained table is out of contract; its contents are derived.
 
 ### MV-022 — A stale view serves its snapshot and propagates nothing

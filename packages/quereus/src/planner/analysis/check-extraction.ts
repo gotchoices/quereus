@@ -253,12 +253,8 @@ export function containsOldRowImageRef(expr: AST.Expression): boolean {
  * Like {@link containsOldRowImageRef} this is depth-blind: a bare name inside a subquery
  * may really bind to the subquery's own source, in which case a conjunct is skipped
  * needlessly. That is sound, since skipping a conjunct only forgoes its facts.
- *
- * Exported for the ingestion seam's CHECK judgement (`storedRowPredicate` in
- * `schema/constraint-builder.ts` with `skipContextReads`), which drops the conjuncts THIS
- * screens so it judges what the lift draws facts from.
  */
-export function containsContextVariableRef(expr: AST.Expression, contextVariables: ReadonlySet<string>): boolean {
+function containsContextVariableRef(expr: AST.Expression, contextVariables: ReadonlySet<string>): boolean {
 	for (const node of walkAstNodes(expr)) {
 		if (readsContextVariable(node, contextVariables)) return true;
 	}
@@ -747,7 +743,7 @@ export function containsNonDeterministicCall(
 	isDeterministic: (fnName: string, argc: number) => boolean,
 ): boolean {
 	for (const node of walkAstNodes(expr)) {
-		if (isSubqueryNode(node)) return true;
+		if (node.type === 'subquery' || node.type === 'exists') return true;
 		if (node.type === 'function') {
 			const fn = node as AST.FunctionExpr;
 			const argc = fn.args?.length ?? 0;
@@ -755,22 +751,4 @@ export function containsNonDeterministicCall(
 		}
 	}
 	return false;
-}
-
-/**
- * True when `expr` contains a scalar subquery or an EXISTS: the subquery leg of
- * {@link containsNonDeterministicCall}, which the CHECK lift calls with every function
- * deterministic. So a CHECK this accepts is one the lift may draw facts from (when it is
- * also a row invariant), which is what the ingestion seam's check judges
- * (`core/ingested-row-verification.ts`).
- */
-export function containsSubquery(expr: AST.Expression): boolean {
-	for (const node of walkAstNodes(expr)) {
-		if (isSubqueryNode(node)) return true;
-	}
-	return false;
-}
-
-function isSubqueryNode(node: AST.AstNode): boolean {
-	return node.type === 'subquery' || node.type === 'exists';
 }
