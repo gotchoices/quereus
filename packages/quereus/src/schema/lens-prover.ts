@@ -613,12 +613,11 @@ function familiesCompatible(a: AffinityFamily, b: AffinityFamily): boolean {
  * non-declaring module, keeps the strict error.
  */
 // NOTE: a pass-through of a declaring table's column is demoted per column by its own
-// declared-unverified state (`nullabilityDemotion`), mixed-module bodies included. This
-// per-body rule remains for the optional decomposition member the body outer-joins: that
-// column is nullable by the join, carries no mark, and is demoted only here — so in an
-// all-declaring body a column made nullable by something else (a `nullif`, a table-valued
-// function source) is demoted too. What replaces this rule once the module flag is retired is
-// open in `constraint-trust-retire-module-wide-flags`.
+// declared-unverified state, mixed-module bodies included, and an optional decomposition
+// member's declared-NOT-NULL column by `readsNotNullColumnOfOptionalMember`, on any module.
+// What this per-body rule still adds is over-demotion: in an all-declaring body a column made
+// nullable by something else (a `nullif`, a table-valued function source) is demoted too.
+// `constraint-trust-retire-module-wide-flags` removes it with the module flag.
 function basisPermitsGrandfatheredNotNull(logicalRoot: RelationalPlanNode): boolean {
 	const refs = [...collectTableReferences(logicalRoot).values()];
 	return refs.length > 0 && refs.every(ref => permitsGrandfatheredNotNull(ref.node.vtabModule));
@@ -626,20 +625,25 @@ function basisPermitsGrandfatheredNotNull(logicalRoot: RelationalPlanNode): bool
 
 /**
  * Decides, per body-output column index, whether a `lens.nullability-mismatch`
- * there is the advisory rather than the blocking error. Either reason suffices:
+ * there is the advisory rather than the blocking error. Any reason suffices:
  *  - the column is declared NOT NULL at its source but unverified
  *    (`isUnverifiedNotNull`): the basis declares a value, its stored rows are
  *    just not checked to have one;
+ *  - the synthesized decomposition reads the column from an optional member's
+ *    declared-NOT-NULL column ({@link readsNotNullColumnOfOptionalMember}): the
+ *    advertisement declares a logical row may lack that member, and that absence
+ *    is the only way the column reads NULL;
  *  - every table the body reads permits grandfathered NOT NULL violators
  *    ({@link basisPermitsGrandfatheredNotNull}).
  *
- * Both are read off the LOGICAL plan ({@link planLogicalBody}), not the optimized
- * `ctx.root`: the materialized-view rewrite can answer the body from an MV's
- * backing table on another module, whose columns are plainly nullable — they
- * carry no declared-unverified mark, and the backing table is not a declaring
+ * The plan-derived reasons are read off the LOGICAL plan ({@link planLogicalBody}),
+ * not the optimized `ctx.root`: the materialized-view rewrite can answer the body
+ * from an MV's backing table on another module, whose columns are plainly nullable —
+ * they carry no declared-unverified mark, and the backing table is not a declaring
  * table — so reading `ctx.root` would make the verdict depend on which MVs exist
  * and on the cost gate. The logical plan is built on the first call only, since
- * only a mismatch needs it; a body that does not plan logically demotes nothing.
+ * only a mismatch needs it; a body that does not plan logically demotes only by
+ * the optional-member reason, which reads the slot, not the plan.
  */
 function nullabilityDemotion(ctx: ProveContext): (outputIndex: number) => boolean {
 	let decide: ((outputIndex: number) => boolean) | undefined;
@@ -647,22 +651,48 @@ function nullabilityDemotion(ctx: ProveContext): (outputIndex: number) => boolea
 }
 
 function buildNullabilityDemotion(ctx: ProveContext): (outputIndex: number) => boolean {
+	const optionalMember = (outputIndex: number): boolean => readsNotNullColumnOfOptionalMember(ctx, outputIndex);
 	const root = planLogicalBody(ctx);
-	if (!root) return () => false;
+	if (!root) return optionalMember;
 	const perBody = basisPermitsGrandfatheredNotNull(root);
 	const columns = root.getType().columns;
 	return outputIndex => {
 		const column = columns[outputIndex];
-		return perBody || (column !== undefined && isUnverifiedNotNull(column.type));
+		return perBody || (column !== undefined && isUnverifiedNotNull(column.type)) || optionalMember(outputIndex);
 	};
+}
+
+/**
+ * Whether the synthesized decomposition body reads body-output column
+ * `outputIndex` unchanged from a basis column declared NOT NULL (verified or not)
+ * on a member that is not the anchor, not an EAV pivot, and advertised
+ * `presence: 'optional'`. The outer join that member rides is then the only source
+ * of a NULL there — the absence the advertisement declares. The member and column
+ * come from the slot's provenance (`advertisedBy` / `memberColumn`, recorded by the
+ * compiler's resolution of the body, never set for an override); the basis
+ * column's declaration is read now, so a re-prove after `drop not null` stops
+ * demoting.
+ */
+function readsNotNullColumnOfOptionalMember(ctx: ProveContext, outputIndex: number): boolean {
+	const read = ctx.slot.columnProvenance[outputIndex];
+	const storage = ctx.slot.advertisement?.storage;
+	if (read?.memberColumn === undefined || !storage) return false;
+	const member = storage.members.find(m => m.relationId === read.advertisedBy);
+	if (!member || member.relationId === storage.anchorRelationId || member.attributePivot || member.presence !== 'optional') {
+		return false;
+	}
+	const table = ctx.db.schemaManager.getSchema(member.relation.schema || ctx.basisSchemaName)?.getTable(member.relation.table);
+	const columnIndex = table?.columnIndexMap.get(read.memberColumn.toLowerCase());
+	return columnIndex !== undefined && table!.columns[columnIndex].notNull;
 }
 
 /**
  * Each mapped column's basis-derived type & nullability satisfy the logical
  * declaration. A nullable basis expression under a `not null` logical column
  * errors unless the logical column supplies a total default — except where
- * {@link nullabilityDemotion} finds that the stored rows are merely unverified,
- * where the same diagnostic is demoted to a warning-severity advisory
+ * {@link nullabilityDemotion} finds that the stored rows are merely unverified or
+ * that the value lives on an optional decomposition member, where the same
+ * diagnostic is demoted to a warning-severity advisory
  * (governable, non-blocking). Nullability is read off the optimized body's
  * output relation; skipped when the body did not plan.
  */
@@ -692,15 +722,16 @@ function checkTypeAndNullability(ctx: ProveContext, errors: LensDiagnostic[], wa
 
 		// Nullability: not-null logical column over a nullable basis expression with
 		// no total default is unsound (a NULL could be read into a not-null column) —
-		// unless the NULL can come only from stored rows not verified to have a value,
-		// where it is the declared, expected shape: advisory only.
+		// unless the NULL can come only from stored rows not verified to have a value
+		// or from an optional member's declared absence, where it is the declared,
+		// expected shape: advisory only.
 		if (col.notNull && outType.nullable === true && col.defaultValue === null) {
 			if (demoted(oi)) {
 				warnings.push({
 					code: 'lens.nullability-mismatch',
 					severity: 'warning',
 					site: { table: ctx.table.name, column: col.name },
-					message: `lens: logical column '${ctx.table.name}.${col.name}' is declared NOT NULL, but the stored rows it reads are not verified to have a value (the basis declares NOT NULL without checking existing rows, or its module permits grandfathered NOT NULL violators), so a read may yield NULL. Forward writes through the lens still enforce the declared NOT NULL.`,
+					message: `lens: logical column '${ctx.table.name}.${col.name}' is declared NOT NULL, but the stored rows it reads are not verified to have a value (the basis declares NOT NULL without checking existing rows, or its module permits grandfathered NOT NULL violators), or the value lives on a decomposition member the mapping declares optional, so a read may yield NULL. Forward writes through the lens still enforce the declared NOT NULL.`,
 				});
 			} else {
 				errors.push({

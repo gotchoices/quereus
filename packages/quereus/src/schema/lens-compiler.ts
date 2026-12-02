@@ -145,9 +145,11 @@ export function deployLogicalSchema(
 			}
 		} else if (advertisement) {
 			// A resolved primary-storage advertisement → synthesize the n-way `get`
-			// join body from the decomposition (docs/lens-default-mapper.md).
-			compiledBody = compileDecompositionBody(logicalTable, logicalSchemaName, basis, advertisement, db);
-			provenance = logicalTable.columns.map(c => ({ logicalColumn: c.name, source: 'default' as const }));
+			// join body from the decomposition (docs/lens-default-mapper.md). Its
+			// provenance records the member each column is read from, as resolved there.
+			const decomposition = compileDecompositionBody(logicalTable, logicalSchemaName, basis, advertisement, db);
+			compiledBody = decomposition.body;
+			provenance = decomposition.provenance;
 			effectiveColumns = logicalTable.columns.map(c => c.name);
 			fromDecomposition = true;
 		} else {
@@ -156,8 +158,8 @@ export function deployLogicalSchema(
 			effectiveColumns = logicalTable.columns.map(c => c.name);
 		}
 
-		// Annotate provenance with advertisement-backed member info (introspection).
-		if (advertisement) annotateProvenanceWithAdvertisement(provenance, advertisement);
+		// Annotate an override's provenance with advertisement-backed member info (introspection).
+		if (override && advertisement) annotateProvenanceWithAdvertisement(provenance, advertisement);
 
 		// Inject the existence-anchor IND surface from a primary-storage
 		// advertisement (lens-multi-source-ind-injection): one relation-IND per
@@ -776,6 +778,10 @@ export function compileDefaultBody(
  * EAV pivot members are NOT join members (joining a triple store would multiply
  * rows); each EAV-backed logical column is projected as a correlated scalar
  * subquery keyed by the attribute literal.
+ *
+ * Returns the body with its per-column provenance: the member each logical column
+ * is read from and, for a plain column reference, the member's basis column — the
+ * one resolution the prover's optional-member nullability demotion reads.
  */
 function compileDecompositionBody(
 	logicalTable: TableSchema,
@@ -783,7 +789,7 @@ function compileDecompositionBody(
 	basis: { schema: Schema; schemaName: string },
 	advertisement: MappingAdvertisement,
 	db: Database,
-): AST.SelectStmt {
+): { body: AST.SelectStmt; provenance: LensColumnProvenance[] } {
 	const storage = advertisement.storage;
 	if (!storage) {
 		// A primary advertisement always carries a storage shape (validated at
@@ -849,32 +855,36 @@ function compileDecompositionBody(
 	const eav = eavContext(storage, memberTables, anchor.relationId, anchorKeys, anchorTable);
 
 	const columns: AST.ResultColumn[] = [];
+	const provenance: LensColumnProvenance[] = [];
 	for (const col of logicalTable.columns) {
 		const res = resolveAdvertisedColumn(col.name, storage, basis.schemaName, aliasOf, eav);
-		let expr: AST.Expression;
-		if (res.kind === 'expr') {
-			expr = res.expr;
-		} else if (res.kind === 'unreachable') {
+		if (res.kind === 'unreachable') {
 			throw new QuereusError(
 				`lens: decomposition for logical table '${logicalSchemaName}.${logicalName}' maps column '${col.name}' to member '${res.member}', which is not part of the synthesized join (an EAV pivot member backs columns through its attribute pivot, not a direct column mapping)`,
 				StatusCode.ERROR,
 			);
-		} else {
-			// Name-match against a join member (anchor first), qualified by the
-			// member's alias — the decomposition analogue of the single-source path.
-			const nm = nameMatchAgainstMembers(col.name, storage, memberTables, joinedMembers, anchor.relationId);
-			if (!nm) {
-				throw new QuereusError(
-					`lens: decomposition for logical table '${logicalSchemaName}.${logicalName}' cannot resolve column '${col.name}': it is not mapped by any advertised member, not EAV-backed, and no decomposition member has a same-named column`,
-					StatusCode.ERROR,
-				);
-			}
-			expr = nm;
 		}
-		columns.push({ type: 'column', expr, alias: col.name });
+		// Not advertised → name-match against a join member (anchor first), qualified
+		// by the member's alias — the decomposition analogue of the single-source path.
+		const read = res.kind === 'expr'
+			? res
+			: nameMatchAgainstMembers(col.name, storage, memberTables, joinedMembers, anchor.relationId);
+		if (!read) {
+			throw new QuereusError(
+				`lens: decomposition for logical table '${logicalSchemaName}.${logicalName}' cannot resolve column '${col.name}': it is not mapped by any advertised member, not EAV-backed, and no decomposition member has a same-named column`,
+				StatusCode.ERROR,
+			);
+		}
+		columns.push({ type: 'column', expr: read.expr, alias: col.name });
+		provenance.push({
+			logicalColumn: col.name,
+			source: 'default',
+			advertisedBy: read.member,
+			memberColumn: read.expr.type === 'column' ? (read.expr as AST.ColumnExpr).name : undefined,
+		});
 	}
 
-	return { type: 'select', columns, from: [from] };
+	return { body: { type: 'select', columns, from: [from] }, provenance };
 }
 
 /**
@@ -1053,8 +1063,8 @@ function buildKeyEquiJoin(
 
 /** How {@link resolveAdvertisedColumn} resolved one logical column. */
 type AdvertisedColumnResolution =
-	/** Resolved to a backing expression (member mapping or EAV subquery). */
-	| { kind: 'expr'; expr: AST.Expression }
+	/** Resolved to a backing expression (member mapping or EAV subquery) read from `member`. */
+	| { kind: 'expr'; expr: AST.Expression; member: string }
 	/** The backing member exists but is not reachable from the caller's FROM. */
 	| { kind: 'unreachable'; member: string }
 	/** The advertisement does not back the column → caller falls back to name-match. */
@@ -1073,9 +1083,10 @@ type AdvertisedColumnResolution =
  *    key) → a correlated scalar subquery keyed by the attribute literal.
  * 3. Otherwise `none` — the caller falls back to its own name-match path.
  *
- * Matches `annotateProvenanceWithAdvertisement`'s attribution order (explicit
- * mapping, then the sole EAV member), so the synthesized projection and the
- * `quereus_effective_lens` provenance stay consistent.
+ * The resolved `member` is what the synthesized decomposition records as the
+ * column's provenance (`advertisedBy`). An override's provenance is attributed
+ * separately by `annotateProvenanceWithAdvertisement`, in the same order (explicit
+ * mapping, then the sole EAV member).
  */
 function resolveAdvertisedColumn(
 	logicalColumn: string,
@@ -1092,11 +1103,11 @@ function resolveAdvertisedColumn(
 		if (!mapping) continue;
 		const alias = aliasOf(member.relationId);
 		if (!alias) return { kind: 'unreachable', member: member.relationId };
-		return { kind: 'expr', expr: requalifyColumnRefs(mapping.basisExpr, alias) };
+		return { kind: 'expr', expr: requalifyColumnRefs(mapping.basisExpr, alias), member: member.relationId };
 	}
 
 	// 2. EAV attribute pivot — a correlated scalar subquery keyed by the attribute literal.
-	if (eav) return { kind: 'expr', expr: buildEavSubquery(eav, logicalColumn, basisSchemaName) };
+	if (eav) return { kind: 'expr', expr: buildEavSubquery(eav, logicalColumn, basisSchemaName), member: eav.pivot.relationId };
 
 	// 3. Not advertised → caller falls back to name-match.
 	return { kind: 'none' };
@@ -1220,8 +1231,9 @@ function requalifyColumnRefs(expr: AST.Expression, alias: string): AST.Expressio
 /**
  * Resolves a name-match logical column against the decomposition's join members
  * (anchor first, then advertisement order): the first member whose basis table
- * carries a same-named column, qualified by that member's alias. Returns
- * undefined when no join member has the column (the caller errors precisely).
+ * carries a same-named column, qualified by that member's alias, with that
+ * member. Returns undefined when no join member has the column (the caller errors
+ * precisely).
  */
 function nameMatchAgainstMembers(
 	logicalColumn: string,
@@ -1229,7 +1241,7 @@ function nameMatchAgainstMembers(
 	memberTables: ReadonlyMap<string, TableSchema>,
 	joinedMembers: ReadonlySet<string>,
 	anchorRelationId: string,
-): AST.ColumnExpr | undefined {
+): { expr: AST.ColumnExpr; member: string } | undefined {
 	const lc = logicalColumn.toLowerCase();
 	const order = [anchorRelationId, ...storage.members.map(m => m.relationId).filter(id => id !== anchorRelationId)];
 	for (const relationId of order) {
@@ -1237,7 +1249,7 @@ function nameMatchAgainstMembers(
 		const table = memberTables.get(relationId);
 		const idx = table?.columnIndexMap.get(lc);
 		if (idx !== undefined) {
-			return { type: 'column', name: table!.columns[idx].name, table: relationId };
+			return { expr: { type: 'column', name: table!.columns[idx].name, table: relationId }, member: relationId };
 		}
 	}
 	return undefined;
@@ -2050,10 +2062,12 @@ function resolveBasisRelation(
 }
 
 /**
- * Annotates each provenance entry with the member `relationId` that backs its
- * logical column, when the resolved advertisement maps it. Explicit mappings win;
- * a column with no explicit mapping is attributed to the sole EAV pivot member
- * when one exists. Surfaced by `quereus_effective_lens`.
+ * Annotates an override body's provenance entries with the member `relationId`
+ * that backs each logical column, when the resolved advertisement maps it.
+ * Explicit mappings win; a column with no explicit mapping is attributed to the
+ * sole EAV pivot member when one exists. Surfaced by `quereus_effective_lens`.
+ * (The synthesized decomposition body records its own provenance as it resolves
+ * each column, in `compileDecompositionBody`.)
  */
 function annotateProvenanceWithAdvertisement(
 	provenance: LensColumnProvenance[],

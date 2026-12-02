@@ -218,7 +218,7 @@ The composed effective mapping is inspectable on demand (not editable text — s
 | `logical_column` | logical column name |
 | `source` | `'override'` (covered by the override) · `'default'` (gap-filled by the default mapper) |
 | `inverse` | `'authored'` (a `with inverse` clause supplies the put) · `'inferred'` (registry invertibility / identity / passthrough) · `'none'` (computed, read-only) |
-| `advertised_member` | when a resolved primary-storage advertisement backs this column, the member `relationId` that backs it (the existence anchor for an EAV pivot); `NULL` for name-match / override-only provenance |
+| `advertised_member` | when a resolved primary-storage advertisement backs this column, the member `relationId` that backs it: for the synthesized decomposition body, the member the body reads the column from (explicit mapping, EAV pivot member, or the member a name-match found it on); for an override, the explicitly mapping member, else the sole EAV pivot member; `NULL` without an advertisement, or for an override column the advertisement does not map |
 | `advertisement_anchor` | the resolved decomposition's existence-anchor `relationId` (= advertisement id), or `NULL` when no advertisement backs this logical table |
 | `effective_sql` | the composed effective body SQL (repeated on every row) |
 

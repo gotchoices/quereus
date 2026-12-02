@@ -66,11 +66,24 @@ export interface LensColumnProvenance {
 	source: 'override' | 'default';
 	/**
 	 * When a resolved primary-storage advertisement backs this logical column, the
-	 * member `relationId` that backs it (the existence anchor for an EAV pivot).
-	 * `undefined` ⇒ name-match / override-only provenance (no advertisement). Set by
-	 * the lens compiler's `resolveAdvertisement`; surfaced by `quereus_effective_lens`.
+	 * member `relationId` that backs it. For the synthesized decomposition body it is
+	 * the member that body reads the column from — explicit mapping, EAV pivot or
+	 * name-match — recorded by the same resolution that builds the projection
+	 * (`compileDecompositionBody`). For an override over an advertisement it is the
+	 * explicit mapping's member, else the sole EAV pivot member
+	 * (`annotateProvenanceWithAdvertisement`). `undefined` ⇒ no advertisement backs
+	 * it. Surfaced by `quereus_effective_lens`.
 	 */
 	advertisedBy?: string;
+	/**
+	 * The basis column of member {@link advertisedBy} that the synthesized
+	 * decomposition body projects unchanged as this logical column. Set only for that
+	 * body (never for an override) and only when the backing expression is a plain
+	 * column reference — not for an EAV-backed column or a computed mapping. The prover
+	 * reads it to demote `lens.nullability-mismatch` on an optional member's
+	 * declared-NOT-NULL column (docs/lens-prover.md § Coverage checklist).
+	 */
+	memberColumn?: string;
 }
 
 /**

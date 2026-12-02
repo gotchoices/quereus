@@ -466,7 +466,8 @@ describe('lens row-local CHECK row addressing — member-hop vs loud refusal', (
 // matrix. Same seams as the CHECK cases above, same value shapes, but the rule
 // comes from the column's `not null` declaration — previously never collected,
 // so every write below persisted NULL into a `not null` column. Requires a
-// grandfathered basis (the nullable-derived shape), since over a strict basis
+// nullable-derived shape that still deploys: a grandfathered basis, or an
+// optional decomposition member's NOT NULL column (on any module). Otherwise
 // the declaration either proves (non-nullable derived) or blocks the deploy.
 // ---------------------------------------------------------------------------
 
@@ -604,6 +605,52 @@ describe('lens logical NOT NULL on a write — decomposition over a grandfathere
 		} finally {
 			await db.close();
 		}
+	});
+});
+
+describe('lens logical NOT NULL on an optional decomposition member — module without capability flags', () => {
+	/** Deploys `split()` with the given `W_tag.tag` declaration (and lens block); resolves to the deploy error, if any. */
+	async function deploy(db: Database, tagColumn: string, lens?: string): Promise<unknown> {
+		const mod = new AdvertisingModule();
+		mod.ads = [split()];
+		db.registerModule('admod', mod);
+		await db.exec('create table W_core (id integer primary key, name text) using admod');
+		await db.exec(`create table W_tag (id integer primary key, ${tagColumn}) using admod`);
+		await db.exec('declare logical schema x { table W { id integer primary key, name text, tag text not null } }');
+		if (lens) await db.exec(lens);
+		return db.exec('apply schema x').then(() => undefined, (e: unknown) => e);
+	}
+
+	async function withDb(body: (db: Database) => Promise<void>): Promise<void> {
+		const db = new Database();
+		try {
+			await body(db);
+		} finally {
+			await db.close();
+		}
+	}
+
+	it('a NOT NULL member column deploys with the advisory; a nullable member column or an authored outer join still blocks', async () => {
+		const BLOCKED = /\[lens\.nullability-mismatch\][^\n]*'W\.tag'/;
+
+		await withDb(async db => {
+			expect(await deploy(db, 'tag text not null'), 'the deploy succeeds').to.equal(undefined);
+			const warning = db.declaredSchemaManager.getDeployedLensReport('x')?.warnings
+				.find(w => w.code === 'lens.nullability-mismatch' && w.site.column === 'tag');
+			expect(warning?.severity).to.equal('warning');
+			await expectThrows(() => db.exec("insert into x.W (id, name, tag) values (1, 'alpha', null)"), NOT_NULL_VIOLATION);
+		});
+
+		await withDb(async db => {
+			// A present member row may hold NULL: the logical declaration contradicts the basis one.
+			expect(String(await deploy(db, 'tag text null'))).to.match(BLOCKED);
+		});
+
+		await withDb(async db => {
+			// The same tables through a hand-authored body: the author wrote the outer join, not the advertisement.
+			const lens = 'declare lens for x over main { view W as select c.id, c.name, t.tag from W_core c left join W_tag t on t.id = c.id }';
+			expect(String(await deploy(db, 'tag text not null', lens))).to.match(BLOCKED);
+		});
 	});
 });
 
