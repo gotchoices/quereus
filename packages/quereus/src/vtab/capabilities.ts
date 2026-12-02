@@ -162,8 +162,8 @@ export interface ModuleCapabilities {
 	 * When true, the planner reads every column of this module's tables as
 	 * nullable (`columnNeverNullOnRead`, below): announced types say nullable, a
 	 * NOT NULL UNIQUE is no longer a key, and no NOT-NULL-derived optimizer fact
-	 * is drawn. In the lens prover (checked against every table the planned body
-	 * reads, through basis views, subqueries and CTEs — mixed-module bodies stay
+	 * is drawn. In the lens prover (checked against every table the built body
+	 * reads before optimization, through basis views, subqueries and CTEs — mixed-module bodies stay
 	 * strict), the nullability diagnostic is demoted to a
 	 * non-blocking warning-severity advisory: still emitted, surfaced in the
 	 * deploy report and `quereus_lens_advisories`, and ack-governable

@@ -715,6 +715,23 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 		}
 	});
 
+	it('a covering materialized view does not undo the demotion: the tables the body names decide, not the MV backing the optimizer reads', async () => {
+		const db = new Database();
+		try {
+			db.registerModule('gfmem', new GrandfatheredMemoryModule());
+			await db.exec('create table CarCore (id integer primary key, speed integer) using gfmem');
+			// The optimized body scans S (default module) instead of CarCore; S.speed is nullable only because CarCore's is.
+			await db.exec('create materialized view S as select speed, count(*) as n from main.CarCore group by speed');
+			await db.exec('declare logical schema sapp { table Car { speed integer primary key, n integer } }');
+			await db.exec('declare lens for sapp over main { view Car as select speed, count(*) as n from main.CarCore group by speed }');
+			await db.exec('apply schema sapp');
+			const warnings = db.declaredSchemaManager.getDeployedLensReport('sapp')?.warnings ?? [];
+			expect(warnings.some(w => w.code === 'lens.nullability-mismatch' && w.site.column === 'speed')).to.equal(true);
+		} finally {
+			await db.close();
+		}
+	});
+
 	it('a logical UNIQUE over a basis UNIQUE on the grandfathering module is not `proved`: stored NULLs escape a NULL-skipping key', async () => {
 		const db = new Database();
 		try {

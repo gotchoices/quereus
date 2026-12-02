@@ -446,7 +446,7 @@ function familiesCompatible(a: AffinityFamily, b: AffinityFamily): boolean {
 }
 
 /**
- * Whether EVERY table the planned body reads belongs to a module declaring
+ * Whether EVERY table the body reads belongs to a module declaring
  * `permitsGrandfatheredNotNullViolators` (and it reads at least one). Such a
  * declarant may legitimately hold rows lacking a value for a declared NOT NULL
  * column — grandfathered by a structurally-total schema change, or replicated
@@ -454,11 +454,14 @@ function familiesCompatible(a: AffinityFamily, b: AffinityFamily): boolean {
  * under a `not null` logical column is the EXPECTED seam shape there, not a
  * contradiction.
  *
- * Read off the plan, not the AST: planning has already resolved basis views,
+ * Read off the plan, not the AST: building has already resolved basis views,
  * subqueries (scalar ones included) and CTEs down to the table references that
- * supply rows, and each reference carries the module its column read types came
- * from. A body that did not plan, reads no table, or reads any one table of a
- * non-declaring module keeps the strict error.
+ * supply rows. The LOGICAL plan ({@link planLogicalBody}), not the optimized
+ * `ctx.root`: the materialized-view rewrite can swap a declaring basis scan for an
+ * MV's backing table on another module, whose columns are nullable only because the
+ * declarant's were — reading `ctx.root` would make the verdict depend on which MVs
+ * exist and on the cost gate. A body that did not plan, reads no table, or reads any
+ * one table of a non-declaring module keeps the strict error.
  */
 // NOTE: the demotion is per body, so in a mixed-module body every `not null` logical column
 // sourced from a declaring module (its key included) is the strict error, and in an
@@ -466,8 +469,9 @@ function familiesCompatible(a: AffinityFamily, b: AffinityFamily): boolean {
 // function source) is demoted too; if either shows up in practice, demote per column by the
 // source module.
 function basisPermitsGrandfatheredNotNull(ctx: ProveContext): boolean {
-	if (!ctx.root) return false;
-	const refs = [...collectTableReferences(ctx.root).values()];
+	const root = planLogicalBody(ctx);
+	if (!root) return false;
+	const refs = [...collectTableReferences(root).values()];
 	return refs.length > 0 && refs.every(ref => permitsGrandfatheredNotNull(ref.node.vtabModule));
 }
 
@@ -480,12 +484,13 @@ function basisPermitsGrandfatheredNotNull(ctx: ProveContext): boolean {
  * ({@link basisPermitsGrandfatheredNotNull}), where the same diagnostic is
  * demoted to a warning-severity advisory (governable, non-blocking): the
  * declarant has told us grandfathered/older-epoch rows may lack the value, so
- * a read may yield NULL there by design. Read off the optimized body's output
- * relation; skipped when the body did not plan.
+ * a read may yield NULL there by design. Nullability is read off the optimized
+ * body's output relation; skipped when the body did not plan.
  */
 function checkTypeAndNullability(ctx: ProveContext, errors: LensDiagnostic[], warnings: LensDiagnostic[]): void {
 	if (!ctx.root) return;
-	const grandfatheredNotNull = basisPermitsGrandfatheredNotNull(ctx);
+	// Lazy: it plans the body a second time, which only a mismatch needs.
+	let grandfatheredNotNull: boolean | undefined;
 	const outCols = ctx.root.getType().columns;
 	for (const col of ctx.table.columns) {
 		const oi = ctx.outputIndex.get(col.name.toLowerCase());
@@ -512,6 +517,7 @@ function checkTypeAndNullability(ctx: ProveContext, errors: LensDiagnostic[], wa
 		// unless the basis module declared it may grandfather NOT NULL violators,
 		// where the read-side NULL is the declared, expected shape: advisory only.
 		if (col.notNull && outType.nullable === true && col.defaultValue === null) {
+			grandfatheredNotNull ??= basisPermitsGrandfatheredNotNull(ctx);
 			if (grandfatheredNotNull) {
 				warnings.push({
 					code: 'lens.nullability-mismatch',
@@ -770,7 +776,9 @@ function intentWritable(ctx: ProveContext, column: string): boolean {
  * substrate path via `_buildPlan`, *not* the optimized `ctx.root`), so the clean
  * Project/Filter/TableReference operator tree — and the `updateLineage` it threads
  * — survives (the optimizer degrades a structure-rewriting node's lineage to
- * `computed`; `docs/view-updateability.md` § surface authority). Guarded with the
+ * `computed`; `docs/view-updateability.md` § surface authority), and so do the
+ * table references the body names (the optimizer may substitute an MV's backing
+ * table for one — see {@link basisPermitsGrandfatheredNotNull}). Guarded with the
  * same graceful-degradation `try/catch` as {@link planBody}.
  */
 function planLogicalBody(ctx: ProveContext): RelationalPlanNode | undefined {
@@ -778,7 +786,7 @@ function planLogicalBody(ctx: ProveContext): RelationalPlanNode | undefined {
 		const { plan } = ctx.db._buildPlan([ctx.slot.compiledBody as AST.Statement]);
 		return plan.getRelations()[0];
 	} catch (e) {
-		log('lens-prover: round-trip body failed to plan logically, degrading to safe: %O', e);
+		log('lens-prover: body failed to plan logically, degrading to safe: %O', e);
 		return undefined;
 	}
 }
