@@ -1,0 +1,80 @@
+-- 53.5.2-materialized-view-over-filtered-source.sqllogic — row-time maintenance scopes
+-- rows by EVERY filter the body applies, not only the body's own WHERE. A body reading a
+-- plain view or a FROM subquery carries that inner WHERE / LIMIT in its plan (the planner
+-- inlines it) but not on its own AST; maintenance once read the scope from the AST and
+-- kept rows the view excludes. Each case writes rows into and out of scope and compares
+-- the materialized view with the live body.
+
+-- ── covering shape over a filtered view (inverse-projection) ──
+create table Src (id integer primary key, k integer null, name text);
+insert into Src values (1, 5, 'n'), (2, 6, 'm'), (3, 7, 'o');
+create view W as select s.id, s.k, s.name as tag from Src s where s.k > 5;
+create materialized view mvw as select id, k, tag from W;
+
+update Src set k = null where id = 1;
+update Src set k = 1 where id = 2;
+insert into Src values (4, 9, 'p');
+select * from mvw order by id;
+→ [{"id":3,"k":7,"tag":"o"},{"id":4,"k":9,"tag":"p"}]
+select * from W order by id;
+→ [{"id":3,"k":7,"tag":"o"},{"id":4,"k":9,"tag":"p"}]
+
+update Src set k = 8 where id = 1;
+select * from mvw order by id;
+→ [{"id":1,"k":8,"tag":"n"},{"id":3,"k":7,"tag":"o"},{"id":4,"k":9,"tag":"p"}]
+
+-- ── covering shape over a filtered FROM subquery ──
+create materialized view mvs as select id, k from (select id, k from Src where k > 5) x;
+update Src set k = 2 where id = 3;
+select * from mvs order by id;
+→ [{"id":1,"k":8},{"id":4,"k":9}]
+select id, k from Src where k > 5 order by id;
+→ [{"id":1,"k":8},{"id":4,"k":9}]
+
+-- ── aggregate over a filtered view (delta-aggregate scope predicate) ──
+create table G (id integer primary key, k integer null, name text);
+insert into G values (1, 5, 'n'), (2, 6, 'm'), (3, 7, 'o');
+create view GW as select id, k, name from G where k > 5;
+create materialized view mvg as select name, count(*) as n, sum(k) as s from GW group by name;
+update G set k = null where id = 1;
+update G set k = 1 where id = 2;
+update G set k = 8 where id = 1;
+select * from mvg order by name;
+→ [{"name":"n","n":1,"s":8},{"name":"o","n":1,"s":7}]
+select name, count(*) as n, sum(k) as s from GW group by name order by name;
+→ [{"name":"n","n":1,"s":8},{"name":"o","n":1,"s":7}]
+
+-- ── join view whose WHERE reads the lookup side ──
+create table P (pid integer primary key, flag integer);
+insert into P values (10, 1), (20, 0);
+create table T (tid integer primary key, pid integer not null references P(pid), v text);
+insert into T values (1, 10, 'a'), (2, 20, 'b');
+create view JW as select t.tid, t.v, p.flag from T t join P p on p.pid = t.pid where p.flag = 1;
+create materialized view mvj as select tid, v, flag from JW;
+update P set flag = 0 where pid = 10;
+update P set flag = 1 where pid = 20;
+select * from mvj order by tid;
+→ [{"tid":2,"v":"b","flag":1}]
+
+-- ── view with a row cap ──
+create table L (id integer primary key, k integer);
+insert into L values (1, 1), (2, 2), (3, 3);
+create view LW as select id, k from L order by id limit 2;
+create materialized view mvl as select id, k from LW;
+delete from L where id = 1;
+insert into L values (0, 0);
+select * from mvl order by id;
+→ [{"id":0,"k":0},{"id":2,"k":2}]
+select * from LW order by id;
+→ [{"id":0,"k":0},{"id":2,"k":2}]
+
+-- ── the body's own WHERE compares under the column's collation ──
+create table C (id integer primary key, name text collate nocase);
+insert into C values (1, 'a'), (2, 'B');
+create materialized view mvc as select id, name from C where name = 'b';
+update C set name = 'b' where id = 1;
+update C set name = 'c' where id = 2;
+select * from mvc order by id;
+→ [{"id":1,"name":"b"}]
+select id, name from C where name = 'b' order by id;
+→ [{"id":1,"name":"b"}]

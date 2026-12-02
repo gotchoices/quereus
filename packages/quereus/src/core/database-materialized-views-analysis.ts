@@ -30,6 +30,7 @@ import type { FunctionSchema } from '../schema/function.js';
 import { uniqueEnforcementCollations } from '../schema/unique-enforcement.js';
 import type { Database } from './database.js';
 import type { MaintenancePlan } from './database-materialized-views-plans.js';
+import { predicateTruthy, type CompiledPredicate } from '../vtab/memory/utils/predicate.js';
 
 /** True for the default (binary) collation: an absent name or a case-insensitive
  *  `BINARY`. Non-binary collations gate off the prefix-scan fast path (see
@@ -522,4 +523,77 @@ export function compileSourceRowEvaluator(
 		}
 		return result as SqlValue;
 	};
+}
+
+/**
+ * Every {@link FilterNode} on the relational spine below `root` — the row filters the body
+ * applies, wherever the SQL put them: the body's own WHERE, a WHERE inside a view the body
+ * reads (the planner inlines the view's body), or one inside a FROM subquery. The walk
+ * descends only through relational children, so a Filter inside a scalar subquery (a
+ * projection or predicate sub-expression) is not a body row filter and is not collected.
+ *
+ * The bounded-delta arms read the body's filter from HERE, never from the body AST's
+ * `where`: a body `select … from V` carries no `where` of its own, yet `V`'s WHERE still
+ * scopes its rows.
+ */
+export function collectSpineFilters(root: PlanNode): FilterNode[] {
+	const out: FilterNode[] = [];
+	const visit = (node: PlanNode): void => {
+		if (node instanceof FilterNode) out.push(node);
+		for (const child of node.getChildren()) {
+			const c = child as unknown as PlanNode;
+			if (isRelationalNode(c)) visit(c);
+		}
+	};
+	visit(root);
+	return out;
+}
+
+/** {@link collectSpineFilters} from a block's root relational node (empty for a block
+ *  with no relational output). */
+export function collectBodyFilters(analyzed: BlockNode): FilterNode[] {
+	const root = rootRelationalNode(analyzed);
+	return root ? collectSpineFilters(root as unknown as PlanNode) : [];
+}
+
+/**
+ * Compile the conjunction of `filters`' predicates into a single-source-row
+ * {@link CompiledPredicate}, evaluated by the runtime ({@link compileSourceRowEvaluator}) so
+ * a row is scoped exactly as `select <body>` scopes it — column collations, affinity and
+ * functions included. Returns `{}` when there are no filters (every row in scope) and `null`
+ * when some predicate is not a deterministic pure function of the source row (a cross-row /
+ * correlated reference, a reference to a computed column of an inlined view, a volatile
+ * call): the caller then declines its bounded-delta arm.
+ */
+export function compileFilterPredicate(
+	db: Database,
+	filters: readonly FilterNode[],
+	sourceDescriptor: RowDescriptor,
+): { predicate?: CompiledPredicate } | null {
+	if (filters.length === 0) return {};
+	const evaluators: Array<(row: Row) => SqlValue> = [];
+	const referencedColumns = new Set<number>();
+	for (const f of filters) {
+		if (!checkDeterministic(f.predicate).valid) return null;
+		if (!isSingleRowEvaluable(f.predicate, sourceDescriptor)) return null;
+		try {
+			evaluators.push(compileSourceRowEvaluator(db, f.predicate, sourceDescriptor));
+		} catch {
+			return null; // not compilable as a single-row scalar → decline the arm
+		}
+		const attrs = new Set<number>();
+		collectColumnRefAttrs(f.predicate as unknown as PlanNode, attrs);
+		for (const a of attrs) referencedColumns.add(sourceDescriptor[a]);
+	}
+	// SQL AND over the conjuncts: any FALSE ⇒ false, else any NULL ⇒ unknown, else true.
+	const evaluate = (row: Row): boolean | null => {
+		let unknown = false;
+		for (const ev of evaluators) {
+			const t = predicateTruthy(ev(row));
+			if (t === false) return false;
+			if (t === null) unknown = true;
+		}
+		return unknown ? null : true;
+	};
+	return { predicate: { evaluate, referencedColumns } };
 }

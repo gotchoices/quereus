@@ -14,7 +14,7 @@ import { StatusCode } from '../../../common/types.js';
  * `0n`|`''`) ⇒ true" rule, which disagreed with the query engine for bare
  * string / blob values.
  */
-function predicateTruthy(v: SqlValue): boolean | null {
+export function predicateTruthy(v: SqlValue): boolean | null {
 	return v === null ? null : isTruthy(v);
 }
 

@@ -37,7 +37,7 @@ import {
 	type MaintenanceStrategy,
 } from '../planner/cost/index.js';
 import { tryResolveBackingHost } from '../runtime/emit/materialized-view-helpers.js';
-import { compilePredicate, type CompiledPredicate } from '../vtab/memory/utils/predicate.js';
+import type { CompiledPredicate } from '../vtab/memory/utils/predicate.js';
 import type { MaintainedTableSchema } from '../schema/derivation.js';
 import type { TableSchema } from '../schema/table.js';
 import { columnNeverNullOnRead } from '../vtab/capabilities.js';
@@ -66,6 +66,8 @@ import {
 	nonReplicableCollationDerivationError,
 	isSingleRowEvaluable,
 	compileSourceRowEvaluator,
+	collectBodyFilters,
+	compileFilterPredicate,
 	type AggregateLike,
 } from './database-materialized-views-analysis.js';
 import type {
@@ -256,9 +258,9 @@ export function tryBuildBoundedDeltaArm(ctx: MaterializedViewManagerContext, mv:
 	if (containsNodeType(analyzed, PlanNodeType.Distinct)) return null;
 	if (containsNodeType(analyzed, PlanNodeType.SetOperation)) return null;
 	if (containsNodeType(analyzed, PlanNodeType.RecursiveCTE)) return null;
-	if (mv.derivation.selectAst.type === 'select' && (mv.derivation.selectAst.limit !== undefined || mv.derivation.selectAst.offset !== undefined)) {
-		return null;
-	}
+	// Read off the plan, not the body AST: a LIMIT/OFFSET inside a view or FROM subquery
+	// the body reads is not on the body's own AST.
+	if (containsNodeType(analyzed, PlanNodeType.LimitOffset) || containsNodeType(analyzed, PlanNodeType.LimitChoice)) return null;
 
 	const tableRef = tableRefs[0];
 	const sourceSchema = tableRef.tableSchema;
@@ -409,26 +411,13 @@ export function buildInverseProjectionPlan(
 		if (projectors[d.index]?.kind !== 'passthrough') return null; // computed backing-key col → floor
 	}
 
-	// Partial WHERE must be evaluable on a single source row (no subqueries /
-	// cross-row references). `compilePredicate` throws on unsupported forms; an
-	// unsupported WHERE shape falls to the floor.
-	//
-	// No owning-table name is passed (lenient qualifier handling), deliberately: the
-	// view body may reference the source through a FROM alias, not the source table's
-	// own name, so validating against `sourceSchema.name` would wrongly reject a legal
-	// aliased body — and this site FLOORS to full-rebuild on any throw rather than
-	// erroring, turning a false rejection into a silent maintenance regression.
-	// NOTE: to make MV WHERE strict, thread the alias set from the view's FROM into
-	// this builder (not currently available here) and validate against it.
-	let predicate: CompiledPredicate | undefined;
-	const bodyWhere = mv.derivation.selectAst.type === 'select' ? mv.derivation.selectAst.where : undefined;
-	if (bodyWhere) {
-		try {
-			predicate = compilePredicate(bodyWhere, sourceSchema.columns);
-		} catch {
-			return null; // WHERE not evaluable on a single source row → floor
-		}
-	}
+	// Partial scope: every row filter on the body's plan spine (its own WHERE, and the
+	// WHERE of any view / FROM subquery it reads — `collectBodyFilters`), evaluated by the
+	// runtime on a single source row. A filter that is not a deterministic pure function of
+	// the source row falls to the floor.
+	const scope = compileFilterPredicate(db, collectBodyFilters(analyzed), sourceDescriptor);
+	if (!scope) return null;
+	const predicate = scope.predicate;
 
 	// ── Cost gate (incremental-maintenance-cost-gate) ──
 	// The covering-index shape's only structurally-sound maintenance strategy is
@@ -569,7 +558,7 @@ export function buildAggregateResidualPlan(
 	// column is delta-maintainable by its declared algebra (see the builder below).
 	// `undefined` on any gate failure — the arm then stays a plain residual, unchanged.
 	const delta = buildDeltaAggregateDescriptor(
-		mv, analyzed, tableRef, groupColumns, backingPkDefinition, backingPkSourceCols,
+		ctx as unknown as Database, mv, analyzed, tableRef, groupColumns, backingPkDefinition, backingPkSourceCols,
 		rootAttrs, sourceAttrToCol, producingByAttrId, ctx.getCollationResolver(),
 	);
 
@@ -584,7 +573,7 @@ export function buildAggregateResidualPlan(
 	const soundStrategies: MaintenanceStrategy[] = delta
 		? ['delta-aggregate', 'residual-recompute']
 		: ['residual-recompute'];
-	const hasPredicate = mv.derivation.selectAst.type === 'select' && mv.derivation.selectAst.where !== undefined;
+	const hasPredicate = collectBodyFilters(analyzed).length > 0;
 	const sourceStats = estimateMaintenanceStats(ctx, tableRef.tableSchema, backing.columns.length, hasPredicate);
 	sourceStats.residualExecutionCost = residual.cost;
 	// A tighten-only (min/max) column re-derives a retracted group from the residual, so the
@@ -673,14 +662,16 @@ export function buildAggregateResidualPlan(
  *    uniqueness collapsing collation classes to one byte form here, so a non-BINARY
  *    group key could miss a collation-equal / byte-different stored row — residual
  *    instead;
- *  - a body WHERE (if any) must compile to a single-source-row predicate
- *    (`compilePredicate`) so per-row contributions can be scoped exactly.
+ *  - the body's row filters (if any — its own WHERE and any inlined view / FROM-subquery
+ *    WHERE, `collectBodyFilters`) must compile to a single-source-row predicate
+ *    (`compileFilterPredicate`) so per-row contributions can be scoped exactly.
  *
  * Per-column `retractionSafe` (see {@link DeltaAggregateColumn}) is recorded rather
  * than gated: a not-retraction-safe descriptor still serves the bulk-insert fast path,
  * and the flush re-derives only the retracted groups through the residual.
  */
 export function buildDeltaAggregateDescriptor(
+	db: Database,
 	mv: MaintainedTableSchema,
 	analyzed: BlockNode,
 	tableRef: TableReferenceNode,
@@ -709,17 +700,14 @@ export function buildDeltaAggregateDescriptor(
 		if (!isBinaryCollation(d.collation)) return undefined;
 	}
 
-	// Body WHERE → single-row scope predicate (contributions outside it are dropped,
-	// mirroring the residual's own WHERE). An uncompilable WHERE shape → residual.
-	let predicate: CompiledPredicate | undefined;
-	const bodyWhere = mv.derivation.selectAst.type === 'select' ? mv.derivation.selectAst.where : undefined;
-	if (bodyWhere) {
-		try {
-			predicate = compilePredicate(bodyWhere, sourceSchema.columns);
-		} catch {
-			return undefined;
-		}
-	}
+	// Body row filters → single-row scope predicate (contributions outside it are dropped,
+	// mirroring the residual, which runs the same plan). With no filter above the aggregate
+	// (gated just above), every spine filter sits below it. An uncompilable filter → residual.
+	const sourceDescriptor: RowDescriptor = [];
+	for (const [attrId, col] of sourceAttrToCol) sourceDescriptor[attrId] = col;
+	const scope = compileFilterPredicate(db, collectBodyFilters(analyzed), sourceDescriptor);
+	if (!scope) return undefined;
+	const predicate: CompiledPredicate | undefined = scope.predicate;
 
 	// Chase an output attr's producing chain to its terminal (non-ColumnReference)
 	// expression — the aggregate call node for an aggregate output column.
@@ -1088,7 +1076,9 @@ export function buildJoinResidualPlan(
 	// with the WHERE **stripped** and the key filter on `P` — it returns every currently
 	// referencing `T` row (regardless of scope) so its backing key can be deleted before the
 	// in-scope survivors are re-upserted. Absent for a no-WHERE / `T`-only-WHERE body.
-	const hasWhere = mv.derivation.selectAst.type === 'select' && mv.derivation.selectAst.where !== undefined;
+	// Any row filter on the plan spine counts — a view the body reads carries its WHERE in
+	// the plan, not on the body's AST.
+	const hasWhere = collectBodyFilters(analyzed).length > 0;
 	// A volatile WHERE would make every residual (which embeds it) irreproducible → fall to
 	// the floor's pragma-gated whole-body determinism reject, not an unsound bounded-delta arm.
 	if (hasWhere && bodyWhereIsNonDeterministic(analyzed)) return null;
@@ -1174,6 +1164,10 @@ export function compileLookupMembershipResidual(
 		}
 	}
 	if (pRelKey === undefined) return null;
+	// Stripping the body AST's `where` cannot reach a WHERE inside a view or FROM subquery
+	// the body reads; a filter left on the spine would keep this residual from returning
+	// the whole membership set → decline (floor).
+	if (collectBodyFilters(stripped).length > 0) return null;
 	return compileResidual(ctx, stripped, pRelKey, pPkCols, 'pk');
 }
 
@@ -1519,7 +1513,7 @@ export function buildLateralTvfPrefixDeletePlan(
 	// it does for the other arms (a TVF whose fan-out is pathological is not detectable
 	// without fan-out stats — deferred with the fanning-keyed-join follow-up).
 	const soundStrategies: MaintenanceStrategy[] = ['residual-recompute'];
-	const hasPredicate = mv.derivation.selectAst.type === 'select' && mv.derivation.selectAst.where !== undefined;
+	const hasPredicate = collectBodyFilters(analyzed).length > 0;
 	const sourceStats = estimateMaintenanceStats(ctx, sourceSchema, backing.columns.length, hasPredicate);
 	sourceStats.residualExecutionCost = residual.cost;
 	const estimatedChangeCardinality = Math.max(1, sourceStats.tableRows * 0.01);
