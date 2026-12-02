@@ -289,16 +289,31 @@ A column's NOT NULL is two facts: what the declaration requires (the obligation)
 | declared, unverified | `true` | `true` |
 | nullable | `true` | absent |
 
-`nullable` keeps its meaning, "a read may yield NULL", and every planner conclusion reads it alone: IS NULL folds, `count(x)`, UNIQUE promoted to a key, foreign-key and join reasoning, access paths, and the strict-mode check on announced types. `declaredNotNull` is the obligation, read as `declaresNotNull(type)`. It exists for a check that compares a declaration against a derived type (the maintained-table and materialized-view shape checks, the lens prover); none of them reads it yet. Only the helpers in `common/datatype.ts` (`nullSupplied`, `withNullability`, `withoutDeclaredNotNull`, `mergeNullability`, `declaresNotNull`, `isUnverifiedNotNull`) touch the field.
+`nullable` keeps its meaning, "a read may yield NULL", and every planner conclusion reads it alone: IS NULL folds, `count(x)`, UNIQUE promoted to a key, foreign-key and join reasoning, access paths, and the strict-mode check on announced types. `declaredNotNull` is the obligation, read as `declaresNotNull(type)`. It exists for a check that compares a declaration against a derived type (the maintained-table and materialized-view shape checks, the lens prover); none of them reads it yet. Only the helpers in `common/datatype.ts` (`nullSupplied`, `withNullability`, `withoutDeclaredNotNull`, `mergeNullability`, `declaresNotNull`, `isUnverifiedNotNull`, `declaredReading`, `inferUnderBothReadings`) touch the field.
 
-**Where it starts.** `tableColumnReadType` (`planner/type-utils.ts`) is the only source: a column declared NOT NULL that `columnNeverNullOnRead` says may read NULL. Write-side row images (`columnSchemaToScalarType`) never carry it. A function's type cannot create it either: a registered return type or relation column (`normalizeScalarType`, `func/registration.ts`) and a scalar or aggregate `inferReturnType` result have the mark removed (`withoutDeclaredNotNull`).
+**Where it starts.** `tableColumnReadType` (`planner/type-utils.ts`) is the only source: a column declared NOT NULL that `columnNeverNullOnRead` says may read NULL. Write-side row images (`columnSchemaToScalarType`) never carry it. A function's type cannot create it either: a registered return type or relation column (`normalizeScalarType`, `func/registration.ts`) and a scalar or aggregate `inferReturnType` result have the mark removed (`withoutDeclaredNotNull`). A scalar call's result can still carry it, by the rule for expressions below.
 
 **How it propagates.**
 
 - Pass-through keeps it. A relational node that forwards its source's column type forwards the same object: filter, sort, limit, distinct, alias, CTE and CTE reference, view, subquery in FROM, window source columns, the preserved side of a join, a bare column in a projection, `x collate c`.
 - Null supply drops it. On the padded side of an outer join (and references resolved above it, `NullSupplyingScope`), in a scalar subquery that may find no row, and in a zip or fan-out branch that may be absent, NULL comes from the query's structure rather than a broken declaration, so each site calls `nullSupplied()`.
 - Merges combine both readings (`mergeNullability`). A set operation, VALUES rows, a union-all gather and a zip key are nullable when any input is, and declared NOT NULL only when every input declares it, verified or not.
-- Expressions drop it. Operators, `case`, `cast`, function calls, aggregates and window functions build a fresh type, so `v || 'x'` over an unverified `v` is plainly nullable. Sound, but stricter than necessary.
+- Expressions keep it when they can be NULL only because an operand's declaration is unverified. The node runs its one type inference twice (`inferUnderBothReadings`): on its operands as they are (the verified run), and with every unverified operand read as not null (`declaredReading`, the declared run). When the verified run is nullable and the declared run is not, the result is the verified run marked declared NOT NULL; otherwise the verified run stands unchanged. The declared run happens only when an operand is unverified and the verified run is nullable, so a query over verified columns infers each node once. Unary and binary operators, `case` (over its `then` and `else` arms), `cast`, `between` and a scalar function call with an `inferReturnType` work this way; that is why `inferReturnType` must be pure ([plugins.md](plugins.md)). No inference reads `declaredNotNull`, so there is no second rule beside a node's own to drift from it. `x collate c` keeps its operand's type and so already passes the mark through. Aggregates and window functions receive logical types only and announce a fixed nullability, so `min(v)` stays plainly nullable (an empty group yields NULL whatever the stored rows hold); `in`, `exists` and literals are fixed too.
+
+  Over unverified `v`, `w` (text) and `i`, `j` (integer), each answer comes from the node's existing rule:
+
+  | Expression | Verified run | Declared run | Result |
+  | --- | --- | --- | --- |
+  | `v \|\| 'x'`, `i + j`, `-i`, `i between 1 and j` | nullable | not null | declared, unverified |
+  | `coalesce(v, w)`, `upper(v \|\| w)` | nullable | not null | declared, unverified |
+  | `case when c then v else w end`, `cast(i as text)` | nullable | not null | declared, unverified |
+  | `coalesce(v, 'x')`, `v is null` | not null | — | verified not null |
+  | `nullif(v, '')`, `case when c then v end` | nullable | nullable | nullable |
+  | `cast(v as integer)` (an empty or non-numeric string converts to NULL) | nullable | nullable | nullable |
+  | `i / j` (a zero divisor yields NULL; only `+`, `-`, `*` over integers propagate operand nullability) | nullable | nullable | nullable |
+  | `v \|\| n`, with `n` declared nullable | nullable | nullable | nullable |
+  | `f.v \|\| 'x'`, with `f` on the padded side of an outer join (null supply already dropped the mark) | nullable | nullable | nullable |
+
 - A filter that narrows `c` (§ Filters above) sets `nullable: false`, where the field is ignored: the filter removed the violating rows, so `c` is verified for that relation.
 - A recursive CTE types its columns from the base case, so the base case's state stands for the whole CTE. Copies that name fields one by one (the portable types in `planner/analysis/change-scope.ts`) drop it.
 

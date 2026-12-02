@@ -2,8 +2,9 @@
  * A column declared NOT NULL on a module whose stored rows may break that declaration
  * (`permitsGrandfatheredNotNullViolators`) reads nullable but keeps the declaration as
  * `ScalarType.declaredNotNull`. These assertions pin where that state survives (pass-through,
- * the preserved side of an outer join, merges whose every input declares NOT NULL) and where
- * it is dropped (null supply by the query's structure, a nullable merge input, expressions).
+ * the preserved side of an outer join, merges whose every input declares NOT NULL, expressions
+ * that can be NULL only through an unverified operand) and where it is dropped (null supply by
+ * the query's structure, a nullable merge input, an expression that can be NULL regardless).
  * See docs/types-inference.md § Declared and verified nullability.
  */
 
@@ -39,14 +40,38 @@ function passThrough(t: string): string[] {
 	];
 }
 
+/**
+ * `[expression, its announced nullable and declaredNotNull over flagged, its nullable over plain]`.
+ * `v`, `w` (text) and `i`, `j` (integer) are declared NOT NULL; `n` is declared nullable.
+ */
+const expressions: readonly (readonly [string, readonly [boolean, boolean | undefined], boolean])[] = [
+	[`v || 'x'`, [true, true], false],
+	['i + j', [true, true], false],
+	['-i', [true, true], false],
+	['i between 1 and j', [true, true], false],
+	['coalesce(v, w)', [true, true], false],
+	[`coalesce(v, 'x')`, [false, undefined], false],
+	[`nullif(v, '')`, [true, undefined], true],
+	['case when id > 0 then v end', [true, undefined], true],
+	['case when id > 0 then v else w end', [true, true], false],
+	['cast(i as text)', [true, true], false],
+	['cast(v as integer)', [true, undefined], true],
+	['i / j', [true, undefined], true],
+	['v is null', [false, undefined], false],
+	['v || n', [true, undefined], true],
+	['upper(v || w)', [true, true], false],
+	['min(v)', [true, undefined], true],
+];
+
 describe('Declared-but-unverified NOT NULL in announced column types', () => {
 	let db: Database;
 
 	before(async () => {
 		db = new Database();
 		db.registerModule('grandfathering', new GrandfatheringMemoryModule());
-		await db.exec(`create table flagged (id integer primary key, v text not null, n text null) using grandfathering`);
-		await db.exec(`create table plain (id integer primary key, v text not null, n text null) using memory`);
+		const columns = 'id integer primary key, v text not null, n text null, w text not null, i integer not null, j integer not null';
+		await db.exec(`create table flagged (${columns}) using grandfathering`);
+		await db.exec(`create table plain (${columns}) using memory`);
 		await db.exec(`create view flagged_view as select v from flagged`);
 		await db.exec(`create view plain_view as select v from plain`);
 		// A plugin type claiming the state, through the registered type and through inference.
@@ -85,7 +110,7 @@ describe('Declared-but-unverified NOT NULL in announced column types', () => {
 	it('the padded side of an outer join is plainly nullable; the preserved side keeps the state', async () => {
 		await expectAnnounced([
 			['select f.v from plain p left join flagged f on f.id = p.id', 0, true, undefined],
-			['select * from plain p left join flagged f on f.id = p.id', 4, true, undefined],
+			['select * from plain p left join flagged f on f.id = p.id', 7, true, undefined],
 			['select f.v from flagged f left join plain p on p.id = f.id', 0, true, true],
 		]);
 	});
@@ -100,12 +125,21 @@ describe('Declared-but-unverified NOT NULL in announced column types', () => {
 		]);
 	});
 
-	it('a scalar subquery that may find no row, and an expression, drop the state', async () => {
+	it('a scalar subquery that may find no row drops the state', async () => {
 		await expectAnnounced([
 			['select (select v from flagged where id = 1)', 0, true, undefined],
-			// Expressions build a fresh type until ticket declared-vs-verified-expressions-carry-declared-nullability.
-			[`select v || 'x' from flagged`, 0, true, undefined],
 		]);
+	});
+
+	it('an expression keeps the state when only an unverified operand can make it NULL', async () => {
+		await expectAnnounced([
+			...expressions.map(([expr, [nullable, declared]]): Row => [`select ${expr} from flagged`, 0, nullable, declared]),
+			[`select f.v || 'x' from plain p left join flagged f on f.id = p.id`, 0, true, undefined],
+		]);
+	});
+
+	it('the same expressions over a native module announce what they did before', async () => {
+		await expectAnnounced(expressions.map(([expr, , nullable]): Row => [`select ${expr} from plain`, 0, nullable, undefined]));
 	});
 
 	it('a function type cannot create the state', async () => {

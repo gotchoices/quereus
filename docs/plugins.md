@@ -529,6 +529,7 @@ Ready-made constants cover the common cases: `TEXT_RETURN`, `INTEGER_RETURN`, `R
 
 Rules:
 
+- **`inferReturnType` must be pure.** The planner may call it more than once for one call site: again when a rewrite replaces the call's arguments, and a second time with an argument that is declared NOT NULL but unverified read as not null, to tell whether only that argument can make the result NULL ([types-inference.md § Declared and verified nullability](types-inference.md#declared-and-verified-nullability)). Answer from the arguments alone, keep no state between calls, and return a fresh object each time. A `declaredNotNull` it returns is ignored.
 - **Omitting `returnType` is allowed** and means "unknown": it becomes a nullable scalar of type ANY. That is safe, but it forfeits plan-time typing, comparison specialization and cross-type coercion — declare the truth when you know it.
 - **A schema with an `implementation` and no `returnType` is taken to be scalar.** Nothing else distinguishes a scalar from a table-valued function, and a table-valued function with no declared columns is useless anyway. A table-valued function must therefore declare its columns, or be built with `createTableValuedFunction`.
 - **A relation's `isReadOnly`, `isSet`, `keys` and `rowConstraints` may be omitted**, and so may a scalar type's `nullable` (absent means nullable) — each has one obvious answer for a function that says nothing about it, and registration fills it in. Only `columns` carries meaning you have to supply.

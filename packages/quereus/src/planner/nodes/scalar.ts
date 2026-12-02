@@ -1,4 +1,4 @@
-import { withNullability, type ScalarType } from "../../common/datatype.js";
+import { inferUnderBothReadings, withNullability, type ScalarType } from "../../common/datatype.js";
 import { OutputValue } from "../../common/types.js";
 import { PlanNode, type ScalarPlanNode, type UnaryScalarNode, type NaryScalarNode, type ZeroAryScalarNode, type BinaryScalarNode, PhysicalProperties, type ConstantNode, type TernaryScalarNode, type InjectivityResult, type MonotonicityResult, addMonotonicity, negateMonotonicity } from "./plan-node.js";
 import type * as AST from "../../parser/ast.js";
@@ -31,9 +31,10 @@ export class UnaryOpNode extends PlanNode implements UnaryScalarNode {
 		this.cachedType = new Cached(this.generateType);
 	}
 
-	generateType = (): ScalarType => {
-		const operandType = this.operand.getType();
+	generateType = (): ScalarType =>
+		inferUnderBothReadings([this.operand.getType()], ([operandType]) => this.inferType(operandType));
 
+	private inferType(operandType: ScalarType): ScalarType {
 		let logicalType = operandType.logicalType;
 		let nullable = operandType.nullable;
 
@@ -223,10 +224,11 @@ export class BinaryOpNode extends PlanNode implements BinaryScalarNode {
 		this.cachedType = new Cached(this.generateType);
 	}
 
-	generateType = (): ScalarType => {
-		const leftType = this.left.getType();
-		const rightType = this.right.getType();
+	generateType = (): ScalarType =>
+		inferUnderBothReadings([this.left.getType(), this.right.getType()],
+			([leftType, rightType]) => this.inferType(leftType, rightType));
 
+	private inferType(leftType: ScalarType, rightType: ScalarType): ScalarType {
 		let logicalType: ScalarType['logicalType'];
 		let nullable = leftType.nullable || rightType.nullable;
 
@@ -573,13 +575,16 @@ export class CaseExprNode extends PlanNode implements NaryScalarNode {
 	}
 
 	generateType = (): ScalarType => {
-		// Determine the result type based on all THEN expressions and the ELSE expression
+		// The result type comes from the THEN arms and the ELSE arm only.
 		const resultExpressions = [
 			...this.whenThenClauses.map(clause => clause.then),
 			...(this.elseExpr ? [this.elseExpr] : [])
 		];
+		return inferUnderBothReadings(resultExpressions.map(e => e.getType()), types => this.inferType(types));
+	}
 
-		if (resultExpressions.length === 0) {
+	private inferType(resultTypes: readonly ScalarType[]): ScalarType {
+		if (resultTypes.length === 0) {
 			// No THEN clauses and no ELSE - should not happen in valid SQL
 			return {
 				typeClass: 'scalar',
@@ -596,13 +601,13 @@ export class CaseExprNode extends PlanNode implements NaryScalarNode {
 		// builtin numerics merge to NUMERIC, an irreconcilable pair is ANY. The old
 		// "arms differ ⇒ TEXT" rule announced TEXT for
 		// `case when 0 then 'x' else 300 end`, which produces the number 300.
-		const firstType = resultExpressions[0].getType();
+		const firstType = resultTypes[0];
 		let logicalType = firstType.logicalType;
 		let nullable = firstType.nullable;
 		let isReadOnly = firstType.isReadOnly;
 
-		for (let i = 1; i < resultExpressions.length; i++) {
-			const exprType = resultExpressions[i].getType();
+		for (let i = 1; i < resultTypes.length; i++) {
+			const exprType = resultTypes[i];
 
 			// If any result can be null, the whole CASE can be null
 			if (exprType.nullable) {
@@ -620,7 +625,7 @@ export class CaseExprNode extends PlanNode implements NaryScalarNode {
 		// Branch collations merge by provenance rank (order-independent);
 		// equal-rank disagreement propagates no collation rather than letting
 		// branch order pick a winner.
-		const collation = mergePropagatedCollation(resultExpressions.map(e => e.getType()));
+		const collation = mergePropagatedCollation(resultTypes);
 
 		// If there's no ELSE clause, the result can be NULL
 		if (!this.elseExpr) {
@@ -780,7 +785,7 @@ export class CastNode extends PlanNode implements UnaryScalarNode {
 
 		// Nullability / collation rules live with the cast semantics, shared with the
 		// emit-time comparison-key path (`runtime/emit/operand-comparator.ts`).
-		return castedScalarType(this.operand.getType(), logicalType);
+		return inferUnderBothReadings([this.operand.getType()], ([operandType]) => castedScalarType(operandType, logicalType));
 	}
 
 	getChildren(): readonly [ScalarPlanNode] {
@@ -1057,13 +1062,13 @@ export class BetweenNode extends PlanNode implements TernaryScalarNode {
 				throw collationConflictError(resolution, this.expression);
 			}
 		}
-		// If any operand is nullable, the result can be NULL
-		return {
+		return inferUnderBothReadings([exprType, this.lower.getType(), this.upper.getType()], types => ({
 			typeClass: 'scalar',
 			logicalType: BOOLEAN_TYPE,
-			nullable: exprType.nullable || this.lower.getType().nullable || this.upper.getType().nullable,
+			// If any operand is nullable, the result can be NULL
+			nullable: types.some(type => type.nullable),
 			isReadOnly: true,
-		};
+		}));
 	}
 
 	getType(): ScalarType {

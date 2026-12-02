@@ -156,6 +156,28 @@ export function withNullability(type: ScalarType, state: NullabilityState): Scal
 	return declared ? { ...rest, nullable: true, declaredNotNull: true } : { ...rest, nullable: state.nullable };
 }
 
+/** `type` read as its declaration requires: a declared-unverified NOT NULL reads not null. */
+export function declaredReading(type: ScalarType): ScalarType {
+	return isUnverifiedNotNull(type) ? withNullability(type, { nullable: false }) : type;
+}
+
+/**
+ * Runs an expression's one type inference under both readings of its operands. The result is
+ * the verified run's, marked declared-unverified when the run with every unverified operand read
+ * as not null (`declaredReading`) is not nullable: the expression can then be NULL only because
+ * a declaration is unverified. Runs `infer` once when no operand is unverified or the verified
+ * run is already not nullable. `infer` must not read `declaredNotNull`.
+ */
+export function inferUnderBothReadings(
+	operandTypes: readonly ScalarType[],
+	infer: (types: readonly ScalarType[]) => ScalarType,
+): ScalarType {
+	const verified = infer(operandTypes);
+	if (!verified.nullable || !operandTypes.some(isUnverifiedNotNull)) return verified;
+	const declared = infer(operandTypes.map(declaredReading));
+	return withNullability(verified, { nullable: true, declaredNotNull: !declared.nullable });
+}
+
 /**
  * The nullability of a value that may come from either input (set operations, VALUES rows, a
  * merged key): nullable when either is, and declared NOT NULL only when both are.
