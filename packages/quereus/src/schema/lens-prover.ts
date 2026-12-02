@@ -681,6 +681,7 @@ function readsNotNullColumnOfOptionalMember(ctx: ProveContext, outputIndex: numb
 	if (!member || member.relationId === storage.anchorRelationId || member.attributePivot || member.presence !== 'optional') {
 		return false;
 	}
+	// NOTE: mirrors lens-compiler's private `resolveBasisRelation` (not imported: the compiler imports this module); share a helper if a third caller appears.
 	const table = ctx.db.schemaManager.getSchema(member.relation.schema || ctx.basisSchemaName)?.getTable(member.relation.table);
 	const columnIndex = table?.columnIndexMap.get(read.memberColumn.toLowerCase());
 	return columnIndex !== undefined && table!.columns[columnIndex].notNull;

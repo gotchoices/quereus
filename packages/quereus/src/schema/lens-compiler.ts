@@ -880,7 +880,7 @@ function compileDecompositionBody(
 			logicalColumn: col.name,
 			source: 'default',
 			advertisedBy: read.member,
-			memberColumn: read.expr.type === 'column' ? (read.expr as AST.ColumnExpr).name : undefined,
+			memberColumn: read.expr.type === 'column' ? read.expr.name : undefined,
 		});
 	}
 
