@@ -54,3 +54,7 @@ this up should settle that first, with a named consumer's requirements in hand.
 
 The engine path leaves a `NOTE:` at `Database._isConcurrentReadEligible`
 pointing here.
+
+## Arm: constraint verification changes share the compile-to-pin gap (appended 2026-12-01 by the planner of `constraint-trust-not-null-state-per-column`)
+
+A second consumer for the gate is planned. `SchemaManager.setConstraintVerification` (ticket `constraint-trust-not-null-state-per-column`) marks one column's NOT NULL as no longer known to hold over stored rows and announces `table_modified`, so cached plans that relied on it are dropped. On the serialized path a module makes that call and the violating write inside one hold of the execution lock, and no statement is in flight. On the committed-read path a statement compiles with no lock held and pins its snapshot some asynchronous steps later; a verification change plus a committed violating write that both land inside that gap leave it running a plan compiled under "verified" over rows that include the violator. The same gap exists today for `alter column … drop not null` followed by an insert. That ticket documents the gap as a known limit and points here; a gate held shared from compile until the snapshot is pinned (not for the whole scan) would close it for both.
