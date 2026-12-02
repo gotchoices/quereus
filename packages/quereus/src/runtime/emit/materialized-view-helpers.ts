@@ -2202,7 +2202,11 @@ function expandGeneratedDependencyClosure(cols: Set<number>, deps: ReadonlyMap<n
  * the caller falls back to the mark-stale path. On success the MV stays live —
  * `stale` untouched, row-time plan rebuilt against the new catalog, no backing
  * invalidation (the backing stays maintained, so cached plans reading it remain
- * correct).
+ * correct). One exception: when the re-derived body verifies a different set of the
+ * table's declared NOT NULLs (`TableDerivation.unverifiedNotNull` — a source column's
+ * verification state changed), plans reading the table relied on the old set, so the
+ * record is swapped and a genuine `table_modified` announced for it; statements re-plan
+ * and a table maintained from this one recompiles in turn.
  *
  * **Structural-ALTER soundness (why a recompile is not enough on its own).** For a
  * constraint-only change, re-derived backing-shape identity IMPLIES content identity —
@@ -2342,17 +2346,16 @@ export function tryRecompileMaterializedViewLive(
 				mv.schemaName, mv.name, [...valueChanged].join(', '));
 		}
 		// The source sets already agree (gate 2); this refreshes which declared NOT NULLs
-		// the body verifies.
-		// NOTE: plans cached over this table are not invalidated when that set changes. It
-		// cannot change today without the column's declaration changing too, which fails the
-		// shape gate above; if a source change can ever alter what the body verifies but not
-		// what it declares, invalidate them here (ticket
-		// `constraint-trust-not-null-state-per-column`).
+		// the body verifies — which a source's verification change alters without touching
+		// any declaration, so the shape gates above pass.
+		const verificationChanged = !sameMembers(d.unverifiedNotNull ?? [], shape.unverifiedNotNull);
 		adoptShapeFacts(d, shape);
+		const current = verificationChanged ? reregisterMaintainedRecord(db, backing) : backing;
 		// Body-function drift gate: registration already marked the MV stale and released
 		// the plan it had just built, so there is nothing left to keep live. Decline, so
 		// the caller's stale path re-asserts the same state and no log claims a live view.
-		if (db.registerMaterializedView(backing)) return false;
+		if (db.registerMaterializedView(current)) return false;
+		if (current !== backing) announceVerificationChange(db, backing, current);
 		log('Recompiled materialized view %s.%s in place after a genuine source change',
 			mv.schemaName, mv.name);
 		return true;
@@ -2361,6 +2364,32 @@ export function tryRecompileMaterializedViewLive(
 			mv.schemaName, mv.name, e instanceof Error ? e.message : String(e));
 		return false;
 	}
+}
+
+/**
+ * Registers a new catalog record for a maintained table whose body now verifies a different
+ * set of its declared NOT NULLs, so caches keyed by the record (CHECK extraction) miss and the
+ * change can be announced with distinct old and new records. The derivation is shared with
+ * the old record, as on a tag edit; it already holds the new set.
+ */
+function reregisterMaintainedRecord(db: Database, table: MaintainedTableSchema): MaintainedTableSchema {
+	return db.schemaManager.getSchemaOrFail(table.schemaName).addTable({ ...table });
+}
+
+/**
+ * Announces a maintained table's verification change as a genuine `table_modified` (distinct
+ * old and new records): statements reading the table re-plan, and a table maintained from it
+ * re-derives through its own recompile. Not the MV manager's `emitBackingInvalidation`,
+ * whose same-object payload means "cascade staleness".
+ */
+function announceVerificationChange(db: Database, oldRecord: TableSchema, newRecord: MaintainedTableSchema): void {
+	db.schemaManager.getChangeNotifier().notifyChange({
+		type: 'table_modified',
+		schemaName: newRecord.schemaName,
+		objectName: newRecord.name,
+		oldObject: oldRecord,
+		newObject: newRecord,
+	});
 }
 
 /* ──────────────── identity-preserving refresh reshape ──────────────── */
@@ -3347,10 +3376,10 @@ export async function restoreUnaffectedMaterializedViews(
  *  null when both agree. A disagreement means the record no longer describes the
  *  body's plan, so only a REFRESH (which re-derives the record) may revive it. */
 function describeSourceDrift(d: TableDerivation, shape: BackingShape): string | null {
-	if (!sameNameSet(d.sourceTables, shape.sourceTables)) {
+	if (!sameMembers(d.sourceTables, shape.sourceTables)) {
 		return `re-planned source tables (${shape.sourceTables.join(', ')}) disagree with the recorded set (${d.sourceTables.join(', ')})`;
 	}
-	if (!sameNameSet(d.sourceViews, shape.sourceViews)) {
+	if (!sameMembers(d.sourceViews, shape.sourceViews)) {
 		return `re-planned source views (${shape.sourceViews.join(', ')}) disagree with the recorded set (${d.sourceViews.join(', ')})`;
 	}
 	return null;
@@ -3374,9 +3403,9 @@ export function adoptShapeFacts(d: TableDerivation, shape: BackingShape): void {
 	Object.assign(d, shapeFacts(shape));
 }
 
-/** Set-equality over qualified (already-lowercased) name lists. Order is irrelevant —
- *  both sides come from a Set-deduplicated collection. */
-function sameNameSet(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+/** Set-equality over duplicate-free lists (qualified, already-lowercased names; column
+ *  indices). Order is irrelevant. */
+function sameMembers<T>(a: ReadonlyArray<T>, b: ReadonlyArray<T>): boolean {
 	if (a.length !== b.length) return false;
 	const set = new Set(a);
 	return b.every(s => set.has(s));

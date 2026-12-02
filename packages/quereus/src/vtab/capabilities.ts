@@ -76,10 +76,11 @@ export interface ModuleCapabilities {
 	 * still perform its own validation in `alterTable` if it wants any.
 	 *
 	 * A module whose `alterTable` leaves pre-existing rows NULL in the new NOT
-	 * NULL column must ALSO declare `permitsGrandfatheredNotNullViolators`: this
-	 * flag only hands the decision over (a delegating module may still reject the
-	 * add or backfill a value), so on its own it does not tell the planner that
-	 * reads may see NULL there.
+	 * NULL column must ALSO say so: return that column with `notNullUnverified`
+	 * (per column), or declare `permitsGrandfatheredNotNullViolators` (every
+	 * column, for good). This flag only hands the decision over (a delegating
+	 * module may still reject the add or backfill a value), so on its own it does
+	 * not tell the planner that reads may see NULL there.
 	 *
 	 * Native modules (memory, store) leave this off, so their behavior — and
 	 * Quereus's own conformance suite — is unchanged.
@@ -160,7 +161,10 @@ export interface ModuleCapabilities {
 	 * for a declarant that can actually promise totality.
 	 *
 	 * When true, the planner reads every column of this module's tables as
-	 * nullable (`columnNeverNullOnRead`, below): announced types say nullable, a
+	 * nullable (`columnNeverNullOnRead`, below) — the blanket form of the
+	 * per-column `ColumnSchema.notNullUnverified`, which says the same for named
+	 * columns only and can change (docs/module-capabilities.md § Constraint
+	 * verification state): announced types say nullable, a
 	 * NOT NULL UNIQUE is no longer a key, and no NOT-NULL-derived optimizer fact
 	 * is drawn; such a column keeps its declaration as "declared, unverified"
 	 * (`isUnverifiedNotNull`). In the lens prover the nullability diagnostic is
@@ -210,11 +214,13 @@ export interface CapabilityProvider {
 
 /**
  * True iff a read of column `columnIndex` of `table` can never yield NULL: the
- * column is declared NOT NULL, the owning module does not declare
- * `permitsGrandfatheredNotNullViolators` (under which stored rows may hold NULL
- * there), **and**, for a maintained table, its body verifies the NOT NULL it
- * declares (`TableDerivation.unverifiedNotNull` — maintenance stores the body's
- * rows as given). Every read-side consumer of a table column's NOT NULL — announced
+ * column is declared NOT NULL, the column does not carry `notNullUnverified` (the
+ * registered record's per-column statement that its stored rows are not known to
+ * satisfy it), the owning module does not declare
+ * `permitsGrandfatheredNotNullViolators` (the blanket form of the same statement,
+ * for every column of every table), **and**, for a maintained table, its body
+ * verifies the NOT NULL it declares (`TableDerivation.unverifiedNotNull` —
+ * maintenance stores the body's rows as given). Every read-side consumer of a table column's NOT NULL — announced
  * column types, UNIQUE→key promotion, FK child nullability, partial-UNIQUE and
  * coverage reasoning, access-path shortcuts — goes through this; write-side
  * enforcement reads `column.notNull` directly, since forward writes still enforce
@@ -229,7 +235,8 @@ export function columnNeverNullOnRead(
 	columnIndex: number,
 	module: CapabilityProvider | undefined = table.vtabModule,
 ): boolean {
-	if (table.columns[columnIndex]?.notNull !== true) return false;
+	const column = table.columns[columnIndex];
+	if (column?.notNull !== true || column.notNullUnverified === true) return false;
 	if (table.derivation?.unverifiedNotNull?.includes(columnIndex)) return false;
 	return !permitsGrandfatheredNotNull(module);
 }

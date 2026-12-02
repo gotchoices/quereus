@@ -3372,7 +3372,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *
 	 * `write` runs before any transaction is begun, as a write made before calling
 	 * {@link ingestExternalRowChanges} would, and must not re-enter the engine (no
-	 * `exec`/`eval`/seam call: the mutex is held). Resolving with no changes ingests
+	 * `exec`/`eval`/seam call: the mutex is held). `SchemaManager.setConstraintVerification`
+	 * is not such a call: made inside `write` before a storage write that breaks a NOT NULL,
+	 * it drops every plan relying on that NOT NULL while no statement can be running
+	 * (docs/module-capabilities.md § Constraint verification state). Resolving with no changes ingests
 	 * nothing. Every other part of the contract is {@link ingestExternalRowChanges}'s;
 	 * see `docs/mv-ingestion.md`.
 	 */

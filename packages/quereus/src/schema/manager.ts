@@ -30,6 +30,7 @@ import { traverseAst } from '../parser/visitor.js';
 import { findUnbuildableCall, isQueryBoundary, resolveCallSchema } from './declaration-calls.js';
 import { FunctionFlags } from '../common/constants.js';
 import { assertAnnouncedTableIsRegistered, SchemaChangeNotifier } from './change-events.js';
+import { columnsAfterVerificationChange, type ConstraintVerificationChange } from './constraint-verification.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
 import { buildExpression } from '../planner/building/expression.js';
 import type { PlanningContext } from '../planner/planning-context.js';
@@ -1014,11 +1015,15 @@ export class SchemaManager {
 	}
 
 	/**
-	 * Re-registers a tag-only schema swap and fires `table_modified` so optimizer
-	 * caches invalidate. Tags are excluded from the schema hash, so a tag-only swap
-	 * is a structural no-op except for the metadata itself.
+	 * Re-registers a catalog-only table swap and fires `table_modified` so every plan cache
+	 * that read the table drops what it compiled. Used for the changes that move no stored
+	 * row and touch no module: a tag edit (tags are excluded from the schema hash, so a
+	 * tag-only swap is a structural no-op except for the metadata itself) and a change in
+	 * constraint verification state ({@link setConstraintVerification}).
+	 *
+	 * @returns The record `Schema.addTable` registered, which is the one announced.
 	 */
-	private commitTagUpdate(targetSchemaName: string, oldSchema: TableSchema, newSchema: TableSchema): void {
+	private commitCatalogOnlyTableSwap(targetSchemaName: string, oldSchema: TableSchema, newSchema: TableSchema): TableSchema {
 		const schema = this.getSchemaOrFail(targetSchemaName);
 		const registered = schema.addTable(newSchema);
 		this.changeNotifier.notifyChange({
@@ -1032,6 +1037,37 @@ export class SchemaManager {
 			oldObject: oldSchema,
 			newObject: registered,
 		});
+		return registered;
+	}
+
+	/**
+	 * Records a change in what is known about the rows a table stores now, and drops every
+	 * plan that relied on the old answer. Today that is per-column NOT NULL verification
+	 * (`ColumnSchema.notNullUnverified`). The declaration, write enforcement, generated DDL
+	 * and the schema hash never vary with it.
+	 *
+	 * Synchronous, lock-free, module-free and silent toward the application (no module call,
+	 * no query, no `db.onSchemaChange` event, nothing a peer receives), so a module may call it
+	 * inside its own `alterTable` or inside `Database.ingestExternalRowWrite`'s callback,
+	 * before the storage write that would break the constraint. When it returns, no cached
+	 * statement, assertion or maintenance plan compiled under the old state remains, and
+	 * every execution that starts afterwards plans against the new one; an execution already
+	 * running keeps its plan. See docs/module-capabilities.md § Constraint verification state.
+	 *
+	 * @returns The registered table: the new record, or the current one when nothing differed
+	 *   (then nothing is announced).
+	 * @throws QuereusError (`NOTFOUND`) for an unknown table.
+	 * @throws QuereusError (`MISUSE`) for a named column that does not exist or is not
+	 *   declared NOT NULL.
+	 */
+	setConstraintVerification(schemaName: string, tableName: string, change: ConstraintVerificationChange): TableSchema {
+		const table = this.getTable(schemaName, tableName);
+		if (!table) {
+			throw new QuereusError(`Table '${tableName}' not found in schema '${schemaName}'`, StatusCode.NOTFOUND);
+		}
+		const columns = columnsAfterVerificationChange(table, change);
+		if (!columns) return table;
+		return this.commitCatalogOnlyTableSwap(table.schemaName, table, { ...table, columns });
 	}
 
 	/** The live table a tag edit applies to, read afresh so back-to-back ALTERs and prepared-statement reuse see the prior result. */
@@ -1061,7 +1097,7 @@ export class SchemaManager {
 	private updateTableTags(tableName: string, compute: TagCompute, schemaName?: string): void {
 		const targetSchemaName = schemaName ?? this.getCurrentSchemaName();
 		const { oldSchema, newSchema } = this.resolveTableTagSwap(targetSchemaName, tableName, compute);
-		this.commitTagUpdate(targetSchemaName, oldSchema, newSchema);
+		this.commitCatalogOnlyTableSwap(targetSchemaName, oldSchema, newSchema);
 	}
 
 	/**
@@ -1158,7 +1194,7 @@ export class SchemaManager {
 	private updateColumnTags(tableName: string, columnName: string, compute: TagCompute, schemaName?: string): void {
 		const targetSchemaName = schemaName ?? this.getCurrentSchemaName();
 		const { oldSchema, newSchema } = this.resolveColumnTagSwap(targetSchemaName, tableName, columnName, compute);
-		this.commitTagUpdate(targetSchemaName, oldSchema, newSchema);
+		this.commitCatalogOnlyTableSwap(targetSchemaName, oldSchema, newSchema);
 	}
 
 	/**
@@ -1235,7 +1271,7 @@ export class SchemaManager {
 	private updateConstraintTags(tableName: string, constraintName: string, compute: TagCompute, schemaName?: string): void {
 		const targetSchemaName = schemaName ?? this.getCurrentSchemaName();
 		const { oldSchema, newSchema } = this.resolveConstraintTagSwap(targetSchemaName, tableName, constraintName, compute);
-		this.commitTagUpdate(targetSchemaName, oldSchema, newSchema);
+		this.commitCatalogOnlyTableSwap(targetSchemaName, oldSchema, newSchema);
 	}
 
 	/**
@@ -1440,12 +1476,12 @@ export class SchemaManager {
 	private updateIndexTags(indexName: string, compute: TagCompute, schemaName?: string): void {
 		const targetSchemaName = schemaName ?? this.getCurrentSchemaName();
 		const { oldSchema, newSchema } = this.resolveIndexTagSwap(targetSchemaName, indexName, compute);
-		this.commitTagUpdate(targetSchemaName, oldSchema, newSchema);
+		this.commitCatalogOnlyTableSwap(targetSchemaName, oldSchema, newSchema);
 	}
 
 	/**
 	 * Resolve-and-swap core shared by {@link updateIndexTags} (live ALTER — commits
-	 * via {@link commitTagUpdate}, firing `table_modified`) and the catalog-import
+	 * via {@link commitCatalogOnlyTableSwap}, firing `table_modified`) and the catalog-import
 	 * path ({@link applyImportedIndexTags} — commits silently). Resolves `indexName`
 	 * within `targetSchemaName` and returns the owning table plus its swapped
 	 * replacement with the computed tags applied; mutates nothing itself.

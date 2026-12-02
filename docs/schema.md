@@ -53,6 +53,8 @@ Each `primaryKeyDefinition[i].collation` is a copy of its member column's `colla
 
 A single column: name, logical type, nullability, primary key membership, default value expression, collation, and whether it is generated. Columns default to NOT NULL (Third Manifesto) unless `pragma default_column_nullability = 'nullable'`.
 
+`notNull` is the declaration. `notNullUnverified` is a separate, runtime-only fact: the rows stored now are not known to satisfy that NOT NULL, so reads treat the column as nullable. It is never part of the DDL, the catalog comparison or the schema hash — see [Module capabilities § Constraint verification state](module-capabilities.md#constraint-verification-state).
+
 **Primary-key nullability.** Primary-key membership does **not** force NOT NULL. `primary key` says "these columns are the row identity" and nothing more; each key column keeps the nullability it declared, or the one `pragma default_column_nullability` gave it. This is one rule for both spellings — a declared `primary key (x, y)` and the all-columns key Quereus synthesizes when a table declares no PRIMARY KEY produce identical schemas, so an undeclared key is exact syntactic sugar for the declared one.
 
 Under the shipped default (`default_column_nullability = 'not_null'`) almost nothing looks different: `create table t (id integer primary key, …)` still yields a non-nullable `id`, because *every* column defaults to NOT NULL. The nullable case appears only where a column says so — `x integer null primary key` — or where the session default is `'nullable'`.
@@ -154,6 +156,7 @@ Once exposed, the implicit index is **addressable and introspectable identically
 | `setConstraintTags(tableName, constraintName, tags, schemaName?)` | Replaces a **named** table-level constraint's metadata tags (pass `{}` to clear). Lookup order CHECK → UNIQUE → FOREIGN KEY; throws `NOTFOUND` for no match and `ERROR` for a name ambiguous across classes |
 | `setViewTags(viewName, tags, schemaName?)` | Replaces a view's metadata tags (pass `{}` to clear). Catalog-only — re-registers the `ViewSchema`; throws `NOTFOUND` for an unknown view |
 | `setMaterializedViewTags(name, tags, schemaName?)` | Replaces an MV's metadata tags (pass `{}` to clear). Catalog-only — re-registers the maintained `TableSchema` (the shared `derivation` rides the swap) and fires `materialized_view_modified`; never touches contents or re-materializes. Throws `NOTFOUND` for an unknown MV |
+| `setConstraintVerification(schemaName, tableName, change)` | Records which declared NOT NULLs the table's stored rows are known to satisfy (`change.notNull`: column → `true` verified / `false` unverified). Catalog-only and synchronous: swaps the record and fires `table_modified`, so every plan that read the table drops; announces nothing when nothing changed. Throws `NOTFOUND` for an unknown table and `MISUSE` for a column that does not exist or is not declared NOT NULL. See [Module capabilities § Constraint verification state](module-capabilities.md#constraint-verification-state) |
 | `setIndexTags(indexName, tags, schemaName?)` | Replaces an index's metadata tags (pass `{}` to clear). Resolves the owning table from the index name, swaps the `IndexSchema`, fires `table_modified`. Throws `NOTFOUND` for an unknown index or a hidden implicit covering index (whose tags live on the originating constraint) |
 | `findSchemasContainingTable(tableName)` | Returns all schema names containing the table — useful for error messages |
 | `findFunction(funcName, nArg)` | Finds a function by name and argument count |
@@ -462,7 +465,7 @@ The `SchemaChangeEvent` discriminated union includes:
 |------------|---------|------|
 | `table_added` | `newObject: TableSchema` | After `createTable` |
 | `table_removed` | `oldObject: TableSchema` | After `dropTable` |
-| `table_modified` | `oldObject`, `newObject: TableSchema` | After `createIndex` or table alteration |
+| `table_modified` | `oldObject`, `newObject: TableSchema` | After `createIndex` or table alteration; also after a change in constraint verification state (`setConstraintVerification`, or a maintained table whose body now verifies a different set of its NOT NULLs), whose two records differ only in that state — no DDL changed, and no `db.onSchemaChange()` event fires |
 | `function_added` | `newObject: FunctionSchema` | After function registration |
 | `function_removed` | `oldObject: FunctionSchema` | After function removal |
 | `function_modified` | `oldObject`, `newObject: FunctionSchema` | After function replacement |

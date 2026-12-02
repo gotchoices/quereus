@@ -181,7 +181,9 @@ export class MaterializedViewManager {
 					// `stale` is untouched, the plan is rebuilt against the new catalog, and NO
 					// emitBackingInvalidation fires — the backing stays maintained, so cached plans
 					// reading it remain correct (a plan reading the *source* invalidates via its own
-					// direct statement dependency on the source table). Any failure (shape mismatch,
+					// direct statement dependency on the source table) — unless the recompile found
+					// the body verifying a different set of declared NOT NULLs, which it announces
+					// itself as a genuine `table_modified` on the maintained table. Any failure (shape mismatch,
 					// content not provably stable, ineligible re-plan, body-function drift) falls
 					// through to the stale transition below — idempotent, because drift already
 					// applied it inside registration, so the fall-through re-asserts rather than

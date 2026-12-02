@@ -2021,6 +2021,11 @@ function classifyNotNullConstraint(
 	const oi = ctx.outputIndex.get(lc);
 	if (oi === undefined) return { constraint, kind: 'enforced-row-local' }; // uncovered — checkColumnCoverage owns the diagnostic
 	const outType = ctx.root?.getType().columns[oi]?.type;
+	// NOTE: classified once, at deploy. A basis column whose NOT NULL later loses verification
+	// (`SchemaManager.setConstraintVerification`) does not re-prove the lens, so `proved` then
+	// stands over a column that can read NULL. Reads stay correct (types are re-derived per plan)
+	// and a forward write is still held by the basis column's own NOT NULL. Revisit if a `proved`
+	// obligation is ever used to skip a read-side check.
 	if (outType && outType.typeClass === 'scalar' && outType.nullable !== true) {
 		return { constraint, kind: 'proved' };
 	}

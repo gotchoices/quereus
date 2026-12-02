@@ -12,8 +12,22 @@ export interface ColumnSchema {
 	name: string;
 	/** Logical type definition */
 	logicalType: LogicalType;
-	/** Whether the column has a NOT NULL constraint */
+	/**
+	 * Whether the column has a NOT NULL constraint — the declaration: what writes are held
+	 * to, what generated DDL emits, what shape and schema comparisons compare.
+	 */
 	notNull: boolean;
+	/**
+	 * True when the rows stored now are NOT known to satisfy this column's NOT NULL, so a
+	 * read may yield NULL there (`columnNeverNullOnRead`). Meaningful only when
+	 * {@link notNull} is true; absent ⇒ verified. A fact about one install's stored rows,
+	 * not part of the declaration: never emitted as DDL, never compared by the schema
+	 * differ or the catalog comparison, never hashed, never sent to a peer. A module sets
+	 * it on the schema it hands the engine; it changes afterwards only through
+	 * `SchemaManager.setConstraintVerification`. See docs/module-capabilities.md
+	 * § Constraint verification state.
+	 */
+	notNullUnverified?: boolean;
 	/**
 	 * Whether the column is part of the primary key.
 	 *

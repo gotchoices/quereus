@@ -71,6 +71,12 @@ Each arm carries its own contract. A module that implements `alterTable` is resp
 | `alterColumn.setDefault` | Schema-only — new inserts pick up the default, existing rows are untouched. |
 | `alterColumn.setCollation` | Re-key / re-sort any PK / UNIQUE / index ordered by the column and re-validate uniqueness under the new collation (a set unique under `BINARY` may collide under `NOCASE` → throw `CONSTRAINT`). A module that enforces the PRIMARY KEY *physically* under a fixed table key collation (the store) instead negotiates the PK-column case **honor-iff-consistent**: apply schema-only when the target equals that fixed key collation, else throw `UNSUPPORTED` (sited) — never silently no-op. |
 
+## Verification state in the returned schema
+
+The `TableSchema` an `alterTable` call returns also says which declared NOT NULLs the stored rows are known to satisfy: a column carrying `notNullUnverified: true` may hold NULL in a stored row. The engine registers the schema as returned, so it states the verification after the change, and a module that reports must return its current state from every call: a column it returns without the field reads as verified. A module that adds a NOT NULL column over existing rows without filling it (once `delegatesNotNullBackfill` has handed it that decision) returns the column unverified; one that fills the rows or rejects the change needs nothing.
+
+**Ordering a change against a write.** Outside `alterTable`, the state changes through `db.schemaManager.setConstraintVerification`. Call it before the storage write that would break the constraint, inside the same hold of the execution lock: `Database.ingestExternalRowWrite(write)` runs `write` inside one such hold, and calling `setConstraintVerification` from inside `write`, before the write, is supported. An `alterTable` call already runs inside one. The guarantees this ordering buys are in [Module capabilities § Constraint verification state](module-capabilities.md#constraint-verification-state).
+
 ## No silent divergence
 
 > **Invariant:** [SCH-004](invariants.md#sch-004--a-module-never-silently-no-ops-an-altertable-arm)

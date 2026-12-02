@@ -102,14 +102,14 @@ describe('Schema-event name casing — cached-plan invalidation', () => {
 		const p1 = stmt.compile();
 		expect(stmt.compile(), 'compile() caches the plan (control)').to.equal(p1);
 
-		// Exact-case control: the ALTER INDEX TAGS → commitTagUpdate path invalidates.
+		// Exact-case control: the ALTER INDEX TAGS → commitCatalogOnlyTableSwap path invalidates.
 		await db.exec(`alter index idx set tags (display_name = 'a')`);
 		const p2 = stmt.compile();
 		expect(p2, 'exact-case ALTER INDEX TAGS invalidates (control)').to.not.equal(p1);
 		expect(stmt.compile(), 'recompiled plan caches again (control)').to.equal(p2);
 
 		await db.exec(`alter index MAIN.idx add tags (comment = 'b')`);
-		expect(stmt.compile(), 'commitTagUpdate must fire the stored schemaName (main), not the raw MAIN').to.not.equal(p2);
+		expect(stmt.compile(), 'commitCatalogOnlyTableSwap must fire the stored schemaName (main), not the raw MAIN').to.not.equal(p2);
 		await stmt.finalize();
 	});
 

@@ -224,6 +224,7 @@ export { quoteIdentifier, expressionToString } from './emit/ast-stringify.js';
 // Schema management
 export { SchemaManager } from './schema/manager.js';
 export type { ImportCatalogOptions } from './schema/manager.js';
+export type { ConstraintVerificationChange } from './schema/constraint-verification.js';
 // The one by-name index-owner resolver (SchemaManager.findIndexOwner) and its
 // scope/result types — `@quereus/sync` resolves a replicated index migration's
 // owning table through it rather than re-scanning the schema itself.
