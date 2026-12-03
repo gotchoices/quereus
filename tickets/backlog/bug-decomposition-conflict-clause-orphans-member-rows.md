@@ -81,3 +81,27 @@ Constraint-level `on conflict replace/ignore` declared on the logical key needs 
 
 - Lamina is the module that needs this: its lens members are `(rowId, value)` relations with a surrogate shared key, and its next step is to declare `unique` on the anchor's `value` when the table's primary key is that one column, so a lens over a Lamina table proves its key as one over a memory table does. Lamina will not declare it until a published Quereus release does one of the above.
 - Member relations may serve no seek by value (Lamina's members are full-scan only), so a logical-row resolution that probes the anchor for the conflicting key by scanning it would be O(n) per written row; resolving from the anchor insert's own conflict result (`existingRow`) avoids that.
+
+## Second arm: an empty-key (singleton) logical table, and upsert clauses are dropped
+
+Appended from the lamina board (lamina ticket `bug-lens-upsert-into-occupied-singleton-is-refused`). Measured against `@quereus/quereus` 5.9.0 on 2026-12-03.
+
+A logical table with `primary key ()` holds at most one row. Lamina backs it with the same surrogate-keyed decomposition, but every produced row gets the same fixed surrogate (the anchor's `rowId` default is a literal), so every insert into an occupied singleton conflicts on the anchor's insert. No conflict clause is refused at plan time for it (the empty key raises no commit-time set-level obligation), so the clauses reach execution and hit the per-member behaviour above. What a direct insert into the basis table gives, and what the lens must give:
+
+| statement on a singleton holding `(1, 'a')` (`a` first column = anchor, `b` nullable) | direct basis result |
+| --- | --- |
+| `insert or replace … values (2, 'b')` | `(2, 'b')` |
+| `insert or replace … values (2, null)` | `(2, null)` — `b`'s old cell removed, though the lens plans no `b` member insert for a NULL (presence gate) |
+| `insert or replace … (a) values (3)` | `(3, null)` |
+| `insert or replace … values (1, 'a'), (2, null)` into an EMPTY singleton | `(2, null)` |
+| `insert or ignore … values (2, 'b')` (also over `(1, null)`) | unchanged — no `b` cell materialized |
+| `insert or ignore … values (1, null), (2, 'b')` into an EMPTY singleton | `(1, null)` |
+| `insert … values (3, 'c') on conflict do nothing` | unchanged |
+| `insert … values (3, 'c') on conflict do update set b = excluded.b` | `(1, 'c')` |
+
+Two things make this need the engine rather than the module:
+
+- **Upsert clauses never reach a member.** `buildDecompositionMemberInsert` copies `onConflict` onto each member insert but not `upsertClauses`, so `on conflict do nothing` / `do update` through a decomposition is silently dropped. Measured: with Lamina's anchor temporarily changed to RETURN `{ status: 'constraint', constraint: 'unique', existingRow }` for the occupied singleton, the anchor member's `update()` was called with `onConflict` undefined and the executor raised the returned violation — no clause matched because none was planned. This applies to every decomposition insert, not only singletons; it is the "upsert fails instead of updating" symptom in the first arm.
+- **The fan-out runs member-major and gates optional members, so a module cannot resolve IGNORE/REPLACE per member consistently.** `ViewMutation`'s `drainBaseOps` drains the anchor insert over every envelope row before the next member's insert starts, and an optional member's insert sees only rows whose value is non-NULL. In the multi-row rows above, the `b` member receives `'b'` from row 2 with no way to tell that the anchor kept row 1 (IGNORE) or that row 2's own `b` was NULL (REPLACE); and under REPLACE a NULL `b` plans no `b` write at all, so only a whole-row delete removes the old cell.
+
+The first arm's preferred fix covers this if it keys on the anchor insert's conflict result rather than on a declared UNIQUE: for a singleton Lamina's anchor will report the occupied row as `{ status: 'constraint', constraint: 'unique', existingRow: [rowId, …anchor cells] }` (it throws today; it switches to returning once a release resolves at the logical row). A target-less upsert clause must match that conflict (the logical key is empty, so there is no target to name). Resolution must be per logical row in statement order, so the two multi-row rows above come out as the direct insert does.
