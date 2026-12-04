@@ -488,3 +488,8 @@
 {"slug":"sync-unrecorded-rows-adopt","file":"sync-unrecorded-rows-adopt.md","completedAt":"2026-11-03","commit":"03e9944aaa658c40a5de067a9d99c4e2a3314153","prunedAt":"2026-12-04T21:21:23.649Z"}
 {"slug":"sync-unrecorded-rows-refuse","file":"sync-unrecorded-rows-refuse.md","completedAt":"2026-11-03","commit":"241e126f852061b1176cf61db130bf3f22a886d1","prunedAt":"2026-12-04T21:21:23.649Z"}
 {"slug":"tvf-output-representation-check","file":"tvf-output-representation-check.md","completedAt":"2026-11-04","commit":"5d24b71c5a2ca9d70b12e10b64671484a2d89278","prunedAt":"2026-12-04T21:21:23.649Z"}
+{"slug":"apply-schema-creates-referenced-tables-first","file":"apply-schema-creates-referenced-tables-first.md","completedAt":"2026-11-04","commit":"6fe322d58688824671ea278232339fa559b764b6","prunedAt":"2026-12-04T23:18:24.300Z"}
+{"slug":"bug-text-coercion-in-arithmetic-and-aggregates","file":"bug-text-coercion-in-arithmetic-and-aggregates.md","completedAt":"2026-11-04","commit":"8e7e6787b93da014fcd12e569c503f86b698aca0","prunedAt":"2026-12-04T23:18:24.300Z"}
+{"slug":"feat-or-range-bounds-carry-binding-kind","file":"feat-or-range-bounds-carry-binding-kind.md","completedAt":"2026-11-04","commit":"46557bee3016e63c3702ec6dd85946f81a985353","prunedAt":"2026-12-04T23:18:24.300Z"}
+{"slug":"feat-tag-verbs-reach-the-owning-module","file":"feat-tag-verbs-reach-the-owning-module.md","completedAt":"2026-11-04","commit":"4763106982b4dbc89a748c051c875c66b557f897","prunedAt":"2026-12-04T23:18:24.300Z"}
+{"slug":"public-needs-data-events-query","file":"public-needs-data-events-query.md","completedAt":"2026-11-04","commit":"076ac2456a69b7527adbd0db63d6ea9d2a22137a","prunedAt":"2026-12-04T23:18:24.300Z"}
