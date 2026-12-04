@@ -29,12 +29,14 @@ import { renameTableInAst, renameColumnInAst } from '../../schema/rename-rewrite
 import type { ResolveObjectRef, TableRenameTarget } from '../../schema/rename-rewriter.js';
 import type { ResolveColumnInSource } from '../../schema/rename-rewriter.js';
 import { createLogger } from '../../common/logger.js';
-import type { BackingHost, BackingRowChange } from '../../vtab/backing-host.js';
+import { keepsDerivationStamps, type BackingHost, type BackingRowChange } from '../../vtab/backing-host.js';
+import { computeDerivationStamp } from '../../schema/derivation-stamp.js';
 import type { AnyVirtualTableModule, SchemaChangeInfo } from '../../vtab/module.js';
 import { carryConstraintVerification } from '../../schema/constraint-verification.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../../util/comparison.js';
-import type { CollationResolver } from '../../types/logical-type.js';
+import type { CollationResolver, LogicalType } from '../../types/logical-type.js';
 import { getBackingConnection } from '../../core/database-materialized-views-apply.js';
+import { collectSemanticDependencies, type SemanticDependencies } from '../../planner/analysis/semantic-dependencies.js';
 
 const log = createLogger('runtime:emit:materialized-view');
 const warnLog = log.extend('warn');
@@ -92,6 +94,10 @@ export interface BackingShape {
 	 *  `tryRecompileMaterializedViewLive` to check if the existing backing PK is
 	 *  still a superkey after a body-irrelevant constraint change. */
 	allProvedKeys?: ReadonlyArray<ReadonlyArray<number>>;
+	/** The functions, collations and logical types the body's rows are computed with —
+	 *  collected from the built and the optimized plan, plus the output columns' types. The
+	 *  derivation stamp (`schema/derivation-stamp.ts`) reads it, so stamping re-plans nothing. */
+	semanticDeps: SemanticDependencies;
 }
 
 /**
@@ -139,7 +145,7 @@ function deriveBackingShapeUnguarded(
 ): BackingShape {
 	// Home-schema path: the body's unqualified source names resolve next to the
 	// MV, independent of the session's schema path at re-plan time.
-	const { plan, schemaDependencies } = db._getPlanWithDependencies(bodySql, db._homeSchemaPath(schemaName));
+	const { plan, builtPlan, schemaDependencies } = db._getPlanWithDependencies(bodySql, db._homeSchemaPath(schemaName));
 	const root = plan.getRelations()[0];
 	if (!root) {
 		throw new QuereusError('materialized view body produced no relation', StatusCode.INTERNAL);
@@ -225,7 +231,20 @@ function deriveBackingShapeUnguarded(
 		unverifiedNotNull: bodyColumns.flatMap((c, i) => isUnverifiedNotNull(c.type) ? [i] : []),
 		coarsenedKey,
 		allProvedKeys: keys.length > 0 ? keys.map(k => Array.from(k)) : undefined,
+		semanticDeps: collectBodySemanticDeps(builtPlan, plan, bodyColumns),
 	};
+}
+
+/** {@link BackingShape.semanticDeps}: the built plan still holds every call constant folding
+ *  replaced with its value, the optimized one any call a rewrite introduced, and the output
+ *  columns carry a type no scalar node may (a `select *` over a column of an application type). */
+function collectBodySemanticDeps(
+	builtPlan: PlanNode,
+	plan: PlanNode,
+	bodyColumns: ReadonlyArray<{ type: { logicalType: LogicalType } }>,
+): SemanticDependencies {
+	const deps = collectSemanticDependencies([builtPlan, plan]);
+	return { ...deps, types: new Set([...deps.types, ...bodyColumns.map(c => c.type.logicalType)]) };
 }
 
 /** Lift the structural {@link CoarsenedBackingKey} into the named, record-facing
@@ -1527,6 +1546,9 @@ export async function attachMaintainedDerivation(
 
 	try {
 		live = await linkAndPropagateAttach(db, prior, priorMaintained, live, bodySql, reshapePlan !== undefined, changes);
+		// Inside the savepoint, after the final record is in place: the stamp describes the
+		// record the next session rebuilds, and a failure from here takes it back with the rows.
+		await stageDerivationStamp(db, live, shape);
 	} catch (e) {
 		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
 		throw e;
@@ -3058,6 +3080,22 @@ export function resolveBackingHost(db: Database, backingSchema: TableSchema): Ba
 export function tryResolveBackingHost(db: Database, backingSchema: TableSchema): BackingHost | undefined {
 	const module = requireVtabModule(backingSchema);
 	return module.getBackingHost?.(db, backingSchema.schemaName, backingSchema.name);
+}
+
+/**
+ * After a full re-derivation of `record`'s rows (attach, refresh), stage its derivation stamp
+ * on the backing connection that wrote them, when the host keeps stamps — so the stamp commits
+ * or rolls back with those rows. `shape` is the shape the re-derivation planned the body into.
+ *
+ * A table with no stamp (`computeDerivationStamp` undefined) stages that absence, voiding the
+ * stored stamp: it described the rows this re-derivation just replaced, and could otherwise
+ * match again later (a refresh, or a re-attach of the same body, keeps the definition).
+ */
+export async function stageDerivationStamp(db: Database, record: MaintainedTableSchema, shape: BackingShape): Promise<void> {
+	const host = resolveBackingHost(db, record);
+	if (!keepsDerivationStamps(host)) return;
+	const conn = await getBackingConnection(db, host, `${record.schemaName}.${record.name}`);
+	host.stageDerivationStamp(conn, computeDerivationStamp(db, record, shape));
 }
 
 /**

@@ -17,6 +17,7 @@ The surface (see the doc comments in `vtab/backing-host.ts` for the full contrac
 | `applyMaintenance(conn, ops)` | Privileged, ordered `MaintenanceOp` application into `conn`'s **pending** transaction state. Bypasses user-DML read-only enforcement, keeps secondary-index / change-tracking bookkeeping, and returns the **effective** `BackingRowChange`s realized. |
 | `replaceContents(rows, onDuplicateKey?)` | Atomic replacement of the **committed** contents (the create-fill of a new backing; refresh uses `applyMaintenance('replace-all')`). Throws `onDuplicateKey()` on a duplicate PK; concurrent readers see pre- or post-swap state, never partial. |
 | `scanEffective(conn, { equalityPrefix?, descending? })` | Reads-own-writes scan over `conn`'s effective state (pending over committed) in PK order, honoring `equalityPrefix` as a seek + early-terminate prefix range — the covering-UNIQUE enforcement scan. |
+| `readDerivationStamp?()` / `stageDerivationStamp?(conn, stamp)` | Optional, both or neither: the [derivation stamp](#derivation-stamp) stored with the committed rows, and staging a new one with `conn`'s pending maintenance. |
 
 Contract highlights:
 
@@ -28,6 +29,48 @@ Contract highlights:
 - **Concurrency.** The engine adds no latching around the privileged surface; each host owns its own discipline under the `VtabConcurrencyMode` its module declares (the memory host's pending layer is private to the connection and mutated synchronously, so it needs none).
 
 The engine resolves the host through `resolveBackingHost` (`runtime/emit/materialized-view-helpers.ts`); the memory implementation is a thin adapter over `MemoryTableManager` (`MemoryTableModule.getBackingHost`), delegating to `applyMaintenanceToLayer`, `replaceBaseLayer`, and the layer scan. `USING <module>(...)` selects any capability-bearing module as the host: the create builder gates on `getBackingHost` presence (a capability-less or unknown module is a sited error), and `buildBackingTableSchema` re-checks as defense-in-depth for the catalog-import path. One soft edge rides on `alterTable` rather than the capability: source column-rename propagation renames the backing's shifted columns through the host module's `alterTable`; a host without it leaves the MV stale (recoverable by `refresh`) instead of renaming in place — see [`docs/module-authoring.md` § Backing Host](module-authoring.md).
+
+## Derivation stamp
+
+A host that stores a maintained table's rows durably can only serve them in a later session if it knows they still equal the body. The engine describes what the rows were computed from as a **derivation stamp**, a string, and a host that implements both optional methods — `readDerivationStamp()` and `stageDerivationStamp(conn, stamp)` — stores it with the rows. Two stamps are equal exactly when rows produced under one may be served under the other. The stamp is opaque to the host: it stores the string and returns it, never parses it. Nothing in the engine reads a stored stamp yet; it is the basis for reusing a backing's rows on open instead of refilling them. A host with only one of the two methods is treated as having neither, and a host with neither sees no change.
+
+**What it covers.** `computeDerivationStamp` (`schema/derivation-stamp.ts`) renders `JSON.stringify` of a fixed-key-order object with every list sorted, so equal inputs give the same string. It is not a hash: a 64-bit hash is too short to rest correctness on, and a few kilobytes per maintained table is affordable.
+
+| Input | Content |
+| --- | --- |
+| `format`, `edition` | `1`, and `BUILTIN_SEMANTICS_EDITION` — a hand-maintained integer bumped whenever a built-in function's, collation's or type's output changes for some input. |
+| `definition` | The table's canonical DDL (`generateMaintainedTableDDL`): declared columns, key, CHECK / UNIQUE / foreign keys, module and args, tags, body with any `with defaults (…)`. A constraint added in a new release changes the stamp, so rows validated under the old declaration are not reused under the new one. Verification state is not rendered. |
+| `sources`, `sourceViews` | The source tables of the *optimized* plan and the plain views it inlined, sorted. A join eliminated through a verified foreign key drops out, so plan reliance on verification state shows here and in `key`. |
+| `key`, `coarsened`, `unverifiedNotNull` | The proved or lineage key's column indices, whether it is a [collation-coarsened](migration.md#convergence-hazards) key, and the columns whose NOT NULL is declared but unverified. |
+| `functions` | `name/argc@version` or `name/argc@replicable` for every application function the body calls; built-ins omitted (the edition covers them). |
+| `collations` | `NAME@version` or `NAME@replicable` for every application collation on a body expression or on the table's primary-key / UNIQUE enforcement; BINARY, NOCASE and RTRIM omitted. |
+| `types` | `NAME@version` for every application logical type on a body expression or an output column; built-in types omitted. |
+
+The functions, collations and types come from one walk (`planner/analysis/semantic-dependencies.ts`) over both the built and the optimized plan of the body — the built plan because constant folding replaces a deterministic call on literals (`f(1)`, a zero-argument `f()`) with its value, and the stored rows still depend on that value. The walk runs where `deriveBackingShape` already plans the body (`BackingShape.semanticDeps`), so stamping plans nothing. The replicable gate reads the same walk.
+
+Built-in identity is by object, not name: a function is built-in when its schema is the one the database registered (`Database._isBuiltinFunction`), a collation when its registry entry is the one the database installed (`_isBuiltinCollation` — an application `NOCASE` registered over the built-in is an application collation), a type when it is one of the engine's type objects (`isBuiltinLogicalType`).
+
+**No stamp.** `computeDerivationStamp` returns `undefined` — the rows can never be reused — when the body calls a function without `FunctionFlags.DETERMINISTIC` (reachable under `pragma nondeterministic_schema`, and for an aggregate registered through `db.createAggregateFunction` without `flags`), or an application function with neither `version` nor `replicable: true`; or uses an application collation registered with neither; or an application logical type without `version`.
+
+**`version` and `replicable` are separate promises.** `replicable: true` says the output is bit-identical across peers, platforms and app versions — it never changes. `version` says the output is stable while the version string is unchanged — the application may change it, and says when. Either qualifies a function or collation for the stamp (types have only `version`); when both are present the version is recorded. `version` does not satisfy a replicating host's gate (`requiresReplicableDerivations`), which needs cross-peer identity. Registration: `version` on `createScalarFunction` / `createAggregateFunction` options and on a `FunctionSchema` for `registerFunction`; on `registerCollation`'s options; on the `LogicalType` given to `registerType`.
+
+**When the engine stages it.** Every full re-derivation of the rows stages the stamp on the backing connection that wrote them, after the final record is in place, so it commits or rolls back with those rows:
+
+- `create table … maintained as` and `alter table … set maintained as` (the attach core, `attachMaintainedDerivation`), inside the attach's savepoint;
+- `refresh materialized view` and `Database.refreshAllMaterializedViews`, on both the unchanged-shape and the reshape arm (`rebuildAndPropagate`).
+
+A table with no stamp stages `undefined`, which voids the stored one: it described the rows this re-derivation just replaced, and a refresh or a re-attach of the same body keeps the definition, so it could otherwise match again. Nothing else stages: row-time maintenance (including its full-rebuild arm) keeps the rows equal to the body, so the stored stamp stays true; the `create materialized view` fill writes through `replaceContents`, which voids it; catalog-import adopt and refill, rename propagation and keep-live recompiles leave a stored stamp that mismatches at worst, which costs a recompute.
+
+**Host obligations.**
+
+1. **A stored stamp vouches that the stored rows equal the body over the sources' committed contents.** The host voids it (so `readDerivationStamp` returns `undefined`) no later than the commit of any write that could make that false while the table's maintenance is not live: a write to one of the table's sources — maintenance writes into a maintained source included — and a write to the backing other than through a connection that also staged a stamp. "Not live" covers both "not declared in this session yet" and "declared but stale". The simple sound implementation: at every commit that writes any table of the module, void the stamp of every stored backing for which `db.isMaintenanceLive(schema, name)` is false.
+2. **No torn commit.** Backing connections commit after their sources (see **Transactionality** above), so a crash between a source's commit and the backing's commit would leave the old stamp vouching for rows behind their sources. A host either commits the source writes and the backing's rows + stamp in one durable batch, or voids the stored stamp durably before a source write it hosts becomes durable.
+3. **`replaceContents` voids the stamp.** Its only caller, the `create materialized view` fill, stages none.
+4. **Rows changed outside Quereus** (sync, import, repair) void the stamp.
+
+**`Database.isMaintenanceLive(schemaName, tableName)`** is true exactly when the maintained table has a registered row-time maintenance plan: declared in this Database, derivation attached, not stale. A stale table keeps its derivation but releases its plan, so "has a derivation" is not the question. Every staleness cause releases the plan (`markMaterializedViewStale`, or the schema-change listener for source DDL, constraint-verification changes and body-function drift), and engine-marked doubt lands before the triggering write reaches the module ([module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state), guarantee 3), so a host asking at commit time sees the stale state in time.
+
+`test/util/stamp-keeping-module.ts` is a memory-backed reference: it stages per connection, commits with the connection's `commit()`, and discards on rollback or on a rollback to a savepoint taken before the stage.
 
 ## The store host (`using store`)
 

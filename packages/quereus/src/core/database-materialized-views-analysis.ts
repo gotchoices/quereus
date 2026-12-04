@@ -26,8 +26,7 @@ import { RowContextMap } from '../runtime/context-helpers.js';
 import type { RuntimeContext } from '../runtime/types.js';
 import { normalizeCollationName } from '../util/comparison.js';
 import type { MaintainedTableSchema } from '../schema/derivation.js';
-import type { FunctionSchema } from '../schema/function.js';
-import { uniqueEnforcementCollations } from '../schema/unique-enforcement.js';
+import { keyEnforcementCollations, type SemanticDependencies } from '../planner/analysis/semantic-dependencies.js';
 import type { Database } from './database.js';
 import type { MaintenancePlan } from './database-materialized-views-plans.js';
 import { predicateTruthy, type CompiledPredicate } from '../vtab/memory/utils/predicate.js';
@@ -82,26 +81,18 @@ export function findNonDeterministic(node: PlanNode): string | undefined {
 	return undefined;
 }
 
-/** Walk the whole plan; return the NAME of the first function whose schema is not declared
+/** The NAME of the first function (in plan walk order) whose schema is not declared
  *  REPLICABLE (bit-identical across peers/platforms/app-versions — built-ins auto-qualify),
- *  or `undefined` when every function in the body qualifies. Mirrors {@link findNonDeterministic}'s
- *  `getChildren()` recursion so nested calls (a UDF inside a builtin inside a UDF) and the
- *  WHERE / GROUP BY / aggregate-arg / TVF-arg positions are all reached. The structural
- *  `'functionSchema' in node` test covers all four function-bearing node kinds uniformly —
- *  scalar (`function.ts`), aggregate (`aggregate-function.ts`), TVF call
- *  (`table-function-call.ts`), and TVF reference (`reference.ts`) — without per-type imports.
- *  Window functions live in a separate builtin-only registry with no UDF registration path and
- *  carry no scalar/aggregate/TVF `functionSchema` on these nodes, so they are inherently
- *  replicable and are never flagged. Consumed only when the backing host declares
- *  `requiresReplicableDerivations` (see {@link MaterializedViewManager.buildMaintenancePlan}). */
-export function findNonReplicableFunction(node: PlanNode): string | undefined {
-	if ('functionSchema' in node) {
-		const schema = (node as unknown as { functionSchema: FunctionSchema }).functionSchema;
+ *  or `undefined` when every function in the body qualifies. `deps` comes from
+ *  {@link collectSemanticDependencies}, whose walk reaches nested calls (a UDF inside a builtin
+ *  inside a UDF) and the WHERE / GROUP BY / aggregate-arg / TVF-arg positions alike. Window
+ *  functions live in a separate builtin-only registry with no UDF registration path and carry
+ *  no `functionSchema` on their nodes, so they are inherently replicable and are never flagged.
+ *  Consumed only when the backing host declares `requiresReplicableDerivations` (see
+ *  {@link MaterializedViewManager.buildMaintenancePlan}). */
+export function findNonReplicableFunction(deps: SemanticDependencies): string | undefined {
+	for (const schema of deps.functions) {
 		if (schema.replicable !== true) return schema.name;
-	}
-	for (const child of node.getChildren()) {
-		const found = findNonReplicableFunction(child as unknown as PlanNode);
-		if (found) return found;
 	}
 	return undefined;
 }
@@ -116,9 +107,8 @@ export function findNonReplicableFunction(node: PlanNode): string | undefined {
 const BUILTIN_COLLATION_NAMES: ReadonlySet<string> = new Set(['BINARY', 'NOCASE', 'RTRIM']);
 
 /** True when `collation` is a non-builtin name the database does not assert REPLICABLE.
- *  `undefined`/builtin/replicable ⇒ not offending. */
-function collationIsOffending(collation: string | undefined, db: Database): boolean {
-	if (collation === undefined) return false;
+ *  Builtin/replicable ⇒ not offending. */
+function collationIsOffending(collation: string, db: Database): boolean {
 	const norm = normalizeCollationName(collation);
 	if (BUILTIN_COLLATION_NAMES.has(norm)) return false;
 	return !db._isCollationReplicable(norm);
@@ -133,51 +123,21 @@ function collationIsOffending(collation: string | undefined, db: Database): bool
  *
  *  1. **Body scalars** — every fold/order/key site (explicit `COLLATE`, a declared/default
  *     column collation, a comparison's effective collation, ORDER BY / GROUP BY / DISTINCT
- *     keys) resolves through some scalar node whose `getType().collationName` carries the
- *     name. One `getChildren()` walk reading that field uniformly reaches them all, including
- *     nested COLLATE, subquery/CTE/set-op legs, and MV-over-MV bodies (whose source columns
- *     carry the producing backing's published collation).
+ *     keys) resolves through some scalar node whose type carries the name, which
+ *     {@link collectSemanticDependencies} gathers into `deps.collations` — including nested
+ *     COLLATE, subquery/CTE/set-op legs, and MV-over-MV bodies (whose source columns carry the
+ *     producing backing's published collation).
  *  2. **Backing key** — a custom collation can govern the backing key MERGE without appearing
  *     on any body scalar type (a maintained table declared with an explicit
  *     `UNIQUE (… COLLATE custom)` or PK collation the SELECT body never names). The body walk
- *     alone would miss it, so the maintained table's own PK column collations + declared
- *     secondary UNIQUE per-column enforcement collations (resolving an index-derived override
- *     via {@link uniqueEnforcementCollations}) are checked directly — the robust closure.
+ *     alone would miss it, so the maintained table's own key collations
+ *     ({@link keyEnforcementCollations}) are checked directly — the robust closure.
  *
  * Consumed only when the backing host declares `requiresReplicableDerivations`.
  */
-export function findNonReplicableCollation(node: PlanNode, mv: MaintainedTableSchema, db: Database): string | undefined {
-	const bodyOffender = findNonReplicableBodyCollation(node, db);
-	if (bodyOffender !== undefined) return bodyOffender;
-	return findNonReplicableKeyCollation(mv, db);
-}
-
-/** Source 1: walk the plan; first scalar node whose resolved `collationName` is a
- *  non-builtin non-replicable collation. Mirrors {@link findNonReplicableFunction}'s
- *  recursion so every body position is reached. */
-function findNonReplicableBodyCollation(node: PlanNode, db: Database): string | undefined {
-	if (isScalarNode(node)) {
-		const collation = (node as ScalarPlanNode).getType().collationName;
-		if (collationIsOffending(collation, db)) return normalizeCollationName(collation!);
-	}
-	for (const child of node.getChildren()) {
-		const found = findNonReplicableBodyCollation(child as unknown as PlanNode, db);
-		if (found !== undefined) return found;
-	}
-	return undefined;
-}
-
-/** Source 2: the maintained table's backing-key collations — PK column collations and
- *  declared secondary UNIQUE per-column enforcement collations. First non-builtin
- *  non-replicable name returns. */
-function findNonReplicableKeyCollation(mv: MaintainedTableSchema, db: Database): string | undefined {
-	for (const pk of mv.primaryKeyDefinition) {
-		if (collationIsOffending(pk.collation, db)) return normalizeCollationName(pk.collation!);
-	}
-	for (const uc of mv.uniqueConstraints ?? []) {
-		for (const collation of uniqueEnforcementCollations(mv, uc)) {
-			if (collationIsOffending(collation, db)) return normalizeCollationName(collation!);
-		}
+export function findNonReplicableCollation(deps: SemanticDependencies, mv: MaintainedTableSchema, db: Database): string | undefined {
+	for (const collation of [...deps.collations, ...keyEnforcementCollations(mv)]) {
+		if (collationIsOffending(collation, db)) return normalizeCollationName(collation);
 	}
 	return undefined;
 }

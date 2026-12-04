@@ -1,0 +1,134 @@
+/**
+ * The derivation stamp: a string describing exactly what a maintained table's stored rows
+ * were computed from — its definition, the plan facts the rows relied on, and the versions of
+ * the functions, collations and types the body calls. Two stamps are equal exactly when rows
+ * produced under one may be served under the other. A backing host that keeps stamps stores
+ * the stamp staged with each full re-derivation (`BackingHost.stageDerivationStamp`) and treats
+ * it as opaque. See docs/mv-backing-host.md § Derivation stamp.
+ */
+
+import type { Database } from '../core/database.js';
+import { FunctionFlags } from '../common/constants.js';
+import type { BackingShape } from '../runtime/emit/materialized-view-helpers.js';
+import { keyEnforcementCollations } from '../planner/analysis/semantic-dependencies.js';
+import { isBuiltinLogicalType } from '../types/registry.js';
+import { normalizeCollationName } from '../util/comparison.js';
+import type { FunctionSchema } from './function.js';
+import type { LogicalType } from '../types/logical-type.js';
+import type { MaintainedTableSchema } from './derivation.js';
+import { generateMaintainedTableDDL } from './ddl-generator.js';
+
+/**
+ * Bumped whenever a built-in function's, collation's or type's output changes for some input,
+ * so every stamp taken under the old behaviour stops matching.
+ *
+ * NOTE: accepted tradeoff — a hand-maintained integer, not the package version. Reading the
+ * package version at runtime needs a build-time code generation step on every target platform
+ * (browser, React Native), and every patch release would then force one full recompute per
+ * maintained table. The cost is the discipline of bumping this; revisit if a built-in semantic
+ * change ships without a bump.
+ */
+export const BUILTIN_SEMANTICS_EDITION = 1;
+
+/** The stamp's inputs, rendered in this key order with every list sorted, so equal inputs
+ *  always render the same string. */
+interface DerivationStampInputs {
+	format: 1;
+	edition: number;
+	/** Canonical DDL of the maintained table: declared columns, key, constraints, module and
+	 *  args, tags, body. A constraint added in a new release changes the stamp, so rows
+	 *  validated under the old declaration are not reused under the new one. */
+	definition: string;
+	/** Qualified source tables of the optimized plan (a join eliminated through a verified
+	 *  foreign key drops out, so a change in verification state shows here). */
+	sources: string[];
+	sourceViews: string[];
+	/** The proved or lineage key's column indices, in order. */
+	key: number[];
+	coarsened: boolean;
+	unverifiedNotNull: number[];
+	/** `name/argc@version` or `name/argc@replicable`; built-ins omitted (the edition covers them). */
+	functions: string[];
+	/** `NAME@version` or `NAME@replicable`; built-in collations omitted. */
+	collations: string[];
+	/** `NAME@version`; built-in types omitted. */
+	types: string[];
+}
+
+/**
+ * The derivation stamp for `record`, whose body was planned into `shape` (its
+ * {@link BackingShape.semanticDeps} in particular), or `undefined` when the table has no stamp
+ * — its rows can then never be reused. No stamp when the body calls a function that is not
+ * deterministic, or an application function carrying neither `version` nor `replicable`; or
+ * uses an application collation (in the body or the table's key) carrying neither; or an
+ * application logical type without a `version`.
+ */
+export function computeDerivationStamp(db: Database, record: MaintainedTableSchema, shape: BackingShape): string | undefined {
+	const deps = shape.semanticDeps;
+	const functions = functionTokens(db, deps.functions);
+	const collations = collationTokens(db, [...deps.collations, ...keyEnforcementCollations(record)]);
+	const types = typeTokens(deps.types);
+	if (!functions || !collations || !types) return undefined;
+	const inputs: DerivationStampInputs = {
+		format: 1,
+		edition: BUILTIN_SEMANTICS_EDITION,
+		definition: generateMaintainedTableDDL(record),
+		sources: [...shape.sourceTables].sort(),
+		sourceViews: [...shape.sourceViews].sort(),
+		key: shape.primaryKey.map(k => k.index),
+		coarsened: shape.coarsenedKey !== undefined,
+		unverifiedNotNull: [...shape.unverifiedNotNull].sort((a, b) => a - b),
+		functions,
+		collations,
+		types,
+	};
+	return JSON.stringify(inputs);
+}
+
+/** Sorted, de-duplicated tokens of every application function, or `undefined` when one
+ *  cannot be stamped. A non-deterministic built-in also yields `undefined` (reachable under
+ *  `pragma nondeterministic_schema`): the edition does not make `random()` reproducible. */
+function functionTokens(db: Database, functions: Iterable<FunctionSchema>): string[] | undefined {
+	const tokens = new Set<string>();
+	for (const fn of functions) {
+		if ((fn.flags & FunctionFlags.DETERMINISTIC) === 0) return undefined;
+		if (db._isBuiltinFunction(fn)) continue;
+		const qualifier = semanticQualifier(fn.version, fn.replicable === true);
+		if (qualifier === undefined) return undefined;
+		tokens.add(`${fn.name.toLowerCase()}/${fn.numArgs}@${qualifier}`);
+	}
+	return [...tokens].sort();
+}
+
+/** Sorted, de-duplicated tokens of every application collation, or `undefined` when one cannot
+ *  be stamped. A collation registered over a built-in name is an application collation. */
+function collationTokens(db: Database, names: Iterable<string>): string[] | undefined {
+	const tokens = new Set<string>();
+	for (const raw of names) {
+		const name = normalizeCollationName(raw);
+		if (db._isBuiltinCollation(name)) continue;
+		const qualifier = semanticQualifier(db._collationVersion(name), db._isCollationReplicable(name));
+		if (qualifier === undefined) return undefined;
+		tokens.add(`${name}@${qualifier}`);
+	}
+	return [...tokens].sort();
+}
+
+/** Sorted, de-duplicated tokens of every application logical type, or `undefined` when one
+ *  carries no version. */
+function typeTokens(types: Iterable<LogicalType>): string[] | undefined {
+	const tokens = new Set<string>();
+	for (const type of types) {
+		if (isBuiltinLogicalType(type)) continue;
+		if (type.version === undefined) return undefined;
+		tokens.add(`${type.name.toUpperCase()}@${type.version}`);
+	}
+	return [...tokens].sort();
+}
+
+/** A version when there is one — it is the more specific claim — else `replicable` when the
+ *  object never changes, else `undefined` (nothing says when its output changes). */
+function semanticQualifier(version: string | undefined, replicable: boolean): string | undefined {
+	if (version !== undefined) return version;
+	return replicable ? 'replicable' : undefined;
+}

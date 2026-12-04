@@ -179,6 +179,18 @@ interface BaseFunctionSchema {
 	 * `false` ⇒ not asserted (the conservative default for a UDF).
 	 */
 	replicable?: boolean;
+	/**
+	 * Asserts this function's output for given arguments stays the same while this string is
+	 * unchanged: the application changes it whenever it changes what the function returns.
+	 * A weaker promise than {@link replicable} (which says the output never changes), so it
+	 * does not satisfy a replicating host's gate. It lets a storage module keep a maintained
+	 * table's rows across sessions when the body calls this function — the version is part of
+	 * the table's derivation stamp (docs/mv-backing-host.md § Derivation stamp). A
+	 * deterministic UDF with neither `version` nor `replicable` leaves every maintained table
+	 * calling it without a stamp. Built-ins need neither: the engine's built-in semantics
+	 * edition covers them.
+	 */
+	version?: string;
 	/** User data pointer passed during registration */
 	userData?: unknown;
 	/** Return type information */

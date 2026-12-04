@@ -685,6 +685,17 @@ the privileged per-table surface the engine drives MV maintenance through:
 - `scanEffective(conn, { equalityPrefix?, descending? })` — reads-own-writes
   scan over `conn`'s effective state in PK order, honoring `equalityPrefix` as a
   seek + early-terminate leading-PK prefix range.
+- `readDerivationStamp?()` / `stageDerivationStamp?(conn, stamp)` — optional,
+  both or neither. A host that stores rows durably keeps the engine's
+  **derivation stamp** with them: the engine stages it on `conn` after every full
+  re-derivation (create, `set maintained`, refresh) with the same lifetime as an
+  `applyMaintenance` write, and `readDerivationStamp` returns the committed one.
+  A stored stamp vouches that the stored rows equal the body over the sources'
+  committed contents, so the host voids it at the commit of any source or
+  backing write made while `db.isMaintenanceLive(schema, name)` is false, avoids
+  a torn source/backing commit, and voids it in `replaceContents` and on any
+  change made outside Quereus. See
+  [`docs/mv-backing-host.md` § Derivation stamp](mv-backing-host.md#derivation-stamp).
 
 **Cost contract:** PK-ordered storage with O(log n) keyed
 upsert/delete/point-lookup **and** the ordered prefix-range scan are required —

@@ -287,4 +287,54 @@ export interface BackingHost {
 	 *  converts that into a loud INTERNAL error rather than a silent
 	 *  convergence-breaking hole. */
 	readonly requiresReplicableDerivations?: boolean;
+	/**
+	 * The derivation stamp stored with this backing's COMMITTED rows, or `undefined` when there
+	 * is none or the module has voided it. Reads committed state only — a stamp staged on an
+	 * open transaction is not visible here.
+	 *
+	 * A module implements both this and {@link stageDerivationStamp} or neither; the engine
+	 * treats a host with only one as having neither. The obligations a stored stamp carries are
+	 * listed on {@link stageDerivationStamp} and in docs/mv-backing-host.md § Derivation stamp.
+	 */
+	readDerivationStamp?(): Promise<string | undefined>;
+	/**
+	 * Stage `stamp` with `conn`'s pending maintenance: it becomes the committed stamp when `conn`
+	 * commits, and is discarded by `conn`'s rollback and by a rollback to a savepoint taken
+	 * before the call — the same lifetime as an `applyMaintenance` write on `conn`. `undefined`
+	 * stages the absence of a stamp: the committed stamp is voided when `conn` commits. The
+	 * engine calls this after each full re-derivation of the backing's rows (create, attach,
+	 * refresh), on the connection that wrote them.
+	 *
+	 * The stamp is opaque: store it and return it from {@link readDerivationStamp}, never parse it.
+	 *
+	 * ## Derivation stamp — host obligations
+	 *
+	 * 1. **A stored stamp vouches that the stored rows equal the body over the sources'
+	 *    committed contents.** Void it (so {@link readDerivationStamp} returns `undefined`) no
+	 *    later than the commit of any write that could make that false while the table's
+	 *    maintenance is not live (`Database.isMaintenanceLive` false — not declared in this
+	 *    session yet, or stale): a write to one of the table's sources, maintenance writes into
+	 *    a maintained source included, and a write to the backing other than through a
+	 *    connection that also staged a stamp. The simple sound implementation: at every commit
+	 *    that writes any table of the module, void the stamp of every stored backing for which
+	 *    `isMaintenanceLive` is false.
+	 * 2. **No torn commit.** Backing connections commit after their sources (§ Transactionality),
+	 *    so a crash between a source's commit and the backing's commit would leave the old stamp
+	 *    vouching for rows behind their sources. Either commit the source writes and the
+	 *    backing's rows + stamp in one durable batch, or durably void the stored stamp before a
+	 *    source write the module hosts becomes durable.
+	 * 3. **{@link replaceContents} voids the stamp.** Its only caller, the
+	 *    `create materialized view` fill, stages none.
+	 * 4. **Rows changed outside Quereus** (sync, import, repair) void the stamp.
+	 */
+	stageDerivationStamp?(conn: VirtualTableConnection, stamp: string | undefined): void;
+}
+
+/** A {@link BackingHost} that keeps derivation stamps — both optional methods present. */
+export type StampKeepingBackingHost = BackingHost & Required<Pick<BackingHost, 'readDerivationStamp' | 'stageDerivationStamp'>>;
+
+/** True when `host` keeps derivation stamps: it implements both
+ *  {@link BackingHost.readDerivationStamp} and {@link BackingHost.stageDerivationStamp}. */
+export function keepsDerivationStamps(host: BackingHost): host is StampKeepingBackingHost {
+	return typeof host.readDerivationStamp === 'function' && typeof host.stageDerivationStamp === 'function';
 }

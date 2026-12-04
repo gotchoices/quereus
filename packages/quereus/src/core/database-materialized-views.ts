@@ -726,6 +726,13 @@ export class MaterializedViewManager {
 		return set !== undefined && set.size > 0;
 	}
 
+	/** True iff the maintained table `schemaName.name` has a registered row-time maintenance
+	 *  plan — declared in this Database, its derivation attached, and not stale (a stale table
+	 *  keeps its derivation but releases its plan). See `Database.isMaintenanceLive`. */
+	hasRowTimePlan(schemaName: string, name: string): boolean {
+		return this.rowTime.has(mvKey(schemaName, name));
+	}
+
 	/**
 	 * Synchronously maintain every row-time covering structure on `sourceBase` for
 	 * one source row-write. Each plan computes the per-row backing delta (a pure

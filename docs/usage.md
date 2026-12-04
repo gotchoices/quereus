@@ -486,12 +486,14 @@ db.registerCollation('NOCASE', comparator, {
   normalizer,             // (s: string) => string
   replicable: true,       // bit-identical across peers/platforms/app-versions
   orderPreserving: true,  // normalizer preserves ORDER, not just equality
+  version: '2',           // results unchanged while this string is unchanged
 });
 ```
 
 - **`normalizer`** — rewrites a string into a canonical form, so two strings the comparator calls equal always rewrite to the same form. Required for the collation to key a compound index or a persisted structure; `order by` and standalone comparisons work without it.
 - **`replicable`** — asserts the collation is bit-identical across peers, platforms, and app versions (not merely deterministic). Consulted by the materialized-view gate when a backing host declares `requiresReplicableDerivations`.
 - **`orderPreserving`** — asserts the normalizer preserves order: for all strings `x`, `y`, `sign(comparator(x, y))` equals `sign(memcmp(utf8(normalizer(x)), utf8(normalizer(y))))`. This is strictly stronger than the equality promise `normalizer` alone makes; a normalizer can agree with its comparator on equality and still disagree on order.
+- **`version`** — asserts the comparator's and normalizer's results stay the same while this string is unchanged; change it whenever they change. Weaker than `replicable` (which says they never change), so it does not satisfy a replicating host's gate. A maintained table whose body or key uses a custom collation needs `version` or `replicable` to have a [derivation stamp](mv-backing-host.md#derivation-stamp) — without one, a storage module that keeps stamps recomputes the table's rows on every open.
 
 Both assertions default to `false` for a custom collation and are stamped `true` on the three built-ins. `orderPreserving` matters for persistent storage: a store physically orders rows by normalized key bytes, so it may only seek a byte range — or advertise byte order as collation order — for a collation carrying the assertion. Without it, queries stay **correct** and simply run a full scan with a comparator-accurate filter instead of a seek. See [store.md § Order preservation](./store.md#order-preservation).
 
@@ -1125,6 +1127,7 @@ const result = await db.prepare("select reverse(name) from users").all();
 
 - **`deterministic`** — same arguments, same result (default `false` here); lets the planner fold and cache calls.
 - **`replicable`** — bit-identical across peers, platforms, and app versions (stronger than deterministic). Consulted by the materialized-view gate when a backing host declares `requiresReplicableDerivations`.
+- **`version`** — the output for given arguments stays the same while this string is unchanged; change it whenever the function's results change. Weaker than `replicable` (which says the output never changes), so it does not satisfy a replicating host's gate. A maintained table whose body calls a deterministic user function needs `version` or `replicable` on it to have a [derivation stamp](mv-backing-host.md#derivation-stamp), which is what lets a storage module reuse the table's stored rows on the next open instead of recomputing them. `db.createAggregateFunction` takes `version` too; note that it registers the aggregate without `FunctionFlags.DETERMINISTIC` unless `flags` says otherwise, and a non-deterministic function leaves the table without a stamp. `registerFunction` reads `version` from the schema.
 - **`fresh`** — every call returns a unique value with at least 128 bits of entropy, regardless of arguments (a random id generator). Contradicts `deterministic: true`, which throws. See [Plugins § Fresh scalar functions](plugins.md#fresh-scalar-functions).
 
 `db.createScalarFunction` takes a **synchronous** implementation. An asynchronous one —

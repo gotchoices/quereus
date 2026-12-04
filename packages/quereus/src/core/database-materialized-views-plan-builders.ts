@@ -37,6 +37,7 @@ import {
 	type MaintenanceStrategy,
 } from '../planner/cost/index.js';
 import { tryResolveBackingHost } from '../runtime/emit/materialized-view-helpers.js';
+import { collectSemanticDependencies } from '../planner/analysis/semantic-dependencies.js';
 import type { CompiledPredicate } from '../vtab/memory/utils/predicate.js';
 import type { MaintainedTableSchema } from '../schema/derivation.js';
 import type { TableSchema } from '../schema/table.js';
@@ -214,9 +215,10 @@ export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: Ma
 	// the host for real, and the maintenance arms re-resolve it per use.
 	const host = tryResolveBackingHost(db, mv);
 	if (host?.requiresReplicableDerivations) {
-		const offendingFn = findNonReplicableFunction(analyzed);
+		const deps = collectSemanticDependencies([analyzed]);
+		const offendingFn = findNonReplicableFunction(deps);
 		if (offendingFn) throw nonReplicableDerivationError(mv.name, offendingFn);
-		const offendingCollation = findNonReplicableCollation(analyzed, mv, db);
+		const offendingCollation = findNonReplicableCollation(deps, mv, db);
 		if (offendingCollation) throw nonReplicableCollationDerivationError(mv.name, offendingCollation);
 	}
 

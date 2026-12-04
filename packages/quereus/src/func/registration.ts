@@ -22,6 +22,8 @@ interface ScalarFuncOptions {
 	/** Whether the function is REPLICABLE — bit-identical across peers/platforms/app
 	 *  versions (stronger than deterministic). See {@link import('../schema/function.js').BaseFunctionSchema.replicable}. */
 	replicable?: boolean;
+	/** Version of the function's semantics. See {@link import('../schema/function.js').BaseFunctionSchema.version}. */
+	version?: string;
 	/** Every call returns a unique value with at least 128 bits of entropy, regardless of
 	 *  arguments (a random id generator). Sets {@link FunctionFlags.FRESH} and clears
 	 *  DETERMINISTIC; contradicts `deterministic: true`, which is rejected. */
@@ -86,6 +88,8 @@ interface TableValuedFuncOptions {
 	/** Whether the function is REPLICABLE — bit-identical across peers/platforms/app
 	 *  versions (stronger than deterministic). See {@link import('../schema/function.js').BaseFunctionSchema.replicable}. */
 	replicable?: boolean;
+	/** Version of the function's semantics. See {@link import('../schema/function.js').BaseFunctionSchema.version}. */
+	version?: string;
 	/** Return type (relation) information */
 	returnType?: RelationType;
 	/** Optional relational / physical property advertisement */
@@ -124,6 +128,8 @@ interface AggregateFuncOptions {
 	/** Whether the function is REPLICABLE — bit-identical across peers/platforms/app
 	 *  versions (stronger than deterministic). See {@link import('../schema/function.js').BaseFunctionSchema.replicable}. */
 	replicable?: boolean;
+	/** Version of the function's semantics. See {@link import('../schema/function.js').BaseFunctionSchema.version}. */
+	version?: string;
 	/** Initial accumulator value */
 	initialValue?: AggValue;
 	/** Optional algebraic structure over the accumulator (merge/negate/decode/decompose).
@@ -395,6 +401,7 @@ export function createScalarFunction(options: ScalarFuncOptions, jsFunc: ScalarF
 		returnType: options.returnType ?? UNKNOWN_SCALAR_RETURN,
 		implementation: jsFunc,
 		replicable: options.replicable,
+		version: options.version,
 		isAsync: options.isAsync,
 		inferReturnType: options.inferReturnType,
 		validateArgTypes: options.validateArgTypes,
@@ -431,6 +438,7 @@ export function createTableValuedFunction(options: TableValuedFuncOptions, jsFun
 		returnType: options.returnType ?? UNDECLARED_RELATION_RETURN,
 		implementation: jsFunc,
 		replicable: options.replicable,
+		version: options.version,
 		relationalAdvertisement: options.relationalAdvertisement
 	});
 }
@@ -459,6 +467,7 @@ export function createIntegratedTableValuedFunction(options: TableValuedFuncOpti
 		returnType: options.returnType ?? UNDECLARED_RELATION_RETURN,
 		implementation: jsFunc,
 		replicable: options.replicable,
+		version: options.version,
 		isIntegrated: true,
 		relationalAdvertisement: options.relationalAdvertisement
 	});
@@ -492,6 +501,7 @@ export function createAggregateFunction(
 		algebra: options.algebra,
 		bindArgs: options.bindArgs,
 		replicable: options.replicable,
+		version: options.version,
 		inferReturnType: options.inferReturnType,
 		validateArgTypes: options.validateArgTypes
 	});

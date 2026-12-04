@@ -121,6 +121,8 @@ Every privileged operation on the maintained table — the maintenance write, th
 
 See [Backing-host capability](mv-backing-host.md) for the member-by-member contract, the store host, and the cross-module atomicity window.
 
+**Derivation stamp.** Every full re-derivation of a maintained table's rows — `create table … maintained as`, `alter table … set maintained as`, and `refresh` (on both of its arms, and through `Database.refreshAllMaterializedViews`) — stages a [derivation stamp](mv-backing-host.md#derivation-stamp) on the backing connection that wrote the rows, so it commits or rolls back with them. The stamp names what the rows were computed from: the canonical definition, the plan's sources and key, and the versions of the application functions, collations and types the body uses. Only a host implementing the two optional stamp methods receives it. The `create materialized view` fill stages none (it writes through `replaceContents`, which voids a stored stamp), and row-time maintenance stages none — it keeps the rows equal to the body, so the stored stamp stays true.
+
 ## DDL statements
 
 A maintained table has two equivalent authoring surfaces — the declared-shape **table form** and the `create materialized view` **sugar** — plus the lifecycle verbs that attach and detach a derivation on an existing table (the [migration pattern's](migration.md) flip and contract phases stand on these). `MAINTAINED`, `MATERIALIZED`, and `REFRESH` are contextual keywords — no new reserved words are introduced.

@@ -27,6 +27,7 @@ import {
 	unlinkCoveredUniqueConstraints,
 	adoptShapeFacts,
 	markForeignKeysUnscanned,
+	stageDerivationStamp,
 } from './materialized-view-helpers.js';
 
 /**
@@ -323,6 +324,7 @@ async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Pro
 	// commit). After registration, so it binds the live record; before the `stale` clear, so
 	// a failure here leaves the MV stale.
 	await db._propagateBulkWriteChanges(live, changes);
+	await stageDerivationStamp(db, live, shape);
 	return { live, reshaped };
 }
 

@@ -34,6 +34,31 @@ function assertValidQuantityDeclaration(type: LogicalType): void {
 	);
 }
 
+/** The engine's own logical types, by identity. An application type registered under one of
+ *  these names is a different object, so it does not count as built-in. */
+const BUILTIN_LOGICAL_TYPES: readonly LogicalType[] = [
+	NULL_TYPE,
+	INTEGER_TYPE,
+	REAL_TYPE,
+	TEXT_TYPE,
+	BLOB_TYPE,
+	BOOLEAN_TYPE,
+	NUMERIC_TYPE,
+	ANY_TYPE,
+	DATE_TYPE,
+	TIME_TYPE,
+	DATETIME_TYPE,
+	TIMESTAMP_TYPE,
+	TIMESPAN_TYPE,
+	JSON_TYPE,
+];
+const BUILTIN_LOGICAL_TYPE_SET: ReadonlySet<LogicalType> = new Set(BUILTIN_LOGICAL_TYPES);
+
+/** True when `type` is one of the engine's own logical types (identity, not name). */
+export function isBuiltinLogicalType(type: LogicalType): boolean {
+	return BUILTIN_LOGICAL_TYPE_SET.has(type);
+}
+
 /**
  * Global type registry that maps type names to logical type definitions.
  *
@@ -48,21 +73,7 @@ class TypeRegistry {
 	private types = new Map<string, LogicalType>();
 
 	constructor() {
-		// Register built-in types
-		this.registerType(NULL_TYPE);
-		this.registerType(INTEGER_TYPE);
-		this.registerType(REAL_TYPE);
-		this.registerType(TEXT_TYPE);
-		this.registerType(BLOB_TYPE);
-		this.registerType(BOOLEAN_TYPE);
-		this.registerType(NUMERIC_TYPE);
-		this.registerType(ANY_TYPE);
-		this.registerType(DATE_TYPE);
-		this.registerType(TIME_TYPE);
-		this.registerType(DATETIME_TYPE);
-		this.registerType(TIMESTAMP_TYPE);
-		this.registerType(TIMESPAN_TYPE);
-		this.registerType(JSON_TYPE);
+		for (const type of BUILTIN_LOGICAL_TYPES) this.registerType(type);
 
 		// Register common aliases
 		// Temporal type aliases

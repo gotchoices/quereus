@@ -108,6 +108,7 @@ export interface RegisterCollationOptions {
 	normalizer?: (s: string) => string;
 	replicable?: boolean;
 	orderPreserving?: boolean;
+	version?: string;
 }
 
 /** One entry in the per-database collation registry. */
@@ -116,6 +117,7 @@ interface CollationEntry {
 	normalizer?: (s: string) => string;
 	replicable?: boolean;
 	orderPreserving?: boolean;
+	version?: string;
 }
 
 /** Parse a comma-separated schema path string into an array of trimmed, non-empty names. */
@@ -244,6 +246,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *  caller can ask whether a resolved schema IS the built-in rather than merely
 	 *  sharing its name. See {@link _isBuiltinFunction}. */
 	private readonly builtinFunctionSchemas = new Set<FunctionSchema>();
+	/** The entries {@link registerDefaultCollations} installed, so a caller can tell the
+	 *  built-in from an application collation registered over a built-in name (`NOCASE`
+	 *  and `RTRIM` may be replaced). See {@link _isBuiltinCollation}. */
+	private readonly builtinCollationEntries = new Set<CollationEntry>();
 	/**
 	 * Per-database latch registry — serializes commit / collapse / consolidate /
 	 * destroy / schema-change work by string key *within this database*. Scoped to
@@ -663,9 +669,15 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		// code-point order IS the order a memcmp of those forms' UTF-8 bytes produces —
 		// see {@link import('../util/comparison.js').compareCodePoints} and
 		// {@link _isCollationOrderPreserving}.
-		this.collations.set('BINARY', { comparator: BINARY_COLLATION, normalizer: BUILTIN_NORMALIZERS.BINARY, replicable: true, orderPreserving: true });
-		this.collations.set('NOCASE', { comparator: NOCASE_COLLATION, normalizer: BUILTIN_NORMALIZERS.NOCASE, replicable: true, orderPreserving: true });
-		this.collations.set('RTRIM',  { comparator: RTRIM_COLLATION,  normalizer: BUILTIN_NORMALIZERS.RTRIM,  replicable: true, orderPreserving: true });
+		const builtins: Array<[string, CollationEntry]> = [
+			['BINARY', { comparator: BINARY_COLLATION, normalizer: BUILTIN_NORMALIZERS.BINARY, replicable: true, orderPreserving: true }],
+			['NOCASE', { comparator: NOCASE_COLLATION, normalizer: BUILTIN_NORMALIZERS.NOCASE, replicable: true, orderPreserving: true }],
+			['RTRIM', { comparator: RTRIM_COLLATION, normalizer: BUILTIN_NORMALIZERS.RTRIM, replicable: true, orderPreserving: true }],
+		];
+		for (const [name, entry] of builtins) {
+			this.collations.set(name, entry);
+			this.builtinCollationEntries.add(entry);
+		}
 		log("Default collations registered (BINARY, NOCASE, RTRIM)");
 	}
 
@@ -1796,9 +1808,12 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * Registers a user-defined scalar function.
 	 *
 	 * @param name The name of the SQL function.
-	 * @param options Configuration: { numArgs: number, deterministic?: boolean, fresh?: boolean, flags?: number }.
+	 * @param options Configuration: { numArgs: number, deterministic?: boolean, replicable?: boolean,
+	 *   version?: string, fresh?: boolean, flags?: number }.
 	 *   `fresh: true` declares every call unique with at least 128 bits of entropy (see
 	 *   `FunctionFlags.FRESH`); combining it with `deterministic: true` throws a MisuseError.
+	 *   `version` names the function's current semantics, so a maintained table calling it can
+	 *   keep its stored rows across sessions; see `BaseFunctionSchema.version`.
 	 * @param func The JavaScript function implementation.
 	 */
 	createScalarFunction(
@@ -1807,6 +1822,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			numArgs: number;
 			deterministic?: boolean;
 			replicable?: boolean;
+			version?: string;
 			fresh?: boolean;
 			flags?: number;
 			hidden?: boolean;
@@ -1821,7 +1837,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		const schema = createScalarFunction(
 			{
 				name, numArgs: options.numArgs, flags, deterministic: options.deterministic, fresh: options.fresh,
-				replicable: options.replicable, hidden: options.hidden,
+				replicable: options.replicable, version: options.version, hidden: options.hidden,
 			},
 			func
 		);
@@ -1835,7 +1851,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * Registers a user-defined aggregate function.
 	 *
 	 * @param name The name of the SQL function.
-	 * @param options Configuration: { numArgs: number, flags?: number, initialState?: unknown }.
+	 * @param options Configuration: { numArgs: number, flags?: number, replicable?: boolean,
+	 *   version?: string, initialState?: unknown }. Without `flags` the aggregate is registered
+	 *   without `FunctionFlags.DETERMINISTIC`, which leaves a maintained table calling it without
+	 *   a derivation stamp; `version` is described on `BaseFunctionSchema.version`.
 	 * @param stepFunc The function called for each row (accumulator, ...args) => newAccumulator.
 	 * @param finalFunc The function called at the end (accumulator) => finalResult.
 	 */
@@ -1845,6 +1864,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			numArgs: number;
 			flags?: number;
 			replicable?: boolean;
+			version?: string;
 			initialState?: unknown;
 		},
 		stepFunc: (acc: unknown, ...args: SqlValue[]) => unknown,
@@ -1855,7 +1875,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		const flags = options.flags ?? FunctionFlags.UTF8;
 
 		const schema = createAggregateFunction(
-			{ name, numArgs: options.numArgs, flags, replicable: options.replicable, initialValue: options.initialState },
+			{ name, numArgs: options.numArgs, flags, replicable: options.replicable, version: options.version, initialValue: options.initialState },
 			stepFunc,
 			finalFunc
 		);
@@ -2002,7 +2022,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * @param name The name of the collation sequence (case-insensitive).
 	 * @param func The comparison function (a, b) => number (-1, 0, 1).
 	 * @param optionsOrNormalizer Either a bare key normalizer (the legacy positional
-	 *   form) or an options object `{ normalizer?, replicable?, orderPreserving? }`:
+	 *   form) or an options object `{ normalizer?, replicable?, orderPreserving?, version? }`:
 	 *   - `normalizer` — a function whose output equality partitions strings into the
 	 *     same equivalence classes as `func` (modulo total ordering). Required to make
 	 *     this collation usable as the key for a compound index; ORDER BY / standalone
@@ -2022,6 +2042,12 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *     plus a comparator-accurate residual filter (correct, just slower). Defaults to
 	 *     `false` — correctness over speed for a custom collation (built-ins auto-qualify).
 	 *     See {@link _isCollationOrderPreserving}.
+	 *   - `version` — assert the comparator's and normalizer's results stay the same while this
+	 *     string is unchanged; change it whenever they change. Weaker than `replicable` (which
+	 *     says they never change) and does not satisfy a replicating host's gate. A maintained
+	 *     table whose body or key uses a custom collation carrying neither has no derivation
+	 *     stamp, so a storage module recomputes its rows every session
+	 *     (docs/mv-backing-host.md § Derivation stamp).
 	 * @example
 	 * // Example: Create a custom collation for phone numbers
 	 * db.registerCollation('PHONENUMBER', (a, b) => {
@@ -2077,12 +2103,14 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		let normalizer: ((s: string) => string) | undefined;
 		let replicable = false;
 		let orderPreserving = false;
+		let version: string | undefined;
 		if (typeof optionsOrNormalizer === 'function') {
 			normalizer = optionsOrNormalizer;
 		} else if (typeof optionsOrNormalizer === 'object' && optionsOrNormalizer !== null) {
 			normalizer = optionsOrNormalizer.normalizer;
 			replicable = optionsOrNormalizer.replicable === true;
 			orderPreserving = optionsOrNormalizer.orderPreserving === true;
+			version = optionsOrNormalizer.version;
 		} else if (optionsOrNormalizer !== undefined) {
 			throw new MisuseError('registerCollation: normalizer must be a function when supplied');
 		}
@@ -2102,6 +2130,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		if (normalizer !== undefined) entry.normalizer = normalizer;
 		if (replicable) entry.replicable = true;
 		if (orderPreserving) entry.orderPreserving = true;
+		if (version !== undefined) entry.version = version;
 		this.collations.set(upperName, entry);
 		log('Registered collation: %s%s%s%s', upperName,
 			normalizer !== undefined ? ' (with normalizer)' : '',
@@ -2296,6 +2325,22 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *  `requiresReplicableDerivations`. */
 	_isCollationReplicable(name: string): boolean {
 		return this.collations.get(normalizeCollationName(name))?.replicable === true;
+	}
+
+	/** @internal The `version` the named collation was registered with, or `undefined` when it
+	 *  carries none or is not registered. Read by the derivation stamp
+	 *  (`schema/derivation-stamp.ts`). */
+	_collationVersion(name: string): string | undefined {
+		return this.collations.get(normalizeCollationName(name))?.version;
+	}
+
+	/** @internal True iff the named collation is still the built-in this database registered
+	 *  (BINARY, NOCASE, RTRIM) — not an application collation registered over a built-in name.
+	 *  Identity-based, like {@link _isBuiltinFunction}. Read by the derivation stamp, whose
+	 *  built-in semantics edition covers only the engine's own collations. */
+	_isBuiltinCollation(name: string): boolean {
+		const entry = this.collations.get(normalizeCollationName(name));
+		return entry !== undefined && this.builtinCollationEntries.has(entry);
 	}
 
 	/** @internal True iff the named collation is asserted ORDER-PRESERVING: for all strings
@@ -2590,9 +2635,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/**
 	 * @internal {@link getPlan}, also returning the build's schema dependencies — what a
 	 * caller needs to learn which objects the build resolved but the optimized tree no
-	 * longer names (an inlined view body records a `view_read` there and leaves no node).
+	 * longer names (an inlined view body records a `view_read` there and leaves no node) —
+	 * and the built plan before optimization, which still holds every call constant folding
+	 * replaced with its value.
 	 */
-	_getPlanWithDependencies(sqlOrAst: string | AST.AstNode, schemaPath?: string[]): { plan: PlanNode; schemaDependencies: BuildTimeDependencyTracker } {
+	_getPlanWithDependencies(sqlOrAst: string | AST.AstNode, schemaPath?: string[]): { plan: PlanNode; builtPlan: PlanNode; schemaDependencies: BuildTimeDependencyTracker } {
 		this.checkOpen();
 
 		let ast: AST.AstNode;
@@ -2614,9 +2661,9 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 
 		const { plan, schemaDependencies } = this._buildPlan([ast as AST.Statement], undefined, schemaPath);
 
-		if (plan.statements.length === 0) return { plan, schemaDependencies }; // No-op for this AST
+		if (plan.statements.length === 0) return { plan, builtPlan: plan, schemaDependencies }; // No-op for this AST
 
-		return { plan: this.optimizer.optimize(plan, this) as BlockNode, schemaDependencies };
+		return { plan: this.optimizer.optimize(plan, this) as BlockNode, builtPlan: plan, schemaDependencies };
 	}
 
 	/**
@@ -3410,6 +3457,23 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *  clears `derivation.stale` afterwards must not. */
 	public registerMaterializedView(mv: MaintainedTableSchema, options?: RegisterMaterializedViewOptions): boolean {
 		return this.materializedViewManager.registerMaterializedView(mv, options);
+	}
+
+	/**
+	 * True when the engine is keeping the maintained table `schemaName.tableName` equal to its
+	 * body in this Database right now: the table is declared here, its derivation is attached,
+	 * and it is not stale — so every write to its sources is maintained into it. False for a
+	 * table that is not maintained, not declared in this session yet, or stale (a source
+	 * change released its maintenance; `refresh` restores it).
+	 *
+	 * For backing-host modules that keep a derivation stamp: a write to a source or to the
+	 * backing while this is false means the stored rows may no longer equal the body, so the
+	 * module voids the stored stamp at that commit (docs/mv-backing-host.md § Derivation
+	 * stamp). The engine marks a table stale before the write that caused it reaches the
+	 * module, so asking at commit time sees the stale state.
+	 */
+	public isMaintenanceLive(schemaName: string, tableName: string): boolean {
+		return this.materializedViewManager.hasRowTimePlan(schemaName, tableName);
 	}
 
 	/** @internal Detach an MV's row-time maintenance plan (DROP path). */

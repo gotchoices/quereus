@@ -1136,6 +1136,8 @@ The type registry is **process-wide**: `Database.registerType` (and a plugin's `
 
 A declared type name may carry a parameter list — `measure(3)`, `measure(10, 2)` — and resolves to the registered base name (`MEASURE`). The parameters are kept in `ColumnSchema.declaredType` but have no effect on the type; restrictions such as precision belong in CHECK constraints.
 
+A custom type may set `version`, a string that asserts its behaviour (parse, compare, serialize, …) stays the same while the string is unchanged; change it whenever that behaviour changes. A maintained table whose body or output uses a custom type needs it to have a [derivation stamp](mv-backing-host.md#derivation-stamp) — without one, a storage module that keeps stamps recomputes the table's rows on every open. The built-in types need none. A type spread from a built-in (`{ ...REAL_TYPE, name: 'LENGTH' }`) is a custom type and needs its own `version`.
+
 ### Using Custom Types
 
 ```sql

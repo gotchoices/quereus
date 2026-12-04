@@ -1682,7 +1682,7 @@ db.registerCollation(
   func: CollationFunction,
   optionsOrNormalizer?:
     | ((s: string) => string)
-    | { normalizer?: (s: string) => string; replicable?: boolean; orderPreserving?: boolean },
+    | { normalizer?: (s: string) => string; replicable?: boolean; orderPreserving?: boolean; version?: string },
 ): void;
 
 // Resolve a name to its function. Throws `no such collation sequence: <name>` if unregistered.

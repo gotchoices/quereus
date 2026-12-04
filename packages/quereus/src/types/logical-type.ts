@@ -59,6 +59,14 @@ export interface LogicalType {
 	name: string;
 	/** Physical storage representation */
 	physicalType: PhysicalType;
+	/**
+	 * Asserts the type's behaviour (parse, compare, serialize, …) stays the same while this
+	 * string is unchanged; change it whenever that behaviour changes. A maintained table whose
+	 * body or output uses an application type without a version has no derivation stamp, so a
+	 * storage module recomputes its rows every session (docs/mv-backing-host.md § Derivation
+	 * stamp). The built-in types need none: the engine's built-in semantics edition covers them.
+	 */
+	version?: string;
 
 	// Validation
 	/** Check if value is valid for this type */
