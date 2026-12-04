@@ -12,6 +12,13 @@ files:
   - docs/mv-schema-change.md (staleness causes, including § A source's verification change and § Body-function drift)
   - docs/module-capabilities.md (§ Constraint verification state)
 ----
+<!-- resume-note -->
+RESUME: A prior agent run on this ticket did not complete.
+  Prior run: 2026-12-04T22:14:51.390Z (agent: claude)
+  Log file: C:\Projects\Quereus\tickets\.logs\maintained-table-adopts-a-vouched-backing.plan.2026-12-04T22-14-51-390Z.log
+Read the log to see what was done. Resume where it left off.
+If the prior run hit a timeout or repeated error, be cautious not to rush into the same situation.
+<!-- /resume-note -->
 
 # A maintained table adopts a backing that vouches for its rows
 
