@@ -56,6 +56,8 @@ export interface MaterializedViewManagerContext {
 	/** Backing-connection resolution for row-time write-through (see {@link MaterializedViewManager.getBackingConnection}). */
 	getConnectionsForTable(tableName: string): VirtualTableConnection[];
 	registerConnection(connection: VirtualTableConnection): Promise<void>;
+	/** Marks a resolved backing connection so the coordinated commit reaches it after its sources. */
+	_markBackingConnection(connection: VirtualTableConnection): void;
 
 	/** Transaction change-log recording — mirrors the `Database._record*` surface the DML
 	 *  boundary uses for user writes. The manager records each REALIZED maintenance delta

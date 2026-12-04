@@ -321,6 +321,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		return this.deferredConstraints;
 	}
 
+	/** @internal See `TransactionManagerContext.orderBackingConnectionsForCommit`. */
+	orderBackingConnectionsForCommit(connections: readonly VirtualTableConnection[]): VirtualTableConnection[] {
+		return this.materializedViewManager.orderBackingConnectionsForCommit(connections);
+	}
+
 	// ============================================================================
 	// AssertionEvaluatorContext Implementation
 	// ============================================================================
@@ -2847,6 +2852,15 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 */
 	async _commitConnectionEarly(connection: VirtualTableConnection, onCommitted?: () => void): Promise<void> {
 		await this.transactionManager.commitConnectionEarly(connection, onCommitted);
+	}
+
+	/**
+	 * @internal Records a registered connection as a maintained table's backing connection,
+	 * which the coordinated commit reaches after every other connection. Called wherever the
+	 * engine resolves one (`getBackingConnection`). See `TransactionManager.markBackingConnection`.
+	 */
+	_markBackingConnection(connection: VirtualTableConnection): void {
+		this.transactionManager.markBackingConnection(connection);
 	}
 
 	/**

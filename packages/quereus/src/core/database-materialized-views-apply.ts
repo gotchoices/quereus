@@ -288,8 +288,9 @@ export function backingHost(ctx: MaterializedViewManagerContext, backing: TableS
  * matched among the Database's registered connections by
  * {@link BackingHost.ownsConnection}, which is pinned to the live backing
  * incarnation; a freshly created connection is registered with the Database so
- * the coordinated commit/rollback covers its pending state in lockstep with the
- * source write.
+ * the coordinated commit/rollback covers its pending state with the source write.
+ * Either way the connection is marked as a backing connection, which the
+ * coordinated commit reaches after the connections its sources write through.
  *
  * When an optional per-statement {@link BackingConnectionCache} is supplied, the
  * scan over the Database's active connections (the dominant per-row cost on a bulk
@@ -309,14 +310,14 @@ export async function getBackingConnection(
 	const cacheKey = qualifiedName.toLowerCase();
 	const cached = cache?.get(cacheKey);
 	if (cached) return cached;
-	for (const c of ctx.getConnectionsForTable(qualifiedName)) {
-		if (host.ownsConnection(c)) {
-			cache?.set(cacheKey, c);
-			return c;
-		}
+	let conn = ctx.getConnectionsForTable(qualifiedName).find(c => host.ownsConnection(c));
+	if (!conn) {
+		conn = host.connect();
+		await ctx.registerConnection(conn);
 	}
-	const conn = host.connect();
-	await ctx.registerConnection(conn);
+	// Marked on reuse too: the memory host's backing connection can be the one a `select`
+	// from the table registered.
+	ctx._markBackingConnection(conn);
 	cache?.set(cacheKey, conn);
 	return conn;
 }

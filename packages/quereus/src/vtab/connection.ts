@@ -29,7 +29,10 @@ export interface VirtualTableConnection {
 	 * When true, this connection is the primary/covering connection for the table —
 	 * it coordinates all transaction semantics (including over underlying sub-connections).
 	 * Used by DeferredConstraintQueue to prefer this connection when multiple connections
-	 * match the same table name.
+	 * match the same table name, and by the coordinated commit, which commits covering
+	 * connections before every other: a covering connection's commit may write into another
+	 * module's tables (the isolation wrapper's flush), whose connections must still be open
+	 * to take those rows into the same commit.
 	 */
 	readonly isCovering?: boolean;
 

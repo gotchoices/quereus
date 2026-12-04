@@ -373,8 +373,12 @@ stack — hands back a handle indistinguishable from the writer's).
 
 The database drives commit as a **sequential loop over registered connections**, and the
 isolation layer registers **one covering connection per table**. So a transaction that wrote
-to *N* tables has *N* connections in that loop. To keep a multi-table commit atomic, the flush
-does **not** run per connection; instead the **first** connection's commit drives one
+to *N* tables has *N* connections in that loop. The database commits covering connections
+(`isCovering`) before every other connection, so the first connection the loop reaches is
+the flush, and the underlying module's own connections (and any maintained-table backing
+connections, which commit last) are still open to take the flushed rows into the same
+underlying commit. To keep a multi-table commit atomic, the flush
+does **not** run per connection; instead the **first** covering connection's commit drives one
 transaction-wide, two-phase flush across **every** overlay the db-transaction staged
 (`IsolationModule.commitConnectionOverlays`), and clears them all — so the remaining
 connections in the loop find their overlay already gone and no-op. (Earlier, each connection

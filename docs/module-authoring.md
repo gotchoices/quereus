@@ -665,7 +665,11 @@ the privileged per-table surface the engine drives MV maintenance through:
   incarnation's connections.
 - `connect()` — a fresh `VirtualTableConnection`; the engine registers it so
   coordinated commit/rollback (savepoint replay included) covers its pending
-  state in lockstep with the source write.
+  state with the source write. At commit the engine calls a backing
+  connection's `commit()` only after every covering and ordinary connection
+  has committed, and after the backings of the maintained tables it reads, so
+  every source write the backing derives from has reached its module's
+  `commit()` first.
 - `applyMaintenance(conn, ops)` — apply an ordered `MaintenanceOp` batch
   (`delete-key` / `upsert` / `delete-by-prefix` / `replace-all`) to `conn`'s
   **pending** transaction state, bypassing user-DML read-only enforcement while

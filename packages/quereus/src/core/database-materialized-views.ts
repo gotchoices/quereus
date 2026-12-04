@@ -48,6 +48,7 @@ import { captureBodyFunctions, detectBodyFunctionDrift } from '../planner/analys
 import { isBodyIrrelevantTableChange, tryRecompileMaterializedViewLive } from '../runtime/emit/materialized-view-helpers.js';
 import { buildDerivedRowValidator, makePoisonedDerivedRowValidator } from './derived-row-validator.js';
 import type { BackingRowChange } from '../vtab/backing-host.js';
+import type { VirtualTableConnection } from '../vtab/connection.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../util/comparison.js';
 import type { MaintainedTableSchema } from '../schema/derivation.js';
 import type { FunctionSchema } from '../schema/function.js';
@@ -601,6 +602,21 @@ export class MaterializedViewManager {
 			);
 		}
 		return order;
+	}
+
+	/**
+	 * Backing connections sorted into {@link materializedViewRefreshOrder} by the qualified
+	 * table name each was registered under, so a backing another maintained table reads
+	 * commits before the backing reading it. The sort is stable: ties keep input order, and
+	 * a connection whose name is no maintained table (dropped inside the transaction) sorts
+	 * after every one that is.
+	 */
+	orderBackingConnectionsForCommit(connections: readonly VirtualTableConnection[]): VirtualTableConnection[] {
+		const rank = new Map<string, number>();
+		this.materializedViewRefreshOrder().forEach((mv, index) => rank.set(mvKey(mv.schemaName, mv.name), index));
+		const rankOf = (connection: VirtualTableConnection): number =>
+			rank.get(connection.tableName.toLowerCase()) ?? rank.size;
+		return [...connections].sort((a, b) => rankOf(a) - rankOf(b));
 	}
 
 	/* ──────────────────── coarsening collision telemetry ──────────────────── */

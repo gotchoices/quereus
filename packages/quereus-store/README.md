@@ -588,7 +588,12 @@ accumulates all of their stores' ops in one coordinator. Because the engine
 commits virtual-table connections **sequentially** and the coordinator's
 `commit()`/`rollback()` are **idempotent**, the first connection to commit
 flushes **every** touched store of **every** table the transaction wrote; the
-remaining connections no-op.
+remaining connections no-op. Under the isolation wrapper (`createIsolatedStoreModule`)
+the engine commits the wrapper's covering connections before every other, so that
+first commit is the wrapper's flush: it applies the staged rows to the still-open
+coordinator and commits them together with anything already queued there — a
+maintained table's backing ops included (see [`docs/mv-backing-host.md` § The store
+host](../../docs/mv-backing-host.md#the-store-host-using-store)).
 
 `TransactionCoordinator.commit()` thus writes each table's data store and each of
 its secondary-index stores. By default it writes **one `KVStore.batch()` per

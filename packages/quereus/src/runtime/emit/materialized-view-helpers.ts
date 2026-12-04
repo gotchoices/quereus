@@ -30,11 +30,11 @@ import type { ResolveObjectRef, TableRenameTarget } from '../../schema/rename-re
 import type { ResolveColumnInSource } from '../../schema/rename-rewriter.js';
 import { createLogger } from '../../common/logger.js';
 import type { BackingHost, BackingRowChange } from '../../vtab/backing-host.js';
-import type { VirtualTableConnection } from '../../vtab/connection.js';
 import type { AnyVirtualTableModule, SchemaChangeInfo } from '../../vtab/module.js';
 import { carryConstraintVerification } from '../../schema/constraint-verification.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../../util/comparison.js';
 import type { CollationResolver } from '../../types/logical-type.js';
+import { getBackingConnection } from '../../core/database-materialized-views-apply.js';
 
 const log = createLogger('runtime:emit:materialized-view');
 const warnLog = log.extend('warn');
@@ -985,22 +985,6 @@ function assertRefreshRowsAreSet(
 }
 
 /**
- * Resolve (or lazily create + register) the table's backing connection for the
- * current transaction — the same discipline as the maintenance manager's
- * `getBackingConnection`, so the reconcile's pending writes ride the
- * coordinated commit in lockstep with the statement, and a `select` from the
- * table inside the same transaction observes them (reads-own-writes).
- */
-async function resolveAttachConnection(db: Database, host: BackingHost, qualifiedName: string): Promise<VirtualTableConnection> {
-	for (const c of db.getConnectionsForTable(qualifiedName)) {
-		if (host.ownsConnection(c)) return c;
-	}
-	const conn = host.connect();
-	await db.registerConnection(conn);
-	return conn;
-}
-
-/**
  * Whether `mt` declares ≥1 constraint the {@link rebuildBacking} refresh path must
  * validate over the recomputed row set — the same predicate
  * {@link validateDeclaredConstraintsOverContents} gates on: any CHECK whose op-mask
@@ -1458,7 +1442,7 @@ export async function attachMaintainedDerivation(
 			);
 		}
 
-		const conn = await resolveAttachConnection(db, host, `${schemaName}.${name}`);
+		const conn = await getBackingConnection(db, host, `${schemaName}.${name}`);
 		changes = await host.applyMaintenance(conn, [{ kind: 'replace-all', rows }]);
 		// Declared CHECK / child-side FK over the reconciled (derived) row set —
 		// inside this try so a violation restores the prior record; the pending
@@ -1927,7 +1911,7 @@ export async function rebuildBacking(
 	}));
 	assertRefreshRowsAreSet(rows, shapePk, db.getCollationResolver(), mv.schemaName, mv.name);
 
-	const conn = await resolveAttachConnection(db, host, `${mv.schemaName}.${mv.name}`);
+	const conn = await getBackingConnection(db, host, `${mv.schemaName}.${mv.name}`);
 	const changes = await host.applyMaintenance(conn, [{ kind: 'replace-all', rows }]);
 	if (isMaintainedTable(backing) && hasApplicableConstraints(db, backing)) {
 		// On the reshape arm `validationColumns` carries the attributes the reshape is

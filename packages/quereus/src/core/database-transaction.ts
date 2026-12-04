@@ -53,6 +53,11 @@ export interface TransactionManagerContext {
 	/** Called when work of the open transaction is undone: a rollback, a failed commit,
 	 *  or a `rollback to savepoint`. Bookkeeping only — errors are logged, never thrown. */
 	transactionRolledBack(): void;
+	/** Maintained-table backing connections in the order they commit: a backing another
+	 *  maintained table reads ahead of the backing reading it. Ties, and connections whose
+	 *  table is not a maintained table (dropped in the transaction), keep input order, the
+	 *  latter after the former. Throws on a dependency cycle (an impossible state). */
+	orderBackingConnectionsForCommit(connections: readonly VirtualTableConnection[]): VirtualTableConnection[];
 }
 
 /**
@@ -143,6 +148,12 @@ export class TransactionManager {
 	 * open stays in the set but is filtered out by {@link openParticipants}.
 	 */
 	private readonly openConnections = new Set<VirtualTableConnection>();
+	/**
+	 * Connections the engine has resolved as a maintained table's backing connection
+	 * ({@link markBackingConnection}); they commit after every other connection. Kept
+	 * across transactions, as the connections are.
+	 */
+	private readonly backingConnections = new WeakSet<VirtualTableConnection>();
 	/**
 	 * True for the whole of {@link commitTransaction} and {@link rollbackTransaction}:
 	 * assertion and deferred-constraint evaluation, the commit loop, post-commit
@@ -314,22 +325,60 @@ export class TransactionManager {
 		}
 	}
 
+	/**
+	 * Records `connection` as a maintained table's backing connection, so the commit loop
+	 * reaches it after every source connection ({@link commitOrder}). Idempotent.
+	 */
+	markBackingConnection(connection: VirtualTableConnection): void {
+		this.backingConnections.add(connection);
+	}
+
 	/** The registered connections that are open, in registration order. */
 	private openParticipants(): VirtualTableConnection[] {
 		return this.ctx.getAllConnections().filter(connection => this.openConnections.has(connection));
 	}
 
 	/**
-	 * Commits each open participant in turn — sequentially, to avoid races with
-	 * layer promotion. A connection leaves the open set when its commit resolves.
-	 * One whose commit rejects stays in it, so the caller's rollback reaches that
-	 * connection and those not yet committed, and none that already committed.
+	 * The order the commit loop reaches the open participants in (docs/mv-backing-host.md
+	 * § Cross-module atomicity), registration order within each tier:
+	 *
+	 * 1. covering connections — their commit writes into other modules' tables, which must
+	 *    still be open to take those rows into the same commit;
+	 * 2. ordinary connections;
+	 * 3. backing connections, in source-dependency order — so every source write a backing
+	 *    derives from has been committed before the backing connection's commit runs.
+	 *
+	 * A backing connection that is also covering goes in tier 3: its own table's rows are
+	 * derived from the sources the earlier tiers commit.
+	 */
+	private commitOrder(participants: readonly VirtualTableConnection[]): VirtualTableConnection[] {
+		const covering: VirtualTableConnection[] = [];
+		const ordinary: VirtualTableConnection[] = [];
+		const backing: VirtualTableConnection[] = [];
+		for (const connection of participants) {
+			if (this.backingConnections.has(connection)) backing.push(connection);
+			else if (connection.isCovering) covering.push(connection);
+			else ordinary.push(connection);
+		}
+		// NOTE: computes the catalog-wide MV dependency order on every commit with ≥2 open backings; if catalogs with many maintained tables show it in profiles, cache the order and invalidate on schema change.
+		const orderedBacking = backing.length > 1 ? this.ctx.orderBackingConnectionsForCommit(backing) : backing;
+		return [...covering, ...ordinary, ...orderedBacking];
+	}
+
+	/**
+	 * Commits each open participant in turn, in {@link commitOrder} — sequentially, to
+	 * avoid races with layer promotion. The order is computed before the first commit, so
+	 * an error computing it leaves every connection open for the caller's rollback. A
+	 * connection leaves the open set when its commit resolves. One whose commit rejects
+	 * stays in it, so the caller's rollback reaches that connection and those not yet
+	 * committed, and none that already committed.
 	 */
 	private async commitOpenConnections(): Promise<void> {
+		const order = this.commitOrder(this.openParticipants());
 		// Relaxes layer validation for sibling layers while the loop runs.
 		this.inCoordinatedCommit = true;
 		try {
-			for (const connection of this.openParticipants()) {
+			for (const connection of order) {
 				try {
 					await connection.commit();
 				} catch (error) {
@@ -425,7 +474,8 @@ export class TransactionManager {
 
 			// Materialized views are NOT a post-commit consumer: each is row-time
 			// maintained synchronously at the DML boundary, so its backing table is
-			// already current and committed in lockstep with the source write.
+			// already current, and its connection committed after the source write's
+			// (commitOrder).
 		} catch (e) {
 			// A failed assertion, deferred constraint or connection commit: roll back
 			// what is still open. Connections that already committed stay committed.

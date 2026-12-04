@@ -678,14 +678,16 @@ maintenance a schema change detached (MV-022), never to schedule freshness.
 
 - code: `packages/quereus/src/core/database-materialized-views.ts` — `maintainRowTime`
 - code: `packages/quereus/src/vtab/backing-host.ts` — `applyMaintenance`
+- code: `packages/quereus/src/core/database-transaction.ts` — `commitOrder`
 - guard: `packages/quereus/test/mv-backing-module.spec.ts` — `a transaction rollback reverts the mem2 backing in lockstep with the source`
 - doc: [Materialized-View Maintenance § Synchronous, transactional, per-statement](mv-maintenance.md#synchronous-transactional-per-statement)
 
 Maintenance is driven from the runtime DML write boundary and writes the backing
 connection's *pending* transaction state, so the backing delta commits and rolls back in
-lockstep with the source write under the Database's coordinated commit. There is no
-post-commit window, no asynchronous drift, and therefore no divergence-detection or
-self-heal machinery anywhere in the subsystem. A maintenance failure fails the source
+lockstep with the source write under the Database's coordinated commit, where backing
+connections commit last, in source-dependency order.
+There is no post-commit window, no asynchronous drift, and therefore no divergence-detection
+or self-heal machinery anywhere in the subsystem. A maintenance failure fails the source
 statement.
 
 ### MV-003 — Inverse-projection maintenance applies per row, immediately

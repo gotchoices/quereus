@@ -39,8 +39,12 @@
  * `applyMaintenance` writes the connection's PENDING transaction state;
  * commit/rollback ride the registered {@link VirtualTableConnection}'s
  * `begin/commit/rollback/savepoint` surface (already generic), so the backing
- * delta commits/rolls-back in lockstep with the source write under the
- * Database's coordinated commit.
+ * delta commits/rolls-back with the source write under the Database's
+ * coordinated commit. A host may rely on the commit order: every covering and
+ * ordinary connection commits before any backing connection, and backings
+ * commit in source-dependency order, so every source write a backing derives
+ * from has reached its module's `commit()` before the backing connection's
+ * `commit()` is called (docs/mv-backing-host.md § Contract highlights).
  *
  * ## Read-only to user DML — engine-owned
  *
