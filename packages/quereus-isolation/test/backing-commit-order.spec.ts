@@ -90,6 +90,28 @@ describe('commit order of covering, ordinary and backing connections', () => {
 		expect(await rowsOf('d')).to.deep.equal([{ id: 1, v: 'a' }]);
 	});
 
+	it('a table whose derivation was dropped commits before a maintained table reading it', async () => {
+		await db.exec('create table src (id integer primary key, v text) using isolated');
+		await db.exec('create table mt (id integer primary key, v text) using isolated maintained as select id, v from src');
+		// Resolves mt's memory connection as its backing; the connection outlives the derivation.
+		await db.exec("insert into src values (1, 'a')");
+		await db.exec('alter table mt drop maintained');
+		await db.exec('create table x (id integer primary key, v text) using isolated maintained as select id, v from mt');
+
+		await db.exec('begin');
+		await db.exec("insert into mt values (2, 'b')");
+		const registered = internal.getAllConnections();
+		const xBacking = ownedBy(backingHost('x'));
+		const mtUnderlying = registered.filter(c => !c.isCovering && c.tableName.toLowerCase() === 'main.mt');
+		expect(mtUnderlying, "mt's memory connection takes part").to.have.length(1);
+
+		const order = recordCommitOrder(registered);
+		await db.exec('commit');
+
+		expect(order.indexOf(mtUnderlying[0]), 'mt before the backing derived from it').to.be.lessThan(order.indexOf(xBacking));
+		expect(await rowsOf('x')).to.deep.equal([{ id: 1, v: 'a' }, { id: 2, v: 'b' }]);
+	});
+
 	async function rowsOf(table: string): Promise<unknown[]> {
 		const rows: unknown[] = [];
 		for await (const row of db.eval(`select id, v from ${table}`)) rows.push(row);

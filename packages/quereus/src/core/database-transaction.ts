@@ -149,11 +149,13 @@ export class TransactionManager {
 	 */
 	private readonly openConnections = new Set<VirtualTableConnection>();
 	/**
-	 * Connections the engine has resolved as a maintained table's backing connection
-	 * ({@link markBackingConnection}); they commit after every other connection. Kept
-	 * across transactions, as the connections are.
+	 * Connections the engine has resolved as a maintained table's backing connection in
+	 * this transaction ({@link markBackingConnection}); they commit after every other
+	 * connection. Emptied when a transaction ends, as {@link openConnections} is: a
+	 * connection outlives its table's derivation (`alter table … drop maintained`), and a
+	 * stale mark would commit that now-plain table after the maintained tables reading it.
 	 */
-	private readonly backingConnections = new WeakSet<VirtualTableConnection>();
+	private readonly backingConnections = new Set<VirtualTableConnection>();
 	/**
 	 * True for the whole of {@link commitTransaction} and {@link rollbackTransaction}:
 	 * assertion and deferred-constraint evaluation, the commit loop, post-commit
@@ -415,6 +417,7 @@ export class TransactionManager {
 		this.transactionSource = null;
 		this.closingTransaction = false;
 		this.openConnections.clear();
+		this.backingConnections.clear();
 		this.clearChangeLog();
 		this.undoLayers = [[]];
 	}
