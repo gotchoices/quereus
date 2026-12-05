@@ -3,12 +3,14 @@ import { Database } from '../src/index.js';
 import { computeDerivationStamp } from '../src/schema/derivation-stamp.js';
 import { deriveBackingShape } from '../src/runtime/emit/materialized-view-helpers.js';
 import { astToString } from '../src/emit/ast-stringify.js';
-import { StampKeepingMemoryModule } from './util/stamp-keeping-module.js';
+import type { SqlValue } from '../src/common/types.js';
+import { StampDisk, StampKeepingMemoryModule } from './util/stamp-keeping-module.js';
 
 /**
  * The derivation stamp (docs/mv-backing-host.md § Derivation stamp): what a maintained table's
  * stored rows were computed from, staged on the backing connection by every full re-derivation
- * so a storage module can reuse the rows on a later open.
+ * so a storage module can reuse the rows on a later open — which `create table … maintained as`
+ * does when the stored stamp matches (§ Adopt on create).
  */
 
 /** The stamp of maintained table `name`, computed the way the attach path computes it. */
@@ -68,6 +70,22 @@ describe('Derivation stamp', () => {
 			expect(after).to.not.equal(before);
 		});
 
+		it('changes when the declaration of a source the body only filters on changes', async () => {
+			// The output shape is the same under both collations; only the source's declaration differs.
+			const stamps: (string | undefined)[] = [];
+			for (const collation of ['binary', 'nocase']) {
+				const db = new Database();
+				dbs.push(db);
+				await db.exec(`
+					create table s (id integer primary key, v text collate ${collation});
+					create materialized view m as select id from s where v = 'a';
+				`);
+				stamps.push(stampOf(db, 'm'));
+			}
+			expect(stamps[0]).to.be.a('string');
+			expect(stamps[1]).to.be.a('string').and.not.equal(stamps[0]);
+		});
+
 		it('names a function that constant folding evaluated away', async () => {
 			// `f(1)` is folded to a literal in the optimized plan; the rows still hold its value.
 			const db = await open(d => d.createScalarFunction('f', { numArgs: 1, deterministic: true }, x => Number(x) + 1));
@@ -101,6 +119,116 @@ describe('Derivation stamp', () => {
 			const reattached = module.committedStamps.get('main.m');
 			expect(reattached).to.be.a('string');
 			expect(reattached).to.not.equal(created);
+		});
+	});
+
+	describe('adopt on create (reopen over stored rows)', () => {
+		const calls = { f: 0, g: 0 };
+		const open: Database[] = [];
+		afterEach(async () => { await Promise.all(open.splice(0).map(db => db.close())); });
+
+		/** A Database over `disk`, with the counted body functions at `version`. `g` adds `offset`. */
+		function reopen(disk: StampDisk, version = '1', offset = 1): { db: Database; module: StampKeepingMemoryModule } {
+			const db = new Database();
+			open.push(db);
+			const module = new StampKeepingMemoryModule(disk);
+			db.registerModule('stamped', module);
+			db.createScalarFunction('f', { numArgs: 1, deterministic: true, version: '1' }, x => { calls.f++; return Number(x) + 1; });
+			db.createScalarFunction('g', { numArgs: 1, deterministic: true, version }, x => { calls.g++; return Number(x) + offset; });
+			calls.f = 0;
+			calls.g = 0;
+			return { db, module };
+		}
+
+		async function rows(db: Database, sql: string): Promise<Record<string, SqlValue>[]> {
+			const out: Record<string, SqlValue>[] = [];
+			for await (const row of db.eval(sql)) out.push(row);
+			return out;
+		}
+
+		/** Runs `setup` on a fresh Database over a new disk, then copies its committed rows onto the disk. */
+		async function storeOnce(setup: (db: Database, disk: StampDisk) => Promise<void>): Promise<StampDisk> {
+			const disk = new StampDisk();
+			const { db, module } = reopen(disk);
+			await setup(db, disk);
+			await module.snapshot(db);
+			return disk;
+		}
+
+		const single = `
+			create table t (id integer primary key, v integer) using stamped;
+			create table m (id integer primary key, w any null) using stamped maintained as select id, g(v) as w from t;
+		`;
+
+		it('serves the stored rows without running the body, and re-runs it when a function version changes', async () => {
+			const disk = await storeOnce(async db => {
+				await db.exec(single);
+				await db.exec('insert into t values (1, 10), (2, 20)');
+			});
+			const stored = disk.stamps.get('main.m');
+			expect(stored).to.be.a('string');
+
+			const second = reopen(disk);
+			await second.db.exec(single);
+			expect(calls.g).to.equal(0);
+			expect(second.db.isMaintenanceLive('main', 'm')).to.equal(true);
+			expect(await rows(second.db, 'select id, w from m order by id')).to.deep.equal([{ id: 1, w: 11 }, { id: 2, w: 21 }]);
+			await second.db.exec('insert into t values (3, 30)');
+			expect(await rows(second.db, 'select w from m where id = 3')).to.deep.equal([{ w: 31 }]);
+			expect(disk.stamps.get('main.m')).to.equal(stored);
+
+			const third = reopen(disk, '2');
+			await third.db.exec(single);
+			expect(calls.g).to.be.greaterThan(0);
+			expect(disk.stamps.get('main.m')).to.be.a('string').and.not.equal(stored);
+		});
+
+		it('re-runs the body of a table that went stale before the reopen', async () => {
+			// The inner join is eliminated through the verified foreign key, so `p` is not a source;
+			// an unchecked orphan makes the key unverified, which brings the join back and marks `m` stale.
+			const fkSchema = `
+				create table p (id integer primary key) using stamped;
+				create table c (id integer primary key, pid integer not null references p(id), v integer) using stamped;
+				create table m (id integer primary key, w any null) using stamped
+					maintained as select c.id, g(c.v) as w from c join p on p.id = c.pid;
+			`;
+			const disk = await storeOnce(async (db, stored) => {
+				await db.exec(fkSchema);
+				await db.exec('insert into p values (1); insert into c values (1, 1, 10)');
+				expect(stored.stamps.has('main.m')).to.equal(true);
+				await db.exec('pragma foreign_keys = off');
+				await db.exec('insert into c values (2, 99, 20)');
+				expect(db.isMaintenanceLive('main', 'm')).to.equal(false);
+			});
+			expect(disk.stamps.has('main.m')).to.equal(false);
+
+			const second = reopen(disk);
+			await second.db.exec(fkSchema);
+			expect(calls.g).to.be.greaterThan(0);
+		});
+
+		it('adopts a chain declared in one transaction, and re-derives past an upstream that changed in it', async () => {
+			const chain = `
+				create table t (id integer primary key, v integer) using stamped;
+				create table b (id integer primary key, w any null) using stamped maintained as select id, g(v) as w from t;
+				create table c (id integer primary key, x any null) using stamped maintained as select id, f(w) as x from b;
+			`;
+			const declare = async (db: Database) => { await db.exec(`begin; ${chain} commit;`); };
+			const disk = await storeOnce(async db => {
+				await db.exec(chain);
+				await db.exec('insert into t values (1, 10)');
+			});
+
+			const second = reopen(disk);
+			await declare(second.db);
+			expect(calls).to.deep.equal({ f: 0, g: 0 });
+
+			// `b` re-derives with changed rows in the same transaction: `c`'s stored stamp still matches
+			// (its own definition and functions are unchanged), so only `b`'s pending write stops the adopt.
+			const third = reopen(disk, '2', 100);
+			await declare(third.db);
+			expect(calls.f).to.be.greaterThan(0);
+			expect(await rows(third.db, 'select x from c')).to.deep.equal([{ x: 111 }]);
 		});
 	});
 

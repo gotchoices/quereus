@@ -316,8 +316,8 @@ export interface BackingHost {
 	 *    session yet, or stale): a write to one of the table's sources, maintenance writes into
 	 *    a maintained source included, and a write to the backing other than through a
 	 *    connection that also staged a stamp. The simple sound implementation: at every commit
-	 *    that writes any table of the module, void the stamp of every stored backing for which
-	 *    `isMaintenanceLive` is false.
+	 *    that writes any table of the module — a {@link replaceContents} included, since it commits
+	 *    at once — void the stamp of every stored backing for which `isMaintenanceLive` is false.
 	 * 2. **No torn commit.** Backing connections commit after their sources (§ Transactionality),
 	 *    so a crash between a source's commit and the backing's commit would leave the old stamp
 	 *    vouching for rows behind their sources. Either commit the source writes and the

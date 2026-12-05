@@ -918,6 +918,15 @@ export class TransactionManager {
 		return result;
 	}
 
+	/**
+	 * Whether `baseTable` (`schema.table`) is a key of {@link getChangedRowCounts}: the
+	 * transaction wrote it, counting a table whose writes all cancelled out.
+	 */
+	hasChangeLogEntry(baseTable: string): boolean {
+		const lower = baseTable.toLowerCase();
+		return this.changeLog.has(lower) || this.changeLogLayers.some(layer => layer.has(lower));
+	}
+
 	/** Gather all changed PK tuples for a base table across layers (back-compat). */
 	getChangedKeyTuples(base: string): SqlValue[][] {
 		const lower = base.toLowerCase();

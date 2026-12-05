@@ -694,8 +694,12 @@ the privileged per-table surface the engine drives MV maintenance through:
   committed contents, so the host voids it at the commit of any source or
   backing write made while `db.isMaintenanceLive(schema, name)` is false, avoids
   a torn source/backing commit, and voids it in `replaceContents` and on any
-  change made outside Quereus. See
-  [`docs/mv-backing-host.md` § Derivation stamp](mv-backing-host.md#derivation-stamp).
+  change made outside Quereus. When `create table … maintained as` finds rows
+  the host already stored under a stamp equal to the one it computes, it adopts
+  them without running the body; the host must resolve through `getBackingHost`
+  right after `createBacking` / `create` for that check to run. See
+  [`docs/mv-backing-host.md` § Derivation stamp](mv-backing-host.md#derivation-stamp)
+  and [§ Adopt on create](mv-backing-host.md#adopt-on-create).
 
 **Cost contract:** PK-ordered storage with O(log n) keyed
 upsert/delete/point-lookup **and** the ordered prefix-range scan are required —

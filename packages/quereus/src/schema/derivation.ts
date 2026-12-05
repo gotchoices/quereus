@@ -114,6 +114,15 @@ export function isMaintainedTable(table: TableSchema | undefined): table is Main
 	return table?.derivation !== undefined;
 }
 
+/** Splits a {@link TableDerivation.sourceTables} / `sourceViews` entry into its schema and
+ *  object name; an unqualified entry is in `main`. */
+export function splitQualifiedSourceName(qualified: string): { schemaName: string; name: string } {
+	const dot = qualified.indexOf('.');
+	return dot >= 0
+		? { schemaName: qualified.slice(0, dot), name: qualified.slice(dot + 1) }
+		: { schemaName: 'main', name: qualified };
+}
+
 /**
  * The {@link import('../planner/mutation/propagate.js').MutableViewLike}
  * structural shape for a maintained table, so DML naming it routes through the

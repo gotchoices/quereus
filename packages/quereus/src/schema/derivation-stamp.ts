@@ -15,8 +15,8 @@ import { isBuiltinLogicalType } from '../types/registry.js';
 import { normalizeCollationName } from '../util/comparison.js';
 import type { FunctionSchema } from './function.js';
 import type { LogicalType } from '../types/logical-type.js';
-import type { MaintainedTableSchema } from './derivation.js';
-import { generateMaintainedTableDDL } from './ddl-generator.js';
+import { isMaintainedTable, splitQualifiedSourceName, type MaintainedTableSchema } from './derivation.js';
+import { generateMaintainedTableDDL, generateTableDDL, generateViewDDL } from './ddl-generator.js';
 
 /**
  * Bumped whenever the engine's result for some body changes — a built-in function's,
@@ -44,6 +44,11 @@ interface DerivationStampInputs {
 	 *  foreign key drops out, so a change in verification state shows here). */
 	sources: string[];
 	sourceViews: string[];
+	/** Canonical DDL of every source table and source view. What the body computes depends on
+	 *  their declarations too — the collation of a column the body only filters on, a view's
+	 *  body — and a module without a persistent catalog re-declares them each session over the
+	 *  same stored rows, so a changed declaration must change the stamp. */
+	sourceDefinitions: string[];
 	/** The proved or lineage key's column indices, in order. */
 	key: number[];
 	coarsened: boolean;
@@ -69,13 +74,15 @@ export function computeDerivationStamp(db: Database, record: MaintainedTableSche
 	const functions = functionTokens(db, deps.functions);
 	const collations = collationTokens(db, [...deps.collations, ...keyEnforcementCollations(record)]);
 	const types = typeTokens(deps.types);
-	if (!functions || !collations || !types) return undefined;
+	const sourceDefinitions = sourceDefinitionsOf(db, shape);
+	if (!functions || !collations || !types || !sourceDefinitions) return undefined;
 	const inputs: DerivationStampInputs = {
 		format: 1,
 		edition: BUILTIN_SEMANTICS_EDITION,
 		definition: generateMaintainedTableDDL(record),
 		sources: [...shape.sourceTables].sort(),
 		sourceViews: [...shape.sourceViews].sort(),
+		sourceDefinitions,
 		key: shape.primaryKey.map(k => k.index),
 		coarsened: shape.coarsenedKey !== undefined,
 		unverifiedNotNull: [...shape.unverifiedNotNull].sort((a, b) => a - b),
@@ -84,6 +91,26 @@ export function computeDerivationStamp(db: Database, record: MaintainedTableSche
 		types,
 	};
 	return JSON.stringify(inputs);
+}
+
+/** Sorted canonical DDL of `shape`'s source tables and views, or `undefined` when one is not in
+ *  the catalog (the shape is then not of this catalog, and nothing can vouch for it). */
+function sourceDefinitionsOf(db: Database, shape: BackingShape): string[] | undefined {
+	const sm = db.schemaManager;
+	const definitions: string[] = [];
+	for (const qualified of shape.sourceTables) {
+		const { schemaName, name } = splitQualifiedSourceName(qualified);
+		const table = sm.getTable(schemaName, name);
+		if (!table) return undefined;
+		definitions.push(isMaintainedTable(table) ? generateMaintainedTableDDL(table) : generateTableDDL(table));
+	}
+	for (const qualified of shape.sourceViews) {
+		const { schemaName, name } = splitQualifiedSourceName(qualified);
+		const view = sm.getView(schemaName, name);
+		if (!view) return undefined;
+		definitions.push(generateViewDDL(view));
+	}
+	return definitions.sort();
 }
 
 /** Sorted, de-duplicated tokens of every application function, or `undefined` when one

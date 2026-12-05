@@ -12,7 +12,7 @@ import { keysOf } from '../../planner/util/fd-utils.js';
 import { proveCoverage } from '../../planner/analysis/coverage-prover.js';
 import { deriveCoarsenedBackingKey, type CoarsenedBackingKey } from '../../planner/analysis/coarsened-key.js';
 import type { ColumnSchema } from '../../schema/column.js';
-import { type TableSchema, type PrimaryKeyColumnDefinition, buildColumnIndexMap, columnSchemaToColumnDef, requireVtabModule, RowOpFlag } from '../../schema/table.js';
+import { type TableSchema, type PrimaryKeyColumnDefinition, type RowConstraintSchema, buildColumnIndexMap, columnSchemaToColumnDef, requireVtabModule, RowOpFlag } from '../../schema/table.js';
 import {
 	validateChecksOverExistingRows,
 	validateForeignKeyOverExistingRows,
@@ -22,7 +22,7 @@ import {
 } from '../../schema/constraint-builder.js';
 import type { CoarsenedKeyInfo } from '../../schema/view.js';
 import { computeBodyHash, normalizeBackingModuleName } from '../../schema/view.js';
-import { isMaintainedTable, type MaintainedTableSchema, type TableDerivation } from '../../schema/derivation.js';
+import { isMaintainedTable, splitQualifiedSourceName, type MaintainedTableSchema, type TableDerivation } from '../../schema/derivation.js';
 import { assertCatalogObjectPersistable } from '../../schema/catalog-persistability.js';
 import type { Schema } from '../../schema/schema.js';
 import { renameTableInAst, renameColumnInAst } from '../../schema/rename-rewriter.js';
@@ -797,21 +797,138 @@ export async function adoptMaterializedView(
 	// backing's rows are being kept, so its row count is still the truth.
 	schema.addTable(preExisting.statistics ? { ...stamped, statistics: preExisting.statistics } : stamped);
 
-	const maintained = sm.attachDerivation(def.schemaName, def.viewName, buildTableDerivation(def, shape));
-	linkCoveredUniqueConstraints(db, maintained, def.bodySql);
+	// A registration failure leaves the re-stamped table plain — shape-identical to its
+	// phase-1 state, and deliberately NOT dropped.
+	return registerAdoptedDerivation(db, def, shape);
+}
 
+/**
+ * The registration tail both adopt paths share — catalog import ({@link adoptMaterializedView})
+ * and a create over a vouched backing ({@link adoptMaintainedDerivation}): attach `def`'s
+ * derivation to the registered table, link the UNIQUE constraints it covers, and register
+ * row-time maintenance, which runs the create-time gates (determinism, replicable, eligibility).
+ * When a gate throws, the table reverts to a plain table and the error propagates.
+ */
+function registerAdoptedDerivation(db: Database, def: MaterializeViewDefinition, shape: BackingShape): MaintainedTableSchema {
+	const maintained = db.schemaManager.attachDerivation(def.schemaName, def.viewName, buildTableDerivation(def, shape));
+	linkCoveredUniqueConstraints(db, maintained, def.bodySql);
 	try {
 		db.registerMaterializedView(maintained);
 	} catch (e) {
-		unlinkCoveredUniqueConstraints(db, maintained);
-		// Detach the derivation: the table reverts to a plain table (re-stamped
-		// schema is shape-identical to its phase-1 state) — deliberately NOT dropped.
-		const { derivation: _derivation, ...plain } = maintained;
-		schema.addTable(plain);
+		revertAdoptedDerivation(db, maintained);
 		throw e;
 	}
-
 	return maintained;
+}
+
+/** Undoes {@link registerAdoptedDerivation}: releases the row-time plan, unlinks covered
+ *  constraints and registers the table without its derivation. */
+function revertAdoptedDerivation(db: Database, maintained: MaintainedTableSchema): void {
+	db.unregisterMaterializedView(maintained.schemaName, maintained.name);
+	unlinkCoveredUniqueConstraints(db, maintained);
+	const { derivation: _derivation, ...plain } = maintained;
+	db.schemaManager.getSchemaOrFail(maintained.schemaName).addTable(plain);
+}
+
+/**
+ * Whether `create table … maintained as` may adopt the rows `table`'s module already stored
+ * instead of running the body (docs/mv-backing-host.md § Adopt on create). `table` was just
+ * created; `def` is the derivation the create would attach and `shape` the body's shape. True
+ * only when every gate holds — the cheap catalog gates first, the stamp last:
+ *
+ *  - not a schema unwind (an undo re-creating a table takes the verify path);
+ *  - the sources can have changed only in ways the module's stamp voiding sees
+ *    ({@link sourcesAllowAdopt});
+ *  - the backing host keeps derivation stamps, and the stored stamp equals the one this
+ *    declaration computes.
+ */
+async function backingVouchesForRows(
+	db: Database,
+	table: TableSchema,
+	def: MaterializeViewDefinition,
+	shape: BackingShape,
+): Promise<boolean> {
+	if (db._isSchemaUnwinding() || !sourcesAllowAdopt(db, table, shape)) return false;
+	const host = tryResolveBackingHost(db, table);
+	if (!host || !keepsDerivationStamps(host)) return false;
+	// The record the attach path would register and stamp, built without registering it.
+	const candidate: MaintainedTableSchema = { ...table, derivation: buildTableDerivation(def, shape) };
+	const stamp = computeDerivationStamp(db, candidate, shape);
+	return stamp !== undefined && stamp === await host.readDerivationStamp();
+}
+
+/**
+ * The source gates of {@link backingVouchesForRows}. A stored stamp is voided by the module at
+ * the commit of a write to a source while this table is not live (host obligation 1), so it can
+ * only be trusted for changes that module sees and that have committed:
+ *
+ *  - every source is in the table's own module — a source in another module may have changed
+ *    without this module seeing the write;
+ *  - every maintained source is live — a stale upstream's rows are behind its own sources;
+ *  - neither a source nor the table itself has a write in this transaction — it has not
+ *    committed, so the module has not voided the stamp for it yet. An upstream maintained
+ *    table that verified with changes earlier in the same `apply schema` lands here.
+ */
+function sourcesAllowAdopt(db: Database, table: TableSchema, shape: BackingShape): boolean {
+	// NOTE: external-change ingestion with `captureChanges: false` bypasses the change log, so a
+	// batch ingested into a source earlier in the same transaction is not seen here; if that
+	// combination is ever used during schema declaration, extend this check.
+	if (db._transactionWroteTable(table.schemaName, table.name)) return false;
+	const moduleName = table.vtabModuleName.toLowerCase();
+	for (const qualified of shape.sourceTables) {
+		const { schemaName, name } = splitQualifiedSourceName(qualified);
+		const source = db.schemaManager.getTable(schemaName, name);
+		if (!source || source.vtabModuleName.toLowerCase() !== moduleName) return false;
+		if (isMaintainedTable(source) && !db.isMaintenanceLive(source.schemaName, source.name)) return false;
+		if (db._transactionWroteTable(source.schemaName, source.name)) return false;
+	}
+	return true;
+}
+
+/**
+ * The adopt arm of {@link createMaintainedTable}, taken when {@link backingVouchesForRows}
+ * holds: registers the derivation over the rows the module stored, without running the body.
+ * Nothing is written, so nothing is staged (the stored stamp is already this one), recorded in
+ * the change log, cascaded, or acted on parent-side. Fires `materialized_view_added` as the
+ * attach path does. On a failure the table reverts to a plain table and the error propagates
+ * (the caller drops it).
+ */
+async function adoptMaintainedDerivation(db: Database, def: MaterializeViewDefinition, shape: BackingShape): Promise<MaintainedTableSchema> {
+	const { schemaName, viewName: name } = def;
+	assertNoSelfReference(def, shape);
+	assertNoDerivationCycle(db, schemaName, name, shape.sourceTables);
+	const maintained = registerAdoptedDerivation(db, def, shape);
+	try {
+		await validateAdoptedForeignKeys(db, maintained);
+	} catch (e) {
+		revertAdoptedDerivation(db, maintained);
+		throw e;
+	}
+	db.schemaManager.getChangeNotifier().notifyChange({
+		type: 'materialized_view_added',
+		schemaName, objectName: name,
+		newObject: maintained,
+	});
+	if (maintained.derivation.coarsenedKey) {
+		warnKeyCoarsening(schemaName, name, maintained.derivation.coarsenedKey);
+	}
+	log('Adopted maintained table %s.%s (backing vouched; body not run)', schemaName, name);
+	return maintained;
+}
+
+/**
+ * Scans an adopted table's stored rows against its foreign keys while `foreign_keys` is on. A
+ * parent need not be a body source, so the stamp does not cover a parent row deleted while the
+ * table was undeclared. CHECKs need no scan: they are row-local and deterministic, and adding
+ * one changes the stamp's `definition`. Read-only, so no savepoint: a violation rolls nothing
+ * back but the catalog, which the caller reverts.
+ */
+async function validateAdoptedForeignKeys(db: Database, maintained: MaintainedTableSchema): Promise<void> {
+	if (!maintained.foreignKeys?.length || !db.options.getBooleanOption('foreign_keys')) return;
+	// NOTE: accepted tradeoff — adopting a table that declares a foreign key costs a scan
+	// proportional to the table (no body evaluation). Revisit if it shows up in a profile: the
+	// fix is adding foreign-key parents to host obligation 1, so the stamp covers them too.
+	await scanDeclaredConstraintsOverContents(db, maintained, []);
 }
 
 /* ──────────────── attach / detach lifecycle verbs ────────────────
@@ -823,8 +940,10 @@ export async function adoptMaterializedView(
  * 'replace-all' MaintenanceOp), so identical derivable content means ZERO row
  * writes and zero reported changes, while divergence resolves derived-wins with
  * only the genuine per-row changes reported (and cascaded to consumer maintained
- * tables). Blind trust remains the rehydrate fast path's domain, where
- * clean-shutdown attestation gates it (`SchemaManager.tryAdoptPreExistingBacking`). */
+ * tables). Trusting stored rows belongs to the two adopt paths: the rehydrate fast path,
+ * where clean-shutdown attestation gates it (`SchemaManager.tryAdoptPreExistingBacking`),
+ * and a create over a backing whose stored derivation stamp matches
+ * ({@link backingVouchesForRows}). */
 
 /**
  * Names the first difference between a table's declared/live shape and the
@@ -917,9 +1036,7 @@ function assertNoDerivationCycle(db: Database, schemaName: string, tableName: st
 		}
 		if (visited.has(qualified)) return;
 		visited.add(qualified);
-		const dot = qualified.indexOf('.');
-		const srcSchema = dot >= 0 ? qualified.slice(0, dot) : 'main';
-		const srcName = dot >= 0 ? qualified.slice(dot + 1) : qualified;
+		const { schemaName: srcSchema, name: srcName } = splitQualifiedSourceName(qualified);
 		const source = sm.getTable(srcSchema, srcName);
 		if (source && isMaintainedTable(source)) {
 			for (const next of source.derivation.sourceTables) walk(next, [...path, qualified]);
@@ -1098,14 +1215,27 @@ async function validateDeclaredConstraintsOverContents(
 	// any insert-OR-update CHECK — deliberately wider than the ALTER paths' row-invariant
 	// gate (`validateRowInvariantChecksOverExistingRows`), which is why this caller
 	// filters itself and takes the raw scan.
-	//
+	const applicableChecks = mt.checkConstraints.filter(
+		c => (c.operations & (RowOpFlag.INSERT | RowOpFlag.UPDATE)) !== 0);
+	await scanDeclaredConstraintsOverContents(db, mt, applicableChecks, validationColumns);
+}
+
+/**
+ * The scans behind {@link validateDeclaredConstraintsOverContents}: `checks` and every declared
+ * child-side foreign key of `mt`, over its effective contents, with the constraints stripped from
+ * the live record for the duration.
+ */
+async function scanDeclaredConstraintsOverContents(
+	db: Database,
+	mt: MaintainedTableSchema,
+	applicableChecks: readonly RowConstraintSchema[],
+	validationColumns?: readonly ColumnSchema[],
+): Promise<void> {
 	// NOTE: these scans judge only the effective contents, never a state a rollback could
 	// restore (the ALTER paths' BUSY pass, docs/module-authoring-transactions.md § When the
 	// engine judges the rows). If an attach inside an open transaction is shown to survive a
 	// rollback that brings back the table's pre-attach rows (or removes parent rows the FK
 	// scan leaned on), judge those states here too.
-	const applicableChecks = mt.checkConstraints.filter(
-		c => (c.operations & (RowOpFlag.INSERT | RowOpFlag.UPDATE)) !== 0);
 	const fks = mt.foreignKeys ?? [];
 	if (applicableChecks.length === 0 && fks.length === 0) return;
 
@@ -1772,6 +1902,9 @@ export function assertNoMutationContextOnMaintainedTable(
  *    the fill, applied to the connection's pending state so it commits in
  *    lockstep with the statement (unlike the MV-sugar create-fill's committed
  *    `replaceContents` swap);
+ *  - unless the module already stored rows for the table and vouches for them
+ *    ({@link backingVouchesForRows}): then {@link adoptMaintainedDerivation} registers
+ *    the derivation over those rows without running the body;
  *  - any failure past registration (duplicate derived keys, a maintenance gate)
  *    drops the just-created table — the schema is left exactly as before.
  *
@@ -1827,10 +1960,17 @@ export async function createMaintainedTable(db: Database, stmt: AST.CreateTableS
 	// `backing host not found`. Memory (no `createBacking`) falls through to `create`.
 	const table = await sm.createTable(stmt, /*preferBacking*/ true);
 	try {
-		return await attachMaintainedDerivation(
-			db, table, stmt.maintained!.select,
-			explicit ? table.columns.map(c => c.name) : undefined, explicit,
-		);
+		const columns = explicit ? table.columns.map(c => c.name) : undefined;
+		const def: MaterializeViewDefinition = {
+			schemaName: table.schemaName, viewName: table.name, selectAst: stmt.maintained!.select, bodySql, columns,
+		};
+		// Adopt reuses the shape planned before the table registered. A body that would read the
+		// new table once it exists cannot match a stored stamp: the attach that stored it would
+		// have planned that self-reference and been rejected by the cycle check.
+		if (await backingVouchesForRows(db, table, def, shape)) {
+			return await adoptMaintainedDerivation(db, def, shape);
+		}
+		return await attachMaintainedDerivation(db, table, stmt.maintained!.select, columns, explicit);
 	} catch (e) {
 		try {
 			await sm.dropTable(schemaName, name, /*ifExists*/ true);
@@ -3120,9 +3260,7 @@ export function linkCoveredUniqueConstraints(db: Database, mv: MaintainedTableSc
 	if (!root) return;
 	const sm = db.schemaManager;
 	for (const qualified of mv.derivation.sourceTables) {
-		const dot = qualified.indexOf('.');
-		const schemaName = dot >= 0 ? qualified.slice(0, dot) : 'main';
-		const tableName = dot >= 0 ? qualified.slice(dot + 1) : qualified;
+		const { schemaName, name: tableName } = splitQualifiedSourceName(qualified);
 		const table = sm.getTable(schemaName, tableName);
 		if (!table || !table.uniqueConstraints) continue;
 		for (const uc of table.uniqueConstraints) {
