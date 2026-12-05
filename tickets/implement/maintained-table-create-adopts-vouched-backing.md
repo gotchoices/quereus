@@ -70,3 +70,9 @@ The acceptance of the originating request includes a published `@quereus/quereus
 - Extend the prereq's test harness with the disk/reopen simulation and the commit-time voiding; add the three tests above.
 - Docs: docs/mv-backing-host.md — a subsection "Adopt on create" under the derivation-stamp section, listing gates 1–6 beside the catalog-import gates and explaining why gates 4–5 replace an adopt ledger; docs/materialized-views.md § CREATE TABLE … MAINTAINED AS — a vouching host's stored rows are adopted without running the body.
 - `yarn build`, `yarn test`, `yarn lint`, and one `yarn test:store` run.
+
+## Notes from the prereq's review
+
+- Gate 1 is `keepsDerivationStamps(host)` (`vtab/backing-host.ts`), the both-or-neither check the staging path already uses.
+- `stageDerivationStamp(conn, stamp)` takes `string | undefined`: every full re-derivation stages, and `undefined` voids the stored stamp at commit. The harness (`test/util/stamp-keeping-module.ts`) models that.
+- Not yet pinned: that `generateMaintainedTableDDL` of the adopt candidate (`{ ...table, derivation }`) equals the `definition` the attach path stamped from its `live` record. The round-trip test covers it; if it fails, compare the two stamps' `definition` fields first.

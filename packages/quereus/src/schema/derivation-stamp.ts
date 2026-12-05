@@ -19,8 +19,9 @@ import type { MaintainedTableSchema } from './derivation.js';
 import { generateMaintainedTableDDL } from './ddl-generator.js';
 
 /**
- * Bumped whenever a built-in function's, collation's or type's output changes for some input,
- * so every stamp taken under the old behaviour stops matching.
+ * Bumped whenever the engine's result for some body changes — a built-in function's,
+ * collation's or type's output, or an operator's evaluation (join null-padding, arithmetic,
+ * comparison, aggregation) — so every stamp taken under the old behaviour stops matching.
  *
  * NOTE: accepted tradeoff — a hand-maintained integer, not the package version. Reading the
  * package version at runtime needs a build-time code generation step on every target platform

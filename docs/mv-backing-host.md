@@ -38,7 +38,7 @@ A host that stores a maintained table's rows durably can only serve them in a la
 
 | Input | Content |
 | --- | --- |
-| `format`, `edition` | `1`, and `BUILTIN_SEMANTICS_EDITION` — a hand-maintained integer bumped whenever a built-in function's, collation's or type's output changes for some input. |
+| `format`, `edition` | `1`, and `BUILTIN_SEMANTICS_EDITION` — a hand-maintained integer bumped whenever the engine's result for some body changes: a built-in function's, collation's or type's output, or an operator's evaluation (join null-padding, arithmetic, comparison, aggregation). |
 | `definition` | The table's canonical DDL (`generateMaintainedTableDDL`): declared columns, key, CHECK / UNIQUE / foreign keys, module and args, tags, body with any `with defaults (…)`. A constraint added in a new release changes the stamp, so rows validated under the old declaration are not reused under the new one. Verification state is not rendered. |
 | `sources`, `sourceViews` | The source tables of the *optimized* plan and the plain views it inlined, sorted. A join eliminated through a verified foreign key drops out, so plan reliance on verification state shows here and in `key`. |
 | `key`, `coarsened`, `unverifiedNotNull` | The proved or lineage key's column indices, whether it is a [collation-coarsened](migration.md#convergence-hazards) key, and the columns whose NOT NULL is declared but unverified. |

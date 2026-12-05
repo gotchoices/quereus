@@ -168,6 +168,13 @@ describe('Materialized view replicable-determinism gate', () => {
 		expectReplicableReject(err, 'nonrepl', 'm_where');
 	});
 
+	it('rejects a non-replicable UDF that constant folding evaluated on this peer', async () => {
+		// `nonrepl(1)` folds to a literal before the gate's analyzed plan; each peer folds it
+		// with its own implementation, so it must still be named.
+		const err = await captureError('create materialized view m_fold using repl as select id, v + nonrepl(1) as w from t;');
+		expectReplicableReject(err, 'nonrepl', 'm_fold');
+	});
+
 	it('rejects a non-replicable UDF in a GROUP BY key', async () => {
 		const err = await captureError('create materialized view m_group using repl as select nonrepl(k) as gk, count(*) as c from t group by nonrepl(k);');
 		expectReplicableReject(err, 'nonrepl', 'm_group');

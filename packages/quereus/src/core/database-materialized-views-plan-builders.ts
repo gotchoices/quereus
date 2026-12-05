@@ -184,20 +184,20 @@ export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: Ma
 	// Analyze the MV's own body to compile maintenance; suppress the read-side
 	// rewrite so the body stays over its SOURCE table, not re-pointed at this
 	// MV's backing (which the maintenance plan is what keeps consistent).
-	const analyzed = db.schemaManager.withSuppressedMaterializedViewRewrite(() => {
+	const { built, analyzed } = db.schemaManager.withSuppressedMaterializedViewRewrite(() => {
 		// Home-schema path: the body's unqualified names resolve next to the MV,
 		// independent of the session's schema path at (re)registration time.
 		const { plan } = ctx._buildPlan([mv.derivation.selectAst as AST.Statement], undefined, db._homeSchemaPath(mv.schemaName));
-		return ctx.optimizer.optimizeForAnalysis(plan, db, ANALYSIS_DISABLED_RULES) as BlockNode;
+		return { built: plan, analyzed: ctx.optimizer.optimizeForAnalysis(plan, db, ANALYSIS_DISABLED_RULES) as BlockNode };
 	});
 
 	// Replicable-determinism gate — host-conditional, inert by default. A backing host
 	// whose backing replicates across peers (the sync-store) sets
 	// `requiresReplicableDerivations` so a platform-dependent UDF or collation cannot
 	// diverge peers. Checked here — after `analyzed`, before arm selection — so it applies
-	// regardless of which maintenance arm wins, over the SAME analyzed plan the determinism
-	// gate walks (nested calls, WHERE / GROUP BY / aggregate-arg / TVF-arg positions all
-	// reached). It sits NEXT TO, not in place of, the determinism gate: the two are
+	// regardless of which maintenance arm wins, over the analyzed plan the determinism
+	// gate walks plus the built plan it was folded from (nested calls, WHERE / GROUP BY /
+	// aggregate-arg / TVF-arg positions all reached). It sits NEXT TO, not in place of, the determinism gate: the two are
 	// orthogonal, so this is NOT lifted by `pragma nondeterministic_schema`. A memory/store
 	// host leaves the flag undefined ⇒ this block is skipped ⇒ zero behavior change.
 	// Idempotent (same body ⇒ same verdict), so it is also desirable on re-register /
@@ -215,7 +215,9 @@ export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: Ma
 	// the host for real, and the maintenance arms re-resolve it per use.
 	const host = tryResolveBackingHost(db, mv);
 	if (host?.requiresReplicableDerivations) {
-		const deps = collectSemanticDependencies([analyzed]);
+		// The built plan too: constant folding evaluated a deterministic call on literals
+		// (`f(1)`) on this peer and left only its value in `analyzed`.
+		const deps = collectSemanticDependencies([built, analyzed]);
 		const offendingFn = findNonReplicableFunction(deps);
 		if (offendingFn) throw nonReplicableDerivationError(mv.name, offendingFn);
 		const offendingCollation = findNonReplicableCollation(deps, mv, db);
