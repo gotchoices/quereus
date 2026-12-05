@@ -3,6 +3,7 @@ import type { ChangeScope } from '../planner/analysis/change-scope.js';
 import type { CoarsenedKeyInfo } from './view.js';
 import type { FunctionSchema } from './function.js';
 import type { TableSchema } from './table.js';
+import { splitBaseKey } from '../util/qualified-name.js';
 
 /**
  * The optional maintenance contract attached to a {@link TableSchema}: a table
@@ -117,10 +118,8 @@ export function isMaintainedTable(table: TableSchema | undefined): table is Main
 /** Splits a {@link TableDerivation.sourceTables} / `sourceViews` entry into its schema and
  *  object name; an unqualified entry is in `main`. */
 export function splitQualifiedSourceName(qualified: string): { schemaName: string; name: string } {
-	const dot = qualified.indexOf('.');
-	return dot >= 0
-		? { schemaName: qualified.slice(0, dot), name: qualified.slice(dot + 1) }
-		: { schemaName: 'main', name: qualified };
+	const [schemaName, name] = splitBaseKey(qualified);
+	return { schemaName: schemaName || 'main', name };
 }
 
 /**

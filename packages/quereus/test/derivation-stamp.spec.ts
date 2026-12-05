@@ -230,6 +230,26 @@ describe('Derivation stamp', () => {
 			expect(calls.f).to.be.greaterThan(0);
 			expect(await rows(third.db, 'select x from c')).to.deep.equal([{ x: 111 }]);
 		});
+
+		it('leaves a foreign key unverified over stored rows it adopts with foreign_keys off', async () => {
+			// The parent is not a body source, so the stamp says nothing about its rows.
+			const fkSchema = `
+				create table p (id integer primary key) using stamped;
+				create table s (id integer primary key, pid integer) using stamped;
+				create table m (id integer primary key, pid integer null references p(id)) using stamped
+					maintained as select id, cast(g(pid) as integer) as pid from s;
+			`;
+			const disk = await storeOnce(async db => {
+				await db.exec(fkSchema);
+				await db.exec('insert into p values (2); insert into s values (1, 1)');
+			});
+
+			const second = reopen(disk);
+			await second.db.exec('pragma foreign_keys = off');
+			await second.db.exec(fkSchema);
+			expect(calls.g).to.equal(0);
+			expect(await rows(second.db, `select verified from foreign_key_info('m')`)).to.deep.equal([{ verified: 0 }]);
+		});
 	});
 
 	it('isMaintenanceLive follows staleness and refresh', async () => {

@@ -110,6 +110,7 @@ An execution marks that list unless the option was on both when the plan was bui
 - a row maintenance writes into a maintained table (`validateDerivedRowImage`): the table's own foreign keys, after the write and before the row cascades to tables maintained from it;
 - a row maintenance deletes or re-keys, including the rows an attach reconcile or a `refresh` deletes or re-keys (`enforceParentSideReferentialActions`): the keys referencing the table that the row can orphan (for an update, those whose referenced values changed), before the cascade;
 - a create-fill, attach reconcile or `refresh`, whose bulk scan checks no foreign key (`markForeignKeysUnscanned`): every foreign key of the table, when the operation wrote at least one row (an insert or update in its realized diff; one that only deleted, or changed nothing, marks nothing), once its final record is registered and before its changes cascade. An unwind's re-attach runs no scan and marks nothing.
+- a `create table … maintained as` over rows its module already stored (a durable backing reopened, whether the create adopts them or verifies them by diff; `startsOverUncheckedStoredRows`): every foreign key of the table, once the create has registered it — nothing this session checked those rows.
 
 CHECKs need nothing: maintenance evaluates them whatever the option. Maintenance run by `ingestExternalRowChanges` follows the same rules. As for statements, the mark is not transactional.
 

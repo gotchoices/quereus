@@ -921,7 +921,8 @@ async function adoptMaintainedDerivation(db: Database, def: MaterializeViewDefin
  * parent need not be a body source, so the stamp does not cover a parent row deleted while the
  * table was undeclared. CHECKs need no scan: they are row-local and deterministic, and adding
  * one changes the stamp's `definition`. Read-only, so no savepoint: a violation rolls nothing
- * back but the catalog, which the caller reverts.
+ * back but the catalog, which the caller reverts. With `foreign_keys` off the create marks the
+ * keys unverified instead ({@link startsOverUncheckedStoredRows}).
  */
 async function validateAdoptedForeignKeys(db: Database, maintained: MaintainedTableSchema): Promise<void> {
 	if (!maintained.foreignKeys?.length || !db.options.getBooleanOption('foreign_keys')) return;
@@ -1159,11 +1160,35 @@ export function markForeignKeysUnscanned(
 	mt: MaintainedTableSchema,
 	changes: readonly BackingRowChange[],
 ): MaintainedTableSchema {
+	if (!changes.some(change => change.op !== 'delete')) return mt;
+	return markForeignKeysUncheckedWhileOff(db, mt);
+}
+
+/** While `foreign_keys` is off, marks every foreign key of `mt` unverified and returns the live
+ *  record; `mt` itself when the option is on or the table declares none. */
+function markForeignKeysUncheckedWhileOff(db: Database, mt: MaintainedTableSchema): MaintainedTableSchema {
 	const foreignKeys = mt.foreignKeys;
 	if (!foreignKeys?.length || db.options.getBooleanOption('foreign_keys')) return mt;
-	if (!changes.some(change => change.op !== 'delete')) return mt;
 	db.schemaManager._markConstraintsUnverified(mt.schemaName, mt.name, { foreignKeys });
 	return db.schemaManager.getMaintainedTable(mt.schemaName, mt.name) ?? mt;
+}
+
+/**
+ * Whether a just-created table starts over rows its module already stored (a durable backing
+ * reopened) that no create arm will check against its foreign keys: `foreign_keys` is off, so
+ * neither the attach scan nor the adopt scan runs, and the attach marks only the rows its diff
+ * writes. Such rows were never checked in this session, so the keys must not read as verified.
+ * Probes for a row only when that combination holds.
+ */
+async function startsOverUncheckedStoredRows(db: Database, table: TableSchema): Promise<boolean> {
+	if (!table.foreignKeys?.length || db.options.getBooleanOption('foreign_keys')) return false;
+	const stmt = db.prepare(`select 1 from ${quoteIdentifier(table.schemaName)}.${quoteIdentifier(table.name)} limit 1`);
+	try {
+		for await (const _row of stmt._iterateRowsRaw()) return true;
+		return false;
+	} finally {
+		await stmt.finalize();
+	}
 }
 
 /**
@@ -1960,6 +1985,7 @@ export async function createMaintainedTable(db: Database, stmt: AST.CreateTableS
 	// `backing host not found`. Memory (no `createBacking`) falls through to `create`.
 	const table = await sm.createTable(stmt, /*preferBacking*/ true);
 	try {
+		const uncheckedStoredRows = await startsOverUncheckedStoredRows(db, table);
 		const columns = explicit ? table.columns.map(c => c.name) : undefined;
 		const def: MaterializeViewDefinition = {
 			schemaName: table.schemaName, viewName: table.name, selectAst: stmt.maintained!.select, bodySql, columns,
@@ -1967,10 +1993,10 @@ export async function createMaintainedTable(db: Database, stmt: AST.CreateTableS
 		// Adopt reuses the shape planned before the table registered. A body that would read the
 		// new table once it exists cannot match a stored stamp: the attach that stored it would
 		// have planned that self-reference and been rejected by the cycle check.
-		if (await backingVouchesForRows(db, table, def, shape)) {
-			return await adoptMaintainedDerivation(db, def, shape);
-		}
-		return await attachMaintainedDerivation(db, table, stmt.maintained!.select, columns, explicit);
+		const created = await backingVouchesForRows(db, table, def, shape)
+			? await adoptMaintainedDerivation(db, def, shape)
+			: await attachMaintainedDerivation(db, table, stmt.maintained!.select, columns, explicit);
+		return uncheckedStoredRows ? markForeignKeysUncheckedWhileOff(db, created) : created;
 	} catch (e) {
 		try {
 			await sm.dropTable(schemaName, name, /*ifExists*/ true);
