@@ -62,6 +62,38 @@ export function rejectDeclaredColumnBodyWrites(expr: AST.AstNode, site: ColumnBo
 }
 
 /**
+ * {@link rejectDeclaredColumnBodyWrites} over every body one column definition carries —
+ * its DEFAULT, inline CHECKs and GENERATED ALWAYS AS — for a surface that holds the column
+ * as syntax (`add column`, a logical table) rather than as a validated table schema.
+ */
+export function rejectColumnDefBodyWrites(columnDef: AST.ColumnDef, table: string): void {
+	for (const c of columnDef.constraints ?? []) {
+		if (c.type === 'default' && c.expr) {
+			rejectDeclaredColumnBodyWrites(c.expr, { kind: 'default', column: columnDef.name, table });
+		} else if (c.type === 'check' && c.expr) {
+			rejectDeclaredColumnBodyWrites(c.expr, { kind: 'check', constraint: c.name, table });
+		} else if (c.type === 'generated' && c.generated?.expr) {
+			rejectDeclaredColumnBodyWrites(c.generated.expr, { kind: 'generated', column: columnDef.name, table });
+		}
+	}
+}
+
+/**
+ * {@link rejectColumnDefBodyWrites} over every column of a `create table` statement, plus
+ * its table-level CHECKs — for a declaration no schema-manager validator sees: a logical
+ * table, which `apply schema` compiles into a lens instead of creating.
+ */
+export function rejectCreateTableBodyWrites(stmt: AST.CreateTableStmt): void {
+	const table = stmt.table.name;
+	for (const columnDef of stmt.columns) rejectColumnDefBodyWrites(columnDef, table);
+	for (const c of stmt.constraints ?? []) {
+		if (c.type === 'check' && c.expr) {
+			rejectDeclaredColumnBodyWrites(c.expr, { kind: 'check', constraint: c.name, table });
+		}
+	}
+}
+
+/**
  * Write-time refusal of a built column body whose plan holds a base-table write. Backs
  * up {@link rejectDeclaredColumnBodyWrites} for a body that never passed it — one saved
  * before that check existed, or loaded through `importCatalog`, which skips the

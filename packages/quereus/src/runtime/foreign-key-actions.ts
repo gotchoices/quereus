@@ -9,6 +9,7 @@ import { StatusCode } from '../common/types.js';
 import { createLogger } from '../common/logger.js';
 import { compareSqlValues } from '../util/comparison.js';
 import { expressionToString, quoteIdentifier } from '../emit/ast-stringify.js';
+import { rejectDeclaredColumnBodyWrites } from '../planner/building/reject-stored-body-writes.js';
 import type { LensSlot } from '../schema/lens.js';
 import { resolveSlotBasisSource } from '../schema/lens-prover.js';
 import {
@@ -571,6 +572,10 @@ export function fkChildWriteHead(childTable: TableSchema, fk: ForeignKeyConstrai
 				if (defaultVal === null || defaultVal === undefined) {
 					return `${quoteIdentifier(col.name)} = NULL`;
 				}
+				// The default is inlined as a SET value, which no write-time column-body build
+				// sees: refuse a nested write here for a catalog-loaded default that skipped
+				// the declaration gate.
+				rejectDeclaredColumnBodyWrites(defaultVal, { kind: 'default', column: col.name, table: childTable.name });
 				// defaultValue is always an AST Expression — stringify it
 				return `${quoteIdentifier(col.name)} = (${expressionToString(defaultVal)})`;
 			}).join(', ');

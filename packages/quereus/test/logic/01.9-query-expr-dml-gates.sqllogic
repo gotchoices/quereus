@@ -125,6 +125,23 @@ declare schema dml_gate {
 apply schema dml_gate;
 -- error: CHECK constraint 'c_decl_x' on table 'c_decl' contains a DELETE on 'e'
 
+-- A logical table compiles to a lens rather than a table, so its declaration is checked at
+-- `apply schema` on its own path
+declare schema dml_basis { table c_lg (id integer primary key, x integer null) }
+apply schema dml_basis;
+
+-- run
+
+declare logical schema dml_logical {
+	table c_lg (id integer primary key, x integer null default ((select count(*) from (delete from e where id = 12 returning id) q)))
+}
+declare lens for dml_logical over dml_basis {}
+
+-- run
+
+apply schema dml_logical;
+-- error: DEFAULT for column 'x' in table 'c_lg' contains a DELETE on 'e'
+
 pragma nondeterministic_schema = false;
 
 select id from e order by id;

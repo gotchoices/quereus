@@ -22,6 +22,7 @@ import type { InclusionDependency } from '../planner/nodes/plan-node.js';
 import { addInd, MAX_INDS_PER_NODE } from '../planner/util/fd-utils.js';
 import { captureKeyEquality } from '../planner/mutation/capture-correlation.js';
 import { spineCloneAst } from '../util/ast-spine-clone.js';
+import { rejectCreateTableBodyWrites } from '../planner/building/reject-stored-body-writes.js';
 
 const log = createLogger('schema:lens-compiler');
 
@@ -630,6 +631,9 @@ export function validateLogicalDeclaration(
 						StatusCode.ERROR,
 					);
 				}
+				// A logical table never reaches `createTable`'s validators, so its column
+				// bodies get the nested-write refusal here.
+				rejectCreateTableBodyWrites(item.tableStmt);
 				break;
 			}
 			case 'declaredIndex': {

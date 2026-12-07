@@ -305,6 +305,9 @@ export function buildNotNullDefaults(
 
     const planningCtx = { ...ctx, scope };
     const defaultNode = buildExpression(planningCtx, defaultExpr as AST.Expression) as ScalarPlanNode;
+    // NOTE: built for every INSERT / UPDATE on the table, so a catalog-loaded NOT NULL default
+    // holding a write refuses even writes that supply the column; refusing loudly was preferred
+    // over a substitution path that could run the write. Revisit if such catalogs need a way out.
     rejectColumnBodyWrites(defaultNode, { kind: 'default', column: column.name, table: tableSchema.name });
     result.push({ columnIndex, defaultExpr: defaultExpr as AST.Expression, defaultNode });
   }

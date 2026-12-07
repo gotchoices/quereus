@@ -122,7 +122,9 @@ share one message, `<subject> contains a(n) <VERB> on '<target>'`:
   `schema/declaration-calls.ts`) at `create table`, `alter table … add column`
   (its default, generated body and inline checks), `alter table … add constraint
   … check`, and `alter table … alter column … set default`; `apply schema` runs
-  those statements, so it is covered by them. It runs at plan-build for the
+  those statements, so it is covered by them; a `declare logical schema` table,
+  which `apply schema` compiles into a lens instead, is checked when it is applied
+  (`validateLogicalDeclaration` in `schema/lens-compiler.ts`). It runs at plan-build for the
   `alter table` forms, so the existing-row check scan and the per-row backfill
   never evaluate the body. It names the target as written — a view's name for a
   write through a view.
@@ -131,6 +133,10 @@ share one message, `<subject> contains a(n) <VERB> on '<target>'`:
   every generated-column build, and the view-write envelope checks and shared-key
   default). This catches a body that never met the declaration arm: one saved
   before it existed, or loaded through `importCatalog`. It names the base table.
+  A foreign key's `on delete` / `on update set default` cascade inlines the child
+  column's default into its own `update` rather than building it as a default, so
+  that statement's assembly (`fkChildWriteHead` in `runtime/foreign-key-actions.ts`)
+  applies the declaration arm's AST walk to the default instead.
 
 ## Physical Properties System
 

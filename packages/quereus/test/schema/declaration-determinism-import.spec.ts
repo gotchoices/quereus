@@ -68,15 +68,35 @@ describe('Declaration-time determinism gates are not applied on catalog import',
 		await db.schemaManager.importCatalog([
 			'create table t (id integer primary key, x integer default ((select count(*) from (delete from e where id = 1 returning id) q)))',
 		]);
+		await expectRefusedLeavingE('insert into t (id) values (1)', /DEFAULT for column 'x' in table 't' contains a DELETE on 'e'/);
+	});
+
+	it('a re-imported DEFAULT holding a nested write is refused by an ON DELETE SET DEFAULT cascade', async () => {
+		// The cascade inlines the default into its own UPDATE rather than building it as a
+		// column default, so the refusal has to sit where the statement is assembled.
+		await db.exec('pragma foreign_keys = true');
+		await db.exec('create table e (id integer primary key)');
+		await db.exec('insert into e values (1)');
+		await db.exec('create table parent (id integer primary key)');
+		await db.exec('insert into parent values (0), (1)');
+		await db.exec('create table child (id integer primary key, pid integer null default 0 references parent(id) on delete set default)');
+		await db.exec('insert into child values (10, 1)');
+		await db.schemaManager.importCatalog([
+			'create table child (id integer primary key, pid integer null default ((select count(*) - 1 from (delete from e where id = 1 returning id) q)) references parent(id) on delete set default)',
+		]);
+		await expectRefusedLeavingE('delete from parent where id = 1', /DEFAULT for column 'pid' in table 'child' contains a DELETE on 'e'/);
+	});
+
+	async function expectRefusedLeavingE(sql: string, refusal: RegExp): Promise<void> {
 		let message = '';
 		try {
-			await db.exec('insert into t (id) values (1)');
+			await db.exec(sql);
 		} catch (e) {
 			message = (e as Error).message;
 		}
-		expect(message).to.match(/DEFAULT for column 'x' in table 't' contains a DELETE on 'e'/);
+		expect(message).to.match(refusal);
 		const left: unknown[] = [];
 		for await (const row of db.eval('select id from e')) left.push(row);
 		expect(left).to.deep.equal([{ id: 1 }]);
-	});
+	}
 });
