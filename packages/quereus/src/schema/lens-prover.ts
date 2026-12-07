@@ -2157,9 +2157,8 @@ function classifyCheckConstraint(
  *    boundary must reject a NULL written to the column. Realized on the same
  *    seams as a row-local CHECK (`planner/mutation/lens-enforcement.ts`
  *    synthesizes `<col> is not null`) but reported as a NOT NULL violation
- *    naming the logical column. Forward
- *    writes only — the seams see rows being written, never stored rows, so a
- *    stored row lacking a value stays readable.
+ *    naming the logical column. Forward writes only — the seams see rows being
+ *    written, never stored rows, so a stored row lacking a value stays readable.
  *  - `lens.unrealizable-constraint` — computed lineage with no authored forward:
  *    the write seam never sees the column's value, so the declaration cannot be
  *    enforced — the same posture {@link classifyCheckConstraint} takes. (A
