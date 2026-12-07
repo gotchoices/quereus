@@ -1,8 +1,11 @@
 import { MemoryTableModule } from '../../src/vtab/memory/module.js';
 import type { MemoryTable } from '../../src/vtab/memory/table.js';
 import type { Database } from '../../src/core/database.js';
-import type { TableSchema } from '../../src/schema/table.js';
+import { buildColumnIndexMap, columnDefToSchema, type TableSchema } from '../../src/schema/table.js';
 import type { IssuerRowSources, SchemaChangeInfo } from '../../src/vtab/module.js';
+import type { ModuleCapabilities } from '../../src/vtab/capabilities.js';
+import type { ColumnDef } from '../../src/parser/ast.js';
+import { tryFoldLiteral } from '../../src/parser/utils.js';
 
 /** Which constraint kinds {@link UnverifiedMemoryModule} marks; every kind a flag leaves out is marked. */
 export interface UnverifiedKinds {
@@ -48,4 +51,58 @@ export function markUnverified(table: TableSchema, kinds: UnverifiedKinds = {}):
 			? Object.freeze(table.foreignKeys.map(fk => ({ ...fk, unverified: true as const })))
 			: table.foreignKeys,
 	});
+}
+
+/**
+ * A structurally-total memory module: it advertises `delegatesNotNullBackfill` and, for
+ * `alter table … add column` of a NOT NULL column with no value source, carries the existing rows
+ * forward with NULL there instead of rejecting the add. It relaxes the column to nullable when
+ * delegating to the base manager (so the manager's own backfill does not reject), then answers
+ * with the declared NOT NULL marked unverified (`notNullUnverified`) — the module enforces NOT NULL
+ * on writes from now on but cannot vouch for the rows it carried forward. Every other change, and
+ * every column a `create` declares, is the memory module's own and verified.
+ *
+ * The way to get a real stored NULL in a declared NOT NULL column: create the table without the
+ * column, insert rows, add the column, then fill the rows that should have a value.
+ *
+ * Nullability is RESOLVED through `columnDefToSchema`, not read off the statement text: under the
+ * shipped `default_column_nullability = 'not_null'` a bare `add column tier text` is already
+ * mandatory, so scanning for a literal `not null` would skip the relaxation and let the base
+ * manager reject the add the capability exists to permit. This mirrors the engine's own gate in
+ * `runAddColumn`.
+ */
+export class TotalMemoryModule extends MemoryTableModule {
+	override getCapabilities(): ModuleCapabilities {
+		return { ...super.getCapabilities(), delegatesNotNullBackfill: true };
+	}
+
+	override async alterTable(db: Database, schemaName: string, tableName: string, change: SchemaChangeInfo, rows?: IssuerRowSources): Promise<TableSchema> {
+		if (change.type !== 'addColumn') return super.alterTable(db, schemaName, tableName, change, rows);
+
+		const defaultNotNull = db.options.getStringOption('default_column_nullability') === 'not_null';
+		const resolvedNotNull = columnDefToSchema(change.columnDef, defaultNotNull).notNull;
+		if (!resolvedNotNull || hasValueSource(change.columnDef)) return super.alterTable(db, schemaName, tableName, change, rows);
+
+		const relaxed: ColumnDef = {
+			...change.columnDef,
+			constraints: [...(change.columnDef.constraints ?? []).filter(c => c.type !== 'notNull'), { type: 'null' }],
+		};
+		const schema = await super.alterTable(db, schemaName, tableName, { type: 'addColumn', columnDef: relaxed }, rows);
+		const added = change.columnDef.name.toLowerCase();
+		const columns = schema.columns.map(c => c.name.toLowerCase() === added ? { ...c, notNull: true, notNullUnverified: true } : c);
+		return Object.freeze({ ...schema, columns: Object.freeze(columns), columnIndexMap: buildColumnIndexMap(columns) });
+	}
+}
+
+/**
+ * Whether the column definition carries something that can fill an existing row: a `GENERATED
+ * ALWAYS AS` expression, or a DEFAULT that is not literally NULL (a non-foldable one arrives as a
+ * per-row evaluator and counts; `default null` does not, since NULL is exactly what a mandatory
+ * column forbids).
+ */
+function hasValueSource(columnDef: ColumnDef): boolean {
+	const constraints = columnDef.constraints ?? [];
+	if (constraints.some(c => c.type === 'generated')) return true;
+	const defaultExpr = constraints.find(c => c.type === 'default')?.expr;
+	return defaultExpr !== undefined && tryFoldLiteral(defaultExpr) !== null;
 }

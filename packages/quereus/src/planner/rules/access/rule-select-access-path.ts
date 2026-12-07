@@ -389,8 +389,8 @@ type ConsumedSet = Set<PlannerPredicateConstraint>;
 
 /**
  * True for a constraint no row can fail, so a `Filter` re-checking it could reject nothing:
- * `is not null` on a column that never reads NULL (declared `not null`, on a module that does
- * not grandfather NULLs — `columnNeverNullOnRead`). Sound under the isolation layer too, since
+ * `is not null` on a column that never reads NULL (declared `not null` and verified —
+ * `columnNeverNullOnRead`). Sound under the isolation layer too, since
  * `not null` is enforced when a row is staged, and tombstones (whose non-key columns are
  * null) never reach the emitted stream.
  */

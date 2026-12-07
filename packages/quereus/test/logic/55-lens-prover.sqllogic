@@ -8,9 +8,8 @@
 -- in test/lens-prover.spec.ts; the live per-write enforcement of row-local /
 -- set-level / FK obligations is the follow-up `lens-constraint-enforcement-wiring`.)
 --
--- The nullability-mismatch scenario lives in 55.0.1-lens-prover-nullability.sqllogic:
--- backends that admit grandfathered NOT NULL violators demote it to a warning,
--- and the scenarios here are still worth running on them.
+-- The nullability-mismatch scenario lives in 55.0.1-lens-prover-nullability.sqllogic,
+-- so a backend that reaches a different verdict on it still runs the scenarios here.
 
 -- ===================================
 -- 1. A proved logical schema deploys and reads through the lens

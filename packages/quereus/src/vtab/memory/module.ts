@@ -668,8 +668,8 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	): BestAccessPlanResult {
 		// Pre-pass: IS NULL on a never-null column → impossible predicate, empty result.
 		// "Never null" is the read-side answer, not the declaration: a declared NOT NULL may
-		// be unverified (a module permitting grandfathered NULLs, a maintained table copying
-		// such a column), and stored rows may then hold NULL there.
+		// be unverified (a column the module marked, a maintained table copying such a
+		// column), and stored rows may then hold NULL there.
 		for (const filter of request.filters) {
 			if (filter.op === 'IS NULL') {
 				if (columnNeverNullOnRead(tableInfo, filter.columnIndex)) {

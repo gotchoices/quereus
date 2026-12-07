@@ -2770,8 +2770,8 @@ function classifyBackingReshape(current: TableSchema, shape: BackingShape): Resh
 		if (!backingCollationMatches(from, to)) postReconcileOps.push({ kind: 'recollate', name, collation: to.collation ?? 'BINARY' });
 		if (!backingNotNullMatches(from, to)) {
 			// NOTE: the module's tighten validates, so a body that now DECLARES NOT NULL over a
-			// source that does not verify it (`alter column … set not null` on a module permitting
-			// grandfathered NULLs) fails here on a stored NULL and the table stays stale; drop and
+			// source that does not verify it (an `alter column … set not null` the module accepted
+			// without scanning, reporting the column unverified) fails here on a stored NULL and the table stays stale; drop and
 			// recreate works. If that refusal starts to matter, tighten without validating and keep
 			// the column in `unverifiedNotNull` (backlog `feat-constraint-trust-refresh-declares-unverified-not-null`).
 			if (to.notNull === true) postReconcileOps.push({ kind: 'tightenNotNull', name });

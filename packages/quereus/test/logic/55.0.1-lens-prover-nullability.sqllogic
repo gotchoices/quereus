@@ -1,9 +1,10 @@
--- Lens prover: nullability mismatch blocks the deploy. Split from
--- 55-lens-prover.sqllogic because a backend whose module declares
--- permitsGrandfatheredNotNullViolators admits this deploy with a warning-severity
--- advisory instead of the error (see docs/lens-prover.md, Type / nullability
--- conformance and Grandfathered NOT NULL), and the other lens-prover scenarios
--- are worth running on such a backend.
+-- Lens prover: nullability mismatch blocks the deploy. The basis column is
+-- declared nullable, so no backend demotes this to the warning-severity advisory:
+-- that form is only for a basis NOT NULL that is unverified or on an optional
+-- decomposition member (see docs/lens-prover.md, Type / nullability conformance
+-- and Grandfathered NOT NULL). Split from 55-lens-prover.sqllogic when a module-wide
+-- capability let some backends demote every column; kept separate so a downstream
+-- backend's known-failure list that names this file stays valid.
 
 -- ===================================
 -- Nullability mismatch blocks the deploy (NOT NULL logical over nullable basis)

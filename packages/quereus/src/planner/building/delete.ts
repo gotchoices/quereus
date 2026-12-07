@@ -176,12 +176,12 @@ export function buildDeleteStmt(
   }
 
   // Create OLD/NEW attributes for DELETE (OLD = actual values being deleted, NEW = all NULL).
-  // OLD is a stored row, so it is typed as a read (a grandfathering module may hold NULL
-  // in a declared NOT NULL column).
+  // OLD is a stored row, so it is typed as a read (a column whose NOT NULL is unverified
+  // may hold NULL).
   const oldAttributes = tableReference.tableSchema.columns.map((col, i) => ({
     id: PlanNode.nextAttrId(),
     name: col.name,
-    type: tableColumnReadType(tableReference.tableSchema, i, tableReference.vtabModule),
+    type: tableColumnReadType(tableReference.tableSchema, i),
     sourceRelation: `OLD.${tableReference.tableSchema.name}`
   }));
 

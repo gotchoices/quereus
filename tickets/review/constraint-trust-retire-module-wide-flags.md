@@ -1,0 +1,51 @@
+description: Removed the last of the three switches: the one that let a storage module tell the optimizer never to rely on any NOT NULL of its tables. Each column now records its own doubt, the lens deploy check no longer has a module-wide fallback, and registering a module that still sets the switch fails.
+prereq: constraint-trust-retire-foreign-key-flag, constraint-trust-optional-member-nullability-demotion
+architecture: docs/module-capabilities.md#surface-inventory
+files:
+  - packages/quereus/src/vtab/capabilities.ts (flag and `permitsGrandfatheredNotNull` removed; `CapabilityProvider` removed, it had no other user; `RETIRED_CAPABILITIES` gains `permitsGrandfatheredNotNullViolators`; `columnNeverNullOnRead(table, columnIndex)`; live-gate comments; `delegatesNotNullBackfill` JSDoc)
+  - packages/quereus/src/planner/type-utils.ts, src/planner/nodes/reference.ts, src/planner/util/ind-utils.ts (module parameters removed from `relationTypeFromTableSchema`, `tableColumnReadType`, `tableSchemaAttributes`, `fkChildNullable`, `lookupCoveringFK`, `seedTableForeignKeyInds`; the `fkChildNullable` `NOTE:` is gone with the parameter)
+  - packages/quereus/src/planner/building/{alter-table,delete,insert,update}.ts (call sites)
+  - packages/quereus/src/schema/lens-prover.ts (`basisPermitsGrandfatheredNotNull` and its `NOTE:` removed; `buildNullabilityDemotion` keeps the per-column and optional-member reasons; advisory message reworded)
+  - comments only: src/planner/mutation/capture-correlation.ts (`NOTE:` on `keyColumnInfo`), src/planner/rules/access/rule-select-access-path.ts, src/planner/rules/aggregate/rule-minmax-index-boundary.ts, src/runtime/emit/materialized-view-helpers.ts, src/schema/derivation.ts, src/vtab/memory/module.ts
+  - packages/quereus/test/util/unverified-module.ts (new `TotalMemoryModule`, moved from alter-add-column-delegate.spec.ts)
+  - packages/quereus/test: alter-add-column-delegate, constraint-verification, declared-nullability, maintained-table-declared-nullability, lens-row-local-null-write, lens-rowlocal-grouped-probe, lens-ack (comment), capabilities (guard) specs; logic/55-lens-prover.sqllogic and logic/55.0.1-lens-prover-nullability.sqllogic (headers)
+  - docs: module-capabilities.md, lens-prover.md, lens-constraints.md, materialized-views.md, optimizer-rule-families.md, sql-alter.md, sql-ddl.md, types-inference.md, usage-types.md
+  - tickets/backlog/feat-constraint-trust-refresh-declares-unverified-not-null.md (scenario sentence)
+  - .release-notes.pending.md (untracked, gitignored — see below)
+----
+Last of three removal tickets (direction decided by Nathan Allan, 2026-12-01: keep "declared" apart from "verified"). Previous: `constraint-trust-retire-check-flag`, `constraint-trust-retire-foreign-key-flag`. Next on the board: `constraint-trust-key-correlation-reads-column-state`, which has this ticket as its prereq.
+
+## What shipped
+
+- **Read side.** `columnNeverNullOnRead(table, columnIndex)` reads only the column's `notNullUnverified` and the maintained table's `TableDerivation.unverifiedNotNull`. Every module parameter that existed only to feed it is gone, through every call site. `TableReferenceNode.vtabModule` stays: the node still reads it for the concurrency mode and the cost profile, and those never read trust. `CapabilityProvider` had no user left, so it was removed too.
+- **Lens prover.** The per-body demotion is removed. `lens.nullability-mismatch` is the advisory only when the column's derived type is declared-unverified, or when the synthesized decomposition reads it from an optional member's declared-NOT-NULL column. This is a deliberate behaviour change: in a body over only a flag-declaring module's tables, a column made nullable by `nullif`, a table-valued function, an EAV pivot or a basis column declared `null` used to be demoted. It is now the deploy error, as it already was in any other body. No in-tree module declared the flag, so no in-tree deploy changes verdict.
+- **Registration guard.** `permitsGrandfatheredNotNullViolators` is in `RETIRED_CAPABILITIES` with the replacement text the ticket specified.
+- **Docs.** module-capabilities.md: the signaling table lists three live flags ("only the first three"); the retired-flags paragraph names the third flag; the flag's surface row is gone, and its list of consequences moved into the NOT NULL row of the § Constraint verification state "What it changes" table (it used to point at the flag row); the "until `constraint-trust-retire-module-wide-flags`" sentence is gone; "Absent means verified" now names `delegatesNotNullBackfill` beside `delegatesAddCheckValidation` as the ALTER-side exceptions; "Four flags are live gates" became "Three". The other eight docs lost their flag clauses. design-isolation-layer.md, module-authoring-schema-changes.md and lens-default-mapper.md needed nothing (checked).
+- **Final sweep.** `grep -rn "permitsGrandfatheredNotNullViolators\|permitsGrandfatheredCheckViolators\|permitsOrphanedForeignKeyRows\|permitsGrandfatheredNotNull\b\|grandfather" docs packages/*/README.md packages/*/src packages/*/test` leaves only the retired-keys table, the `registerModule` JSDoc example in `schema/manager.ts`, the module-capabilities.md retired-flags paragraph, the guard test, and prose using "grandfathered" for a row stored before a rule applied (lens-constraints.md :40, optimizer-fd.md :236, sql-alter.md :116, view-mutation-builder.ts :692, the alter-table conformance specs, the lens specs' row names).
+- **`capture-correlation.ts`.** The `NOTE:` on `keyColumnInfo` named the removed flag. It now says a key column marked unverified could hold a NULL and names `constraint-trust-key-correlation-reads-column-state`, which rewrites it.
+- **Release notes.** The repository's mechanism is an untracked, gitignored `.release-notes.pending.md` at the repo root (docs/releasing.md). The v5.10.0 release consumed the last one, so this ticket started a new one. It covers the three flags, the registration refusal, `delegatesAddCheckValidation`, and the lens behaviour change. The runner will not commit it (it is ignored), so it stays in the working tree for the maintainer.
+
+## Tests
+
+No new test file. Conversions, each keeping its expectations:
+
+- `test/util/unverified-module.ts`: `TotalMemoryModule` moved here from alter-add-column-delegate.spec.ts. It now answers the added column with `notNullUnverified: true` (and declares only `delegatesNotNullBackfill`). It marks the column whenever it relaxed it, even on an empty table, which is conservative but accurate ("not known to satisfy").
+- `alter-add-column-delegate.spec.ts`: imports the shared module; the maintained-table case's comment now says only the added column reads nullable (its `id is not null` conjunct is redundant but harmless).
+- `constraint-verification.spec.ts`: its private `UnfilledAddColumnModule` duplicated `TotalMemoryModule`, so it was replaced by the shared one (same test, same expectations).
+- `declared-nullability.spec.ts`, `maintained-table-declared-nullability.spec.ts`: `UnverifiedMemoryModule({ checks: false, foreignKeys: false })`, which marks every NOT NULL column from creation. This is the "planner behaviour equals the flag's" pin: every expectation (including `id` reading declared-unverified) is unchanged.
+- `lens-row-local-null-write.spec.ts`:
+  - decomposition NOT NULL write cases: the plain `AdvertisingModule`; the optional-member rule demotes the deploy.
+  - single-source write cases: the basis now declares `tag` NOT NULL, added by `TotalMemoryModule` over two rows, then row 1 filled. The per-column reason demotes the deploy. Same write expectations. With the basis column physically NOT NULL, the NULL writes are rejected by either the lens obligation or the basis's own NOT NULL; the message is the same (`NOT NULL constraint failed: W.tag`) because the basis table is also named `W`.
+  - the basis-view, mixed-module, covering-MV and UNIQUE-transport cases: `UnverifiedMemoryModule` (NOT NULL only); same expectations (advisory for both `id` and `speed`).
+  - **dropped**: "a basis column declared `not null` still reads nullable on the grandfathering module". It existed to show the flag applied to a declared-NOT-NULL basis column, as opposed to the old setup's `tag text null`. The converted setup is now exactly that shape, so its advisory assertion moved into "the grandfathered row stays readable through the lens, and the deploy carries the advisory". Net −1 test.
+- `lens-rowlocal-grouped-probe.spec.ts`: the plain advertising module; the optional-member rule covers `tag` and both setups.
+- `capabilities.spec.ts` guard test: one more assertion; the refusal names `notNullUnverified`.
+- `55.0.1-lens-prover-nullability.sqllogic`: **kept as a separate file**, header reworded (the basis column is declared `null`, so no backend demotes it now). I did not fold it back into `55-lens-prover.sqllogic`. The split was made for Lamina's run of the shared corpus, and its known-failure list names this file. I cannot check from here that Lamina now passes the scenario. Folding it back is a one-step follow-up once Lamina confirms.
+
+**Runs.** `yarn workspace @quereus/quereus test`: 11256 passing, 23 pending, 0 failing (11257 before; −1 is the dropped test). `yarn workspace @quereus/quereus lint` is clean. `yarn docs:check` passes (only the existing near-cap warnings for invariants.md, optimizer-fd.md, types.md). `yarn test` (all workspaces) passes. `yarn test:store` was not run. Store behaviour is unaffected: the store never declared the flag, and only header comments changed in the sqllogic corpus.
+
+## Known gaps / for the reviewer
+
+- Lamina is the only real declarant and must switch to per-column marking before taking this release. Its board requested the change. Registering with the flag set now throws `MISUSE`.
+- The lens behaviour change above (per-body demotion gone) is covered only by the converted mixed-module/view tests. No test pins "an all-unverified body with a `nullif` column now errors". I judged it not worth a test: the per-body branch is deleted, not gated, so there is nothing left to regress. A reviewer may disagree.
+- The doc-size budget: module-capabilities.md lost the long flag row and gained a longer NOT NULL row; `docs:check` passes.

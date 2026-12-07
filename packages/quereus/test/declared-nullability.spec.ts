@@ -1,6 +1,6 @@
 /**
- * A column declared NOT NULL on a module whose stored rows may break that declaration
- * (`permitsGrandfatheredNotNullViolators`) reads nullable but keeps the declaration as
+ * A column declared NOT NULL whose stored rows are not verified against that declaration
+ * (`ColumnSchema.notNullUnverified`) reads nullable but keeps the declaration as
  * `ScalarType.declaredNotNull`. These assertions pin where that state survives (pass-through,
  * the preserved side of an outer join, merges whose every input declares NOT NULL, expressions
  * that can be NULL only through an unverified operand) and where it is dropped (null supply by
@@ -10,17 +10,10 @@
 
 import { expect } from 'chai';
 import { Database } from '../src/index.js';
-import { MemoryTableModule } from '../src/vtab/memory/module.js';
-import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
 import { createScalarFunction } from '../src/func/registration.js';
 import { TEXT_TYPE } from '../src/types/builtin-types.js';
 import type { ScalarType } from '../src/common/datatype.js';
-
-class GrandfatheringMemoryModule extends MemoryTableModule {
-	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), permitsGrandfatheredNotNullViolators: true };
-	}
-}
+import { UnverifiedMemoryModule } from './util/unverified-module.js';
 
 /** `[sql, column index, expected nullable, expected declaredNotNull]` */
 type Row = readonly [string, number, boolean, boolean | undefined];
@@ -68,9 +61,9 @@ describe('Declared-but-unverified NOT NULL in announced column types', () => {
 
 	before(async () => {
 		db = new Database();
-		db.registerModule('grandfathering', new GrandfatheringMemoryModule());
+		db.registerModule('unverified', new UnverifiedMemoryModule({ checks: false, foreignKeys: false }));
 		const columns = 'id integer primary key, v text not null, n text null, w text not null, i integer not null, j integer not null';
-		await db.exec(`create table flagged (${columns}) using grandfathering`);
+		await db.exec(`create table flagged (${columns}) using unverified`);
 		await db.exec(`create table plain (${columns}) using memory`);
 		await db.exec(`create view flagged_view as select v from flagged`);
 		await db.exec(`create view plain_view as select v from plain`);

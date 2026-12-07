@@ -335,7 +335,7 @@ function buildAddColumnBackfill(
   const rowAttrs: Attribute[] = tableSchema.columns.map((column, i) => ({
     id: PlanNode.nextAttrId(),
     name: column.name,
-    type: tableColumnReadType(tableSchema, i, tableReference.vtabModule),
+    type: tableColumnReadType(tableSchema, i),
     sourceRelation: 'add-column-backfill',
   }));
   let node: ScalarPlanNode;
@@ -412,7 +412,7 @@ function buildAddColumnChecks(
   const existingAttrs: Attribute[] = tableSchema.columns.map((column, i) => ({
     id: PlanNode.nextAttrId(),
     name: column.name,
-    type: tableColumnReadType(tableSchema, i, tableReference.vtabModule),
+    type: tableColumnReadType(tableSchema, i),
     sourceRelation: 'add-column-check',
   }));
   const newColNotNull = (columnDef.constraints ?? []).some(c => c.type === 'notNull');

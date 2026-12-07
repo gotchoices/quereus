@@ -83,9 +83,7 @@ export function ruleMinMaxIndexBoundary(node: PlanNode, context: OptContext): Pl
 	// line reads the column reference's own type, while `nullSafeOrderingPrefixLength`
 	// (vtab/best-access-plan.ts) reads `columnNeverNullOnRead(tableSchema, i)`. They agree
 	// today because a bare table column's `columnType` is built through that same helper
-	// (`tableColumnReadType`; the scan passes its resolved module, the access plan the
-	// schema's `vtabModule` — the same instance for a registered table), and a walk that
-	// runs the column descending (a DESC column forwards, an ASC column
+	// (`tableColumnReadType`), and a walk that runs the column descending (a DESC column forwards, an ASC column
 	// backwards) fails safe either way (a missing filter makes the ordering claim be
 	// refused, so the rule declines). A walk that runs it ascending does NOT fail safe: that
 	// claim over a nullable column is granted unconditionally, so a type that under-reports

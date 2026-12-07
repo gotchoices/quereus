@@ -365,8 +365,8 @@ describe('lens ack: advisory vocabulary (drift guard)', () => {
 			'lens.getput-lossy',
 			'lens.no-answering-structure',
 			'lens.no-backing-index',
-			// Dual-severity: hard error by default, governable advisory only over
-			// a basis module declaring `permitsGrandfatheredNotNullViolators`.
+			// Dual-severity: hard error by default, governable advisory only over a
+			// basis column whose NOT NULL is unverified or on an optional member.
 			'lens.nullability-mismatch',
 			'lens.over-restrictive-basis-key',
 			'lens.partial-override',

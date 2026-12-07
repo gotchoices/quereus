@@ -5,23 +5,20 @@ import { withNullability, type RelationType, type ColumnDef, type ScalarType, ty
 import { StatusCode, type DeepReadonly } from '../common/types.js';
 import type { AstNode } from '../parser/ast.js';
 import { QuereusError } from '../common/errors.js';
-import { columnNeverNullOnRead, type CapabilityProvider } from '../vtab/capabilities.js';
+import { columnNeverNullOnRead } from '../vtab/capabilities.js';
 
 /**
  * Converts a TableSchema (from src/schema/table.ts) to a RelationType (from src/common/datatype.ts).
  * This is used by PlanNodes that source data directly from a base table.
  *
  * Column nullability and key promotion are read-side facts, so they go through
- * `columnNeverNullOnRead`: `vtabModule` (default: the schema's own) may grandfather
- * NULLs into declared NOT NULL columns.
+ * `columnNeverNullOnRead`: a declared NOT NULL column whose stored rows are not
+ * verified against it reads nullable and does not promote a UNIQUE to a key.
  */
-export function relationTypeFromTableSchema(
-  tableSchema: TableSchema,
-  vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
-): RelationType {
+export function relationTypeFromTableSchema(tableSchema: TableSchema): RelationType {
   const columnDefs: ColumnDef[] = tableSchema.columns.map((col: ColumnSchema, i) => ({
     name: col.name,
-    type: tableColumnReadType(tableSchema, i, vtabModule),
+    type: tableColumnReadType(tableSchema, i),
     generated: col.generated,
   }));
 
@@ -50,7 +47,7 @@ export function relationTypeFromTableSchema(
   if (tableSchema.uniqueConstraints) {
     for (const uc of tableSchema.uniqueConstraints) {
       if (uc.predicate !== undefined) continue;
-      const allNotNull = uc.columns.every(idx => columnNeverNullOnRead(tableSchema, idx, vtabModule));
+      const allNotNull = uc.columns.every(idx => columnNeverNullOnRead(tableSchema, idx));
       if (allNotNull && enforcementCollationCoversDeclared(tableSchema, uc)) {
         keys.push(uc.columns.map(idx => ({ index: idx })));
       }
@@ -154,13 +151,9 @@ export function columnSchemaToScalarType(
  * nullable and keeps the declaration as `declaredNotNull` (the only place that
  * state is created; docs/types-inference.md § Declared and verified nullability).
  */
-export function tableColumnReadType(
-	tableSchema: TableSchema,
-	columnIndex: number,
-	vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
-): ScalarType {
+export function tableColumnReadType(tableSchema: TableSchema, columnIndex: number): ScalarType {
 	const column = tableSchema.columns[columnIndex];
-	const nullable = !columnNeverNullOnRead(tableSchema, columnIndex, vtabModule);
+	const nullable = !columnNeverNullOnRead(tableSchema, columnIndex);
 	return withNullability(columnSchemaToScalarType(column, { nullable }), { nullable, declaredNotNull: column.notNull });
 }
 

@@ -360,6 +360,7 @@ describe('Module Capabilities', () => {
 		expect(caught!.message).to.include('permitsGrandfatheredCheckViolators').and.include('delegatesAddCheckValidation');
 		expect(db.schemaManager.getModule('retired'), 'nothing registered').to.be.undefined;
 		expect(refusal('permitsOrphanedForeignKeyRows')?.message).to.include('permitsOrphanedForeignKeyRows').and.include('getReferencingForeignKeys');
+		expect(refusal('permitsGrandfatheredNotNullViolators')?.message).to.include('permitsGrandfatheredNotNullViolators').and.include('notNullUnverified');
 
 		db.registerModule('retired', declaring('permitsGrandfatheredCheckViolators', false));
 		expect(db.schemaManager.getModule('retired')).to.not.be.undefined;

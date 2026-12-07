@@ -26,7 +26,7 @@
 
 import type { TableSchema, ForeignKeyConstraintSchema } from '../../schema/table.js';
 import { resolveReferencedColumns } from '../../schema/table.js';
-import { columnNeverNullOnRead, type CapabilityProvider } from '../../vtab/capabilities.js';
+import { columnNeverNullOnRead } from '../../vtab/capabilities.js';
 import type { InclusionDependency, RelationalPlanNode } from '../nodes/plan-node.js';
 import { TableReferenceNode } from '../nodes/reference.js';
 import { RetrieveNode } from '../nodes/retrieve-node.js';
@@ -85,15 +85,13 @@ export function foreignKeyTrusted(fk: ForeignKeyConstraintSchema): boolean {
  * columns never produces an IND on the PK.
  *
  * **Trust gate (OPT-059).** Considers only an FK {@link foreignKeyTrusted}
- * accepts. `childModule` feeds only the nullability bit ({@link fkChildNullable})
- * and defaults to the schema's own `vtabModule`.
+ * accepts.
  */
 export function lookupCoveringFK(
 	childSchema: TableSchema,
 	parentSchema: TableSchema,
 	childEquiCols: ReadonlyArray<number>,
 	parentEquiCols: ReadonlyArray<number>,
-	childModule: CapabilityProvider | undefined = childSchema.vtabModule,
 ): CoveringFKMatch | undefined {
 	if (!childSchema.foreignKeys) return undefined;
 	if (childEquiCols.length !== parentEquiCols.length) return undefined;
@@ -142,7 +140,7 @@ export function lookupCoveringFK(
 		}
 		if (!aligned) continue;
 
-		return { fk, nullable: fkChildNullable(childSchema, fk, childModule) };
+		return { fk, nullable: fkChildNullable(childSchema, fk) };
 	}
 	return undefined;
 }
@@ -156,24 +154,12 @@ export function lookupCoveringFK(
  * A nullable child column means the FK→parent inclusion only guarantees the
  * non-null FK rows have a parent (a NULL FK row is excluded — `nullRejecting`).
  * "Nullable" is the read-side answer (`columnNeverNullOnRead`): a declared NOT
- * NULL column still counts as nullable when `childModule` grandfathers NULLs.
- *
- * NOTE: the two producers can pass *different* module objects here —
- * `lookupCoveringFK`'s callers all take the schema's `vtabModule`, while
- * `TableReferenceNode` hands `seedTableForeignKeyInds` the module it resolved by
- * name at construction. Both come from `SchemaManager.getModule`, so they are the
- * same object unless a module is re-registered under a live name after its
- * tables were created; if that ever becomes reachable, thread the node-resolved
- * module into `lookupCoveringFK`'s callers too, or the two producers can disagree
- * on this bit.
+ * NULL column still counts as nullable when its stored rows are not verified
+ * against it.
  */
-export function fkChildNullable(
-	childSchema: TableSchema,
-	fk: ForeignKeyConstraintSchema,
-	childModule: CapabilityProvider | undefined = childSchema.vtabModule,
-): boolean {
+export function fkChildNullable(childSchema: TableSchema, fk: ForeignKeyConstraintSchema): boolean {
 	for (const colIdx of fk.columns) {
-		if (!columnNeverNullOnRead(childSchema, colIdx, childModule)) return true;
+		if (!columnNeverNullOnRead(childSchema, colIdx)) return true;
 	}
 	return false;
 }
@@ -194,14 +180,11 @@ export function fkChildNullable(
  * nothing.
  *
  * **Trust gate (OPT-059).** Seeds only for an FK {@link foreignKeyTrusted}
- * accepts — the same test as `lookupCoveringFK`. `childModule` feeds only the
- * nullability bit and defaults to the schema's own `vtabModule`;
- * `TableReferenceNode` passes its construction-resolved module explicitly.
+ * accepts — the same test as `lookupCoveringFK`.
  */
 export function seedTableForeignKeyInds(
 	childSchema: TableSchema,
 	findParent: (tableName: string, schemaName: string) => TableSchema | undefined,
-	childModule: CapabilityProvider | undefined = childSchema.vtabModule,
 ): InclusionDependency[] {
 	const fks = childSchema.foreignKeys;
 	if (!fks || fks.length === 0) return [];
@@ -243,7 +226,7 @@ export function seedTableForeignKeyInds(
 				table: parent.name,
 				targetCols: refCols.slice(),
 			},
-			nullRejecting: fkChildNullable(childSchema, fk, childModule),
+			nullRejecting: fkChildNullable(childSchema, fk),
 		});
 	}
 	return inds;

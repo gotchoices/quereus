@@ -1,6 +1,6 @@
 /**
  * A maintained table over a source whose NOT NULL is declared but not verified
- * (`permitsGrandfatheredNotNullViolators`) declares what its body declares: the shape check
+ * (`ColumnSchema.notNullUnverified`) declares what its body declares: the shape check
  * compares declarations, and the table inherits the body's doubt, so its NOT NULL columns read
  * as declared-unverified and a violating row the source hands maintenance is stored and found.
  * See docs/materialized-views.md § Declared and verified NOT NULL.
@@ -8,22 +8,15 @@
 
 import { expect } from 'chai';
 import { Database } from '../src/index.js';
-import { MemoryTableModule } from '../src/vtab/memory/module.js';
-import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
 import type { SqlValue } from '../src/common/types.js';
-
-class GrandfatheringMemoryModule extends MemoryTableModule {
-	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), permitsGrandfatheredNotNullViolators: true };
-	}
-}
+import { UnverifiedMemoryModule } from './util/unverified-module.js';
 
 describe('Maintained table over an unverified NOT NULL source', () => {
 	let db: Database;
 
 	beforeEach(async () => {
 		db = new Database();
-		db.registerModule('fmem', new GrandfatheringMemoryModule());
+		db.registerModule('fmem', new UnverifiedMemoryModule({ checks: false, foreignKeys: false }));
 		await db.exec('create table src (id integer primary key, v text) using fmem');
 		await db.exec(`insert into src values (1, 'a')`);
 	});

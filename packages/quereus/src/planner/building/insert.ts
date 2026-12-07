@@ -498,7 +498,7 @@ function buildUpsertUpdateValidation(
 	const oldAttributes = tableSchema.columns.map((col, i) => ({
 		id: PlanNode.nextAttrId(),
 		name: col.name,
-		type: tableColumnReadType(tableSchema, i, tableReference.vtabModule),
+		type: tableColumnReadType(tableSchema, i),
 		sourceRelation: `OLD.${tableSchema.name}`
 	}));
 

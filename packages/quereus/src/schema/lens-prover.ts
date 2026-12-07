@@ -27,8 +27,7 @@ import { ConflictResolution, FunctionFlags } from '../common/constants.js';
 import { compareSqlValues } from '../util/comparison.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import type { SqlValue } from '../common/types.js';
-import { columnNeverNullOnRead, permitsGrandfatheredNotNull } from '../vtab/capabilities.js';
-import { collectTableReferences } from '../planner/analysis/relation-key.js';
+import { columnNeverNullOnRead } from '../vtab/capabilities.js';
 
 const log = createLogger('schema:lens-prover');
 const warnLog = log.extend('warn');
@@ -599,31 +598,6 @@ function familiesCompatible(a: AffinityFamily, b: AffinityFamily): boolean {
 }
 
 /**
- * Whether EVERY table the body reads belongs to a module declaring
- * `permitsGrandfatheredNotNullViolators` (and it reads at least one). Such a
- * declarant may legitimately hold rows lacking a value for a declared NOT NULL
- * column — grandfathered by a structurally-total schema change, or replicated
- * from a peer at an older schema epoch — so a nullable basis-derived expression
- * under a `not null` logical column is the EXPECTED seam shape there, not a
- * contradiction.
- *
- * Read off the plan, not the AST: building has already resolved basis views,
- * subqueries (scalar ones included) and CTEs down to the table references that
- * supply rows. A body that reads no table, or reads any one table of a
- * non-declaring module, keeps the strict error.
- */
-// NOTE: a pass-through of a declaring table's column is demoted per column by its own
-// declared-unverified state, mixed-module bodies included, and an optional decomposition
-// member's declared-NOT-NULL column by `readsNotNullColumnOfOptionalMember`, on any module.
-// What this per-body rule still adds is over-demotion: in an all-declaring body a column made
-// nullable by something else (a `nullif`, a table-valued function source) is demoted too.
-// `constraint-trust-retire-module-wide-flags` removes it with the module flag.
-function basisPermitsGrandfatheredNotNull(logicalRoot: RelationalPlanNode): boolean {
-	const refs = [...collectTableReferences(logicalRoot).values()];
-	return refs.length > 0 && refs.every(ref => permitsGrandfatheredNotNull(ref.node.vtabModule));
-}
-
-/**
  * Decides, per body-output column index, whether a `lens.nullability-mismatch`
  * there is the advisory rather than the blocking error. Any reason suffices:
  *  - the column is declared NOT NULL at its source but unverified
@@ -632,18 +606,15 @@ function basisPermitsGrandfatheredNotNull(logicalRoot: RelationalPlanNode): bool
  *  - the synthesized decomposition reads the column from an optional member's
  *    declared-NOT-NULL column ({@link readsNotNullColumnOfOptionalMember}): the
  *    advertisement declares a logical row may lack that member, and that absence
- *    is the only way the column reads NULL;
- *  - every table the body reads permits grandfathered NOT NULL violators
- *    ({@link basisPermitsGrandfatheredNotNull}).
+ *    is the only way the column reads NULL.
  *
  * The plan-derived reasons are read off the LOGICAL plan ({@link planLogicalBody}),
  * not the optimized `ctx.root`: the materialized-view rewrite can answer the body
- * from an MV's backing table on another module, whose columns are plainly nullable —
- * they carry no declared-unverified mark, and the backing table is not a declaring
- * table — so reading `ctx.root` would make the verdict depend on which MVs exist
- * and on the cost gate. The logical plan is built on the first call only, since
- * only a mismatch needs it; a body that does not plan logically demotes only by
- * the optional-member reason, which reads the slot, not the plan.
+ * from an MV's backing table, whose columns are plainly nullable — they carry no
+ * declared-unverified mark — so reading `ctx.root` would make the verdict depend
+ * on which MVs exist and on the cost gate. The logical plan is built on the first
+ * call only, since only a mismatch needs it; a body that does not plan logically
+ * demotes only by the optional-member reason, which reads the slot, not the plan.
  */
 function nullabilityDemotion(ctx: ProveContext): (outputIndex: number) => boolean {
 	let decide: ((outputIndex: number) => boolean) | undefined;
@@ -654,11 +625,10 @@ function buildNullabilityDemotion(ctx: ProveContext): (outputIndex: number) => b
 	const optionalMember = (outputIndex: number): boolean => readsNotNullColumnOfOptionalMember(ctx, outputIndex);
 	const root = planLogicalBody(ctx);
 	if (!root) return optionalMember;
-	const perBody = basisPermitsGrandfatheredNotNull(root);
 	const columns = root.getType().columns;
 	return outputIndex => {
 		const column = columns[outputIndex];
-		return perBody || (column !== undefined && isUnverifiedNotNull(column.type)) || optionalMember(outputIndex);
+		return (column !== undefined && isUnverifiedNotNull(column.type)) || optionalMember(outputIndex);
 	};
 }
 
@@ -732,7 +702,7 @@ function checkTypeAndNullability(ctx: ProveContext, errors: LensDiagnostic[], wa
 					code: 'lens.nullability-mismatch',
 					severity: 'warning',
 					site: { table: ctx.table.name, column: col.name },
-					message: `lens: logical column '${ctx.table.name}.${col.name}' is declared NOT NULL, but the stored rows it reads are not verified to have a value (the basis declares NOT NULL without checking existing rows, or its module permits grandfathered NOT NULL violators), or the value lives on a decomposition member the mapping declares optional, so a read may yield NULL. Forward writes through the lens still enforce the declared NOT NULL.`,
+					message: `lens: logical column '${ctx.table.name}.${col.name}' is declared NOT NULL, but the stored rows it reads are not verified to have a value (the basis declares NOT NULL without checking existing rows), or the value lives on a decomposition member the mapping declares optional, so a read may yield NULL. Forward writes through the lens still enforce the declared NOT NULL.`,
 				});
 			} else {
 				errors.push({
@@ -1452,7 +1422,7 @@ function proveForwardInjective(
 	if (!basis || authored.puts.length !== 1) return false;
 	const put = authored.puts[0];
 	const bi = basis.columnIndexMap.get(put.baseColumn.toLowerCase());
-	// A basis module grandfathering NULLs may store a NULL there — a value outside
+	// A basis column whose NOT NULL is unverified may store a NULL — a value outside
 	// the enumeration — so the read-side answer gates, not the declaration.
 	if (bi === undefined || !columnNeverNullOnRead(basis, bi)) return false;
 	// Trusted accessor: when the basis CHECK is unverified, stored basis rows may
@@ -2182,14 +2152,14 @@ function classifyCheckConstraint(
  *  - `proved` — the body's derived output for the column is non-nullable, so no
  *    read can yield NULL and a NULL write already fails the basis write's own
  *    NOT NULL. Every native-basis lens lands here; those writes pay nothing new.
- *  - `enforced-row-local` — the derived output is nullable (the grandfathered-
- *    basis shape, or an unplanned body): the lens write boundary must reject a
- *    NULL written to the column. Realized on the same seams as a row-local CHECK
- *    (`planner/mutation/lens-enforcement.ts` synthesizes `<col> is not null`)
- *    but reported as a NOT NULL violation naming the logical column. Forward
- *    writes only — the seams see rows being written, never stored rows, so
- *    read-side grandfathering (`permitsGrandfatheredNotNullViolators`) is
- *    untouched.
+ *  - `enforced-row-local` — the derived output is nullable (an unverified or
+ *    optional-member basis column, or an unplanned body): the lens write
+ *    boundary must reject a NULL written to the column. Realized on the same
+ *    seams as a row-local CHECK (`planner/mutation/lens-enforcement.ts`
+ *    synthesizes `<col> is not null`) but reported as a NOT NULL violation
+ *    naming the logical column. Forward
+ *    writes only — the seams see rows being written, never stored rows, so a
+ *    stored row lacking a value stays readable.
  *  - `lens.unrealizable-constraint` — computed lineage with no authored forward:
  *    the write seam never sees the column's value, so the declaration cannot be
  *    enforced — the same posture {@link classifyCheckConstraint} takes. (A
@@ -2322,9 +2292,9 @@ interface TransportProof {
  * `proved` FD would unsoundly override. A nullable key column therefore defers to
  * row-time/commit-time rather than taking the transport shortcut, whatever made it
  * nullable. For the same reason a matched basis UNIQUE must be a real key on read:
- * each of its columns must satisfy `columnNeverNullOnRead`, since a basis module
- * declaring `permitsGrandfatheredNotNullViolators` may hold several NULL rows there
- * despite the declaration (the logical NOT NULL is then only an advisory).
+ * each of its columns must satisfy `columnNeverNullOnRead`, since a basis column
+ * whose NOT NULL is unverified may hold several NULL rows despite the declaration
+ * (the logical NOT NULL is then only an advisory).
  *
  * NOTE: the NOT NULL gate below is deliberately blunter than it has to be. `primary
  * key` does not imply `not null` (docs/schema.md § Primary-key nullability), so a
@@ -2356,7 +2326,7 @@ function proveKeyByBijectionTransport(ctx: ProveContext, logicalColumns: readonl
 	const match = findDeclaredKey(basis, basisCols);
 	if (!match) return undefined;
 	// The logical NOT NULL gate above is not a fact about stored basis rows: a basis
-	// module grandfathering NULLs may hold several NULL rows under a NULL-skipping
+	// column whose NOT NULL is unverified may hold several NULL rows under a NULL-skipping
 	// basis UNIQUE (a PK is not NULL-skipping, so it needs no such check).
 	if (match.kind === 'unique' && !basisCols.every(bc => columnNeverNullOnRead(basis, bc))) return undefined;
 	return { basis, match };

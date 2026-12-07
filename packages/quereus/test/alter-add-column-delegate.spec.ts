@@ -13,96 +13,8 @@
 
 import { expect } from 'chai';
 import { Database } from '../src/index.js';
-import { MemoryTableModule } from '../src/vtab/memory/module.js';
-import type { Database as DatabaseType } from '../src/core/database.js';
-import type { TableSchema } from '../src/schema/table.js';
-import { buildColumnIndexMap, columnDefToSchema } from '../src/schema/table.js';
-import { tryFoldLiteral } from '../src/parser/utils.js';
-import type { SchemaChangeInfo } from '../src/vtab/module.js';
-import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
-import type { ColumnDef } from '../src/parser/ast.js';
 import type { SqlValue } from '../src/common/types.js';
-
-/**
- * Whether the column definition carries something that can fill an existing row:
- * a `GENERATED ALWAYS AS` expression, or a DEFAULT that is not literally NULL (a
- * non-foldable one arrives as a per-row evaluator and counts; `default null` does
- * not, since NULL is exactly what a mandatory column forbids).
- */
-function hasValueSource(columnDef: ColumnDef): boolean {
-	const constraints = columnDef.constraints ?? [];
-	if (constraints.some(c => c.type === 'generated')) return true;
-	const defaultExpr = constraints.find(c => c.type === 'default')?.expr;
-	if (!defaultExpr) return false;
-	return tryFoldLiteral(defaultExpr) !== null;
-}
-
-/**
- * A structurally-total memory module. It advertises
- * `delegatesNotNullBackfill` and, for ADD COLUMN, carries pre-existing rows
- * forward (backfilling NULL) rather than rejecting a NOT NULL add on a
- * non-empty table — so it also declares `permitsGrandfatheredNotNullViolators`,
- * which tells the planner those NOT NULL columns may still read NULL. It relaxes the column to nullable when delegating to the
- * base manager (so the manager's own backfill doesn't reject), then presents
- * the declared NOT NULL shape in the returned schema — modelling a module
- * that enforces NOT NULL at write time going forward.
- *
- * Nullability is RESOLVED through `columnDefToSchema`, not read off the statement
- * text: under the shipped `default_column_nullability = 'not_null'` a bare
- * `add column tier text` is already mandatory, so scanning for a literal `not null`
- * constraint would skip the relaxation and let the base manager reject the add the
- * capability exists to permit. This mirrors the engine's own gate in `runAddColumn`.
- */
-class TotalMemoryModule extends MemoryTableModule {
-	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), delegatesNotNullBackfill: true, permitsGrandfatheredNotNullViolators: true };
-	}
-
-	override async alterTable(
-		db: DatabaseType,
-		schemaName: string,
-		tableName: string,
-		change: SchemaChangeInfo,
-	): Promise<TableSchema> {
-		if (change.type !== 'addColumn') {
-			return super.alterTable(db, schemaName, tableName, change);
-		}
-
-		const defaultNotNull = db.options.getStringOption('default_column_nullability') === 'not_null';
-		const resolvedNotNull = columnDefToSchema(change.columnDef, defaultNotNull).notNull;
-		const needsRelax = resolvedNotNull && !hasValueSource(change.columnDef);
-
-		// Relax NOT NULL (with no value source) to nullable so the base manager
-		// backfills NULL into existing rows instead of rejecting.
-		const relaxedColumnDef: ColumnDef = needsRelax
-			? {
-				...change.columnDef,
-				constraints: [
-					...(change.columnDef.constraints ?? []).filter(c => c.type !== 'notNull'),
-					{ type: 'null' },
-				],
-			}
-			: change.columnDef;
-
-		const schema = await super.alterTable(db, schemaName, tableName, {
-			type: 'addColumn',
-			columnDef: relaxedColumnDef,
-		});
-
-		if (!needsRelax) return schema;
-
-		// Present the declared NOT NULL shape (enforced at write time going forward).
-		const newName = change.columnDef.name.toLowerCase();
-		const cols = schema.columns.map(c =>
-			c.name.toLowerCase() === newName ? { ...c, notNull: true } : c
-		);
-		return Object.freeze({
-			...schema,
-			columns: Object.freeze(cols),
-			columnIndexMap: buildColumnIndexMap(cols),
-		});
-	}
-}
+import { TotalMemoryModule } from './util/unverified-module.js';
 
 async function collect(db: Database, sql: string): Promise<Record<string, SqlValue>[]> {
 	const rows: Record<string, SqlValue>[] = [];
@@ -151,7 +63,7 @@ describe('ALTER TABLE ADD COLUMN NOT NULL backfill delegation', () => {
 		expect(col, 'new column should be present').to.exist;
 		expect(col!.notNull, 'column carries declared NOT NULL shape').to.equal(true);
 
-		// The planner must not announce the grandfathered column as never-null.
+		// The module marked the column unverified, so the planner must not announce it as never-null.
 		const stmt = db.prepare(`select required from t`);
 		try {
 			const type = stmt.getColumnDefs()[0].type;
@@ -221,8 +133,9 @@ describe('ALTER TABLE ADD COLUMN NOT NULL backfill delegation', () => {
 		await db.exec(`create table m (id integer primary key, required text not null) using memory`);
 		await db.exec(`insert into m values (1, 'y')`);
 
-		// Over the grandfathering module every column reads nullable, so the body needs one
-		// `is not null` per copied column; the grandfathered NULL rows are filtered out.
+		// Over the delegating module the added column reads nullable (its NOT NULL is unverified),
+		// so the body needs `is not null` on it for the table to declare it verified; the rows
+		// carried forward with NULL are filtered out. On `id` the conjunct is redundant.
 		const body = (source: string) => `select id, required from ${source} where id is not null and required is not null`;
 		await db.exec(`create table mt (id integer primary key, required text) maintained as ${body('t')}`);
 		expect(await collect(db, `select * from mt`)).to.deep.equal([]);

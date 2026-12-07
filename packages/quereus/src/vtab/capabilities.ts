@@ -41,8 +41,8 @@ export interface ModuleCapabilities {
 	// path. They are asserted only in tests, and the isolation layer augments
 	// `isolation` / `savepoints` for its own bookkeeping — nothing reads them as a
 	// gate. Toggling one changes no engine behavior. Only `delegatesNotNullBackfill`,
-	// `delegatesAddCheckValidation`, `permitsGrandfatheredNotNullViolators`, and
-	// `ddlTransactionality` (below) are live capability gates. See docs/module-capabilities.md § "Surface inventory".
+	// `delegatesAddCheckValidation`, and `ddlTransactionality` (below) are live
+	// capability gates. See docs/module-capabilities.md § "Surface inventory".
 
 	/** Advisory: module provides transaction isolation (read-your-own-writes, snapshot reads). Not engine-consulted. */
 	isolation?: boolean;
@@ -75,11 +75,10 @@ export interface ModuleCapabilities {
 	 * still perform its own validation in `alterTable` if it wants any.
 	 *
 	 * A module whose `alterTable` leaves pre-existing rows NULL in the new NOT
-	 * NULL column must ALSO say so: return that column with `notNullUnverified`
-	 * (per column), or declare `permitsGrandfatheredNotNullViolators` (every
-	 * column, for good). This flag only hands the decision over (a delegating
-	 * module may still reject the add or backfill a value), so on its own it does
-	 * not tell the planner that reads may see NULL there.
+	 * NULL column must ALSO say so: return that column with `notNullUnverified`.
+	 * This flag only hands the decision over (a delegating module may still
+	 * reject the add or backfill a value), so on its own it does not tell the
+	 * planner that reads may see NULL there.
 	 *
 	 * Native modules (memory, store) leave this off, so their behavior — and
 	 * Quereus's own conformance suite — is unchanged.
@@ -116,47 +115,9 @@ export interface ModuleCapabilities {
 	delegatesAddCheckValidation?: boolean;
 
 	/**
-	 * Module may carry a row that lacks a value for a currently-declared NOT NULL
-	 * column (a "grandfathered" NULL). Typical sources: `ALTER TABLE … ADD COLUMN
-	 * <NOT NULL>` / `… SET NOT NULL` succeeding against existing rows and
-	 * declaring NOT NULL on the new schema only (forward writes enforced), or a
-	 * replicated backend admitting a row from a peer whose older schema epoch
-	 * never had the column.
-	 *
-	 * Default/absent ⇒ the planner trusts a declared NOT NULL as a fact about
-	 * every stored row (non-nullable announced column types, NOT NULL UNIQUE
-	 * promoted to a key, …), and the lens prover treats a `not null` logical
-	 * column whose basis-derived expression is nullable (and that has no total
-	 * default) as the deploy-blocking error `lens.nullability-mismatch` — sound
-	 * for a declarant that can actually promise totality.
-	 *
-	 * When true, the planner reads every column of this module's tables as
-	 * nullable (`columnNeverNullOnRead`, below) — the blanket form of the
-	 * per-column `ColumnSchema.notNullUnverified`, which says the same for named
-	 * columns only and can change (docs/module-capabilities.md § Constraint
-	 * verification state): announced types say nullable, a
-	 * NOT NULL UNIQUE is no longer a key, and no NOT-NULL-derived optimizer fact
-	 * is drawn; such a column keeps its declaration as "declared, unverified"
-	 * (`isUnverifiedNotNull`). In the lens prover the nullability diagnostic is
-	 * demoted to a non-blocking warning-severity advisory for a column carrying
-	 * that state (in a body over any mix of modules), and for every column when
-	 * every table the built body reads belongs to a declaring module
-	 * (`nullabilityDemotion` in `schema/lens-prover.ts`). The advisory is still
-	 * emitted, surfaced in the deploy report and `quereus_lens_advisories`, and
-	 * ack-governable (`quereus.lens.ack.nullability-mismatch`), but it no longer
-	 * blocks the deploy. Reads through the lens may then yield NULL in a declared
-	 * NOT NULL column for grandfathered rows. This flag changes NOTHING about
-	 * writes: a forward write through the lens still enforces the logical NOT
-	 * NULL (`planner/mutation/lens-enforcement.ts`). Native modules (memory,
-	 * store) leave this off, so their behavior — and Quereus's own conformance
-	 * suite — is unchanged.
-	 */
-	permitsGrandfatheredNotNullViolators?: boolean;
-
-	/**
-	 * Declares how this module's DDL behaves inside a transaction — the fourth LIVE
-	 * capability gate alongside `delegatesNotNullBackfill`,
-	 * `delegatesAddCheckValidation`, and `permitsGrandfatheredNotNullViolators`.
+	 * Declares how this module's DDL behaves inside a transaction — the third LIVE
+	 * capability gate alongside `delegatesNotNullBackfill` and
+	 * `delegatesAddCheckValidation`.
 	 * See {@link DdlTransactionality} for the three tiers.
 	 *
 	 * Default/absent ⇒ `'non-transactional'`. A module must EXPLICITLY claim
@@ -179,6 +140,7 @@ export interface ModuleCapabilities {
 const RETIRED_CAPABILITIES: Readonly<Record<string, string>> = {
 	permitsGrandfatheredCheckViolators: 'mark each CHECK unverified (`RowConstraintSchema.unverified`, `setConstraintVerification`); for `add constraint … check` over existing rows declare `delegatesAddCheckValidation`',
 	permitsOrphanedForeignKeyRows: "mark each foreign key unverified (`ForeignKeyConstraintSchema.unverified`, `setConstraintVerification`), on the child table's foreign key; a module that removes parent rows out of the engine's sight marks the foreign keys that reference them (`getReferencingForeignKeys`)",
+	permitsGrandfatheredNotNullViolators: 'mark each NOT NULL column unverified (`ColumnSchema.notNullUnverified`, `setConstraintVerification`)',
 };
 
 /** A retired capability key a module set, and what replaced it. */
@@ -202,51 +164,24 @@ export function findRetiredCapability(capabilities: ModuleCapabilities | undefin
 }
 
 /**
- * The slice of a vtab module a planner-side capability gate consults.
- * Structural, so planner modules needn't depend on `vtab/module.ts`.
- */
-export interface CapabilityProvider {
-	getCapabilities?(): ModuleCapabilities;
-}
-
-/**
  * True iff a read of column `columnIndex` of `table` can never yield NULL: the
  * column is declared NOT NULL, the column does not carry `notNullUnverified` (the
- * registered record's per-column statement that its stored rows are not known to
- * satisfy it), the owning module does not declare
- * `permitsGrandfatheredNotNullViolators` (the blanket form of the same statement,
- * for every column of every table), **and**, for a maintained table, its body
- * verifies the NOT NULL it declares (`TableDerivation.unverifiedNotNull` —
- * maintenance stores the body's rows as given). Every read-side consumer of a table column's NOT NULL — announced
+ * registered record's statement that its stored rows are not known to satisfy
+ * it), **and**, for a maintained table, its body verifies the NOT NULL it declares
+ * (`TableDerivation.unverifiedNotNull` — maintenance stores the body's rows as
+ * given). Every read-side consumer of a table column's NOT NULL — announced
  * column types, UNIQUE→key promotion, FK child nullability, partial-UNIQUE and
  * coverage reasoning, access-path shortcuts — goes through this; write-side
  * enforcement reads `column.notNull` directly, since forward writes still enforce
  * the declaration.
- *
- * `module` defaults to the schema's own `vtabModule`; pass it explicitly at sites
- * that resolve the module independently of the schema (`TableReferenceNode`).
- * Logical tables carry no module and fall back to the declaration.
  */
 export function columnNeverNullOnRead(
-	table: Pick<TableSchema, 'columns' | 'vtabModule' | 'derivation'>,
+	table: Pick<TableSchema, 'columns' | 'derivation'>,
 	columnIndex: number,
-	module: CapabilityProvider | undefined = table.vtabModule,
 ): boolean {
 	const column = table.columns[columnIndex];
 	if (column?.notNull !== true || column.notNullUnverified === true) return false;
-	if (table.derivation?.unverifiedNotNull?.includes(columnIndex)) return false;
-	return !permitsGrandfatheredNotNull(module);
-}
-
-/**
- * Whether `module` declares `permitsGrandfatheredNotNullViolators`. The single read
- * of the flag: the planner's column read types ({@link columnNeverNullOnRead}) and
- * the lens prover's nullability demotion both ask through here, so "nullable
- * because the module permits grandfathered NULLs" and "demoted because it permits
- * them" cannot disagree.
- */
-export function permitsGrandfatheredNotNull(module: CapabilityProvider | undefined): boolean {
-	return module?.getCapabilities?.().permitsGrandfatheredNotNullViolators === true;
+	return table.derivation?.unverifiedNotNull?.includes(columnIndex) !== true;
 }
 
 /**

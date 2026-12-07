@@ -24,7 +24,7 @@ import { MemoryTableModule } from '../src/vtab/memory/module.js';
 import type { Database as DatabaseType } from '../src/core/database.js';
 import type { Schema } from '../src/schema/schema.js';
 import type { MappingAdvertisement, LogicalColumnMapping } from '../src/vtab/mapping-advertisement.js';
-import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
+import { TotalMemoryModule, UnverifiedMemoryModule } from './util/unverified-module.js';
 
 async function rows(db: Database, sql: string): Promise<Array<Record<string, unknown>>> {
 	const out: Array<Record<string, unknown>> = [];
@@ -49,24 +49,6 @@ class AdvertisingModule extends MemoryTableModule {
 	ads: MappingAdvertisement[] = [];
 	override getMappingAdvertisements(_db: DatabaseType, _basis: Schema): readonly MappingAdvertisement[] {
 		return this.ads;
-	}
-}
-
-/**
- * The grandfathered-basis duals: a module declaring
- * `permitsGrandfatheredNotNullViolators` demotes `lens.nullability-mismatch` to
- * an advisory, so a `not null` logical column over a nullable-derived expression
- * DEPLOYS — and its NOT NULL obligation classifies `enforced-row-local`, the
- * shape the NOT NULL write-enforcement suites below exercise.
- */
-class GrandfatheredAdvertisingModule extends AdvertisingModule {
-	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), permitsGrandfatheredNotNullViolators: true };
-	}
-}
-class GrandfatheredMemoryModule extends MemoryTableModule {
-	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), permitsGrandfatheredNotNullViolators: true };
 	}
 }
 
@@ -466,23 +448,24 @@ describe('lens row-local CHECK row addressing — member-hop vs loud refusal', (
 // matrix. Same seams as the CHECK cases above, same value shapes, but the rule
 // comes from the column's `not null` declaration — previously never collected,
 // so every write below persisted NULL into a `not null` column. Requires a
-// nullable-derived shape that still deploys: a grandfathered basis, or an
-// optional decomposition member's NOT NULL column (on any module). Otherwise
+// nullable-derived shape that still deploys: a basis column whose NOT NULL is
+// unverified, or an optional decomposition member's NOT NULL column. Otherwise
 // the declaration either proves (non-nullable derived) or blocks the deploy.
 // ---------------------------------------------------------------------------
 
 const NOT_NULL_VIOLATION = /NOT NULL constraint failed: W\.tag/;
 
-describe('lens logical NOT NULL on a write — decomposition over a grandfathered basis', () => {
+describe('lens logical NOT NULL on a write — decomposition, value on an optional member', () => {
 	/**
-	 * The Lamina shape: per-column optional member, so `tag` derives nullable
-	 * through the outer join and the logical `not null` demotes to an advisory at
-	 * deploy — while its write-time obligation classifies `enforced-row-local`.
-	 * Row 1 is fully populated; row 2 is grandfathered (anchor only, `tag` reads
-	 * NULL — seeded straight into the basis, past the lens).
+	 * The Lamina shape: per-column optional member whose `tag` is declared NOT
+	 * NULL, so `tag` derives nullable only through the outer join and the logical
+	 * `not null` demotes to an advisory at deploy — while its write-time obligation
+	 * classifies `enforced-row-local`. Row 1 is fully populated; row 2 is
+	 * grandfathered (anchor only, `tag` reads NULL — seeded straight into the
+	 * basis, past the lens).
 	 */
 	async function setupNotNull(db: Database): Promise<void> {
-		const mod = new GrandfatheredAdvertisingModule();
+		const mod = new AdvertisingModule();
 		mod.ads = [split()];
 		db.registerModule('admod', mod);
 		await db.exec('create table W_core (id integer primary key, name text) using admod');
@@ -608,7 +591,7 @@ describe('lens logical NOT NULL on a write — decomposition over a grandfathere
 	});
 });
 
-describe('lens logical NOT NULL on an optional decomposition member — module without capability flags', () => {
+describe('lens logical NOT NULL on an optional decomposition member — deploy verdicts', () => {
 	/** Deploys `split()` with the given `W_tag.tag` declaration (and lens block); resolves to the deploy error, if any. */
 	async function deploy(db: Database, tagColumn: string, lens?: string): Promise<unknown> {
 		const mod = new AdvertisingModule();
@@ -654,15 +637,21 @@ describe('lens logical NOT NULL on an optional decomposition member — module w
 	});
 });
 
-describe('lens logical NOT NULL on a write — single-source over a grandfathered basis', () => {
-	/** Name-match single-source: the routed basis-term seam (`NEW.tag is not null`). */
+describe('lens logical NOT NULL on a write — single-source over an unverified basis NOT NULL', () => {
+	/**
+	 * Name-match single-source: the routed basis-term seam (`NEW.tag is not null`).
+	 * The basis declares `tag` NOT NULL, added over existing rows by a module that
+	 * carries them forward with NULL and reports the column unverified; row 2 keeps
+	 * its NULL (grandfathered).
+	 */
 	async function setupSingleNotNull(db: Database): Promise<void> {
-		db.registerModule('gfmem', new GrandfatheredMemoryModule());
-		await db.exec('create table W (id integer primary key, name text, tag text null) using gfmem');
+		db.registerModule('total', new TotalMemoryModule());
+		await db.exec('create table W (id integer primary key, name text) using total');
+		await db.exec("insert into main.W values (1, 'alpha'), (2, 'beta')");
+		await db.exec('alter table W add column tag text not null');
+		await db.exec("update main.W set tag = 'seed' where id = 1");
 		await db.exec('declare logical schema x { table W { id integer primary key, name text, tag text not null } }');
 		await db.exec('apply schema x');
-		await db.exec("insert into main.W values (1, 'alpha', 'seed')");
-		await db.exec("insert into main.W (id, name, tag) values (2, 'beta', null)"); // grandfathered
 	}
 
 	const SINGLE_NN: readonly WriteCase[] = [
@@ -699,7 +688,7 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 		}
 	});
 
-	it('the grandfathered row stays readable through the lens', async () => {
+	it('the grandfathered row stays readable through the lens, and the deploy carries the advisory', async () => {
 		const db = new Database();
 		try {
 			await setupSingleNotNull(db);
@@ -707,39 +696,21 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 				{ id: 1, tag: 'seed' },
 				{ id: 2, tag: null },
 			]);
-		} finally {
-			await db.close();
-		}
-	});
-
-	it('a basis column declared `not null` still reads nullable on the grandfathering module: advisory, and the NULL write still rejects', async () => {
-		const db = new Database();
-		try {
-			// Same capability module, basis column declared `not null`. The module may hold
-			// grandfathered NULLs there, so the derived output is nullable on read and the
-			// prover emits the demoted advisory; the write is rejected all the same.
-			db.registerModule('gfmem', new GrandfatheredMemoryModule());
-			await db.exec('create table P (id integer primary key, tag text) using gfmem');
-			await db.exec('declare logical schema x { table P { id integer primary key, tag text not null } }');
-			await db.exec('apply schema x');
 			const report = db.declaredSchemaManager.getDeployedLensReport('x');
 			expect(
 				report?.warnings.some(w => w.code === 'lens.nullability-mismatch' && w.site.column === 'tag'),
-				'a declared NOT NULL basis column is not trusted on a grandfathering module',
+				'an unverified basis NOT NULL demotes the mismatch',
 			).to.equal(true);
-			await expectThrows(
-				() => db.exec("insert into x.P (id, tag) values (1, null)"),
-				/NOT NULL constraint failed: P\.tag/);
 		} finally {
 			await db.close();
 		}
 	});
 
-	it('a lens over a basis VIEW is demoted by the tables the view reads: advisory over a declaring table, strict once a non-declaring table joins', async () => {
+	it('a lens over a basis VIEW keeps each column\'s unverified state: advisory through the view, strict for a column the view takes from a nullable column', async () => {
 		const db = new Database();
 		try {
-			db.registerModule('gfmem', new GrandfatheredMemoryModule());
-			await db.exec('create table CarCore (id integer primary key, speed integer) using gfmem');
+			db.registerModule('unv', new UnverifiedMemoryModule({ checks: false, foreignKeys: false }));
+			await db.exec('create table CarCore (id integer primary key, speed integer) using unv');
 			await db.exec('create view CarV as select id, speed from main.CarCore');
 			await db.exec('declare logical schema vapp { table Car { id integer primary key, speed integer } }');
 			await db.exec('declare lens for vapp over main { view Car as select id, speed from CarV }');
@@ -762,11 +733,11 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 		}
 	});
 
-	it('in a mixed-module body each column is judged by its own state: advisory for a pass-through of the declaring table, strict for one the other table declares nullable', async () => {
+	it('in a mixed-module body each column is judged by its own state: advisory for a pass-through of an unverified column, strict for one the other table declares nullable', async () => {
 		const db = new Database();
 		try {
-			db.registerModule('gfmem', new GrandfatheredMemoryModule());
-			await db.exec('create table CarCore (id integer primary key, speed integer) using gfmem');
+			db.registerModule('unv', new UnverifiedMemoryModule({ checks: false, foreignKeys: false }));
+			await db.exec('create table CarCore (id integer primary key, speed integer) using unv');
 			await db.exec('create table M (id integer primary key, n integer null)');
 			const lensBody = 'view Car as select c.id, c.speed, m.n as note from main.CarCore c join main.M m on m.id = c.id';
 
@@ -796,8 +767,8 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 	it('a covering materialized view does not undo the demotion: the tables the body names decide, not the MV backing the optimizer reads', async () => {
 		const db = new Database();
 		try {
-			db.registerModule('gfmem', new GrandfatheredMemoryModule());
-			await db.exec('create table CarCore (id integer primary key, speed integer) using gfmem');
+			db.registerModule('unv', new UnverifiedMemoryModule({ checks: false, foreignKeys: false }));
+			await db.exec('create table CarCore (id integer primary key, speed integer) using unv');
 			// The optimized body scans S (default module) instead of CarCore; S.speed is nullable only because CarCore's is.
 			await db.exec('create materialized view S as select speed, count(*) as n from main.CarCore group by speed');
 			await db.exec('declare logical schema sapp { table Car { speed integer primary key, n integer } }');
@@ -810,11 +781,11 @@ describe('lens logical NOT NULL on a write — single-source over a grandfathere
 		}
 	});
 
-	it('a logical UNIQUE over a basis UNIQUE on the grandfathering module is not `proved`: stored NULLs escape a NULL-skipping key', async () => {
+	it('a logical UNIQUE over a basis UNIQUE whose NOT NULL is unverified is not `proved`: stored NULLs escape a NULL-skipping key', async () => {
 		const db = new Database();
 		try {
-			db.registerModule('gfmem', new GrandfatheredMemoryModule());
-			await db.exec('create table P (id integer primary key, tag text not null unique) using gfmem');
+			db.registerModule('unv', new UnverifiedMemoryModule({ checks: false, foreignKeys: false }));
+			await db.exec('create table P (id integer primary key, tag text not null unique) using unv');
 			await db.exec('declare logical schema x { table P { id integer primary key, tag text not null, unique (tag) } }');
 			await db.exec('apply schema x');
 			const obligations = db.schemaManager.getSchema('x')!.getLensSlot('P')?.obligations ?? [];

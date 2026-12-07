@@ -242,7 +242,7 @@ export function buildUpdateStmt(
   const oldAttributes = tableReference.tableSchema.columns.map((col, i) => ({
     id: PlanNode.nextAttrId(),
     name: col.name,
-    type: tableColumnReadType(tableReference.tableSchema, i, tableReference.vtabModule),
+    type: tableColumnReadType(tableReference.tableSchema, i),
     sourceRelation: `OLD.${tableReference.tableSchema.name}`
   }));
 

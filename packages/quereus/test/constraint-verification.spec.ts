@@ -9,37 +9,11 @@
 
 import { expect } from 'chai';
 import { Database, type Statement } from '../src/index.js';
-import { MemoryTableModule } from '../src/vtab/memory/module.js';
-import type { Database as DatabaseType } from '../src/core/database.js';
 import type { TableSchema } from '../src/schema/table.js';
-import type { SchemaChangeInfo } from '../src/vtab/module.js';
-import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
 import type { SqlValue } from '../src/common/types.js';
 import { StatusCode } from '../src/common/types.js';
 import { QuereusError } from '../src/common/errors.js';
-
-/**
- * Adds a NOT NULL column over existing rows without filling it, and says so: the returned
- * column is declared NOT NULL and marked unverified. Unlike `TotalMemoryModule`
- * (alter-add-column-delegate.spec.ts) it does not declare the module-wide
- * `permitsGrandfatheredNotNullViolators`, so every other column stays verified.
- */
-class UnfilledAddColumnModule extends MemoryTableModule {
-	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), delegatesNotNullBackfill: true };
-	}
-
-	override async alterTable(db: DatabaseType, schemaName: string, tableName: string, change: SchemaChangeInfo): Promise<TableSchema> {
-		if (change.type !== 'addColumn') return super.alterTable(db, schemaName, tableName, change);
-		const relaxed = await super.alterTable(db, schemaName, tableName, {
-			type: 'addColumn',
-			columnDef: { ...change.columnDef, constraints: [{ type: 'null' }] },
-		});
-		const added = change.columnDef.name.toLowerCase();
-		const columns = relaxed.columns.map(c => c.name.toLowerCase() === added ? { ...c, notNull: true, notNullUnverified: true } : c);
-		return Object.freeze({ ...relaxed, columns: Object.freeze(columns) });
-	}
-}
+import { TotalMemoryModule } from './util/unverified-module.js';
 
 type Announced = [boolean, boolean | undefined];
 const verified: Announced = [false, undefined];
@@ -225,7 +199,7 @@ describe('Constraint verification state', () => {
 	});
 
 	it('registers the state a module returns from alterTable', async () => {
-		db.registerModule('unfilled', new UnfilledAddColumnModule());
+		db.registerModule('unfilled', new TotalMemoryModule());
 		await db.exec('create table u (id integer primary key) using unfilled');
 		await db.exec('insert into u values (1), (2)');
 		await db.exec('alter table u add column w text not null');

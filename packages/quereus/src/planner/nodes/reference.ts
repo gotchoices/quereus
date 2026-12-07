@@ -19,7 +19,6 @@ import { formatScalarType } from '../../util/plan-formatter.js';
 import { quereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
 import type { AnyVirtualTableModule } from '../../vtab/module.js';
-import type { CapabilityProvider } from '../../vtab/capabilities.js';
 import { getModuleConcurrencyMode } from '../../vtab/concurrency.js';
 import { resolveModuleCostProfile } from '../../vtab/cost-profile.js';
 import type { ColumnBindingProvider } from '../framework/characteristics.js';
@@ -28,17 +27,14 @@ import type { ColumnReferenceCapable } from '../framework/characteristics.js';
 
 /**
  * Fresh attributes for a scan of `tableSchema`'s rows, one per column. Typed as
- * reads (`tableColumnReadType`), so `vtabModule` — default: the schema's own —
- * decides whether a declared NOT NULL column may still read NULL.
+ * reads (`tableColumnReadType`), so a declared NOT NULL column whose stored rows
+ * are not verified against it reads nullable.
  */
-export function tableSchemaAttributes(
-	tableSchema: TableSchema,
-	vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
-): Attribute[] {
+export function tableSchemaAttributes(tableSchema: TableSchema): Attribute[] {
 	return tableSchema.columns.map((column, i) => ({
 		id: PlanNode.nextAttrId(),
 		name: column.name,
-		type: tableColumnReadType(tableSchema, i, vtabModule),
+		type: tableColumnReadType(tableSchema, i),
 		sourceRelation: `${tableSchema.schemaName}.${tableSchema.name}`,
 		relationName: tableSchema.name
 	}));
@@ -80,8 +76,8 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 	) {
 		super(scope, estimatedCostOverride ?? 1);
 		this.plannedRows = plannedRowCount(tableSchema, schemaManager?.getRowCountSources());
-		this.typeCache = new Cached(() => relationTypeFromTableSchema(tableSchema, vtabModule));
-		this.attributesCache = new Cached(() => tableSchemaAttributes(this.tableSchema, this.vtabModule));
+		this.typeCache = new Cached(() => relationTypeFromTableSchema(tableSchema));
+		this.attributesCache = new Cached(() => tableSchemaAttributes(this.tableSchema));
 	}
 
 	getType(): RelationType {
@@ -210,13 +206,11 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 		// Seeds only for a trusted FK (`foreignKeyTrusted`): skipped when the FK
 		// is marked unverified — the child rows may then include ones no parent
 		// matches, so the FK is not an inclusion dependency (invariant OPT-059).
-		// The gate lives centrally in `seedTableForeignKeyInds`; the node's own
-		// module reference is passed explicitly for the FK-nullability bit (it is
-		// resolved at construction, independent of the schema).
+		// The gate lives centrally in `seedTableForeignKeyInds`.
 		let inds: ReadonlyArray<InclusionDependency> = [];
 		if (this.schemaManager !== undefined) {
 			const sm = this.schemaManager;
-			inds = seedTableForeignKeyInds(this.tableSchema, (t, s) => sm.findTable(t, s), this.vtabModule);
+			inds = seedTableForeignKeyInds(this.tableSchema, (t, s) => sm.findTable(t, s));
 		}
 
 		const out: Partial<PhysicalProperties> = {};

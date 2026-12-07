@@ -25,7 +25,6 @@ import { MemoryTableModule } from '../src/vtab/memory/module.js';
 import type { Database as DatabaseType } from '../src/core/database.js';
 import type { Schema } from '../src/schema/schema.js';
 import type { MappingAdvertisement, LogicalColumnMapping } from '../src/vtab/mapping-advertisement.js';
-import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
 import type { PlanNode } from '../src/planner/nodes/plan-node.js';
 import { ConstraintCheckNode } from '../src/planner/nodes/constraint-check-node.js';
 import { LENS_ROW_LOCAL_DEFERRED_NAME } from '../src/planner/mutation/lens-enforcement.js';
@@ -46,14 +45,15 @@ async function captureErrorMessage(fn: () => Promise<unknown>): Promise<string> 
 	throw new Error('expected the operation to throw');
 }
 
-/** A grandfathered memory module advertising whatever decomposition a test assigns. */
-class GrandfatheredAdvertisingModule extends MemoryTableModule {
+/**
+ * A memory module advertising whatever decomposition a test assigns. `tag` lives on an
+ * optional member and is declared NOT NULL there, so the logical `tag text not null`
+ * deploys with the demoted advisory and its obligation is enforced row-locally.
+ */
+class AdvertisingModule extends MemoryTableModule {
 	ads: MappingAdvertisement[] = [];
 	override getMappingAdvertisements(_db: DatabaseType, _basis: Schema): readonly MappingAdvertisement[] {
 		return this.ads;
-	}
-	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), permitsGrandfatheredNotNullViolators: true };
 	}
 }
 
@@ -93,7 +93,7 @@ async function setup(db: Database, tableBody: string): Promise<void> {
 
 /** Deploys the split with `tableBody` as the logical W declaration, seeding nothing. */
 async function deploy(db: Database, tableBody: string): Promise<void> {
-	const mod = new GrandfatheredAdvertisingModule();
+	const mod = new AdvertisingModule();
 	mod.ads = [split()];
 	db.registerModule('admod', mod);
 	// `name` is explicitly nullable on both sides: columns default to NOT NULL,
@@ -255,7 +255,7 @@ describe('lens grouped deferred probe — a multi-row address does not preempt t
 	}
 
 	async function setupDup(db: Database): Promise<void> {
-		const mod = new GrandfatheredAdvertisingModule();
+		const mod = new AdvertisingModule();
 		mod.ads = [dupSplit()];
 		db.registerModule('admod', mod);
 		await db.exec('create table D_core (sk integer primary key, id integer, name text) using admod');
