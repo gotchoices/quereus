@@ -63,4 +63,24 @@ describe('removeSchema releases maintenance plans', () => {
 		db.schemaManager.removeSchema('aux');
 		expect(db.isMaintenanceLive('main', 'M'), 'dependent marked stale, as on a source drop').to.equal(false);
 	});
+
+	it('rebuilds a derived-row FK validator whose parent was in the removed schema', async () => {
+		db.schemaManager.addSchema('aux');
+		await db.exec('create table aux.P (id integer primary key)');
+		await db.exec(`insert into aux.P values (1)`);
+		await db.exec('create table main.S (id integer primary key, p integer null)');
+		await db.exec('create table main.M (id integer primary key, p integer null references aux.P(id)) maintained as select id, p from main.S');
+		await db.exec(`insert into main.S values (1, 1)`);
+
+		db.schemaManager.removeSchema('aux');
+		expect(db.isMaintenanceLive('main', 'M'), 'a constraint-only dependency does not stale the derivation').to.equal(true);
+		let error: unknown;
+		try {
+			await db.exec(`insert into main.S values (2, 1)`);
+		} catch (err) {
+			error = err;
+		}
+		expect(String(error)).to.match(/FOREIGN KEY constraint failed.*missing 'aux\.P'/);
+		await db.exec(`insert into main.S values (3, null)`);
+	});
 });
