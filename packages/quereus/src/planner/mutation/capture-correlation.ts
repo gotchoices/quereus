@@ -60,7 +60,8 @@ export function keyColumnInfo(schema: TableSchema, name: string): KeyColumnInfo 
  * a self-equal key value), while one that never does keeps the plain `=`, which
  * stays index-friendly where a disjunction can cost the engine a seek. Sibling
  * implementation: `planner/analysis/key-filter.ts` emits the same per-column
- * shape for residual key filters (as plan nodes rather than AST).
+ * shape for a residual key filter's null-key form (as plan nodes rather than AST),
+ * alongside a plain-`=` seek form it binds whenever the key tuple has no NULL.
  *
  * Operands are cloned into each emitted position, so a caller may pass the same
  * node it uses elsewhere without sharing AST subtrees.
