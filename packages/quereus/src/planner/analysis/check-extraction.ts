@@ -13,7 +13,6 @@
 import type { ConstantBinding, DomainConstraint, FunctionalDependency, GuardClause, GuardPredicate } from '../nodes/plan-node.js';
 import type { RowConstraintSchema, TableSchema } from '../../schema/table.js';
 import { RowOpFlag } from '../../schema/table.js';
-import type { CapabilityProvider } from '../../vtab/capabilities.js';
 import type * as AST from '../../parser/ast.js';
 import type { SqlValue } from '../../common/types.js';
 import { columnIndexFromExpr, literalValue, collectColumnNames, flattenDisjunction, flipComparison, walkAstNodes } from './predicate-shape.js';
@@ -45,19 +44,30 @@ const cache = new WeakMap<TableSchema, CheckExtraction>();
 const allDeterministic = (): boolean => true;
 
 /**
- * Capability-blind CHECK extraction over the table's verified CHECKs (a CHECK
- * marked `unverified` contributes nothing — the per-constraint half of
- * {@link checkTrusted}). **Module-internal**: every external consumer must go
- * through {@link getTrustedCheckExtraction} so the
- * `permitsGrandfatheredCheckViolators` gate cannot be forgotten. Not exported.
- * The cache stays sound across state changes because every change registers a
- * new table record.
+ * Whether the planner may treat `check` as true of every stored row — the test
+ * behind {@link getTrustedCheckExtraction} and the `verified` column of
+ * `check_constraint_info`. It holds when the CHECK is verified (`check.unverified`
+ * absent, docs/module-capabilities.md § Constraint verification state). Whether
+ * the CHECK's shape yields any fact is a separate question
+ * ({@link extractCheckConstraints}).
  */
-function getCheckExtraction(tableSchema: TableSchema): CheckExtraction {
+export function checkTrusted(check: RowConstraintSchema): boolean {
+	return check.unverified !== true;
+}
+
+/**
+ * The CHECK-derived facts of `tableSchema`, drawn from its trusted CHECKs only
+ * ({@link checkTrusted}): a CHECK whose stored rows are not known to satisfy it
+ * contributes nothing. Every consumer that treats the extraction as a fact about
+ * the stored rows (physical-property lift, lens-prover domain enumeration) reads
+ * it here. The cache stays sound across state changes because every change
+ * registers a new table record.
+ */
+export function getTrustedCheckExtraction(tableSchema: TableSchema): CheckExtraction {
 	let cached = cache.get(tableSchema);
 	if (!cached) {
 		cached = extractCheckConstraints(
-			tableSchema.checkConstraints.filter(isVerifiedCheck),
+			tableSchema.checkConstraints.filter(checkTrusted),
 			tableSchema.columnIndexMap,
 			allDeterministic,
 			tableSchema.columns,
@@ -66,63 +76,6 @@ function getCheckExtraction(tableSchema: TableSchema): CheckExtraction {
 		cache.set(tableSchema, cached);
 	}
 	return cached;
-}
-
-/** Shared empty {@link CheckExtraction} returned when the capability gate in
- *  {@link getTrustedCheckExtraction} suppresses the CHECK contribution lift. */
-export const EMPTY_CHECK_EXTRACTION: CheckExtraction = {
-	fds: [],
-	equivPairs: [],
-	constantBindings: [],
-	domainConstraints: [],
-};
-
-/**
- * Whether the planner may treat `check` (declared on `tableSchema`) as true of
- * every stored row — the test behind {@link getTrustedCheckExtraction} and the
- * `verified` column of `check_constraint_info`. It holds when the CHECK itself
- * is verified (`check.unverified` absent, docs/module-capabilities.md
- * § Constraint verification state) and the owning module does not declare
- * `permitsGrandfatheredCheckViolators`. Whether the CHECK's shape yields any
- * fact is a separate question ({@link extractCheckConstraints}).
- */
-export function checkTrusted(
-	tableSchema: TableSchema,
-	check: RowConstraintSchema,
-	vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
-): boolean {
-	return isVerifiedCheck(check) && !permitsCheckViolators(vtabModule);
-}
-
-function isVerifiedCheck(check: RowConstraintSchema): boolean {
-	return check.unverified !== true;
-}
-
-function permitsCheckViolators(vtabModule: CapabilityProvider | undefined): boolean {
-	return vtabModule?.getCapabilities?.().permitsGrandfatheredCheckViolators === true;
-}
-
-/**
- * Trust-gated accessor over {@link getCheckExtraction}, which already reads
- * only verified CHECKs: returns
- * {@link EMPTY_CHECK_EXTRACTION} when the table's owning vtab module declares
- * `permitsGrandfatheredCheckViolators` (see `vtab/capabilities.ts`). Under that
- * contract `ALTER TABLE … ADD CHECK` against non-conforming rows succeeds and
- * grandfathers the violators, so a declared CHECK is not a universal invariant
- * over the current row set — any consumer that treats the extraction as a
- * row-set fact (physical-property lift, lens-prover domain enumeration) must
- * go through this accessor rather than `getCheckExtraction` directly.
- *
- * `vtabModule` defaults to the schema's own module reference. Logical tables
- * (lens-slot specs) carry no module and are never gated. Pass the module
- * explicitly at sites that resolve it independently of the schema (e.g.
- * `TableReferenceNode`, which is constructed with its module).
- */
-export function getTrustedCheckExtraction(
-	tableSchema: TableSchema,
-	vtabModule: CapabilityProvider | undefined = tableSchema.vtabModule,
-): CheckExtraction {
-	return permitsCheckViolators(vtabModule) ? EMPTY_CHECK_EXTRACTION : getCheckExtraction(tableSchema);
 }
 
 /**
@@ -172,8 +125,8 @@ export function extractCheckConstraints(
  *    delete adds no row image. Pre-existing rows are covered by the one
  *    existing-row CHECK scan every installing path shares
  *    (`validateChecksOverExistingRows`, schema/constraint-builder.ts — ADD
- *    CONSTRAINT, ADD COLUMN, maintained tables) plus the
- *    `permitsGrandfatheredCheckViolators` consumer gate. That scan applies the
+ *    CONSTRAINT, ADD COLUMN, maintained tables), or by the CHECK's own
+ *    verification state where nothing scanned them. That scan applies the
  *    mask, per-conjunct `old.` and `new.`-reading screens of THIS gate, so nothing
  *    is lifted here that it did not validate; change one, change the other. The
  *    context-variable leg below narrows only the lift.

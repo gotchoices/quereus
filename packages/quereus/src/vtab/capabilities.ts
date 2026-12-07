@@ -41,7 +41,7 @@ export interface ModuleCapabilities {
 	// path. They are asserted only in tests, and the isolation layer augments
 	// `isolation` / `savepoints` for its own bookkeeping — nothing reads them as a
 	// gate. Toggling one changes no engine behavior. Only `delegatesNotNullBackfill`,
-	// `permitsGrandfatheredCheckViolators`, `permitsOrphanedForeignKeyRows`,
+	// `delegatesAddCheckValidation`, `permitsOrphanedForeignKeyRows`,
 	// `permitsGrandfatheredNotNullViolators`, and `ddlTransactionality` (below)
 	// are live capability gates. See docs/module-capabilities.md § "Surface inventory".
 
@@ -88,38 +88,33 @@ export interface ModuleCapabilities {
 	delegatesNotNullBackfill?: boolean;
 
 	/**
-	 * Module may carry rows that violate a currently-declared CHECK constraint
-	 * (i.e. `ALTER TABLE … ADD CHECK` against a non-conforming table succeeds
-	 * and grandfathers the violator while declaring the CHECK on the new schema
-	 * and enforcing it on forward writes).
+	 * Module owns the existing-row judgement of `ALTER TABLE … ADD CONSTRAINT …
+	 * CHECK` and opts out of the engine's scan.
 	 *
-	 * Default/absent ⇒ the planner treats declared CHECKs as universal
-	 * invariants over the current row set and lifts them into FD / EC /
-	 * constant-binding / domain-constraint contributions on the
-	 * `TableReferenceNode`'s physical properties. The filter-contradiction
-	 * rule (`rules/predicate/rule-filter-contradiction.ts`) and other
-	 * consumers then constant-fold WHERE predicates that are unsatisfiable
-	 * with the CHECK — sound under the third-manifesto reading where CHECKs
-	 * are gate-on-add.
+	 * Default/absent ⇒ the engine scans the existing rows before the CHECK is
+	 * declared anywhere and refuses the statement with `CONSTRAINT` (or `BUSY`,
+	 * when only a row a rollback could restore violates it); see
+	 * `rejectCheckViolatedByExistingRows` in `runtime/emit/add-constraint.ts`.
 	 *
-	 * When true, the engine's own existing-row scan on `ALTER TABLE … ADD
-	 * CONSTRAINT … CHECK` (`rejectCheckViolatedByExistingRows`,
-	 * `runtime/emit/add-constraint.ts`) is skipped — that is what lets the
-	 * violator be grandfathered — and in exchange the lift is skipped for declared
-	 * CHECKs on this table: the CHECK is still enforced at write time (the engine's CHECK enforcer is
-	 * unchanged) but the planner can no longer prove `count(*) where v <= 0`
-	 * folds to `0` from `CHECK (v > 0)` alone, because a grandfathered violator
-	 * might satisfy the WHERE. Native modules (memory, store) leave this off,
-	 * so their behaviour — and Quereus's own conformance suite — is unchanged.
+	 * When true, the engine skips that scan and the module decides: it may refuse
+	 * the add, or accept it over rows that violate the CHECK (declared on the new
+	 * schema and enforced on forward writes). A module whose `alterTable` accepts
+	 * the CHECK without establishing that every stored row satisfies it MUST
+	 * return it with `unverified: true` (`RowConstraintSchema.unverified`);
+	 * absent means verified, as for every other answer, and the planner then
+	 * lifts the CHECK into facts that make a violating row vanish from queries
+	 * that contradict it — the module's bug, not checked by the engine. A module
+	 * with no `alterTable` has nobody to judge the rows, so the engine registers
+	 * the CHECK unverified. The same skip applies to `apply schema`'s re-check of
+	 * CHECKs over recreated objects, which marks each CHECK it skips unverified.
+	 * Not covered: a CHECK declared inline on `ADD COLUMN`, which the engine
+	 * always validates. The sibling of `delegatesNotNullBackfill`, which hands
+	 * over the NOT NULL backfill decision the same way.
 	 *
-	 * Note: assertion-hoist (CREATE ASSERTION) and partial-UNIQUE FDs are
-	 * lifted by separate paths and are NOT gated by this flag.
-	 *
-	 * The blanket form of the per-CHECK `RowConstraintSchema.unverified`, which
-	 * says the same for one CHECK and can change; `checkTrusted` ORs the two
-	 * (docs/module-capabilities.md § Constraint verification state).
+	 * Native modules (memory, store) leave this off, so their behavior — and
+	 * Quereus's own conformance suite — is unchanged.
 	 */
-	permitsGrandfatheredCheckViolators?: boolean;
+	delegatesAddCheckValidation?: boolean;
 
 	/**
 	 * Module may carry a row whose declared foreign-key value matches no row in
@@ -153,8 +148,7 @@ export interface ModuleCapabilities {
 
 	/**
 	 * Module may carry a row that lacks a value for a currently-declared NOT NULL
-	 * column (a "grandfathered" NULL) — the third member of the grandfathering
-	 * family alongside `permitsGrandfatheredCheckViolators` and
+	 * column (a "grandfathered" NULL) — the NOT NULL sibling of
 	 * `permitsOrphanedForeignKeyRows`. Typical sources: `ALTER TABLE … ADD COLUMN
 	 * <NOT NULL>` / `… SET NOT NULL` succeeding against existing rows and
 	 * declaring NOT NULL on the new schema only (forward writes enforced), or a
@@ -194,7 +188,7 @@ export interface ModuleCapabilities {
 	/**
 	 * Declares how this module's DDL behaves inside a transaction — the fifth LIVE
 	 * capability gate alongside `delegatesNotNullBackfill`,
-	 * `permitsGrandfatheredCheckViolators`, `permitsOrphanedForeignKeyRows`, and
+	 * `delegatesAddCheckValidation`, `permitsOrphanedForeignKeyRows`, and
 	 * `permitsGrandfatheredNotNullViolators`.
 	 * See {@link DdlTransactionality} for the three tiers.
 	 *
@@ -208,6 +202,35 @@ export interface ModuleCapabilities {
 	 * flag is not consulted and behavior is unchanged.
 	 */
 	ddlTransactionality?: DdlTransactionality;
+}
+
+/**
+ * Capability keys the engine no longer reads, each with the text naming what replaced it.
+ * `SchemaManager.registerModule` refuses a module that sets one to `true`
+ * ({@link findRetiredCapability}): the module relies on something the engine no longer does.
+ */
+const RETIRED_CAPABILITIES: Readonly<Record<string, string>> = {
+	permitsGrandfatheredCheckViolators: 'mark each CHECK unverified (`RowConstraintSchema.unverified`, `setConstraintVerification`); for `add constraint … check` over existing rows declare `delegatesAddCheckValidation`',
+};
+
+/** A retired capability key a module set, and what replaced it. */
+export interface RetiredCapability {
+	readonly key: string;
+	readonly replacement: string;
+}
+
+/**
+ * The first retired capability key `capabilities` sets to `true`, or undefined. `false` or
+ * absent claims nothing the engine could misread, so it passes.
+ */
+export function findRetiredCapability(capabilities: ModuleCapabilities | undefined): RetiredCapability | undefined {
+	if (!capabilities) return undefined;
+	// The retired keys are no longer in the type, so read them through a record view.
+	const declared = capabilities as Readonly<Record<string, unknown>>;
+	for (const [key, replacement] of Object.entries(RETIRED_CAPABILITIES)) {
+		if (declared[key] === true) return { key, replacement };
+	}
+	return undefined;
 }
 
 /**

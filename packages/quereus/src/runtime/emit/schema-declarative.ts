@@ -943,6 +943,8 @@ async function runStepsWithUndoJournal(
  * Checks the existing rows against each CHECK that reaches an object this plan recreated, which
  * is what `ADD CONSTRAINT` would have judged had the user redefined the object by hand (dropping
  * the constraint around it). Returns the first failure instead of throwing, as a failed step does.
+ * A CHECK whose module delegates that judgement (`delegatesAddCheckValidation`) is not scanned,
+ * so it is marked unverified: nothing re-checked it against what the plan recreated.
  *
  * NOTE: a DEFAULT, a generated column and a CHECK that is not a row invariant get no check, as a
  * hand redefinition gets none, so a new view that lost a column they read surfaces on the next
@@ -957,11 +959,15 @@ async function revalidateChecksOverRecreatedObjects(db: Database, schemaName: st
 	const recreated = db._getSchemaRecreatedObjects();
 	if (recreated.size === 0) return undefined;
 	for (const reaching of findChecksReachingObjects(db, recreated)) {
+		let judged: boolean;
 		try {
-			await rejectCheckViolatedByExistingRows(db, reaching.table, reaching.check, describeAddCheck(reaching.check.name));
+			judged = await rejectCheckViolatedByExistingRows(db, reaching.table, reaching.check, describeAddCheck(reaching.check.name));
 		} catch (e) {
 			log('CHECK over a recreated object failed on %s: %O', reaching.table.name, e);
 			return recreatedObjectBrokeCheck(reaching, schemaName, e);
+		}
+		if (!judged) {
+			db.schemaManager._markConstraintsUnverified(reaching.table.schemaName, reaching.table.name, { checks: [reaching.check] });
 		}
 		await pace();
 	}

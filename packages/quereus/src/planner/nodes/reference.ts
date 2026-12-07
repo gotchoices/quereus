@@ -132,20 +132,12 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 		}
 
 		// Merge in CHECK-derived FDs/ECs/bindings/domains, from verified CHECKs
-		// only (a CHECK marked `unverified` contributes nothing). Cached per-schema.
-		//
-		// Skipped wholesale when the owning vtab module declares the
-		// `permitsGrandfatheredCheckViolators` capability: under that contract
-		// `ALTER TABLE … ADD CHECK` against non-conforming rows succeeds and
-		// grandfathers the violators, so a declared CHECK is no longer a
-		// universal invariant over the current row set and lifting it into
-		// physical properties would let consumers (e.g. the filter-contradiction
-		// rule) fold WHERE predicates that would have matched the violators.
-		// Assertion-hoist and partial-UNIQUE contributions are independent
-		// paths and are NOT gated by this flag. The gate lives centrally in
-		// `getTrustedCheckExtraction`; the node's own module reference is passed
-		// explicitly (it is resolved at construction, independent of the schema).
-		const checkExt: CheckExtraction = getTrustedCheckExtraction(this.tableSchema, this.vtabModule);
+		// only. Cached per-schema. A CHECK marked `unverified` contributes nothing:
+		// its stored rows may violate it, and lifting it into physical properties
+		// would let consumers (e.g. the filter-contradiction rule) fold WHERE
+		// predicates that would have matched the violators. Assertion-hoist and
+		// partial-UNIQUE contributions are independent paths.
+		const checkExt: CheckExtraction = getTrustedCheckExtraction(this.tableSchema);
 		// CHECK-derived FDs fold unconditionally. They are pure value claims
 		// (`kind: 'determination'`, or guarded), and the kind-aware readers
 		// (`isUniqueDeterminant`) never read a determination as a uniqueness

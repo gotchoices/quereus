@@ -4,10 +4,11 @@ import type { IntegrityAssertionSchema } from './assertion.js';
 import type { Database } from '../core/database.js';
 import type { TableSchema, RowConstraintSchema, IndexSchema, IndexColumnSchema, MutationContextDefinition, ForeignKeyConstraintSchema, UniqueConstraintSchema } from './table.js';
 import type { FunctionSchema } from './function.js';
-import { quereusError, QuereusError, RelationNotFoundError } from '../common/errors.js';
+import { MisuseError, quereusError, QuereusError, RelationNotFoundError } from '../common/errors.js';
 import { StatusCode, type SqlValue } from '../common/types.js';
 import type { AnyVirtualTableModule, BaseModuleConfig, TagChangeTarget, TagEdit } from '../vtab/module.js';
 import { resolveModuleCostProfile } from '../vtab/cost-profile.js';
+import { findRetiredCapability } from '../vtab/capabilities.js';
 import type { VirtualTable } from '../vtab/table.js';
 import type { ColumnSchema } from './column.js';
 import { foldDefaultToType } from '../types/validation.js';
@@ -243,6 +244,24 @@ function nonDeterministicDeclarationError(site: string, offendingExpr: AST.Funct
 	);
 }
 
+/**
+ * Refuses a module whose capabilities set a retired key to `true`: the module relies on
+ * something the engine no longer does (for `permitsGrandfatheredCheckViolators`, distrusting
+ * every CHECK of its tables), so registering it would let the planner trust constraints the
+ * module meant to doubt.
+ *
+ * NOTE: checked once, here. A module whose `getCapabilities()` answer turns a retired key on
+ * after registration is not refused, but nothing reads the retired keys any more, so the late
+ * `true` is ignored rather than misread.
+ */
+function rejectRetiredCapability(moduleName: string, module: AnyVirtualTableModule): void {
+	const retired = findRetiredCapability(module.getCapabilities?.());
+	if (!retired) return;
+	throw new MisuseError(
+		`Module '${moduleName}' declares the retired capability '${retired.key}', which the engine no longer reads. Instead: ${retired.replacement}.`,
+	);
+}
+
 /** True when the table declares at least one mutation-context variable. */
 function declaresMutationContext(tableSchema: TableSchema): boolean {
 	return !!tableSchema.mutationContext && tableSchema.mutationContext.length > 0;
@@ -434,9 +453,12 @@ export class SchemaManager {
 	 * @param name Module name
 	 * @param module Module implementation
 	 * @param auxData Optional client data associated with the module registration
+	 * @throws MisuseError when the module's capabilities set a retired key to `true`
+	 *   (`findRetiredCapability`); nothing is registered.
 	 */
 	registerModule(name: string, module: AnyVirtualTableModule, auxData?: unknown): void {
 		const lowerName = name.toLowerCase();
+		rejectRetiredCapability(lowerName, module);
 		if (this.modules.has(lowerName)) {
 			warnLog(`Replacing existing virtual table module: %s`, lowerName);
 		}

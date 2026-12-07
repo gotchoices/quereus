@@ -197,8 +197,8 @@ The contract:
     check`, `add check`, `add column w`, `add constraint fk foreign key`, `add foreign key` — the
     last two also for an inline `references` on `ADD COLUMN`, since the module arm cannot tell the
     two statements apart).
-*   A module whose DDL rolls back with its data needs no hook; one declaring
-    `permitsGrandfatheredCheckViolators` is not judged at all.
+*   A module whose DDL rolls back with its data needs no hook; for a CHECK, one declaring
+    `delegatesAddCheckValidation` is not judged at all.
 
 The bundled implementations: the memory module reports its committed head and each open
 savepoint's layer for the DDL connection; the store, unwrapped, its committed entries and each

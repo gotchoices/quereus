@@ -99,7 +99,9 @@ export function carryOntoAlterResult(
  * The constraint an `addConstraint` call installs with no scan of the stored rows, in the form
  * {@link carryConstraintVerification} takes: a foreign key added while `foreign_keys` is off
  * (neither the engine's key-arity gate nor the module's orphan scan runs), and any CHECK or
- * foreign key put back by a failed `apply schema`'s unwind (`restoring`), which judges nothing.
+ * foreign key the caller says nobody judged (`unjudged`) — one put back by a failed
+ * `apply schema`'s unwind, or a CHECK the engine-side arm installs for a module that declares
+ * `delegatesAddCheckValidation` but has no `alterTable` to judge the rows.
  *
  * NOTE: accepted tradeoff — a constraint restored by a failed apply comes back unverified even if
  * it was verified before. Its pre-apply state is not in the undo journal (the undo is SQL rendered
@@ -111,13 +113,13 @@ export function unscannedAddedConstraint(
 	db: Database,
 	kind: AST.TableConstraint['type'],
 	storedName: string | undefined,
-	restoring: boolean,
+	unjudged: boolean,
 ): UnscannedByChange | undefined {
 	if (storedName === undefined) return undefined;
-	if (kind === 'foreignKey' && (restoring || !db.options.getBooleanOption('foreign_keys'))) {
+	if (kind === 'foreignKey' && (unjudged || !db.options.getBooleanOption('foreign_keys'))) {
 		return { foreignKeys: [storedName] };
 	}
-	if (kind === 'check' && restoring) return { checks: [storedName] };
+	if (kind === 'check' && unjudged) return { checks: [storedName] };
 	return undefined;
 }
 

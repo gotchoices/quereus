@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { Database, QuereusError } from '../src/index.js';
+import { Database, MisuseError, QuereusError } from '../src/index.js';
 import { MemoryTableModule } from '../src/vtab/memory/module.js';
 import { MemoryTable } from '../src/vtab/memory/table.js';
 import type { TableSchema } from '../src/schema/table.js';
@@ -338,6 +338,27 @@ describe('Module Capabilities', () => {
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const caps = (minimalModule as any).getCapabilities?.() ?? {};
 		expect(caps).to.deep.equal({});
+	});
+
+	it('registration refuses a module that sets a retired capability, naming its replacement', () => {
+		const declaring = (value: boolean): MemoryTableModule => {
+			const declared = new MemoryTableModule();
+			const caps = { ...declared.getCapabilities(), permitsGrandfatheredCheckViolators: value };
+			declared.getCapabilities = () => caps;
+			return declared;
+		};
+		let caught: unknown;
+		try {
+			db.registerModule('retired', declaring(true));
+		} catch (e) {
+			caught = e;
+		}
+		expect(caught).to.be.instanceOf(MisuseError);
+		expect((caught as Error).message).to.include('permitsGrandfatheredCheckViolators').and.include('delegatesAddCheckValidation');
+		expect(db.schemaManager.getModule('retired'), 'nothing registered').to.be.undefined;
+
+		db.registerModule('retired', declaring(false));
+		expect(db.schemaManager.getModule('retired')).to.not.be.undefined;
 	});
 });
 

@@ -13,13 +13,14 @@
  */
 
 import { expect } from 'chai';
-import { Database, MemoryTableModule } from '../src/index.js';
+import { Database } from '../src/index.js';
 import type { ModuleCapabilities } from '../src/index.js';
 import type { SqlValue } from '../src/common/types.js';
 import { QuereusError } from '../src/common/errors.js';
 import { StatusCode } from '../src/common/types.js';
 import { validateChecksOverExistingRows } from '../src/schema/constraint-builder.js';
 import { makeNoAlterModule } from './no-alter-module.js';
+import { UnverifiedMemoryModule } from './util/unverified-module.js';
 
 async function expectThrows(fn: () => Promise<unknown>): Promise<QuereusError> {
 	let caught: unknown;
@@ -367,18 +368,25 @@ describe('ALTER TABLE ADD CONSTRAINT', () => {
 // ── Existing-row validation for ADD CONSTRAINT … CHECK ──────────────────────────
 //
 // The engine validates a newly added CHECK against the rows already in the table,
-// pre-dispatch and for every module (`rejectCheckViolatedByExistingRows` in
-// runtime/emit/add-constraint.ts). This is a WRONG-RESULT guard, not tidiness: the
+// pre-dispatch and for every module that does not delegate it (`rejectCheckViolatedByExistingRows`
+// in runtime/emit/add-constraint.ts). This is a WRONG-RESULT guard, not tidiness: the
 // optimizer treats a declared CHECK as a proven fact about every stored row and folds
 // contradicting predicates away, so a grandfathered violator would vanish from
 // `select … where n <= 0` while still being stored. Whatever the optimizer lifts must
 // therefore have been validated — the `new.` / `old.` / operation-mask cases below are
 // exactly the optimizer's own screens (planner/analysis/check-extraction.ts), mirrored.
 
-/** Memory module that grandfathers CHECK violators — the documented opt-out. */
-class GrandfatheringMemoryModule extends MemoryTableModule {
+/**
+ * Takes over the existing-row judgement of an added CHECK (`delegatesAddCheckValidation`) and,
+ * judging nothing, returns every CHECK unverified — the documented opt-out.
+ */
+class DelegatingCheckModule extends UnverifiedMemoryModule {
+	constructor() {
+		super({ notNull: false, foreignKeys: false });
+	}
+
 	override getCapabilities(): ModuleCapabilities {
-		return { ...super.getCapabilities(), permitsGrandfatheredCheckViolators: true };
+		return { ...super.getCapabilities(), delegatesAddCheckValidation: true };
 	}
 }
 
@@ -617,16 +625,28 @@ describe('ALTER TABLE ADD CONSTRAINT … CHECK validates existing rows', () => {
 		await expectNoCheckInstalled('insert into t values (2, -1)');
 	});
 
-	it('a module declaring permitsGrandfatheredCheckViolators keeps the accepting behavior', async () => {
-		db.registerModule('gfmem', new GrandfatheringMemoryModule());
-		await db.exec('create table t (id integer primary key, n integer null) using gfmem');
+	it('a module declaring delegatesAddCheckValidation decides, and its unverified answer is registered', async () => {
+		db.registerModule('delegating', new DelegatingCheckModule());
+		await db.exec('create table t (id integer primary key, n integer null) using delegating');
 		await db.exec('insert into t values (1, -5)');
 		await db.exec('alter table t add constraint c check (n > 0)');
-		expect(await rows(`select name from check_constraint_info('t')`)).to.deep.equal([{ name: 'c' }]);
-		// The other half of that contract: the optimizer does not lift the CHECK for this
-		// module, so the grandfathered violator is still found.
+		expect(await rows(`select name, verified from check_constraint_info('t')`)).to.deep.equal([{ name: 'c', verified: 0 }]);
+		// Unverified, so the optimizer does not lift it and the violator is still found.
 		expect(await rows('select id from t where n <= 0')).to.deep.equal([{ id: 1 }]);
 		await expectRejected('insert into t values (2, -1)', /\bc\b/);
+	});
+
+	it('delegatesAddCheckValidation on a module without alterTable: nobody judges, so the CHECK is registered unverified', async () => {
+		const noAlter = makeNoAlterModule();
+		db.registerModule('noalterdel', {
+			...noAlter,
+			getCapabilities: () => ({ ...noAlter.getCapabilities?.(), delegatesAddCheckValidation: true }),
+		});
+		await db.exec('create table t (id integer primary key, n integer null) using noalterdel');
+		await db.exec('insert into t values (1, -5)');
+		await db.exec('alter table t add constraint c check (n > 0)');
+		expect(await rows(`select name, verified from check_constraint_info('t')`)).to.deep.equal([{ name: 'c', verified: 0 }]);
+		expect(await rows('select id from t where n <= 0')).to.deep.equal([{ id: 1 }]);
 	});
 
 	// ── The ADD COLUMN sibling (same scan) ────────────────────────────────────────

@@ -1378,10 +1378,9 @@ function provePutGetByEnumeration(
 	forward: AST.Expression | undefined,
 ): PutGetEnumeration {
 	const li = ctx.logicalColIndex.get(column.toLowerCase());
-	// Trusted accessor: a module declaring `permitsGrandfatheredCheckViolators`
-	// yields no enumerable domain (a logical table carries no module, so this is
-	// a no-op gate here today — but the accessor keeps every prover read of CHECK
-	// facts behind the capability gate).
+	// Trusted accessor: an unverified CHECK yields no enumerable domain (a logical
+	// table's CHECKs carry no state, so every one counts here today — but the
+	// accessor keeps every prover read of CHECK facts behind the same test).
 	const domain = li !== undefined ? enumerableDomain(getTrustedCheckExtraction(ctx.table), li) : undefined;
 	if (!domain) return { kind: 'indeterminate' };
 
@@ -1456,10 +1455,9 @@ function proveForwardInjective(
 	// A basis module grandfathering NULLs may store a NULL there — a value outside
 	// the enumeration — so the read-side answer gates, not the declaration.
 	if (bi === undefined || !columnNeverNullOnRead(basis, bi)) return false;
-	// Trusted accessor: when the basis module declares
-	// `permitsGrandfatheredCheckViolators`, stored basis rows may violate the
-	// declared CHECK, so its enum domain cannot witness the bijection — the
-	// extraction is empty and the injectivity proof conservatively fails
+	// Trusted accessor: when the basis CHECK is unverified, stored basis rows may
+	// violate it, so its enum domain cannot witness the bijection — the
+	// extraction omits it and the injectivity proof conservatively fails
 	// (matching the gate on `TableReferenceNode.computePhysical`).
 	const basisDomain = enumerableDomain(getTrustedCheckExtraction(basis), bi);
 	if (!basisDomain) return false;

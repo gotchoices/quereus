@@ -24,6 +24,14 @@ import { renderCatalogForComparison, renderCatalogForRestoreCheck } from '../src
 import { StatusCode, type SqlValue } from '../src/common/types.js';
 import type { AnyVirtualTableModule } from '../src/vtab/module.js';
 import { makeNoAlterModule } from './no-alter-module.js';
+import type { ModuleCapabilities } from '../src/vtab/capabilities.js';
+
+/** A memory module that hands the existing-row judgement of an added CHECK to itself, and makes none. */
+class CheckDelegatingModule extends MemoryTableModule {
+	override getCapabilities(): ModuleCapabilities {
+		return { ...super.getCapabilities(), delegatesAddCheckValidation: true };
+	}
+}
 
 async function rows(db: Database, sql: string): Promise<Array<Record<string, SqlValue>>> {
 	const out: Array<Record<string, SqlValue>> = [];
@@ -438,6 +446,18 @@ describe('apply schema restores the catalog when a migration fails partway', () 
 			expect((err.cause as Error).message).to.match(/^CHECK constraint failed: pc/);
 			expect(fingerprint(db)).to.equal(before);
 			expect(await rows(db, 'select S from V1')).to.deep.equal([{ S: 10 }]);
+		});
+
+		it('leaves a CHECK whose module delegates the scan unjudged, and marks it unverified', async () => {
+			db.registerModule('delegating', new CheckDelegatingModule());
+			await db.exec('pragma default_vtab_module = delegating');
+			await startWithCheckOverView();
+			await db.exec('insert into P values (1, 5)');
+			await db.exec(`declare schema main { ${NEW_T} view V1 as select sum(N) - 9 as S from T ${P_READING_V1} }`);
+
+			await db.exec('apply schema main');
+
+			expect(await rows(db, `select name, verified from check_constraint_info('P')`)).to.deep.equal([{ name: 'pc', verified: 0 }]);
 		});
 
 		it('judges a CHECK in another schema, which the differ never sees', async () => {

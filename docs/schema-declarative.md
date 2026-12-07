@@ -174,7 +174,7 @@ No statement replaces a view in place, so a changed view is planned as `DROP VIE
 
 Otherwise the guard stays on. A declaration that removes a view while a CHECK still reaches it, directly or mid-chain, is refused. So is a hinted view rename whose CHECK stays on the old name, and a view a CHECK reads that is replaced by a table of the same name: that name spans the two buckets, so it is neither recreated nor released.
 
-**After the last step, the existing rows are judged.** Every row-invariant CHECK reaching a recreated object, on any table in any schema, is scanned by `rejectCheckViolatedByExistingRows`, the check `ADD CONSTRAINT` makes, so its `permitsGrandfatheredCheckViolators` opt-out and row-invariant filter apply the same way. This matches what a user has to write by hand (`drop constraint`, `drop view`, `create view`, `add constraint`):
+**After the last step, the existing rows are judged.** Every row-invariant CHECK reaching a recreated object, on any table in any schema, is scanned by `rejectCheckViolatedByExistingRows`, the check `ADD CONSTRAINT` makes, so its row-invariant filter and its `delegatesAddCheckValidation` opt-out apply the same way; a CHECK the opt-out skips is marked unverified, since nothing re-checked it. This matches what a user has to write by hand (`drop constraint`, `drop view`, `create view`, `add constraint`):
 
 | what reads the object | a new view the rows violate | a new view that lost the column |
 |---|---|---|

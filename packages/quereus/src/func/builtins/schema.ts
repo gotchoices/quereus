@@ -489,7 +489,7 @@ export const checkConstraintInfoFunc = createIntegratedTableValuedFunction(
 				cc.deferrable ? 1 : 0,              // deferrable
 				cc.initiallyDeferred ? 1 : 0,       // initially_deferred
 				tagsToJson(cc.tags),                // tags
-				checkTrusted(table, cc) ? 1 : 0,    // verified
+				checkTrusted(cc) ? 1 : 0,           // verified
 			];
 		}
 	}

@@ -214,7 +214,7 @@ describe('FK trust gated by permitsOrphanedForeignKeyRows', () => {
 			if (!table) throw new Error(`table main.${tableName} not found`);
 			// Pass the module explicitly (the node resolves it at construction,
 			// independent of the schema) and the schema manager (needed to resolve
-			// FK parents) — mirrors check-fold-gated-by-capability.spec.ts.
+			// FK parents) — mirrors check-lift-unverified-module.spec.ts.
 			return new TableReferenceNode(
 				new GlobalScope(db.schemaManager),
 				table,

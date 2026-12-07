@@ -118,15 +118,16 @@ async function runAddCheckEngineSide(
 
 	// Existing rows must already satisfy the CHECK — BEFORE `schema.addTable` below, for
 	// the reason spelled out on `rejectCheckViolatedByExistingRows`.
-	await rejectCheckViolatedByExistingRows(rctx.db, tableSchema, constraintSchema, describeAddCheck(declaredName));
+	const judged = await rejectCheckViolatedByExistingRows(rctx.db, tableSchema, constraintSchema, describeAddCheck(declaredName));
 
 	const updatedConstraints = [...tableSchema.checkConstraints, constraintSchema];
 	// Built from the registered record, so the state of every other constraint is already
-	// here; the carry only adds the mark for a CHECK an unwind put back unscanned.
+	// here; the carry only adds the mark for a CHECK installed with its rows unjudged — put
+	// back by an unwind, or delegated by a module that has no `alterTable` to judge them.
 	const updatedTableSchema = carryConstraintVerification(tableSchema, {
 		...tableSchema,
 		checkConstraints: Object.freeze(updatedConstraints),
-	}, undefined, unscannedAddedConstraint(rctx.db, 'check', constraintSchema.name, rctx.db._isSchemaUnwinding()));
+	}, undefined, unscannedAddedConstraint(rctx.db, 'check', constraintSchema.name, !judged));
 
 	const registeredSchema = schema.addTable(updatedTableSchema);
 
@@ -263,7 +264,9 @@ async function runAddConstraintViaModule(
 	// each, and any third-party module inherits the same trap. Same pre-dispatch reasoning
 	// as the FK and UNIQUE guards above (nothing is mutated yet, so a rejection needs no
 	// unwind and persists nothing), plus one more that is load-bearing — see
-	// `rejectCheckViolatedByExistingRows`.
+	// `rejectCheckViolatedByExistingRows`. When the module delegates the scan
+	// (`delegatesAddCheckValidation`), its answer carries the CHECK's state, so whether the
+	// rows were judged here is not needed below.
 	if (constraint.type === 'check') {
 		await rejectCheckViolatedByExistingRows(
 			rctx.db,
@@ -324,17 +327,19 @@ async function runAddConstraintViaModule(
  * empty under a lifted `check (n > 0)`). `runAddColumn` documents the identical discipline
  * for its inline CHECKs (`alter-table.ts`, the column-only schema registration).
  *
- * `permitsGrandfatheredCheckViolators` is the opt-out: a module declaring it promises
- * exactly the accepting behavior this guard removes, and in exchange the optimizer
- * suppresses the CHECK lift for its tables, so the two halves of that contract stay
- * consistent — same shape as `delegatesNotNullBackfill` gating `validateNotNullBackfill`.
- * The scan itself (`new.` resolution, `old.` conjunct screen) is the one every
+ * A module declaring `delegatesAddCheckValidation` takes this judgement over — same shape
+ * as `delegatesNotNullBackfill` gating `validateNotNullBackfill`. The scan is skipped, and
+ * the state of the one CHECK records that the engine established nothing: the module's
+ * answer carries it on the module-routed arm, and the engine marks it unverified where no
+ * module judged the rows (the engine-side arm, `apply schema`'s re-check). Returns whether
+ * the rows were judged ({@link engineJudgesAddedCheck}), so each caller knows when it owes
+ * that mark. The scan itself (`new.` resolution, `old.` conjunct screen) is the one every
  * existing-row CHECK path shares; the row-invariant (operation-mask) gate in front of
  * it is the ALTER paths' — see `validateRowInvariantChecksOverExistingRows`.
  *
- * Stands down during a failed `apply schema`'s unwind (`Database._setSchemaUnwinding`): the
- * CHECK is one the table already had, and the target is the pre-apply state whether or not
- * its rows, or the tables it reads, would pass a fresh check.
+ * Also stands down during a failed `apply schema`'s unwind (`Database._setSchemaUnwinding`):
+ * the CHECK is one the table already had, and the target is the pre-apply state whether or
+ * not its rows, or the tables it reads, would pass a fresh check.
  *
  * `apply schema` also calls this, after a plan that recreated what a CHECK reads
  * (`runStepsWithUndoJournal`), and there the CHECK is already declared. The "before it is
@@ -347,9 +352,20 @@ export async function rejectCheckViolatedByExistingRows(
 	tableSchema: TableSchema,
 	check: RowConstraintSchema,
 	ddl: string,
-): Promise<void> {
-	if (db._isSchemaUnwinding()) return;
-	const module = requireVtabModule(tableSchema);
-	if (module.getCapabilities?.().permitsGrandfatheredCheckViolators === true) return;
+): Promise<boolean> {
+	if (!engineJudgesAddedCheck(db, tableSchema)) return false;
 	await validateRowInvariantChecksOverExistingRows(db, tableSchema, [check], ddl);
+	return true;
+}
+
+/**
+ * Whether the engine scans `tableSchema`'s stored rows for a CHECK being installed over them:
+ * not during a failed `apply schema`'s unwind, and not for a module declaring
+ * `delegatesAddCheckValidation`. The one decision behind every caller of
+ * {@link rejectCheckViolatedByExistingRows}, so the scan and the state each caller registers
+ * cannot disagree.
+ */
+function engineJudgesAddedCheck(db: Database, tableSchema: TableSchema): boolean {
+	if (db._isSchemaUnwinding()) return false;
+	return requireVtabModule(tableSchema).getCapabilities?.().delegatesAddCheckValidation !== true;
 }
