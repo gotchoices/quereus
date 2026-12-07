@@ -1,4 +1,5 @@
 description: A query with a lateral table function after a left join plans, but fails every time it runs with "rightCallback(...) is not a function or its return value is not async iterable".
+prereq: bug-correlated-subquery-in-lateral-tvf-argument-loses-row-context
 architecture: docs/optimizer-joins.md
 files: packages/quereus/src/runtime/emit/join.ts
 repro: reported
@@ -26,3 +27,7 @@ The view is created; every read fails with `Execution error: rightCallback(...) 
 ## Expected
 
 The rows of the same query with the left join replaced by its inner-join-plus-unmatched equivalent. Add a sqllogic case.
+
+## Likely shared cause (noted 2026-12-07)
+
+While working `bug-correlated-subquery-in-lateral-tvf-argument-loses-row-context`, this ticket's repro produced the same error, and a prototype of that ticket's fix (a relational sub-program returning a Promise instead of rows when its table-function argument holds a subquery, plus `TableFunctionCallNode.withChildren` re-minting attribute ids) made it return `[{"id":1,"value":10},{"id":1,"value":11}]` with the data `Entity (1),(2),(3)`, `Solid (1,'[10,11]'),(5,'[50]')`, `Instance (2,5)`. Once that ticket lands, re-run this repro; if it passes, the remaining work is a sqllogic case (that ticket may already include this shape).

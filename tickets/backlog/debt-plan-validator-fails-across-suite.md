@@ -28,3 +28,7 @@ Result: 10751 passing, 388 failing. The same 388 failure messages appeared with 
 Each category is either fixed at the node that produces it (when it is a real inconsistency, for example two nodes really minting one id) or the check is narrowed with a `NOTE:` saying why the shape is legitimate. Once the suite passes with the validator on, consider running it in the default test run so planner changes are checked against OPT-014 automatically.
 
 The "two distinct nodes" group deserves the first look: a shared id between two nodes that each produce rows is the same class of defect as the union bug that prompted this measurement (two columns bound to one row slot), and may give wrong results somewhere.
+
+## Evidence: a missed instance (2026-12-07)
+
+`TableFunctionCallNode.withChildren` re-minted its output attribute ids whenever an operand was rewritten, orphaning the column references above it (`select ... from Entity e cross join lateral json_each((select s.parameters from Solid s where s.entity_id = e.id)) d` read `d.value` as an id the function no longer published). The validator's "ColumnReference refers to unknown attribute ID" check would have flagged it at plan time; the suite found nothing because the validator is off. Fixed under `bug-correlated-subquery-in-lateral-tvf-argument-loses-row-context`.
