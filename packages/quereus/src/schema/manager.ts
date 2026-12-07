@@ -34,6 +34,7 @@ import { assertAnnouncedTableIsRegistered, SchemaChangeNotifier } from './change
 import { foreignKeyMarkPending, tableAfterMarkingUnverified, tableAfterVerificationChange, type ConstraintVerificationChange, type UnverifiedConstraintTargets } from './constraint-verification.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
 import { buildExpression } from '../planner/building/expression.js';
+import { rejectDeclaredColumnBodyWrites } from '../planner/building/reject-stored-body-writes.js';
 import type { PlanningContext } from '../planner/planning-context.js';
 import type { RowCountSources } from '../planner/stats/table-cardinality.js';
 import { BuildTimeDependencyTracker } from '../planner/planning-context.js';
@@ -2465,6 +2466,8 @@ export class SchemaManager {
 	 * ({@link validateAlterColumnDefault}, {@link validateAddColumnDefault}) so every
 	 * authoring surface applies the identical checks:
 	 *
+	 * - a nested insert / update / delete rejected at any depth, whatever
+	 *   `allowNonDeterministic` says ({@link rejectDeclaredColumnBodyWrites});
 	 * - bind parameters rejected at any depth;
 	 * - a bare column outside any subquery rejected unless the table declares a
 	 *   mutation context (a bare name may then be a context variable);
@@ -2488,6 +2491,7 @@ export class SchemaManager {
 		ddlPhase: string,
 	): void {
 		const tableName = tableSchema.name;
+		rejectDeclaredColumnBodyWrites(defaultValue, { kind: 'default', column: columnName, table: tableName });
 		const hasMutationContext = declaresMutationContext(tableSchema);
 		this.rejectIllegalReferences(defaultValue as AST.AstNode, {
 			rejectColumns: !hasMutationContext,
@@ -2627,9 +2631,10 @@ export class SchemaManager {
 	}
 
 	/**
-	 * Validates CHECK constraint expressions: bind parameters are rejected, every
-	 * function call must resolve ({@link rejectUnbuildableCalls}) — both regardless
-	 * of `allowNonDeterministic` — and, unless allowed, every call must be
+	 * Validates CHECK constraint expressions: a nested insert / update / delete is
+	 * rejected ({@link rejectDeclaredColumnBodyWrites}), bind parameters are rejected,
+	 * every function call must resolve ({@link rejectUnbuildableCalls}) — all three
+	 * regardless of `allowNonDeterministic` — and, unless allowed, every call must be
 	 * DETERMINISTIC. Walks the AST rather than running the full planning pipeline
 	 * because CHECK expressions reference table columns whose scope is not yet
 	 * established at CREATE TABLE time.
@@ -2643,6 +2648,7 @@ export class SchemaManager {
 			const constraintName = cc.name ?? `_check_${tableName}`;
 			const site = `CHECK constraint '${constraintName}' on table '${tableName}'`;
 
+			rejectDeclaredColumnBodyWrites(cc.expr, { kind: 'check', constraint: constraintName, table: tableName });
 			this.rejectIllegalReferences(cc.expr as AST.AstNode, {
 				rejectColumns: false,
 				formatParamError: () => `${site} may not reference bind parameters.`,
@@ -2679,8 +2685,9 @@ export class SchemaManager {
 	 * close a database this same build opened. Revisit both together if reload ever
 	 * gains a general "refuse schemas no write can satisfy" pass.
 	 *
-	 * Every call must also resolve ({@link rejectUnbuildableCalls}); that check runs
-	 * whatever `allowNonDeterministic` says, and is likewise skipped on reload.
+	 * Every call must also resolve ({@link rejectUnbuildableCalls}) and the body may not
+	 * hold an insert / update / delete ({@link rejectDeclaredColumnBodyWrites}); both run
+	 * whatever `allowNonDeterministic` says, and are likewise skipped on reload.
 	 */
 	private validateGeneratedColumnDeterminism(
 		columns: ReadonlyArray<ColumnSchema>,
@@ -2691,6 +2698,7 @@ export class SchemaManager {
 			if (!col.generated || !col.generatedExpr) continue;
 			const site = `GENERATED ALWAYS AS for column '${col.name}' in table '${tableName}'`;
 
+			rejectDeclaredColumnBodyWrites(col.generatedExpr, { kind: 'generated', column: col.name, table: tableName });
 			this.rejectUnbuildableCalls(col.generatedExpr as AST.AstNode, site);
 
 			if (allowNonDeterministic) continue;
@@ -3231,7 +3239,8 @@ export class SchemaManager {
 		// (see docs/architecture.md § Constraints and docs/module-authoring.md § Mutation Statements).
 		// The bind-parameter / column-reference pre-walks and the CHECK / GENERATED
 		// function-resolution walk inside the validators still run in both modes — those
-		// are scope checks, not determinism checks.
+		// are scope checks, not determinism checks — and so does the nested-write refusal:
+		// a body holding an insert / update / delete would repeat that write per row.
 		const allowNonDet = this.db.options.getBooleanOption('nondeterministic_schema');
 		this.validateDefaultDeterminism(baseTableSchema, allowNonDet);
 		this.validateCheckConstraintDeterminism(baseTableSchema.checkConstraints, tableName, allowNonDet);

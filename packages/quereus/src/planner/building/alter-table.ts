@@ -25,6 +25,7 @@ import { columnTagDiagnostics, raiseStmtTagDiagnostics } from './tag-diagnostics
 import { planViewBody } from './create-view.js';
 import { schemaAuthoredContext } from './schema-authored-context.js';
 import { isRowInvariantCheck } from '../analysis/check-extraction.js';
+import { rejectDeclaredColumnBodyWrites } from './reject-stored-body-writes.js';
 
 export function buildAlterTableStmt(
   ctx: PlanningContext,
@@ -68,6 +69,12 @@ export function buildAlterTableStmt(
         validateReservedTags(stmt.action.constraint.tags, 'physical-constraint'),
         stmt,
       );
+      // At plan-build, before the node exists: the runtime's existing-row scan evaluates
+      // the body, so a nested write refused any later would already have run.
+      const constraint = stmt.action.constraint;
+      if (constraint.type === 'check' && constraint.expr) {
+        rejectDeclaredColumnBodyWrites(constraint.expr, { kind: 'check', constraint: constraint.name, table: tableName });
+      }
 
       // Convert RowOp[] (e.g., ['insert','update']) to bitmask understood by runtime.
       const operations = stmt.action.constraint.operations ?? ['insert','update'];
@@ -129,6 +136,12 @@ export function buildAlterTableStmt(
       // (`validateBackfillAgainstChecks`), so checks are only compiled when a backfill is
       // present.
       const checks = backfill ? buildAddColumnChecks(ctx, tableReference, column) : undefined;
+      // The DEFAULT's nested-write refusal runs inside its validator above; the CHECK and
+      // GENERATED bodies get theirs here. After the compiles, so a reference error in the
+      // body (an unknown name, a generated-column cycle) is reported first, as CREATE TABLE
+      // reports it; compiling evaluates nothing, and the backfill and check scan run only
+      // when the node executes.
+      rejectAddColumnBodyWrites(column, tableName);
       return new AlterTableNode(ctx.scope, tableReference, {
         type: 'addColumn',
         column,
@@ -287,6 +300,17 @@ function addColumnReadsRequiredContextError(
     `\`alter table ${quotedTable} alter column ${quoteIdentifier(columnName)} set default (…)\``,
     StatusCode.ERROR,
   );
+}
+
+/** The ADD COLUMN counterpart of the CREATE TABLE gates for the new column's inline CHECKs and GENERATED body. */
+function rejectAddColumnBodyWrites(columnDef: AST.ColumnDef, tableName: string): void {
+  for (const c of columnDef.constraints ?? []) {
+    if (c.type === 'check' && c.expr) {
+      rejectDeclaredColumnBodyWrites(c.expr, { kind: 'check', constraint: c.name, table: tableName });
+    } else if (c.type === 'generated' && c.generated?.expr) {
+      rejectDeclaredColumnBodyWrites(c.generated.expr, { kind: 'generated', column: columnDef.name, table: tableName });
+    }
+  }
 }
 
 /**

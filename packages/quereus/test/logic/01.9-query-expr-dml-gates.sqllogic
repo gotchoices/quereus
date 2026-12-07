@@ -9,7 +9,9 @@
 -- The only remaining planner-side gate is DML anywhere in a stored body (view,
 -- materialized view, maintained table, assertion), which is permanently
 -- rejected at create time (a stored body re-evaluates per reference; replaying
--- writes on every read is incoherent with view semantics).
+-- writes on every read is incoherent with view semantics). Column bodies
+-- (DEFAULT / CHECK / GENERATED) refuse DML the same way, at declaration and
+-- whatever `nondeterministic_schema` says (last section).
 
 create table t (id integer primary key, name text);
 
@@ -69,4 +71,67 @@ select id from e order by id;
 → [{"id":11},{"id":12},{"id":13},{"id":14},{"id":20}]
 
 drop view v_e;
+drop table e;
+
+-- ===================================
+-- Column bodies (DEFAULT / CHECK / GENERATED): a nested write is refused where
+-- the body is declared, whatever `nondeterministic_schema` says — the option
+-- relaxes determinism, not this. Each refused statement leaves `e` untouched.
+-- ===================================
+
+create table e (id integer primary key);
+insert into e values (11), (12), (13);
+create table p (id integer primary key, y integer);
+insert into p values (1, 0);
+
+-- Option off: the refusal names the write, not a non-deterministic expression
+create table c_def_strict (id integer primary key, x integer default ((select count(*) from (delete from e where id = 12 returning id) q)));
+-- error: DEFAULT for column 'x' in table 'c_def_strict' contains a DELETE on 'e'
+
+-- Option off: refused at plan-build, so the existing-row check scan never runs the body
+alter table p add constraint p_chk check ((select count(*) from (delete from e where id = 12 returning id) q) >= 0);
+-- error: CHECK constraint 'p_chk' on table 'p' contains a DELETE on 'e'
+
+alter table p add column z integer default 0 check ((select count(*) from (delete from e where id = 12 returning id) q) >= 0);
+-- error: CHECK constraint on table 'p' contains a DELETE on 'e'
+
+pragma nondeterministic_schema = true;
+
+create table c_def (id integer primary key, x integer default ((select count(*) from (delete from e where id = 12 returning id) q)));
+-- error: DEFAULT for column 'x' in table 'c_def' contains a DELETE on 'e'
+
+create table c_chk (id integer primary key, x integer, constraint c_x check ((select count(*) from (delete from e where id = 12 returning id) q) >= 0));
+-- error: CHECK constraint 'c_x' on table 'c_chk' contains a DELETE on 'e'
+
+create table c_gen (id integer primary key, x integer generated always as ((select count(*) from (delete from e where id = 12 returning id) q)));
+-- error: GENERATED ALWAYS AS for column 'x' in table 'c_gen' contains a DELETE on 'e'
+
+alter table p add column g integer generated always as ((select count(*) from (delete from e where id = 12 returning id) q));
+-- error: GENERATED ALWAYS AS for column 'g' in table 'p' contains a DELETE on 'e'
+
+alter table p alter column y set default ((select count(*) from (delete from e where id = 12 returning id) q));
+-- error: DEFAULT for column 'y' in table 'p' contains a DELETE on 'e'
+
+declare schema dml_gate {
+	table c_decl {
+		id integer primary key,
+		x integer,
+		constraint c_decl_x check ((select count(*) from (delete from e where id = 12 returning id) q) >= 0)
+	}
+}
+
+-- run
+
+apply schema dml_gate;
+-- error: CHECK constraint 'c_decl_x' on table 'c_decl' contains a DELETE on 'e'
+
+pragma nondeterministic_schema = false;
+
+select id from e order by id;
+→ [{"id":11},{"id":12},{"id":13}]
+
+select * from p;
+→ [{"id":1,"y":0}]
+
+drop table p;
 drop table e;

@@ -10,6 +10,7 @@ import { ColumnReferenceNode } from '../nodes/reference.js';
 import { buildExpression } from './expression.js';
 import { schemaAuthoredContext } from './schema-authored-context.js';
 import { validateDeterministicGenerated } from '../validation/determinism-validator.js';
+import { rejectColumnBodyWrites } from './reject-stored-body-writes.js';
 import { OWN_ROW_QUALIFIER, stripSelfQualifierInSchemaExpression } from '../../schema/rename-rewriter.js';
 import { cloneExpr } from '../mutation/scope-transform.js';
 import { columnSchemaToScalarType } from '../type-utils.js';
@@ -135,6 +136,7 @@ export function buildGeneratedColumnExpr(
 		expr,
 	) as ScalarPlanNode;
 
+	rejectColumnBodyWrites(node, { kind: 'generated', column: columnName, table: tableSchema.name });
 	if (!ctx.db.options.getBooleanOption('nondeterministic_schema')) {
 		validateDeterministicGenerated(node, columnName, tableSchema.name);
 	}

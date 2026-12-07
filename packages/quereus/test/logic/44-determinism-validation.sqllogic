@@ -163,8 +163,9 @@ CREATE TABLE t_randomblob_default (
 -- error: Non-deterministic expression not allowed in DEFAULT
 
 -- === Test 8: non-deterministic calls in subtrees reached only through a nested subquery ===
--- The gate walks every expression-bearing field: a DML statement's returning list and a
--- window frame bound included.
+-- The gate walks every expression-bearing field, a window frame bound included. A nested
+-- DML is refused before the determinism walk runs, so a non-deterministic call in its
+-- returning list is reported as the write it sits in.
 
 create table t_det_src (k integer primary key, v integer);
 
@@ -172,7 +173,7 @@ create table t_det_returning (
     id integer primary key,
     g integer generated always as ((select r from (insert into t_det_src values (1, 1) returning random() as r) q limit 1))
 );
--- error: Non-deterministic expression not allowed in GENERATED ALWAYS AS
+-- error: GENERATED ALWAYS AS for column 'g' in table 't_det_returning' contains an INSERT on 't_det_src'
 
 create table t_det_frame_bound (
     id integer primary key,

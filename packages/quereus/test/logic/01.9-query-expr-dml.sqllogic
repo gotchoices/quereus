@@ -221,14 +221,14 @@ insert into v_vals values (3, 'c');
 drop view v_vals;
 
 -- ===================================
--- 10. DML in CHECK constraint is rejected by the determinism enforcer
+-- 10. DML in a CHECK constraint is refused at CREATE TABLE by the nested-write
+--     check, not the determinism check (every column-body site is pinned in
+--     01.9-query-expr-dml-gates.sqllogic)
 -- ===================================
--- Constraint validation is lazy (built on first INSERT planning), so the
--- CREATE TABLE itself succeeds; the INSERT triggers the determinism check.
 
 create table src_d (v integer);
 create table t_check (id integer primary key, x integer check ((select v from (insert into src_d values (1) returning v)) is not null));
-insert into t_check values (1, 1);
--- error: non-deterministic
-drop table t_check;
+-- error: CHECK constraint '_check_x' on table 't_check' contains an INSERT on 'src_d'
+select count(*) as n from src_d;
+→ [{"n":0}]
 drop table src_d;

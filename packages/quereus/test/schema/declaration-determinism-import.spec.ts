@@ -57,4 +57,26 @@ describe('Declaration-time determinism gates are not applied on catalog import',
 		}
 		expect(db.schemaManager.getTable('main', 'r'), 'table must not be registered').to.be.undefined;
 	});
+
+	it('a re-imported DEFAULT holding a nested write is refused on insert — the write never executes', async () => {
+		await db.exec('create table e (id integer primary key)');
+		await db.exec('insert into e values (1)');
+		// `create table` refuses this body, so establish the table with a plain default and
+		// re-import the persisted DDL over it: import skips the declaration gates, so the
+		// write-time build is what has to refuse it.
+		await db.exec('create table t (id integer primary key, x integer default 0)');
+		await db.schemaManager.importCatalog([
+			'create table t (id integer primary key, x integer default ((select count(*) from (delete from e where id = 1 returning id) q)))',
+		]);
+		let message = '';
+		try {
+			await db.exec('insert into t (id) values (1)');
+		} catch (e) {
+			message = (e as Error).message;
+		}
+		expect(message).to.match(/DEFAULT for column 'x' in table 't' contains a DELETE on 'e'/);
+		const left: unknown[] = [];
+		for await (const row of db.eval('select id from e')) left.push(row);
+		expect(left).to.deep.equal([{ id: 1 }]);
+	});
 });

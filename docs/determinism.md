@@ -49,6 +49,10 @@ frontier: the row stored in the table (and the literal SQL produced by
 `util/mutation-statement.ts`) contains the concrete value the engine
 evaluated for that row.
 
+The option relaxes determinism only. It does not admit an `insert`, `update` or
+`delete` nested in a DEFAULT, CHECK or generated-column body: that is refused in
+both modes (see [Nested writes in column bodies](#nested-writes-in-column-bodies)).
+
 The option is not baked into any persisted schema; toggling it affects
 validation of *subsequent* DDL/DML only — already-created tables keep
 whatever expressions they were created with.
@@ -60,14 +64,14 @@ whatever expressions they were created with.
 - `date('now')`, `time('now')`, `datetime('now')`, `julianday('now')` - Current time functions
 - User-defined functions marked as non-deterministic
 - Any expression containing non-deterministic sub-expressions
-- DML in expression position (`(insert/update/delete … returning …)` inside
-  a CHECK / DEFAULT expression). DML is non-deterministic via
-  the side-effect axis — the `DmlExecutorNode` sets `deterministic: false`,
-  which propagates through the AND-of-children physical-properties chain
-  and is rejected by the determinism enforcer. DML inside an assertion's
-  `check` is refused at `create assertion` by the stored-body check instead
-  (the same one that refuses DML anywhere in a view body — see
-  [sql-views.md](sql-views.md)).
+
+DML in a CHECK / DEFAULT / `GENERATED ALWAYS AS` body is not a determinism
+question: it is refused in both modes by the nested-write check, which runs
+before the determinism check so the error names the write (see
+[Nested writes in column bodies](#nested-writes-in-column-bodies)). DML inside
+an assertion's `check` is refused at `create assertion` by the stored-body
+check (the same one that refuses DML anywhere in a view body — see
+[sql-views.md](sql-views.md)).
 
 **Allowed in Constraints and Defaults:**
 - Constant literals: `42`, `'hello'`, `true`
@@ -100,6 +104,33 @@ insert into orders (id)
 with context timestamp = datetime('now')
 values (1);
 ```
+
+## Nested writes in column bodies
+
+A DEFAULT, a CHECK (column- or table-level) or a `GENERATED ALWAYS AS` body may
+not contain an `insert`, `update` or `delete` at any depth — a scalar or `in` /
+`exists` subquery, a subquery's `from` source, a data-modifying CTE, a function
+argument, or a write through a view. Such a body would repeat the write for every
+row it is evaluated against. `nondeterministic_schema` does not lift this; a call
+to a function registered with side effects is not a nested write and stays
+governed by the determinism rule alone.
+
+The refusal (`planner/building/reject-stored-body-writes.ts`) has two arms that
+share one message, `<subject> contains a(n) <VERB> on '<target>'`:
+
+- **Declaration** — an AST walk (`findNestedWrite` in
+  `schema/declaration-calls.ts`) at `create table`, `alter table … add column`
+  (its default, generated body and inline checks), `alter table … add constraint
+  … check`, and `alter table … alter column … set default`; `apply schema` runs
+  those statements, so it is covered by them. It runs at plan-build for the
+  `alter table` forms, so the existing-row check scan and the per-row backfill
+  never evaluate the body. It names the target as written — a view's name for a
+  write through a view.
+- **Write** — a plan walk wherever a column body is built for a write (the
+  INSERT default projection, the NOT NULL default substitution, CHECK compilation,
+  every generated-column build, and the view-write envelope checks and shared-key
+  default). This catches a body that never met the declaration arm: one saved
+  before it existed, or loaded through `importCatalog`. It names the base table.
 
 ## Physical Properties System
 
@@ -139,9 +170,12 @@ db.createScalarFunction("my_upper",
 
 All determinism rejection sites described below are skipped when
 `nondeterministic_schema = true`. The bind-parameter / column-reference
-pre-walks and the CHECK / generated-column function-resolution walk remain
-active in both modes (those are scope and resolution checks, not
-determinism checks).
+pre-walks, the CHECK / generated-column function-resolution walk and the
+nested-write walk remain active in both modes (those are scope, resolution and
+side-effect checks, not determinism checks). Like the other declaration gates,
+the nested-write walk does not run on catalog reload; a reloaded body holding a
+write is refused by the write-time arm the first time a write builds it (see
+[Nested writes in column bodies](#nested-writes-in-column-bodies)).
 
 **CREATE TABLE:**
 - DEFAULT expressions are rejected if they reference bind parameters

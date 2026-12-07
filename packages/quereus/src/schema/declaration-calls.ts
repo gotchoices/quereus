@@ -23,6 +23,33 @@ export function isQueryBoundary(node: AST.AstNode): boolean {
 		|| node.type === 'insert' || node.type === 'update' || node.type === 'delete';
 }
 
+/** A statement that writes rows — the three node kinds {@link isQueryBoundary} also names. */
+export type NestedWriteStmt = AST.InsertStmt | AST.UpdateStmt | AST.DeleteStmt;
+
+/**
+ * The first `insert` / `update` / `delete` anywhere under `expr` — a scalar or `in` /
+ * `exists` subquery, a subquery's `from` source, a data-modifying CTE, a function
+ * argument — or `undefined` for a body that writes nothing. A write through a view
+ * is the same node kind naming the view.
+ *
+ * Walks the syntax tree because a column body's own column references have no scope at
+ * declaration time; {@link traverseAst} reaches every expression-bearing field, so a
+ * nesting position added later is covered here without change.
+ */
+export function findNestedWrite(expr: AST.AstNode): NestedWriteStmt | undefined {
+	let found: NestedWriteStmt | undefined;
+	traverseAst(expr, {
+		enterNode: (node: AST.AstNode) => {
+			if (found) return false;
+			if (node.type === 'insert' || node.type === 'update' || node.type === 'delete') {
+				found = node as NestedWriteStmt;
+				return false;
+			}
+		},
+	});
+	return found;
+}
+
 /**
  * The registry entry a plain function call binds to — exact argument count first,
  * then a variadic (`-1`) registration. Mirrors `resolveFunctionSchema` in

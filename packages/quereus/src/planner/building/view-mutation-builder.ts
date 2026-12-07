@@ -47,6 +47,7 @@ import { firstDataModifyingCte } from '../../parser/utils.js';
 import { INTEGER_TYPE } from '../../types/builtin-types.js';
 import { raiseMutationDiagnostic } from '../mutation/mutation-diagnostic.js';
 import { validateDeterministicDefault, validateDeterministicConstraint } from '../validation/determinism-validator.js';
+import { rejectColumnBodyWrites } from './reject-stored-body-writes.js';
 import { buildRowDefaultScope } from './default-scope.js';
 import { schemaAuthoredContext } from './schema-authored-context.js';
 import { createLogger } from '../../common/logger.js';
@@ -889,6 +890,7 @@ function compileEnvelopeRowChecks(
 	const checkCtx = { ...ctx, scope: buildRowDefaultScope(ctx.scope, suppliedColumns, attrs) };
 	const rowChecks: EnvelopeRowCheck[] = sources.map(({ name, expr, message }) => {
 		const expression = buildExpression(checkCtx, expr) as ScalarPlanNode;
+		rejectColumnBodyWrites(expression, { kind: 'check', constraint: name, table: view.name });
 		// Same determinism rule (and same opt-out) the constraint pipeline applies.
 		if (!ctx.db.options.getBooleanOption('nondeterministic_schema')) {
 			validateDeterministicConstraint(expression, name, view.name);
@@ -1391,6 +1393,7 @@ function buildKeyDefault(
 	// anchor's — make the field required on the analysis types rather than widening this.
 	const anchorSchemaName = keyDefaultSchemaName ?? view.schemaName;
 	const node = buildExpression({ ...schemaAuthoredContext(ctx, anchorSchemaName), scope: rowScope }, keyDefault) as ScalarPlanNode;
+	rejectColumnBodyWrites(node, { kind: 'default', column: '<shared key>', table: view.name });
 	if (!ctx.db.options.getBooleanOption('nondeterministic_schema')) {
 		validateDeterministicDefault(node, '<shared key>', view.name);
 	}

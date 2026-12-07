@@ -38,6 +38,7 @@ import type { ReferencingForeignKey } from '../../schema/manager.js';
 import { ConflictResolution } from '../../common/constants.js';
 import { schemaAuthoredContext } from './schema-authored-context.js';
 import { validateDeterministicDefault } from '../validation/determinism-validator.js';
+import { rejectColumnBodyWrites } from './reject-stored-body-writes.js';
 import { validateReturningQualifiers } from '../validation/returning-qualifier-validator.js';
 import { isCommittedSchemaRef } from './schema-resolution.js';
 import { buildViewMutation } from './view-mutation-builder.js';
@@ -226,6 +227,7 @@ function buildExpressionDefaultProjection(
 			return passThroughCell(ctx, inputAttrs[colIdx], colIdx, col.name);
 		}
 		const defaultNode = buildExpression(defaultCtx, col.defaultValue as AST.Expression) as ScalarPlanNode;
+		rejectColumnBodyWrites(defaultNode, { kind: 'default', column: col.name, table: tableSchema.name });
 
 		// Validate that the default expression is deterministic — skip when the
 		// `nondeterministic_schema` option permits non-deterministic defaults.

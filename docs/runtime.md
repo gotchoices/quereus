@@ -1104,6 +1104,9 @@ DML in expression position — or anywhere else — is rejected inside a stored 
 reference; a DML body would re-drive writes per read, which the run-once fence
 cannot rescue (views compose, the cache lives at one emission site, and a
 downstream consumer would observe stale state). The check is permanent, not pending.
+Column DEFAULT / CHECK / generated bodies get the same refusal for the same reason —
+they are evaluated per row written — see
+[Determinism § Nested writes in column bodies](determinism.md#nested-writes-in-column-bodies).
 
 ### Per-execution caches
 

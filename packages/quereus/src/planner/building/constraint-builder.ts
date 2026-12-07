@@ -15,6 +15,7 @@ import { hasRelationalDescendant } from '../analysis/scalar-subqueries.js';
 import { TableReferenceNode } from '../nodes/reference.js';
 import * as AST from '../../parser/ast.js';
 import { validateDeterministicConstraint } from '../validation/determinism-validator.js';
+import { rejectColumnBodyWrites } from './reject-stored-body-writes.js';
 import { columnSchemaToScalarType } from '../type-utils.js';
 import { OWN_ROW_QUALIFIER, stripSelfQualifierInSchemaExpression } from '../../schema/rename-rewriter.js';
 import { cloneExpr } from '../mutation/scope-transform.js';
@@ -192,10 +193,12 @@ export function buildConstraintChecks(
         constraintExpr
       ) as ScalarPlanNode;
 
+      const constraintName = constraint.name ?? `_check_${tableSchema.name}`;
+      rejectColumnBodyWrites(expression, { kind: 'check', constraint: constraintName, table: tableSchema.name });
+
       // Validate that the constraint expression is deterministic — skip when
       // `nondeterministic_schema` is on; per-row resolution + replay-at-module
       // boundary keeps the capture safe even with non-det inside CHECKs.
-      const constraintName = constraint.name ?? `_check_${tableSchema.name}`;
       if (!ctx.db.options.getBooleanOption('nondeterministic_schema')) {
         validateDeterministicConstraint(expression, constraintName, tableSchema.name);
       }
@@ -302,6 +305,7 @@ export function buildNotNullDefaults(
 
     const planningCtx = { ...ctx, scope };
     const defaultNode = buildExpression(planningCtx, defaultExpr as AST.Expression) as ScalarPlanNode;
+    rejectColumnBodyWrites(defaultNode, { kind: 'default', column: column.name, table: tableSchema.name });
     result.push({ columnIndex, defaultExpr: defaultExpr as AST.Expression, defaultNode });
   }
 
