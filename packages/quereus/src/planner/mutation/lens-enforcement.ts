@@ -905,6 +905,10 @@ export function synthesizeLensRowLocalDeferredConstraint(
 			table: { type: 'identifier', name: slot.logicalTable.name, schema: slot.logicalTable.schemaName },
 			alias: LOGICAL_ROW_ALIAS,
 		} as AST.TableSource],
+		// NOTE: gates on the logical declaration, not the basis key's verification state. A NOT
+		// NULL logical key over an unverified basis key holding NULL would get a plain `=` address,
+		// but every write to such a row is refused first by the basis NOT NULL re-check; if that
+		// re-check ever stops covering it, gate this on the basis key's `columnNeverNullOnRead`.
 		where: buildLogicalRowAddressPredicate(address, relationKeyColumn, correlation,
 			logicalColumn => keyColumnInfo(slot.logicalTable, logicalColumn).nullable),
 	};
