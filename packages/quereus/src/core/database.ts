@@ -3487,6 +3487,13 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		this.materializedViewManager.unregisterMaterializedView(schemaName, name);
 	}
 
+	/** @internal Release the materialized-view maintenance tied to a schema
+	 *  `SchemaManager.removeSchema` just removed: its maintained tables' plans, staleness of
+	 *  maintained tables elsewhere that read it, validators that named its tables. */
+	public releaseSchemaMaintenance(schemaName: string): void {
+		this.materializedViewManager.releaseSchema(schemaName);
+	}
+
 	/** @internal Force-mark an MV stale: detach its row-time plan and invalidate cached
 	 *  backing reads so the next reference re-hits the build-time stale guard
 	 *  (ALTER … RENAME propagation failure path). */

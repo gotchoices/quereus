@@ -46,11 +46,11 @@ import { StatusCode, type SqlValue, type Row } from '../common/types.js';
 import { buildSourceUnionScope } from '../planner/analysis/change-scope.js';
 import { captureBodyFunctions, detectBodyFunctionDrift } from '../planner/analysis/mv-body-functions.js';
 import { isBodyIrrelevantTableChange, tryRecompileMaterializedViewLive } from '../runtime/emit/materialized-view-helpers.js';
-import { buildDerivedRowValidator, makePoisonedDerivedRowValidator } from './derived-row-validator.js';
+import { buildDerivedRowValidator, makePoisonedDerivedRowValidator, type DerivedRowConstraintValidator } from './derived-row-validator.js';
 import type { BackingRowChange } from '../vtab/backing-host.js';
 import type { VirtualTableConnection } from '../vtab/connection.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../util/comparison.js';
-import type { MaintainedTableSchema } from '../schema/derivation.js';
+import { splitQualifiedSourceName, type MaintainedTableSchema } from '../schema/derivation.js';
 import type { FunctionSchema } from '../schema/function.js';
 import type { TableSchema, UniqueConstraintSchema } from '../schema/table.js';
 import type { ViewSchema } from '../schema/view.js';
@@ -264,17 +264,29 @@ export class MaterializedViewManager {
 	 * FK attribution; a NULL ref is admitted under MATCH SIMPLE).
 	 */
 	private rebuildConstraintValidatorsFor(changed: string, matchOwnName: boolean): void {
+		this.rebuildConstraintValidatorsWhere(
+			(validator, ownName) => validator.dependencyTables.has(changed) || (matchOwnName && changed === ownName),
+			changed,
+		);
+	}
+
+	/** {@link rebuildConstraintValidatorsFor}'s rebuild, over every registered plan whose
+	 *  validator `affected` selects. `cause` only feeds the log. */
+	private rebuildConstraintValidatorsWhere(
+		affected: (validator: DerivedRowConstraintValidator, ownName: string) => boolean,
+		cause: string,
+	): void {
 		for (const plan of this.rowTime.values()) {
 			const validator = plan.derivedRowValidator;
 			if (!validator) continue;
 			const ownName = `${validator.schemaName}.${validator.tableName}`.toLowerCase();
-			if (!validator.dependencyTables.has(changed) && !(matchOwnName && changed === ownName)) continue;
+			if (!affected(validator, ownName)) continue;
 			const currentMv = this.ctx.schemaManager.getMaintainedTable(validator.schemaName, validator.tableName);
 			// MV gone (dropped) — `materialized_view_removed` releases the plan separately.
 			if (!currentMv) continue;
 			try {
 				plan.derivedRowValidator = buildDerivedRowValidator(this.ctx as unknown as Database, currentMv);
-				log('Rebuilt derived-row validator for %s after schema change on %s', ownName, changed);
+				log('Rebuilt derived-row validator for %s after schema change on %s', ownName, cause);
 			} catch (err) {
 				const error = err instanceof QuereusError
 					? err
@@ -283,7 +295,7 @@ export class MaterializedViewManager {
 						StatusCode.ERROR,
 					);
 				log('Derived-row validator rebuild for %s failed after schema change on %s (%s); installing poisoned validator',
-					ownName, changed, error.message);
+					ownName, cause, error.message);
 				plan.derivedRowValidator = makePoisonedDerivedRowValidator(validator, error);
 			}
 		}
@@ -460,6 +472,35 @@ export class MaterializedViewManager {
 	/** Detach an MV's row-time plan + its source-base index entry (DROP path). */
 	unregisterMaterializedView(schemaName: string, name: string): void {
 		this.releaseRowTime(mvKey(schemaName, name));
+	}
+
+	/**
+	 * Apply what a `table_removed` / `view_removed` for each object of a just-removed schema
+	 * would have: `SchemaManager.removeSchema` (DETACH) fires no change events, so the
+	 * listener in {@link subscribeToSchemaChanges} never sees them. Call after the schema is
+	 * gone from the catalog, so a rebuilt validator resolves its parent as absent.
+	 *
+	 *  - The schema's own maintained tables lose their row-time plans. A plan left indexed
+	 *    under its source would run on the next write to that source, against a backing
+	 *    table no longer in the catalog.
+	 *  - A maintained table elsewhere whose body read a table or view of the schema is
+	 *    marked stale, cascading down MV-over-MV chains as on a source drop.
+	 *  - A derived-row validator naming one of the schema's tables as a constraint-only
+	 *    dependency (FK parent / subquery-CHECK target) is rebuilt without it.
+	 */
+	releaseSchema(schemaName: string): void {
+		const removed = schemaName.toLowerCase();
+		const inRemoved = (qualified: string): boolean => splitQualifiedSourceName(qualified).schemaName === removed;
+		const reason = `schema ${removed} removed`;
+		for (const key of [...this.rowTime.keys()]) {
+			if (inRemoved(key)) this.releaseRowTime(key);
+		}
+		for (const mv of this.ctx.schemaManager.getAllMaintainedTables()) {
+			if (mv.derivation.sourceTables.some(inRemoved) || mv.derivation.sourceViews.some(inRemoved)) {
+				this.markMaterializedViewStale(mv, reason);
+			}
+		}
+		this.rebuildConstraintValidatorsWhere(validator => [...validator.dependencyTables].some(inRemoved), reason);
 	}
 
 	/**

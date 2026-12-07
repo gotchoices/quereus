@@ -801,6 +801,15 @@ export class SchemaManager {
 			// stale-but-non-null gate could under-report — so reset it too.
 			this.invalidateReverseFkIndex();
 			this.invalidateLensFkGate();
+			// Same reason, maintained tables: release the removed ones' row-time plans (left
+			// indexed under their sources, they would run on the next source write) and mark
+			// stale any maintained table elsewhere that read this schema. After the delete, so
+			// rebuilt validators see this schema's tables as absent.
+			// NOTE: other schema-event listeners (watcher, auto-analyze, cardinality feedback,
+			// assertion evaluator) keep per-table state that DETACH also skips; none shown to
+			// misbehave. If one does, add a `schema_removed` change event every listener
+			// handles rather than another direct reset here.
+			this.db.releaseSchemaMaintenance(lowerName);
 			log(`Removed schema '%s'`, name);
 			return true;
 		}

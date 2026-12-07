@@ -137,7 +137,7 @@ Once exposed, the implicit index is **addressable and introspectable identically
 | `getCurrentSchemaName()` | Name of the current default schema |
 | `setCurrentSchema(name)` | Sets the default schema for unqualified names |
 | `addSchema(name, kind?)` | Creates a new schema (e.g. for ATTACH), `kind` defaulting to `'physical'` (`'logical'` for a logical schema). Throws if name conflicts |
-| `removeSchema(name)` | Removes a schema (e.g. for DETACH). Cannot remove `main` or `temp` |
+| `removeSchema(name)` | Removes a schema (e.g. for DETACH). Cannot remove `main` or `temp`. Fires no change event, so it releases the row-time maintenance of the schema's maintained tables directly and marks stale any maintained table in another schema whose body read it ([Schema-change staleness](mv-schema-change.md)) |
 
 ### Table Lookup
 

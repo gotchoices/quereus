@@ -317,7 +317,7 @@ See [External row-change ingestion](mv-ingestion.md) for the facets, the trust b
 
 > **Invariant:** [MV-022](invariants.md#mv-022--a-stale-view-serves-its-snapshot-and-propagates-nothing)
 
-Row-time maintenance keeps a materialized view consistent with its sources' *data*. A *schema* change to a source can break the body outright, so the manager marks affected views **stale** — serving their last snapshot, propagating no writes — until a `refresh` (or a drop-and-recreate) recovers them. Changes a body provably cannot observe recompile in place instead, and a rename rewrites the body rather than staling it.
+Row-time maintenance keeps a materialized view consistent with its sources' *data*. A *schema* change to a source can break the body outright, so the manager marks affected views **stale** — serving their last snapshot, propagating no writes — until a `refresh` (or a drop-and-recreate) recovers them. Changes a body provably cannot observe recompile in place instead, and a rename rewrites the body rather than staling it. Removing a schema (DETACH) counts as dropping each of its tables and views.
 
 See [Schema-change staleness](mv-schema-change.md) for the recompile-in-place rules, rename propagation, and which `ALTER TABLE` actions a maintained table accepts on itself.
 
