@@ -161,6 +161,9 @@ export function emitCall(root: Instruction, relational = false): Instruction {
 function runRelationalProgram(program: Scheduler, ctx: RuntimeContext): OutputValue {
 	const result = program.run(ctx);
 	// A relational plan's root yields rows, so the settled value is an AsyncIterable<Row>.
+	// NOTE: if a consumer drops the wrapped result without ever calling next(), a rejection of
+	// `result` goes unhandled; every consumer iterates at once today — if one ever defers or
+	// skips iteration, attach a logging catch to `result` here.
 	return result instanceof Promise ? flattenPromisedIterable(result as Promise<AsyncIterable<Row>>) : result;
 }
 
