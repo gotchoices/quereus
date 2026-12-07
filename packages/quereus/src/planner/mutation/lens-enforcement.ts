@@ -1492,9 +1492,9 @@ export function collectLensSetLevelConstraints(slot: LensSlot, db: Database): Ro
 		const keyColumns = logicalColumns.map((li): SetLevelKeyColumn => {
 			const column = slot.logicalTable.columns[li];
 			const logicalColumn = column?.name ?? `#${li}`;
-			// An unresolvable column reads as nullable, as in `keyColumnInfo`: the NULL-safe
-			// form is semantically identical for a NOT NULL column, merely less index-friendly.
-			const nullSafe = c.kind === 'primaryKey' && !column?.notNull;
+			// The logical table stores no rows, so this is its declaration; an unresolvable
+			// (`#i`) column reads as nullable — NULL-safe, merely less index-friendly.
+			const nullSafe = c.kind === 'primaryKey' && keyColumnInfo(slot.logicalTable, logicalColumn).nullable;
 			const lc = logicalColumn.toLowerCase();
 			const basisColumn = map.get(lc);
 			if (basisColumn !== undefined) {

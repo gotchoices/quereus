@@ -669,8 +669,9 @@ describe('lens advertisement: get synthesis (n-way decomposition)', () => {
 			const slot = db.schemaManager.getSchema('x')!.getLensSlot('Doc')!;
 			const top = slot.compiledBody.from![0] as AST.JoinClause;
 			expect(top.joinType).to.equal('inner');
-			// The equi-join pairs the per-member surrogate columns positionally.
-			expect(astToString(top.condition!)).to.equal('Doc_body.doc_sid = Doc_core.sid');
+			// The equi-join pairs the per-member surrogate columns positionally, in the NULL-safe
+			// form every stitch pair takes in the body (the planner reduces it for a verified key).
+			expect(astToString(top.condition!)).to.equal('Doc_body.doc_sid = Doc_core.sid or Doc_body.doc_sid is null and Doc_core.sid is null');
 
 			expect(await rows(db, 'select * from x.Doc order by docKey')).to.deep.equal([
 				{ docKey: 'k1', title: 'First', body: 'body one' },

@@ -1,18 +1,22 @@
 import type * as AST from '../../parser/ast.js';
 import type { TableSchema } from '../../schema/table.js';
+import { columnNeverNullOnRead } from '../../vtab/capabilities.js';
 import { cloneExpr } from './scope-transform.js';
 
 /**
- * One identifying key column of a capture correlation, with its **declared**
- * nullability. Key membership does not imply NOT NULL (docs/schema.md
+ * One identifying key column of a capture correlation, with whether its stored
+ * rows can hold NULL there. Key membership does not imply NOT NULL (docs/schema.md
  * § Primary-key nullability), and key comparison treats NULL as a value equal to
- * itself — so a capture reader correlating on a nullable key column must use the
- * NULL-safe equality {@link captureKeyEquality} emits, or a row keyed NULL is
- * silently unaddressable.
+ * itself — so a capture reader correlating on a key column that can hold NULL must
+ * use the NULL-safe equality {@link captureKeyEquality} emits, or a row keyed NULL
+ * is silently unaddressable.
  */
 export interface KeyColumnInfo {
 	readonly name: string;
-	/** True when the column's declared type admits NULL (`ColumnSchema.notNull === false`). */
+	/**
+	 * True when a read of the column can yield NULL (`!columnNeverNullOnRead`): it is
+	 * declared nullable, or declared NOT NULL over stored rows not known to satisfy it.
+	 */
 	readonly nullable: boolean;
 }
 
@@ -21,16 +25,20 @@ export interface KeyColumnInfo {
  * unknown column (defensive — every caller resolves the name off validated
  * schema/advertisement metadata) reads as **nullable**, so a correlation over it
  * falls back to the NULL-safe form: semantically identical for a NOT NULL column,
- * merely less index-friendly. The one place declared nullability is read, so the
- * decomposition write fan-out and the lens read body cannot drift apart on the
- * gate that decides {@link captureKeyEquality}'s shape.
+ * merely less index-friendly. The one gate on {@link captureKeyEquality}'s shape for
+ * correlations planned per statement — the decomposition write fan-out, join-view
+ * writes and lens enforcement — so they cannot drift apart on it.
+ *
+ * Reads the verification state as of plan time (`columnNeverNullOnRead`): a column
+ * declared NOT NULL whose stored rows are not known to satisfy it can hold a NULL key
+ * the plain `=` cannot address. A plan built on that answer is dropped when the
+ * column's state changes (`table_modified`). The lens read body is compiled once at
+ * deploy and outlives such a change, so it does not call this
+ * (`buildKeyEquiJoin` in `schema/lens-compiler.ts`).
  */
-// NOTE: reads the declared `notNull`, not `columnNeverNullOnRead` — a declared-NOT-NULL key
-// column marked unverified could still hold a NULL that the plain `=` form cannot address;
-// `constraint-trust-key-correlation-reads-column-state` routes this through that helper.
 export function keyColumnInfo(schema: TableSchema, name: string): KeyColumnInfo {
-	const col = schema.columns.find(c => c.name.toLowerCase() === name.toLowerCase());
-	return { name, nullable: !col || !col.notNull };
+	const index = schema.columns.findIndex(c => c.name.toLowerCase() === name.toLowerCase());
+	return { name, nullable: index < 0 || !columnNeverNullOnRead(schema, index) };
 }
 
 /**
@@ -43,13 +51,13 @@ export function keyColumnInfo(schema: TableSchema, name: string): KeyColumnInfo 
  * only for a primary key — a `unique` there keeps the NULL-distinct plain `=`):
  *
  * ```
- * left = right                                    -- column declared NOT NULL
- * left = right or (left is null and right is null) -- column declared nullable
+ * left = right                                    -- key column never NULL on read
+ * left = right or (left is null and right is null) -- key column can hold NULL
  * ```
  *
  * The nullability gate exists because SQL `=` yields UNKNOWN when either operand
- * is NULL: a nullable key column needs the NULL-safe disjunction (NULL is a
- * self-equal key value), while a NOT NULL column keeps the plain `=`, which
+ * is NULL: a key column that can hold NULL needs the NULL-safe disjunction (NULL is
+ * a self-equal key value), while one that never does keeps the plain `=`, which
  * stays index-friendly where a disjunction can cost the engine a seek. Sibling
  * implementation: `planner/analysis/key-filter.ts` emits the same per-column
  * shape for residual key filters (as plan nodes rather than AST).
@@ -57,16 +65,16 @@ export function keyColumnInfo(schema: TableSchema, name: string): KeyColumnInfo 
  * Operands are cloned into each emitted position, so a caller may pass the same
  * node it uses elsewhere without sharing AST subtrees.
  *
- * NOTE: the gate reads the **declared** nullability, so a database run under
- * `pragma default_column_nullability = nullable` declares every key column nullable
- * and every capture correlation takes the disjunction — including the ones a NOT NULL
- * default would have left as a seekable `=`. Constant folding reduces the disjunction to
- * the plain `=` whenever either operand is verified NOT NULL as read when the query is
- * planned (`planner/analysis/scalar-simplify.ts`), so the cost remains only where both
- * operands read nullable — under that pragma, every key column. Correct either way, but if
- * view writes under that pragma ever show up as slow, narrow the gate to the *reachable*
- * nullability (a key column with a NOT NULL check, or one the body's predicate already
- * excludes NULL on) rather than the declared one.
+ * NOTE: the gate reads nullability as read ({@link keyColumnInfo}), which a database
+ * run under `pragma default_column_nullability = nullable` makes true of every key
+ * column, so every capture correlation takes the disjunction — including the ones a
+ * NOT NULL default would have left as a seekable `=`. Constant folding reduces the
+ * disjunction to the plain `=` whenever either operand is verified NOT NULL as read when
+ * the query is planned (`planner/analysis/scalar-simplify.ts`), so the cost remains only
+ * where both operands read nullable — under that pragma, every key column. Correct either
+ * way, but if view writes under that pragma ever show up as slow, narrow the gate to the
+ * *reachable* nullability (a key column with a NOT NULL check, or one the body's
+ * predicate already excludes NULL on).
  */
 export function captureKeyEquality(left: AST.Expression, right: AST.Expression, nullable: boolean): AST.Expression {
 	const eq: AST.Expression = { type: 'binary', operator: '=', left: cloneExpr(left), right: cloneExpr(right) };

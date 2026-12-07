@@ -20,7 +20,7 @@ import type { MappingAdvertisement, DecompositionMember, StorageShape } from '..
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import type { InclusionDependency } from '../planner/nodes/plan-node.js';
 import { addInd, MAX_INDS_PER_NODE } from '../planner/util/fd-utils.js';
-import { captureKeyEquality, keyColumnInfo } from '../planner/mutation/capture-correlation.js';
+import { captureKeyEquality } from '../planner/mutation/capture-correlation.js';
 import { spineCloneAst } from '../util/ast-spine-clone.js';
 
 const log = createLogger('schema:lens-compiler');
@@ -845,14 +845,14 @@ function compileDecompositionBody(
 			joinType: member.presence === 'mandatory' ? 'inner' : 'left',
 			left: from,
 			right: memberTableSource(memberTable, basis.schemaName, member.relationId),
-			condition: buildKeyEquiJoin(anchor.relationId, anchorKeys, anchorTable, member.relationId, memberKeys, memberTable),
+			condition: buildKeyEquiJoin(anchor.relationId, anchorKeys, member.relationId, memberKeys),
 		};
 	}
 
 	// Projection: each logical column → its advertised backing expression.
 	const aliasOf = (relationId: string): string | undefined =>
 		joinedMembers.has(relationId) ? relationId : undefined;
-	const eav = eavContext(storage, memberTables, anchor.relationId, anchorKeys, anchorTable);
+	const eav = eavContext(storage, anchor.relationId, anchorKeys);
 
 	const columns: AST.ResultColumn[] = [];
 	const provenance: LensColumnProvenance[] = [];
@@ -1010,43 +1010,47 @@ function memberTableSource(table: TableSchema, basisSchemaName: string, alias: s
 
 /**
  * Builds the per-member key-equi-join ON condition: a positional conjunction of
- * per-column stitch equalities `member.kᵢ = anchor.kᵢ` over the two relations'
- * shared-key column lists (paired by index, since a surrogate may be spelled
- * differently per relation). Each pair routes through {@link captureKeyEquality}:
- * plain `=` unless **both** sides declare the column nullable, in which case the
- * NULL-safe disjunction is emitted — NULL is a self-equal key value
- * (docs/schema.md § Primary-key nullability), so a NULL-keyed logical row must
- * still find its member components. The both-sides gate keeps the emitted
- * condition byte-identical for any schema whose stitch key is NOT NULL on either
- * side (a member row keyed NULL is then a genuine orphan and `=` correctly
- * matches nothing). An empty key column list (the `primary key ()` singleton)
- * yields the vacuously-true `1 = 1` — no singleton-specific branch
- * (docs/lens-default-mapper.md).
+ * per-column stitch equalities over the two relations' shared-key column lists
+ * (paired by index, since a surrogate may be spelled differently per relation).
+ * Every pair takes {@link captureKeyEquality}'s NULL-safe form
+ * `member.kᵢ = anchor.kᵢ or (member.kᵢ is null and anchor.kᵢ is null)`: NULL is a
+ * self-equal key value (docs/schema.md § Primary-key nullability), so a NULL-keyed
+ * logical row must still find its member components. An empty key column list (the
+ * `primary key ()` singleton) yields the vacuously-true `1 = 1` — no
+ * singleton-specific branch (docs/lens-default-mapper.md).
  *
- * NOTE: accepted tradeoff — the gate reads **declared** nullability, so under
- * `pragma default_column_nullability = nullable` every stitch key is declared
- * nullable and every decomposition get body takes the disjunctive ON, which
- * yields no equi-pairs (`rules/join/equi-pair-extractor.ts`) — the join falls
+ * The form is not gated on whether a side can hold NULL (`keyColumnInfo`, which the
+ * write fan-out reads): the body is compiled once at deploy and kept on the slot,
+ * while a basis key column's verification state can change later without a recompile
+ * (`SchemaManager.setConstraintVerification`). The planner settles it per query
+ * instead: when either side is never NULL on read, constant folding turns its
+ * `is null` into false and drops the disjunct (`planner/analysis/scalar-simplify.ts`),
+ * leaving the plain `=` a merge or hash join pairs on, and a plan that relied on that
+ * is dropped when the column's state changes. Only a pair where both sides can hold
+ * NULL keeps the disjunction.
+ *
+ * NOTE: accepted tradeoff — under `pragma default_column_nullability = nullable`
+ * every stitch key is declared nullable, so every pair keeps the disjunctive ON,
+ * which yields no equi-pairs (`rules/join/equi-pair-extractor.ts`) — the join falls
  * back to nested-loop and loses its coverage proofs — on the read path of every
  * select. Correct but potentially slow; revisit (narrow to *reachable*
- * nullability) if lens reads under that pragma ever show up in profiles.
+ * nullability) if lens reads under that pragma ever show up in profiles. A pair
+ * whose two key columns are both declared NOT NULL but unverified pays the same,
+ * which is the price of reaching a stored NULL key there.
  */
 function buildKeyEquiJoin(
 	anchorAlias: string,
 	anchorKeys: readonly string[],
-	anchorTable: TableSchema,
 	memberAlias: string,
 	memberKeys: readonly string[],
-	memberTable: TableSchema,
 ): AST.Expression {
 	const n = Math.min(anchorKeys.length, memberKeys.length);
 	const eqs: AST.Expression[] = [];
 	for (let i = 0; i < n; i++) {
-		const bothNullable = keyColumnInfo(memberTable, memberKeys[i]).nullable && keyColumnInfo(anchorTable, anchorKeys[i]).nullable;
 		eqs.push(captureKeyEquality(
 			{ type: 'column', name: memberKeys[i], table: memberAlias } as AST.ColumnExpr,
 			{ type: 'column', name: anchorKeys[i], table: anchorAlias } as AST.ColumnExpr,
-			bothNullable,
+			true,
 		));
 	}
 	if (eqs.length === 0) {
@@ -1116,16 +1120,14 @@ function resolveAdvertisedColumn(
 /**
  * Everything the EAV-backed projection needs, resolved together by
  * {@link eavContext} so no half-supplied combination is representable: the sole
- * pivot member with its basis schema, and the anchor side of the entity
- * correlation with its declared nullability. Absent ⇒ no logical column is
- * EAV-backed in this body (no pivot member, more than one, or no correlation key).
+ * pivot member, and the anchor side of the entity correlation. Absent ⇒ no logical
+ * column is EAV-backed in this body (no pivot member, more than one, or no
+ * correlation key).
  */
 interface EavContext {
 	readonly pivot: DecompositionMember;
-	readonly pivotTable: TableSchema;
 	readonly anchorAlias: string;
 	readonly anchorKeyColumn: string;
-	readonly anchorKeyNullable: boolean;
 }
 
 /**
@@ -1136,20 +1138,12 @@ interface EavContext {
  */
 function eavContext(
 	storage: StorageShape,
-	memberTables: ReadonlyMap<string, TableSchema>,
 	anchorAlias: string,
 	anchorKeys: readonly string[],
-	anchorTable: TableSchema,
 ): EavContext | undefined {
 	const pivots = storage.members.filter(m => m.attributePivot);
 	if (pivots.length !== 1 || anchorKeys.length === 0) return undefined;
-	return {
-		pivot: pivots[0],
-		pivotTable: memberTables.get(pivots[0].relationId)!,
-		anchorAlias,
-		anchorKeyColumn: anchorKeys[0],
-		anchorKeyNullable: keyColumnInfo(anchorTable, anchorKeys[0]).nullable,
-	};
+	return { pivot: pivots[0], anchorAlias, anchorKeyColumn: anchorKeys[0] };
 }
 
 /**
@@ -1159,10 +1153,11 @@ function eavContext(
  * nullable (a logical row may have a triple for some attributes and not others)
  * and rides the existing scalar-subquery read path with no new runtime.
  *
- * The entity correlation is a stitch-key equality, so it routes through
- * {@link captureKeyEquality} under the same both-sides-nullable gate as
- * {@link buildKeyEquiJoin}: a NULL-keyed entity's triples are otherwise
- * unreachable through the plain `=`. The attribute conjunct compares against a
+ * The entity correlation is a stitch-key equality, so it takes
+ * {@link captureKeyEquality}'s NULL-safe form unconditionally, for the reason
+ * {@link buildKeyEquiJoin} gives: a NULL-keyed entity's triples are otherwise
+ * unreachable through the plain `=`, and the planner reduces the form to that `=`
+ * when either side is never NULL on read. The attribute conjunct compares against a
  * non-null literal and stays plain `=`.
  */
 function buildEavSubquery(
@@ -1174,7 +1169,6 @@ function buildEavSubquery(
 	const piv = pivot.attributePivot!;
 	const pivotAlias = pivot.relationId;
 	const pivotSchema = pivot.relation.schema || basisSchemaName;
-	const entityNullable = keyColumnInfo(eav.pivotTable, piv.entityColumn).nullable;
 	const query: AST.SelectStmt = {
 		type: 'select',
 		columns: [{ type: 'column', expr: { type: 'column', name: piv.valueColumn, table: pivotAlias } as AST.ColumnExpr }],
@@ -1189,7 +1183,7 @@ function buildEavSubquery(
 			left: captureKeyEquality(
 				{ type: 'column', name: piv.entityColumn, table: pivotAlias } as AST.ColumnExpr,
 				{ type: 'column', name: eav.anchorKeyColumn, table: eav.anchorAlias } as AST.ColumnExpr,
-				entityNullable && eav.anchorKeyNullable,
+				true,
 			),
 			right: {
 				type: 'binary',

@@ -2167,15 +2167,16 @@ function anchorKeySubquery(shape: DecompShape, pred: AST.Expression | undefined)
 
 /**
  * The identifying correlation a member op routes on: `<memberCol> in (select <anchorKey>
- * from <anchor> [where <pred>])` when either stitch column is declared NOT NULL, or the
+ * from <anchor> [where <pred>])` when either stitch column is never NULL on read, or the
  * NULL-safe correlated `exists (select 1 from <anchor> where [<pred> and] <per-column
- * {@link captureKeyEquality}>)` when **both** are nullable — NULL is a self-equal key
+ * {@link captureKeyEquality}>)` when **both** can hold NULL ({@link keyColumnInfo}:
+ * declared nullable, or declared NOT NULL but unverified) — NULL is a self-equal key
  * value (docs/schema.md § Primary-key nullability), and `NULL IN (…)` is UNKNOWN, so
  * the IN shape leaves a NULL-keyed member row unreachable (an update misses it; a
  * fan-out delete strands it as an orphan). The both-sides gate keeps the emitted
  * statement byte-identical to the legacy IN form for any schema whose stitch key is
- * NOT NULL on either side. `memberCol` is the member's stitch key, or the EAV pivot's
- * entity column.
+ * verified NOT NULL on either side. `memberCol` is the member's stitch key, or the EAV
+ * pivot's entity column.
  *
  * On the EXISTS branch the member operand is qualified with {@link SELF_ALIAS} — under
  * a logical-tuple key the anchor and member key columns are spelled identically, so a

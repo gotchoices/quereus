@@ -15,7 +15,7 @@ import { buildExpression } from '../building/expression.js';
 import { columnSchemaToScalarType } from '../type-utils.js';
 import { JoinNode, type ExistenceColumnSpec } from '../nodes/join-node.js';
 import { EXISTENCE_FLAG_TYPE } from '../nodes/join-utils.js';
-import { captureKeyEquality, type KeyColumnInfo } from './capture-correlation.js';
+import { captureKeyEquality, keyColumnInfo, type KeyColumnInfo } from './capture-correlation.js';
 import { FilterNode } from '../nodes/filter.js';
 import { ProjectNode, type Projection } from '../nodes/project-node.js';
 import { raiseMutationDiagnostic } from './mutation-diagnostic.js';
@@ -121,8 +121,9 @@ import { requireValidatedNewRefIndex } from '../analysis/authored-inverse.js';
  *
  * 1. **Correlation is NULL-safe per nullable key column.** Every reader correlates a
  *    captured key column through {@link captureKeyEquality}: plain `=` for a column
- *    declared NOT NULL (index-friendly), `left = right or (left is null and right is
- *    null)` for a nullable one — so a row keyed NULL stays addressable.
+ *    never NULL on read (index-friendly), `left = right or (left is null and right is
+ *    null)` for one that can hold NULL ({@link keyColumnInfo}: declared nullable, or
+ *    declared NOT NULL but unverified) — so a row keyed NULL stays addressable.
  * 2. **"Had no join partner" is carried explicitly.** For each captured non-preserved
  *    (outer-join) side the capture projects a boolean **match marker**
  *    (`m<side>` — {@link matchFlagName}), an {@link ExistenceColumnSpec} flag set by the
@@ -2129,7 +2130,7 @@ function preservedSideIndices(sides: readonly JoinSide[]): number[] {
  * the up-front materialized key set (the both-sides-assigned UPDATE path, every
  * single-side update/delete, and the multi-side DELETE fan-out; see
  * {@link MS_UPDATE_KEYS_CTE}). Each per-column equality is NULL-safe when the key column
- * is declared nullable ({@link captureKeyEquality} — invariant 1), and a non-preserved
+ * can hold NULL ({@link captureKeyEquality} — invariant 1), and a non-preserved
  * side additionally conjoins its match marker (`k.m<side>` — invariant 2) so only
  * MATCHED capture rows correlate. The right-hand `<pk_j>` are unqualified, so they bind to
  * the base op's own target table; `k.k<side>_<j>` reads the captured column. The builder
@@ -2521,7 +2522,7 @@ export function buildMultiSourceUpdateReturning(
 	//
 	// The per-side identity predicate is AND'd over all sides:
 	//  - a **preserved** side keys by per-PK-column equality (`AND_j k.k<side>_<j> =
-	//    s<side>.pk<j>`, NULL-safe when the column is declared nullable) — its PK is
+	//    s<side>.pk<j>`, NULL-safe when the column can hold NULL) — its PK is
 	//    stable across the mutation and uniquely identifies the view row (the premise
 	//    that makes a non-preserved column updatable at all);
 	//  - a **non-preserved** (outer-join null-extended) side keys by a matched-OR-no-
@@ -3205,9 +3206,9 @@ function asBooleanLiteral(expr: AST.Expression): boolean | undefined {
 }
 
 /**
- * The side's primary-key columns (≥1), in declaration order, each carrying its
- * **declared nullability** — the per-side identifying key the capture projects and
- * the base ops' EXISTS correlates on, NULL-safely per nullable column
+ * The side's primary-key columns (≥1), in declaration order, each carrying whether
+ * it can hold NULL on read ({@link keyColumnInfo}) — the per-side identifying key the
+ * capture projects and the base ops' EXISTS correlates on, NULL-safely per such column
  * ({@link captureKeyEquality}). Composite keys are admitted (each PK column
  * contributes a `k<side>_<j>` capture column); a keyless table is the only reject
  * (`unsupported-join`).
@@ -3221,10 +3222,7 @@ function requireKeyColumns(view: MutableViewLike, side: JoinSide): KeyColumnInfo
 			message: `cannot write through view '${view.name}': base table '${side.schema.name}' has no primary key; multi-source identifying predicates need a key`,
 		});
 	}
-	return pk.map(def => {
-		const col = side.schema.columns[def.index];
-		return { name: col.name, nullable: !col.notNull };
-	});
+	return pk.map(def => keyColumnInfo(side.schema, side.schema.columns[def.index].name));
 }
 
 /**

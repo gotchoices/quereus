@@ -54,6 +54,7 @@
 import { expect } from 'chai';
 import { Database } from '../src/index.js';
 import { MemoryTableModule } from '../src/vtab/memory/module.js';
+import { TotalMemoryModule } from './util/unverified-module.js';
 import type { Database as DatabaseType } from '../src/core/database.js';
 import type { Schema } from '../src/schema/schema.js';
 import type { MappingAdvertisement, LogicalColumnMapping } from '../src/vtab/mapping-advertisement.js';
@@ -114,6 +115,14 @@ async function expectThrows(fn: () => Promise<unknown>, matcher: RegExp): Promis
 
 /** A memory module that advertises whatever decomposition a test assigns. */
 class AdvertisingModule extends MemoryTableModule {
+	ads: MappingAdvertisement[] = [];
+	override getMappingAdvertisements(_db: DatabaseType, _basis: Schema): readonly MappingAdvertisement[] {
+		return this.ads;
+	}
+}
+
+/** {@link AdvertisingModule} whose `set not null` registers the column unverified without scanning ({@link TotalMemoryModule}). */
+class TotalAdvertisingModule extends TotalMemoryModule {
 	ads: MappingAdvertisement[] = [];
 	override getMappingAdvertisements(_db: DatabaseType, _basis: Schema): readonly MappingAdvertisement[] {
 		return this.ads;
@@ -2974,8 +2983,9 @@ describe('lens decomposition put: per-op gate routes by owning basis relation (c
  * A key column may be nullable and NULL is a self-equal key value (docs/schema.md
  * § Primary-key nullability), so every stitch correlation — the get body's equi-join
  * and EAV entity subquery (schema/lens-compiler.ts) and the put fan-out's anchor
- * correlation (planner/mutation/decomposition.ts) — is NULL-safe per key column,
- * gated on BOTH sides declaring the column nullable (`captureKeyEquality`).
+ * correlation (planner/mutation/decomposition.ts) — is NULL-safe per key column
+ * where BOTH sides can hold NULL (`captureKeyEquality`): the body carries the NULL-safe
+ * form always and the planner folds it away, the put fan-out gates it at plan time.
  */
 function nullableKeySplit(): MappingAdvertisement {
 	return {
@@ -3211,11 +3221,31 @@ describe('lens decomposition put: NULL stitch key under a surrogate shared key',
 	});
 });
 
+/**
+ * The planned `select * from x.N`: its join operators, and whether any operator still carries
+ * an `is null` (the NULL-safe stitch disjunction, which nothing else in that read spells).
+ */
+async function plannedStitch(db: Database): Promise<{ joins: string[]; nullSafe: boolean }> {
+	const plan = await rows(db, `select op, detail from query_plan('select * from x.N')`);
+	return {
+		joins: plan.map(r => String(r.op)).filter(op => op.endsWith('JOIN')),
+		nullSafe: plan.some(r => /is null/i.test(String(r.detail))),
+	};
+}
+
+/** A stitch the planner reduced to an equi-join: no nested-loop `JOIN … ON condition`, no NULL-safe arm left. */
+async function expectEquiStitch(db: Database): Promise<void> {
+	const { joins, nullSafe } = await plannedStitch(db);
+	expect(joins, 'an equi-join (merge / hash), not a nested loop over a condition').to.not.include('JOIN');
+	expect(nullSafe, 'the NULL-safe disjunction folded away').to.equal(false);
+}
+
 describe('lens decomposition stitch correlation: plan shape', () => {
-	// The NULL-safe forms are gated on BOTH stitch columns being declared nullable, so a
-	// NOT NULL schema must keep the byte-identical legacy shapes: the plain `=` equi-join ON
-	// (equi-pair-extractable — hash/merge join and coverage proofs intact) and the plain
-	// `<memberKey> in (select <anchorKey> …)` member correlation with no synthesized alias.
+	// The get body always carries the NULL-safe stitch form; when either key column is never
+	// NULL on read the planner folds it to the plain `=` (equi-pair-extractable — hash/merge
+	// join and coverage proofs intact). The put fan-out gates its own form at plan time: a
+	// NOT NULL key keeps the plain `<memberKey> in (select <anchorKey> …)` member correlation
+	// with no synthesized alias.
 	async function setupShapeFixture(db: Database, nullableKeys: boolean): Promise<void> {
 		const mod = new AdvertisingModule();
 		mod.ads = [nullableKeySplit()];
@@ -3238,13 +3268,11 @@ describe('lens decomposition stitch correlation: plan shape', () => {
 		return decomposeUpdate(ctx, view, shape, stmt).map(op => astToString(op.statement).toLowerCase());
 	}
 
-	it('a NOT NULL stitch key keeps the plain = join and IN correlation (byte-identical legacy shapes)', async () => {
+	it('a NOT NULL stitch key plans as the plain = join and keeps the IN correlation', async () => {
 		const db = new Database();
 		try {
 			await setupShapeFixture(db, false);
-			const body = astToString(db.schemaManager.getView('x', 'N')!.selectAst).toLowerCase();
-			expect(body, 'plain equi-join ON').to.contain('n_c.id = n_core.id');
-			expect(body, 'no NULL-safe disjunction').to.not.contain('is null');
+			await expectEquiStitch(db);
 			const memberUpdate = fanOutSql(db, 'update x.N set c = 5').find(s => s.startsWith('update'))!;
 			expect(memberUpdate, 'legacy IN correlation').to.contain('in (select');
 			expect(memberUpdate, 'no synthesized target alias').to.not.contain('__vm_self');
@@ -3261,6 +3289,7 @@ describe('lens decomposition stitch correlation: plan shape', () => {
 			expect(body, 'the equality arm survives').to.contain('n_c.id = n_core.id');
 			expect(body, 'member NULL arm').to.contain('n_c.id is null');
 			expect(body, 'anchor NULL arm').to.contain('n_core.id is null');
+			expect((await plannedStitch(db)).nullSafe, 'the planned read keeps the NULL-safe arm').to.equal(true);
 			const memberUpdate = fanOutSql(db, 'update x.N set c = 5').find(s => s.startsWith('update'))!;
 			expect(memberUpdate, 'NULL-safe correlated EXISTS').to.contain('exists (select');
 			expect(memberUpdate, 'member operand bound to the outer target').to.contain('__vm_self');
@@ -3272,11 +3301,11 @@ describe('lens decomposition stitch correlation: plan shape', () => {
 });
 
 describe('lens decomposition stitch correlation: MIXED nullability keeps the plain forms', () => {
-	// The NULL-safe gate needs BOTH stitch columns declared nullable. When only one side
-	// admits NULL the plain `=` / IN forms are kept DELIBERATELY: a row keyed NULL on the
-	// nullable side has no possible partner on the NOT NULL side, so it is a genuine
-	// orphan (member side) or a componentless logical row (anchor side) — not a stitch
-	// the correlation should re-pair. Both arms of the gate are pinned here.
+	// The NULL-safe form needs BOTH stitch columns able to hold NULL. When only one side
+	// can, the plain `=` (the planner's fold of the body's NULL-safe join) and IN forms are
+	// kept DELIBERATELY: a row keyed NULL on the nullable side has no possible partner on the
+	// NOT NULL side, so it is a genuine orphan (member side) or a componentless logical row
+	// (anchor side) — not a stitch the correlation should re-pair. Both arms are pinned here.
 	async function setupMixed(db: Database, anchorKeyDecl: string, memberKeyDecl: string): Promise<void> {
 		const mod = new AdvertisingModule();
 		mod.ads = [nullableKeySplit()];
@@ -3287,25 +3316,22 @@ describe('lens decomposition stitch correlation: MIXED nullability keeps the pla
 		await db.exec('apply schema x');
 	}
 
-	/** Both stitch-correlation spellings for `update x.N set c = 5` — the get body and the member UPDATE. */
-	function shapes(db: Database): { body: string; memberUpdate: string } {
+	/** The member UPDATE's stitch correlation for `update x.N set c = 5`. */
+	function memberUpdateSql(db: Database): string {
 		const ctx = makeCtx(db);
 		const view = db.schemaManager.getView('x', 'N')!;
 		const shape = analyzeDecomposition(ctx, view, decompositionStorage(ctx, view)!);
 		const stmt = new Parser().parseAll('update x.N set c = 5')[0] as AST.UpdateStmt;
-		return {
-			body: astToString(view.selectAst).toLowerCase(),
-			memberUpdate: decomposeUpdate(ctx, view, shape, stmt)
-				.map(op => astToString(op.statement).toLowerCase()).find(s => s.startsWith('update'))!,
-		};
+		return decomposeUpdate(ctx, view, shape, stmt)
+			.map(op => astToString(op.statement).toLowerCase()).find(s => s.startsWith('update'))!;
 	}
 
 	it('a NULLABLE anchor key over a NOT NULL member key stays plain — the NULL-keyed row is componentless', async () => {
 		const db = new Database();
 		try {
 			await setupMixed(db, 'integer null primary key', 'integer primary key');
-			const { body, memberUpdate } = shapes(db);
-			expect(body, 'no NULL-safe disjunction').to.not.contain('is null');
+			await expectEquiStitch(db);
+			const memberUpdate = memberUpdateSql(db);
 			expect(memberUpdate, 'legacy IN correlation').to.contain('in (select');
 			expect(memberUpdate, 'no synthesized target alias').to.not.contain('__vm_self');
 
@@ -3337,8 +3363,8 @@ describe('lens decomposition stitch correlation: MIXED nullability keeps the pla
 		const db = new Database();
 		try {
 			await setupMixed(db, 'integer primary key', 'integer null primary key');
-			const { body, memberUpdate } = shapes(db);
-			expect(body, 'no NULL-safe disjunction').to.not.contain('is null');
+			await expectEquiStitch(db);
+			const memberUpdate = memberUpdateSql(db);
 			expect(memberUpdate, 'legacy IN correlation').to.contain('in (select');
 			expect(memberUpdate, 'no synthesized target alias').to.not.contain('__vm_self');
 
@@ -3349,6 +3375,49 @@ describe('lens decomposition stitch correlation: MIXED nullability keeps the pla
 			// An unpredicated logical DELETE truncates the member, orphan included (no correlation to miss).
 			await db.exec('delete from x.N');
 			expect(await rows(db, 'select count(*) as n from main.N_c')).to.deep.equal([{ n: 0 }]);
+		} finally {
+			await db.close();
+		}
+	});
+});
+
+describe('lens decomposition stitch correlation: a key declared NOT NULL but unverified', () => {
+	// A key column declared NOT NULL over stored rows not known to satisfy it can hold NULL, so
+	// whether a stitch correlation must be NULL-safe follows its verification state (the put
+	// fan-out's plan-time gate, and the planner's fold of the body's NULL-safe join), not its
+	// declaration. Each member key here holds a NULL-keyed component; the total module's
+	// `set not null` registers the column NOT NULL without scanning, so unverified.
+	it('reads the NULL-keyed logical row with its member values, and a write reaches its components', async () => {
+		const db = new Database();
+		try {
+			const mod = new TotalAdvertisingModule();
+			mod.ads = [split()];
+			db.registerModule('totalmod', mod);
+			await db.exec('create table T_core (id integer null primary key, a integer) using totalmod');
+			await db.exec('create table T_b (id integer null primary key, b integer) using totalmod');
+			await db.exec('create table T_c (id integer null primary key, c integer) using totalmod');
+			await db.exec('insert into main.T_core values (null, 10), (1, 20)');
+			await db.exec('insert into main.T_b values (null, 100), (1, 200)');
+			await db.exec('insert into main.T_c values (null, 1000)');
+			await db.exec('alter table T_b alter column id set not null');
+			await db.exec('alter table T_c alter column id set not null');
+			await db.exec('declare logical schema x { table T { id integer null primary key, a integer, b integer, c integer null } }');
+			await db.exec('apply schema x');
+
+			// Plain `=` dropped the row (inner join to T_b) and lost its T_c value.
+			expect(await rows(db, 'select id, a, b, c from x.T order by a')).to.deep.equal([
+				{ id: null, a: 10, b: 100, c: 1000 },
+				{ id: 1, a: 20, b: 200, c: null },
+			]);
+			// The `in (select <anchorKey> …)` correlation silently missed the NULL-keyed component.
+			// Now the UPDATE reaches it, and the base op re-checks the whole row against T_b's
+			// declared NOT NULL, as for any row stored before the rule applied.
+			await expectThrows(() => db.exec('update x.T set b = 5 where id is null'), /NOT NULL constraint failed: T_b\.id/);
+			// A keyed DELETE removes every component of the NULL-keyed row; it stranded the
+			// T_b and T_c components as orphans.
+			await db.exec('delete from x.T where id is null');
+			expect(await rows(db, 'select id, b from main.T_b')).to.deep.equal([{ id: 1, b: 200 }]);
+			expect(await rows(db, 'select count(*) as n from main.T_c')).to.deep.equal([{ n: 0 }]);
 		} finally {
 			await db.close();
 		}

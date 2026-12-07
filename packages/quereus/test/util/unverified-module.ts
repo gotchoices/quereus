@@ -53,17 +53,22 @@ export function markUnverified(table: TableSchema, kinds: UnverifiedKinds = {}):
 	});
 }
 
+type AddColumnChange = Extract<SchemaChangeInfo, { type: 'addColumn' }>;
+
 /**
  * A structurally-total memory module: it advertises `delegatesNotNullBackfill` and, for
  * `alter table … add column` of a NOT NULL column with no value source, carries the existing rows
  * forward with NULL there instead of rejecting the add. It relaxes the column to nullable when
  * delegating to the base manager (so the manager's own backfill does not reject), then answers
  * with the declared NOT NULL marked unverified (`notNullUnverified`) — the module enforces NOT NULL
- * on writes from now on but cannot vouch for the rows it carried forward. Every other change, and
- * every column a `create` declares, is the memory module's own and verified.
+ * on writes from now on but cannot vouch for the rows it carried forward. Likewise
+ * `alter column … set not null` on a nullable column declares NOT NULL without scanning the stored
+ * rows, and answers it unverified. Every other change, and every column a `create` declares, is the
+ * memory module's own and verified.
  *
- * The way to get a real stored NULL in a declared NOT NULL column: create the table without the
- * column, insert rows, add the column, then fill the rows that should have a value.
+ * The ways to get a real stored NULL in a declared NOT NULL column: create the table without the
+ * column, insert rows, add the column, then fill the rows that should have a value; or declare the
+ * column nullable, insert the NULL, then `set not null` (the one way for a primary-key column).
  *
  * Nullability is RESOLVED through `columnDefToSchema`, not read off the statement text: under the
  * shipped `default_column_nullability = 'not_null'` a bare `add column tier text` is already
@@ -77,21 +82,37 @@ export class TotalMemoryModule extends MemoryTableModule {
 	}
 
 	override async alterTable(db: Database, schemaName: string, tableName: string, change: SchemaChangeInfo, rows?: IssuerRowSources): Promise<TableSchema> {
-		if (change.type !== 'addColumn') return super.alterTable(db, schemaName, tableName, change, rows);
+		if (change.type === 'addColumn') return this.addColumnUnfilled(db, schemaName, tableName, change, rows);
+		if (change.type === 'alterColumn' && change.setNotNull === true) {
+			const live = db.schemaManager.getTable(schemaName, tableName);
+			const column = live?.columns.find(c => c.name.toLowerCase() === change.columnName.toLowerCase());
+			// The memory table keeps its own nullable copy of the column: conservative, and forward
+			// writes enforce NOT NULL from the registered schema.
+			if (live && column && !column.notNull) return withNotNullUnverified(live, column.name);
+		}
+		return super.alterTable(db, schemaName, tableName, change, rows);
+	}
 
+	private async addColumnUnfilled(db: Database, schemaName: string, tableName: string, change: AddColumnChange, rows?: IssuerRowSources): Promise<TableSchema> {
+		const { columnDef } = change;
 		const defaultNotNull = db.options.getStringOption('default_column_nullability') === 'not_null';
-		const resolvedNotNull = columnDefToSchema(change.columnDef, defaultNotNull).notNull;
-		if (!resolvedNotNull || hasValueSource(change.columnDef)) return super.alterTable(db, schemaName, tableName, change, rows);
+		const resolvedNotNull = columnDefToSchema(columnDef, defaultNotNull).notNull;
+		if (!resolvedNotNull || hasValueSource(columnDef)) return super.alterTable(db, schemaName, tableName, change, rows);
 
 		const relaxed: ColumnDef = {
-			...change.columnDef,
-			constraints: [...(change.columnDef.constraints ?? []).filter(c => c.type !== 'notNull'), { type: 'null' }],
+			...columnDef,
+			constraints: [...(columnDef.constraints ?? []).filter(c => c.type !== 'notNull'), { type: 'null' }],
 		};
 		const schema = await super.alterTable(db, schemaName, tableName, { type: 'addColumn', columnDef: relaxed }, rows);
-		const added = change.columnDef.name.toLowerCase();
-		const columns = schema.columns.map(c => c.name.toLowerCase() === added ? { ...c, notNull: true, notNullUnverified: true } : c);
-		return Object.freeze({ ...schema, columns: Object.freeze(columns), columnIndexMap: buildColumnIndexMap(columns) });
+		return withNotNullUnverified(schema, columnDef.name);
 	}
+}
+
+/** `schema` with column `name` declared NOT NULL and marked unverified. */
+function withNotNullUnverified(schema: TableSchema, name: string): TableSchema {
+	const target = name.toLowerCase();
+	const columns = schema.columns.map(c => c.name.toLowerCase() === target ? { ...c, notNull: true, notNullUnverified: true } : c);
+	return Object.freeze({ ...schema, columns: Object.freeze(columns), columnIndexMap: buildColumnIndexMap(columns) });
 }
 
 /**
