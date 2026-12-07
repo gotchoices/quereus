@@ -2015,10 +2015,6 @@ export class SchemaManager {
 		columns: ColumnSchema[];
 		pkDefinition: ReadonlyArray<import('./table.js').PrimaryKeyColumnDefinition>;
 		pkDefaultConflict: import('../common/constants.js').ConflictResolution | undefined;
-		/** True when `pkDefinition` is the no-PK all-columns fallback rather than a
-		 *  declared key — carried onto `TableSchema.synthesizedPrimaryKey`, whose
-		 *  doc explains why the shape test cannot answer this. */
-		synthesizedPk: boolean;
 	} {
 		// Gate an explicit column COLLATE against this connection's collation registry
 		// (accepts a registered custom collation; rejects an unregistered name for every
@@ -2031,7 +2027,7 @@ export class SchemaManager {
 			requireRegisteredTypeName(this.db.options, colDef.dataType, columnTypeSubject(colDef.name, schemaName, tableName));
 		}
 		const preliminaryColumnSchemas: ColumnSchema[] = astColumns.map(colDef => columnDefToSchema(colDef, defaultNotNull, defaultCollation, isCollationRegistered));
-		const { pkDef: pkDefinition, defaultConflict: pkDefaultConflict, synthesized } = findPKDefinition(preliminaryColumnSchemas, astConstraints);
+		const { pkDef: pkDefinition, defaultConflict: pkDefaultConflict } = findPKDefinition(preliminaryColumnSchemas, astConstraints);
 
 		const columns = preliminaryColumnSchemas.map((col, idx) => {
 			const isPkColumn = pkDefinition.some(pkCol => pkCol.index === idx);
@@ -2050,7 +2046,7 @@ export class SchemaManager {
 			};
 		});
 
-		return { columns, pkDefinition, pkDefaultConflict, synthesizedPk: synthesized };
+		return { columns, pkDefinition, pkDefaultConflict };
 	}
 
 	/**
@@ -2230,7 +2226,7 @@ export class SchemaManager {
 		const defaultNotNull = defaultNullability === 'not_null';
 
 		const astColumns = stmt.columns || [];
-		const { columns, pkDefinition, pkDefaultConflict, synthesizedPk } = this.buildColumnSchemas(astColumns, stmt.constraints, defaultNotNull, defaultCollation, targetSchemaName, tableName);
+		const { columns, pkDefinition, pkDefaultConflict } = this.buildColumnSchemas(astColumns, stmt.constraints, defaultNotNull, defaultCollation, targetSchemaName, tableName);
 		// Statement-wide taken-set the CHECK / FK / UNIQUE mint sites disambiguate
 		// against: seeded with every user-written constraint name up front, then
 		// accumulating each mint, so a colliding auto-name gets a free spelling instead
@@ -2278,7 +2274,6 @@ export class SchemaManager {
 			columnIndexMap,
 			primaryKeyDefinition: pkDefinition,
 			primaryKeyDefaultConflict: pkDefaultConflict,
-			synthesizedPrimaryKey: synthesizedPk,
 			checkConstraints: Object.freeze(checkConstraints),
 			foreignKeys: foreignKeys.length > 0 ? Object.freeze(foreignKeys) : undefined,
 			uniqueConstraints: uniqueConstraints.length > 0 ? Object.freeze(uniqueConstraints) : undefined,
@@ -2320,7 +2315,7 @@ export class SchemaManager {
 		const defaultCollation = normalizeCollationName(this.db.options.getStringOption('default_collation'));
 
 		const astColumns = stmt.columns || [];
-		const { columns, pkDefinition, pkDefaultConflict, synthesizedPk } = this.buildColumnSchemas(astColumns, stmt.constraints, defaultNotNull, defaultCollation, schemaName, tableName);
+		const { columns, pkDefinition, pkDefaultConflict } = this.buildColumnSchemas(astColumns, stmt.constraints, defaultNotNull, defaultCollation, schemaName, tableName);
 		// Same statement-wide mint disambiguation as buildTableSchemaFromAST, so a
 		// logical spec and the physical table it describes mint identical names.
 		const takenConstraintNames = collectDeclaredConstraintNames(astColumns, stmt.constraints);
@@ -2336,7 +2331,6 @@ export class SchemaManager {
 			columnIndexMap,
 			primaryKeyDefinition: pkDefinition,
 			primaryKeyDefaultConflict: pkDefaultConflict,
-			synthesizedPrimaryKey: synthesizedPk,
 			checkConstraints: Object.freeze(checkConstraints),
 			foreignKeys: foreignKeys.length > 0 ? Object.freeze(foreignKeys) : undefined,
 			uniqueConstraints: uniqueConstraints.length > 0 ? Object.freeze(uniqueConstraints) : undefined,

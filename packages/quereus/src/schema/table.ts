@@ -39,42 +39,6 @@ export interface TableSchema {
 	 * `defaultConflict` on any PK column > ABORT.
 	 */
 	primaryKeyDefaultConflict?: ConflictResolution;
-	/**
-	 * True when `primaryKeyDefinition` is the **synthesized all-columns key** —
-	 * the no-PK fallback {@link findPKDefinition} produces for a CREATE TABLE that
-	 * declares no PRIMARY KEY — rather than a key the author declared.
-	 *
-	 * This is the ONLY sound answer to the question. The fallback and a declared
-	 * all-columns PK (`primary key (a, b)` on a two-column table) promote to
-	 * identical schemas, so no test over the schema's shape can tell them apart.
-	 * Nothing in the engine needs to: the two are the same key, they emit the same
-	 * canonical DDL, and they behave identically. The field exists for a consumer
-	 * that must change behavior on the answer — e.g. a module deciding whether
-	 * ALTER TABLE ADD COLUMN should re-derive the key across the new column set,
-	 * which must widen the fallback but must NOT rewrite a declared key.
-	 *
-	 * Set by the schema builder on every CREATE / rehydrate path. Absent means
-	 * "not stated" (a host-authored schema literal), NOT "declared" — consumers
-	 * that need certainty should treat absent as unknown and fall back to their
-	 * own conservative default.
-	 *
-	 * **It does not survive a canonical-DDL round-trip, by design.** Canonical DDL
-	 * names every key, so a table created with no PRIMARY KEY emits
-	 * `PRIMARY KEY (...)` and rehydrates from its own catalog text with this field
-	 * `false`. That is the intended reading — the DDL states the key the table
-	 * actually has, and an undeclared all-columns key IS the declared one — but it
-	 * means the field answers "did the ORIGINAL author write the clause", and only
-	 * until the schema is persisted and reopened. A consumer that must keep the
-	 * distinction across a reopen cannot get it from here (or from anywhere else);
-	 * see `tickets/blocked/debt-retire-quereus-synthesized-primary-key-flag.md`.
-	 *
-	 * NOTE: no in-repo code reads this, but it is NOT dead — the `lamina-quereus`
-	 * adapter in the sibling `../lamina` repo reads it
-	 * (`src/quereus-ast-translators.ts`, and `module.ts`'s ADD COLUMN key-widening
-	 * guard) and falls back to the unsound shape test when the slot is absent.
-	 * Retire it only together with that consumer.
-	 */
-	synthesizedPrimaryKey?: boolean;
 	/** CHECK constraints defined on the table or its columns */
 	checkConstraints: ReadonlyArray<RowConstraintSchema>;
 	/**
@@ -1519,14 +1483,14 @@ export interface PrimaryKeyColumnDefinition {
  * @param columns Parsed column definitions from AST.
  * @param constraints Parsed table constraints from AST.
  * @returns The primary-key column list plus any table-level
- * `PRIMARY KEY (...) ON CONFLICT <action>` directive, and a `synthesized` flag.
- * `defaultConflict` is undefined when the PK was column-declared (column-level
- * `ON CONFLICT` lives on `ColumnSchema.defaultConflict`) or when no `ON CONFLICT`
- * was declared on the table-level constraint. `synthesized` is `true` only on the
- * no-PK all-columns fallback below (`false` for any explicitly-declared PK,
- * including the empty-key `primary key ()` singleton). Callers must NOT promote ANY
- * key's columns to NOT NULL, declared or synthesized — the key names the row
- * identity, and each column keeps its declared (or session-default) nullability.
+ * `PRIMARY KEY (...) ON CONFLICT <action>` directive. With no declared key the
+ * list covers every column in declaration order — the same key an author gets by
+ * writing that `primary key (...)` clause out. `defaultConflict` is undefined when
+ * the PK was column-declared (column-level `ON CONFLICT` lives on
+ * `ColumnSchema.defaultConflict`), when no `ON CONFLICT` was declared on the
+ * table-level constraint, or when no key was declared at all. Callers must NOT
+ * promote ANY key's columns to NOT NULL — the key names the row identity, and each
+ * column keeps its declared (or session-default) nullability.
  * @throws QuereusError if multiple primary keys are defined or PK column not found.
  */
 export function findPKDefinition(
@@ -1535,7 +1499,6 @@ export function findPKDefinition(
 ): {
 	pkDef: ReadonlyArray<PrimaryKeyColumnDefinition>;
 	defaultConflict: ConflictResolution | undefined;
-	synthesized: boolean;
 } {
 	const columnPK = findColumnPKDefinition(columns);
 	const constraintPK = findConstraintPKDefinition(columns, constraints);
@@ -1551,7 +1514,6 @@ export function findPKDefinition(
 		return {
 			pkDef: declaredPkDef,
 			defaultConflict: constraintPK?.defaultConflict,
-			synthesized: false,
 		};
 	}
 
@@ -1567,17 +1529,15 @@ export function findPKDefinition(
 		}))
 	);
 
-	// No key forces NOT NULL on its members — synthesized or declared, each column keeps
-	// the nullability the author declared (or the session default). NULL-in-key is
-	// supported by both backends (memory: NULL == NULL sorts first; store:
-	// TYPE_NULL=0x00), so a row identity stays valid with nullable members. The
-	// `synthesized` flag changes nothing in-engine — canonical DDL names this key like
-	// any other — and survives only for out-of-engine consumers; see
-	// `TableSchema.synthesizedPrimaryKey`.
+	// No key forces NOT NULL on its members — each column keeps the nullability the
+	// author declared (or the session default). NULL-in-key is supported by both
+	// backends (memory: NULL == NULL sorts first; store: TYPE_NULL=0x00), so a row
+	// identity stays valid with nullable members. Nothing records that this key was
+	// filled in rather than declared: canonical DDL names it like any other, and it
+	// rehydrates as a declared key.
 	return {
 		pkDef: synthesizedPkDef,
 		defaultConflict: undefined,
-		synthesized: true,
 	};
 }
 
