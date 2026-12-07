@@ -193,6 +193,8 @@ function columnTypesAgree(resolved: ScalarType, operand: ScalarType): boolean {
  * one value, but an ANY column could hold both `1` and `true`; that is only a
  * difference if some predicate can tell them apart after a `union` picks one. If
  * such a predicate turns up, exclude ANY (and NUMERIC's bigint/number pair) here.
+ * REAL `0.0` and `-0.0` are equated too; no predicate seen tells them apart
+ * (`cast(-0.0 as text)` is '0', division by zero is null). If one appears, exclude REAL.
  */
 function isValueDiscriminating(resolved: ScalarType): boolean {
 	if (hasSemanticOrdering(resolved.logicalType)) return false;
