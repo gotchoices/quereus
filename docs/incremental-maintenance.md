@@ -79,8 +79,9 @@ covering structure answers it.
 > P] group by g1,…` over **bare** group columns) is maintained by re-running a
 > *key-filtered residual* of the body, exactly the primitive the assertion consumer
 > uses — only synchronously, in-transaction, rather than at COMMIT. At create the body
-> is rewritten with `injectKeyFilter(body, T, groupColumns, 'gk')` (the shared
-> primitive in `key-filter.ts`) and compiled once. Per source change the manager
+> is rewritten with `injectKeyFilterVariants(body, T, groupColumns, 'gk')` (the shared
+> primitive in `key-filter.ts`) and compiled once per key-null form (see the assertion
+> consumer's step 4). Per source change the manager
 > derives the affected group key(s) from the changed row (the `BindingMode`'s
 > `{ kind: 'group'; groupColumns }`, built directly from the aggregate's bare GROUP BY
 > — *not* via `extractBindings`, whose `'group'` classification additionally demands the
@@ -112,7 +113,7 @@ covering structure answers it.
 > The join arm's distinct problem is the **lookup side (`P`)**: the MV's `sourceTables`
 > includes `P`, so a write to `P` fires maintenance too, but the forward residual is keyed on
 > `T`'s PK and one `P` row joins *many* `T` rows. The plan therefore carries a **second
-> residual keyed on `P`'s PK** (the body with `injectKeyFilter` applied on `P` instead of
+> residual keyed on `P`'s PK** (the body with `injectKeyFilterVariants` applied on `P` instead of
 > `T`): for a `P` change it runs `… where P.pk = :pk0` against live state, returning every
 > currently in-scope joined row — each carrying its `T.pk` backing key — and **upserts** each.
 > For a no-`WHERE` (or `T`-only-`WHERE`) body **no delete is needed**, and that is the soundness
@@ -133,7 +134,7 @@ covering structure answers it.
 > A predicate referencing the **lookup `P`** (or both sides) *can* flip a row's `WHERE` truth on a
 > `P` write — adding or removing a backing row the upsert-only path could never delete — so the
 > reverse path becomes **delete-capable**: the plan carries a third residual, the body with the
-> `WHERE` **stripped** and `injectKeyFilter` on `P` (membership only). Per affected `P` key it runs
+> `WHERE` **stripped** and `injectKeyFilterVariants` on `P` (membership only). Per affected `P` key it runs
 > both residuals against the same live state and applies the keyed diff: `delete` only the
 > membership `T.pk` backing keys the in-scope recompute no longer produces (rows that left scope —
 > the delete keys come from live `T` via the join, so they match existing backing keys and never
@@ -155,7 +156,7 @@ covering structure answers it.
 > the point arm lacks and (2) an N-row residual whose rows all share the base-PK prefix but
 > are distinguished by the TVF-key tail. Everything else is the residual kernel above,
 > consumed unchanged: the affected-key derivation (here the base PK), the
-> `injectKeyFilter(body, T, basePkColumns, 'pk')` residual pinned to the base
+> `injectKeyFilterVariants(body, T, basePkColumns, 'pk')` residual pinned to the base
 > `TableReferenceNode`, the per-statement batched accumulator, the cost gate, reads-own-
 > writes execution. The backing PK is the **composite product key** `(T.pk ∪ tvf-key)`
 > that `keysOf` advertises across the lateral join (`optimizer-keyed-cross-product-join-
@@ -517,16 +518,18 @@ On first reference to an assertion at COMMIT time:
 3. Register projection capture for the union of group-key columns per base table
    (`'row'` bindings need no extra capture).
 4. For each `'row'`/`'group'` binding, inject a key-equality filter on the
-   `TableReferenceNode` (`injectKeyFilter`) and pre-compile the residual scheduler.
-   Parameter prefix is `pk` for row bindings, `gk` for group. Per-column NULL safety:
-   each nullable key column emits the NULL-safe form
-   (`(col IS NULL AND :prefix_i IS NULL) OR col = :prefix_i`) so a changed
-   NULL-keyed tuple is re-evaluated rather than silently skipped; NOT NULL columns
-   keep the plain `col = :prefix_i` form to avoid disjunctive predicates on the hot
-   path.
+   `TableReferenceNode` (`injectKeyFilterVariants`) and pre-compile the residual
+   schedulers. Parameter prefix is `pk` for row bindings, `gk` for group. The filter is
+   compiled in two forms: a **seek** form, plain `col = :prefix_i` on every key column,
+   which a module turns into an index seek; and, only when some key column reads
+   nullable, a **null-key** form that gives each nullable column the NULL-safe
+   `(col IS NULL AND :prefix_i IS NULL) OR col = :prefix_i` (no module can push that
+   disjunction, so it scans). Each tuple picks its form (`selectResidualVariant`): the
+   seek form unless a component is NULL, where plain equality would silently match
+   nothing.
 5. Register a `DeltaSubscription` whose `apply`:
-   - For each per-relation tuple batch, runs the cached residual scheduler once per
-     tuple (early-exiting on the first violating row).
+   - For each per-relation tuple batch, runs the cached residual scheduler (the tuple's
+     form) once per tuple (early-exiting on the first violating row).
    - For any `globalRelations` entry, runs the full violation SQL once.
 
 `DROP ASSERTION` or schema changes invalidate the cached entry — dispatch handle,
@@ -577,7 +580,8 @@ for (const [relKey, mode] of bindings.perRelation) {
   }
 }
 
-// 3. Build a residual scheduler per binding via injectKeyFilter.
+// 3. Build residual schedulers per binding via injectKeyFilterVariants
+//    (seek form + null-key form); pick one per tuple with selectResidualVariant.
 
 // 4. Register a DeltaSubscription with the kernel.
 const dispose = deltaExecutor.register({

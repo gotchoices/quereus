@@ -193,4 +193,26 @@ describe('create-time gate — stored MaintenancePlan record', () => {
 			await db.close();
 		}
 	});
+
+	it('costs a nullable indexed group key as a seek, the same as a NOT NULL one', async () => {
+		// The NULL-safe key filter `(cat is null and :gk0 is null) or cat = :gk0` pushes to
+		// no module, so a residual built only in that form scans the source; the seek form
+		// (`cat = :gk0`) must be what a nullable key is compiled — and costed — as.
+		const db = new Database();
+		try {
+			for (const [table, nullability] of [['srcn', 'null'], ['srcnn', 'not null']]) {
+				await db.exec(`create table ${table} (id integer primary key, cat integer ${nullability})`);
+				await db.exec(`create index ${table}_cat on ${table} (cat)`);
+				await db.exec(`insert into ${table} select value, value % 10 from generate_series(1, 1000)`);
+				await db.exec(`create materialized view ${table}_mv as select cat, count(*) as n from ${table} group by cat`);
+			}
+			const rowTime = (db as unknown as PlanMapHandle).materializedViewManager.rowTime;
+			const nullableCost = rowTime.get('main.srcn_mv')?.sourceStats.residualExecutionCost;
+			const notNullCost = rowTime.get('main.srcnn_mv')?.sourceStats.residualExecutionCost;
+			expect(notNullCost, 'expected a stamped residual cost').to.be.a('number');
+			expect(nullableCost).to.equal(notNullCost);
+		} finally {
+			await db.close();
+		}
+	});
 });

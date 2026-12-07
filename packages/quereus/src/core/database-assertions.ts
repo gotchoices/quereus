@@ -20,14 +20,14 @@ import { Parser } from '../parser/parser.js';
 import * as AST from '../parser/ast.js';
 import { emitPlanNode } from '../runtime/emitters.js';
 import { Scheduler } from '../runtime/scheduler.js';
-import type { RuntimeContext, Instruction } from '../runtime/types.js';
+import type { RuntimeContext } from '../runtime/types.js';
 import { createStrictRowContextMap, wrapTableContextsStrict } from '../runtime/strict-fork.js';
 import { BlockNode } from '../planner/nodes/block.js';
 import { EmissionContext } from '../runtime/emission-context.js';
 import { isAsyncIterable } from '../runtime/utils.js';
 import { extractBindings, type BindingMode, type PlanBindings } from '../planner/analysis/binding-extractor.js';
 import { planAssertionBodyForAnalysis } from '../planner/analysis/assertion-plan.js';
-import { injectKeyFilter } from '../planner/analysis/key-filter.js';
+import { injectKeyFilterVariants, selectResidualVariant, type KeyedResidual } from '../planner/analysis/key-filter.js';
 import { DeltaExecutor, type DeltaApplyInput, type DeltaExecutorContext, type DeltaSubscription } from '../runtime/delta-executor.js';
 import type { Database } from './database.js';
 import type { SchemaChangeEvent } from '../schema/change-events.js';
@@ -110,8 +110,9 @@ export interface AssertionEvaluatorContext {
  * `TableReferenceNode` instance.
  */
 interface ResidualArtifacts {
-	instruction: Instruction;
-	scheduler: Scheduler;
+	/** One compiled scheduler per key-null form; each tuple picks its own
+	 *  ({@link selectResidualVariant}). */
+	schedulers: KeyedResidual<Scheduler>;
 	/** Column indices in the table's column space; map directly to bind params
 	 *  named `pk0..pkN-1` (for 'row') or `gk0..gkN-1` (for 'group'). */
 	bindColumns: number[];
@@ -388,14 +389,16 @@ export class AssertionEvaluator {
 			if (mode.kind === 'global') continue;
 			const bindCols = mode.kind === 'row' ? mode.keyColumns : mode.groupColumns;
 			const paramPrefix: 'pk' | 'gk' = mode.kind === 'row' ? 'pk' : 'gk';
-			const rewritten = injectKeyFilter(analyzed, relKey, bindCols, paramPrefix);
-			const optimizedPlan = this.ctx.optimizer.optimize(rewritten, this.ctx as unknown as Database) as BlockNode;
-			const emissionContext = new EmissionContext(this.ctx as unknown as Database);
-			const instruction = emitPlanNode(optimizedPlan, emissionContext);
-			const scheduler = new Scheduler(instruction);
+			// No target / no key columns: bind nothing and run the unfiltered violation query.
+			const variants = injectKeyFilterVariants(analyzed, relKey, bindCols, paramPrefix) ?? { seek: analyzed };
+			// NOTE: a nullable key costs a second optimize + emit pass here; if plan-build time
+			// on modules that report NOT NULL unverified becomes noticeable, compile the
+			// null-key form lazily on the first NULL key tuple.
 			residualsByRelation.set(relKey, {
-				instruction,
-				scheduler,
+				schedulers: {
+					seek: this.compileResidualScheduler(variants.seek),
+					nullKey: variants.nullKey && this.compileResidualScheduler(variants.nullKey),
+				},
 				bindColumns: [...bindCols],
 				paramPrefix,
 			});
@@ -485,6 +488,12 @@ export class AssertionEvaluator {
 		}
 	}
 
+	private compileResidualScheduler(plan: BlockNode): Scheduler {
+		const db = this.ctx as unknown as Database;
+		const optimizedPlan = this.ctx.optimizer.optimize(plan, db) as BlockNode;
+		return new Scheduler(emitPlanNode(optimizedPlan, new EmissionContext(db)));
+	}
+
 	private async executeResidualPerTuple(
 		assertionName: string,
 		artifacts: ResidualArtifacts,
@@ -492,7 +501,7 @@ export class AssertionEvaluator {
 	): Promise<void> {
 		if (tuples.length === 0) return;
 
-		const { scheduler, paramPrefix } = artifacts;
+		const { schedulers, paramPrefix } = artifacts;
 
 		for (const tuple of tuples) {
 			const params: Record<string, SqlValue> = {};
@@ -510,7 +519,7 @@ export class AssertionEvaluator {
 				enableMetrics: this.ctx.options.getBooleanOption('runtime_stats'),
 			};
 
-			const result = await scheduler.run(runtimeCtx);
+			const result = await selectResidualVariant(schedulers, tuple).run(runtimeCtx);
 			if (isAsyncIterable(result)) {
 				for await (const _ of result as AsyncIterable<unknown>) {
 					// First violating tuple for this binding: throw (default) or

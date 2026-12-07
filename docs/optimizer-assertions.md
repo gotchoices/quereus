@@ -149,7 +149,7 @@ The **public** projection of this analysis is the `ChangeScope` data contract �
 For `'row'` bindings, the chosen key prefers the table's primary key when it's among the covered keys; otherwise it picks the lex-min covered key for determinism.
 
 ### Residual Construction
-- Do not rewrite joins structurally; inject a Filter on the bound relation’s own attributes with `= ?` parameters (`injectKeyFilter` in `database-assertions.ts`).
+- Do not rewrite joins structurally; inject a Filter on the bound relation’s own attributes with `= ?` parameters (`injectKeyFilterVariants` in `planner/analysis/key-filter.ts`).
 - Preserve attribute IDs; parameter order follows key column order. `'row'` parameters use the prefix `pk0..pkN-1`; `'group'` parameters use `gk0..gkN-1`.
 - Each consumer owns its residual cache, keyed by `(relationKey, BindingMode.kind, columnsJoined)`.
 

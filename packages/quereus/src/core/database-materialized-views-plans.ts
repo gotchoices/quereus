@@ -17,6 +17,7 @@ import type { PrimaryKeyColumnDefinition } from '../schema/table.js';
 import type { BTreeKeyForPrimary } from '../vtab/memory/types.js';
 import { Scheduler } from '../runtime/scheduler.js';
 import type { BindingMode } from '../planner/analysis/binding-extractor.js';
+import type { KeyedResidual } from '../planner/analysis/key-filter.js';
 import type { MaintenanceSourceStats, MaintenanceStrategy } from '../planner/cost/index.js';
 import type { AggregateAlgebra, AggregateFunctionSchema } from '../schema/function.js';
 import type { AggValue } from '../func/registration.js';
@@ -163,9 +164,10 @@ export interface ForwardResidualPlan {
 	mv: MaintainedTableSchema;
 	backingSchema: string;
 	backingTableName: string;
-	/** Cached scheduler for the key-filtered residual (the body with `injectKeyFilter`
-	 *  applied on the driving source). Re-run per affected key, bound through the live txn. */
-	residualScheduler: Scheduler;
+	/** Cached schedulers for the key-filtered residual (the body with the key filter
+	 *  injected on the driving source), one per key-null form ({@link KeyedResidual}). Re-run
+	 *  per affected key, bound through the live txn. */
+	residualScheduler: KeyedResidual<Scheduler>;
 	bindParamPrefix: 'gk' | 'pk';
 	/** Source-column indices of the forward binding key (group columns / `T`'s PK columns). */
 	bindColumns: number[];
@@ -283,7 +285,7 @@ export interface InverseProjectionPlan extends MaintenancePlanCommon {
 export interface FullRebuildPlan extends MaintenancePlanCommon {
 	readonly kind: 'full-rebuild';
 	/** The optimized body compiled once at registration — the **whole** body (no
-	 *  `injectKeyFilter`), with the read-side MV rewrite suppressed so it reads its sources,
+	 *  `injectKeyFilterVariants`), with the read-side MV rewrite suppressed so it reads its sources,
 	 *  not the backing it populates. Re-run to completion per writing statement, bound
 	 *  through the live transaction (reads-own-writes), to recompute every backing row. */
 	bodyScheduler: Scheduler;
@@ -307,7 +309,7 @@ export interface FullRebuildPlan extends MaintenancePlanCommon {
  * (`'row'` binding) reuses the same kernel in a follow-on ticket.
  *
  * The residual is the body with a key-equality filter injected on `T`'s
- * `TableReferenceNode` via {@link injectKeyFilter} (parameterized `gk0…` for a group
+ * `TableReferenceNode` via {@link injectKeyFilterVariants} (parameterized `gk0…` for a group
  * binding, `pk0…` for a row binding), compiled + cached once at registration and run
  * synchronously through the live transaction so the source read is reads-own-writes —
  * the synchronous analogue of `database-assertions.ts`'s residual path.
@@ -335,9 +337,10 @@ export interface ResidualRecomputePlan extends MaintenancePlanCommon, ResidualAr
 	 *  `'delta-aggregate'` when the descriptor is active (cost-strategy decoupling, the
 	 *  same pattern as `'prefix-delete'`). */
 	delta?: DeltaAggregateDescriptor;
-	/** Cached scheduler for the key-filtered residual (the body with `injectKeyFilter`
-	 *  applied on `T`). Re-run per affected key tuple, bound through the live transaction. */
-	residualScheduler: Scheduler;
+	/** Cached schedulers for the key-filtered residual (the body with the key filter
+	 *  injected on `T`), one per key-null form ({@link KeyedResidual}). Re-run per affected
+	 *  key tuple, bound through the live transaction. */
+	residualScheduler: KeyedResidual<Scheduler>;
 	/** Bind-parameter prefix the residual was compiled with: `'gk'` (group) / `'pk'` (row). */
 	bindParamPrefix: 'gk' | 'pk';
 	/** Source-column indices of the binding key (group columns / row key columns). The
@@ -367,7 +370,7 @@ export interface ResidualRecomputePlan extends MaintenancePlanCommon, ResidualAr
  * upserts are suppressed by the host). An UPDATE diffs both the OLD and NEW base keys
  * (the base PK may move); a DELETE diffs the old slice to all-deletes; an INSERT diffs
  * against an empty slice. This reuses the residual kernel of {@link ResidualRecomputePlan}
- * unchanged — the affected-key derivation, the `injectKeyFilter` residual (pinned to the
+ * unchanged — the affected-key derivation, the `injectKeyFilterVariants` residual (pinned to the
  * base `TableReferenceNode` with the `'pk'` prefix), reads-own-writes execution, the cost
  * gate — and differs only in the **prefix-slice** diff (vs point-key) and the **N-row**
  * residual (vs ≤1). The body's WHERE, if any, is part of the residual (so an out-of-scope
@@ -382,9 +385,10 @@ export interface PrefixDeletePlan extends MaintenancePlanCommon, ResidualArmComm
 	/** Substrate parity (the base-PK 'row' binding); unread by the apply path, which uses
 	 *  `bindColumns` / `backingPrefixSourceCols`. */
 	binding: BindingMode;
-	/** Cached scheduler for the base-PK-keyed residual (the body with `injectKeyFilter`
-	 *  applied on `T`, `'pk'` prefix). Re-run per affected base key; fans out to N rows. */
-	residualScheduler: Scheduler;
+	/** Cached schedulers for the base-PK-keyed residual (the body with the key filter
+	 *  injected on `T`, `'pk'` prefix), one per key-null form ({@link KeyedResidual}). Re-run
+	 *  per affected base key; fans out to N rows. */
+	residualScheduler: KeyedResidual<Scheduler>;
 	bindParamPrefix: 'pk';
 	/** Source-`T` PK column indices (the base key). The affected key tuple is
 	 *  `bindColumns.map(c => changedRow[c])`, bound to `pk{i}`. */
@@ -433,7 +437,7 @@ export interface PrefixDeletePlan extends MaintenancePlanCommon, ResidualArmComm
  *  - **`P`-referencing predicate** (or both sides) — a `P` write can flip a row's WHERE truth
  *    and so add/remove a backing row, which upsert-only could never delete. The lookup side
  *    becomes **delete-capable**: `lookupMembershipResidualScheduler` is the body with
- *    `injectKeyFilter` on `P` but the WHERE **stripped** (membership only). Per affected `P`
+ *    `injectKeyFilterVariants` on `P` but the WHERE **stripped** (membership only). Per affected `P`
  *    key {@link MaterializedViewManager.applyLookupResidual} diffs it against the in-scope
  *    `lookupResidualScheduler` (WHERE retained): membership keys the in-scope recompute no
  *    longer produces are deleted, the in-scope rows are upserted — a keyed diff that converges
@@ -451,16 +455,16 @@ export interface JoinResidualPlan extends MaintenancePlanCommon, ForwardResidual
 	/** Lowercased `schema.table` of the lookup source `P` (distinct from `sourceBase` = `T`). */
 	lookupBase: string;
 	/** Cached scheduler for the in-scope lookup-keyed residual (the body — WHERE **retained** —
-	 *  with `injectKeyFilter` applied on `P`, `'pk'` prefix). Re-run per affected `P` key;
+	 *  with `injectKeyFilterVariants` applied on `P`, `'pk'` prefix). Re-run per affected `P` key;
 	 *  returns the currently in-scope joined rows to upsert. */
-	lookupResidualScheduler: Scheduler;
+	lookupResidualScheduler: KeyedResidual<Scheduler>;
 	/** Delete-capable lookup membership residual (the body with the WHERE **stripped** and
-	 *  `injectKeyFilter` on `P`). Present **iff** the body WHERE references `P`: the lookup side
+	 *  `injectKeyFilterVariants` on `P`). Present **iff** the body WHERE references `P`: the lookup side
 	 *  must then delete the backing key of every currently-referencing `T` row (regardless of
 	 *  scope) before re-upserting the in-scope survivors, so a `P` write that flips a row's WHERE
 	 *  membership adds/removes its backing row. Absent for a no-WHERE or `T`-only-WHERE body
 	 *  (the lookup side is sound upsert-only — membership cannot move on a `P` write). */
-	lookupMembershipResidualScheduler?: Scheduler;
+	lookupMembershipResidualScheduler?: KeyedResidual<Scheduler>;
 	/** Source-`P` PK column indices (the lookup key). The affected key tuple for a `P`
 	 *  change is `lookupBindColumns.map(c => changedRow[c])`, bound to `pk{i}`. */
 	lookupBindColumns: number[];

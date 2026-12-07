@@ -1,0 +1,40 @@
+-- 53.6-materialized-view-nullable-group-key.sqllogic
+--
+-- requires-capability: standalone-index-ddl
+--
+-- Subject: a maintained aggregate grouped on a NULLABLE, INDEXED column
+-- (maintenance-residual-seeks-nullable-key). The per-group residual is compiled in
+-- two forms: a plain `k = :gk0` form that seeks the index, and a NULL-safe
+-- `(k is null and :gk0 is null) or k = :gk0` form. A NULL group key must run the
+-- NULL-safe form — under plain equality it matches nothing, and the NULL group's
+-- backing row is never written or never removed. Each step compares the MV against
+-- the body run directly. HAVING keeps the body on the residual arm (off the
+-- delta-aggregate fast path, which reads no source rows).
+
+create table agn (id integer primary key, k integer null, v integer);
+create index agn_k on agn (k);
+create materialized view agn_sum as select k, count(*) as c, sum(v) as s from agn group by k having count(*) > 0;
+insert into agn values (1, 1, 10), (2, null, 5), (3, 2, 7), (4, null, 1);
+select k, c, s from agn_sum order by k;
+→ [{"k":null,"c":2,"s":6},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+select k, count(*) as c, sum(v) as s from agn group by k order by k;
+→ [{"k":null,"c":2,"s":6},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+
+-- move id=3 from group 2 into the NULL group (group 2 empties, the NULL group grows).
+update agn set k = null where id = 3;
+select k, c, s from agn_sum order by k;
+→ [{"k":null,"c":3,"s":13},{"k":1,"c":1,"s":10}]
+select k, count(*) as c, sum(v) as s from agn group by k order by k;
+→ [{"k":null,"c":3,"s":13},{"k":1,"c":1,"s":10}]
+
+-- and back out again (the NULL group shrinks, group 2 reappears).
+update agn set k = 2 where id = 3;
+select k, c, s from agn_sum order by k;
+→ [{"k":null,"c":2,"s":6},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+
+-- deleting the NULL group's last rows removes its backing row.
+delete from agn where k is null;
+select k, c, s from agn_sum order by k;
+→ [{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+select k, count(*) as c, sum(v) as s from agn group by k order by k;
+→ [{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]

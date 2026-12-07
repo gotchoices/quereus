@@ -21,7 +21,7 @@ import { emitPlanNode } from '../runtime/emitters.js';
 import { EmissionContext } from '../runtime/emission-context.js';
 import { Scheduler } from '../runtime/scheduler.js';
 import { PlanNodeType } from '../planner/nodes/plan-node-type.js';
-import { injectKeyFilter } from '../planner/analysis/key-filter.js';
+import { injectKeyFilterVariants, type KeyedResidual } from '../planner/analysis/key-filter.js';
 import { collectTableReferences, relationKeyOf, type RelationKey } from '../planner/analysis/relation-key.js';
 import { keysOf } from '../planner/util/fd-utils.js';
 import { deriveCoarsenedBackingKey, resolveValuePreservingSourceCol } from '../planner/analysis/coarsened-key.js';
@@ -604,7 +604,7 @@ export function buildAggregateResidualPlan(
 		chosenStrategy,
 		sourceStats,
 		binding: { kind: 'group', groupColumns: [...groupColumns] },
-		residualScheduler: residual.scheduler,
+		residualScheduler: residual.schedulers,
 		bindParamPrefix: 'gk',
 		bindColumns: groupColumns,
 		backingPkDefinition,
@@ -1088,11 +1088,11 @@ export function buildJoinResidualPlan(
 	if (hasWhere && bodyWhereIsNonDeterministic(analyzed)) return null;
 	const whereReferencesLookup = hasWhere
 		&& bodyWhereReferencesLookup(analyzed, refInfos[tIndex].attrToCol, producingByAttrId);
-	let lookupMembershipResidual: Scheduler | undefined;
+	let lookupMembershipResidual: KeyedResidual<Scheduler> | undefined;
 	if (whereReferencesLookup) {
 		const membership = compileLookupMembershipResidual(ctx, mv, lookupBase, pPkCols);
 		if (!membership) return null; // could not strip + re-key the membership residual → floor
-		lookupMembershipResidual = membership.scheduler;
+		lookupMembershipResidual = membership.schedulers;
 	}
 
 	// ── Cost gate (parity with the other residual arms) ──
@@ -1117,13 +1117,13 @@ export function buildJoinResidualPlan(
 		chosenStrategy,
 		sourceStats,
 		binding: { kind: 'row', keyColumns: [...tPkCols] },
-		residualScheduler: forwardResidual.scheduler,
+		residualScheduler: forwardResidual.schedulers,
 		bindParamPrefix: 'pk',
 		bindColumns: tPkCols,
 		backingPkDefinition,
 		backingPkSourceCols,
 		lookupBase,
-		lookupResidualScheduler: reverseResidual.scheduler,
+		lookupResidualScheduler: reverseResidual.schedulers,
 		lookupMembershipResidualScheduler: lookupMembershipResidual,
 		lookupBindColumns: pPkCols,
 		lookupBindParamPrefix: 'pk',
@@ -1313,22 +1313,24 @@ export function buildFullRebuildPlan(ctx: MaterializedViewManagerContext, mv: Ma
 	};
 }
 
-/** A compiled key-filtered residual plus what one execution of it costs. */
+/** A compiled key-filtered residual (both key-null forms) plus what one execution costs. */
 export interface CompiledResidual {
-	scheduler: Scheduler;
-	/** `getTotalCost()` of the optimized residual plan — feeds
+	schedulers: KeyedResidual<Scheduler>;
+	/** `getTotalCost()` of the optimized **seek** residual plan — feeds
 	 *  {@link MaintenanceSourceStats.residualExecutionCost} so the residual↔rebuild
 	 *  crossover is judged against what a residual run actually does (a seek when the
-	 *  binding key is indexed, a whole-source scan when it is not). */
+	 *  binding key is indexed, a whole-source scan when it is not). The null-key form is
+	 *  left out: a NULL key tuple is the rare case. */
 	cost: number;
 }
 
 /**
- * Compile the key-filtered residual for a binding into a reusable {@link Scheduler}:
- * the analyzed body with a key-equality filter injected on `T`'s `TableReferenceNode`
- * (parameterized `${paramPrefix}0…`), then optimized + emitted. Mirrors the assertion
- * evaluator's residual compilation (`database-assertions.ts`) so the two cannot drift.
- * Returns `null` if `injectKeyFilter` could not target `T` (the arm builder then falls
+ * Compile the key-filtered residual for a binding into reusable {@link Scheduler}s: the
+ * analyzed body with a key filter injected on `T`'s `TableReferenceNode` (parameterized
+ * `${paramPrefix}0…`) in its seek form and — when a key column reads nullable — its
+ * NULL-safe form, each optimized + emitted ({@link injectKeyFilterVariants}). Mirrors the
+ * assertion evaluator's residual compilation (`database-assertions.ts`) so the two cannot
+ * drift. Returns `null` if the key filter could not target `T` (the arm builder then falls
  * through to the full-rebuild floor).
  */
 export function compileResidual(
@@ -1338,16 +1340,30 @@ export function compileResidual(
 	bindColumns: readonly number[],
 	paramPrefix: 'gk' | 'pk',
 ): CompiledResidual | null {
+	const variants = injectKeyFilterVariants(analyzed, relKey, bindColumns, paramPrefix);
+	if (!variants) return null; // could not parameterize the residual → floor
+	const seek = compileOverSources(ctx, variants.seek);
+	// NOTE: a nullable key costs a second optimize + emit pass here at plan build; if
+	// plan-build time on modules that report NOT NULL unverified becomes noticeable,
+	// compile the null-key form lazily on the first NULL key tuple.
+	const nullKey = variants.nullKey && compileOverSources(ctx, variants.nullKey).scheduler;
+	return { schedulers: { seek: seek.scheduler, nullKey }, cost: seek.cost };
+}
+
+/**
+ * Optimize + emit a maintenance plan into a reusable {@link Scheduler}, with the
+ * read-side MV rewrite suppressed: a residual or rebuild body maintains its own backing,
+ * so it must stay over the sources rather than be answered from that backing.
+ */
+function compileOverSources(
+	ctx: MaterializedViewManagerContext,
+	block: BlockNode,
+): { scheduler: Scheduler; cost: number } {
 	const db = ctx as unknown as Database;
-	const rewritten = injectKeyFilter(analyzed, relKey, bindColumns, paramPrefix);
-	if (rewritten === analyzed) return null; // could not parameterize the residual → floor
-	// Suppress the read-side rewrite: the residual is the MV's own body (+ a key
-	// filter) compiled to maintain its backing, so it must stay over the source.
 	const optimized = db.schemaManager.withSuppressedMaterializedViewRewrite(
-		() => ctx.optimizer.optimize(rewritten, db) as BlockNode,
+		() => ctx.optimizer.optimize(block, db) as BlockNode,
 	);
-	const instruction = emitPlanNode(optimized, new EmissionContext(db));
-	return { scheduler: new Scheduler(instruction), cost: optimized.getTotalCost() };
+	return { scheduler: new Scheduler(emitPlanNode(optimized, new EmissionContext(db))), cost: optimized.getTotalCost() };
 }
 
 /**
@@ -1358,11 +1374,7 @@ export function compileResidual(
  * live mid-transaction source state, its rows feed a single `'replace-all'` keyed diff.
  */
 function compileWholeBodyScheduler(ctx: MaterializedViewManagerContext, analyzed: BlockNode): Scheduler {
-	const db = ctx as unknown as Database;
-	const optimized = db.schemaManager.withSuppressedMaterializedViewRewrite(
-		() => ctx.optimizer.optimize(analyzed, db) as BlockNode,
-	);
-	return new Scheduler(emitPlanNode(optimized, new EmissionContext(db)));
+	return compileOverSources(ctx, analyzed).scheduler;
 }
 
 /**
@@ -1538,7 +1550,7 @@ export function buildLateralTvfPrefixDeletePlan(
 		chosenStrategy,
 		sourceStats,
 		binding: { kind: 'row', keyColumns: [...sourcePkCols] },
-		residualScheduler: residual.scheduler,
+		residualScheduler: residual.schedulers,
 		bindParamPrefix: 'pk',
 		bindColumns: sourcePkCols,
 		backingPkDefinition,

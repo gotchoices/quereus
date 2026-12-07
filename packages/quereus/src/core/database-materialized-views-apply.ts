@@ -14,6 +14,7 @@ import { StatusCode, type SqlValue, type Row } from '../common/types.js';
 import { Scheduler } from '../runtime/scheduler.js';
 import { createStrictRowContextMap, wrapTableContextsStrict } from '../runtime/strict-fork.js';
 import { isAsyncIterable } from '../runtime/utils.js';
+import { selectResidualVariant, type KeyedResidual } from '../planner/analysis/key-filter.js';
 import { assertAnnouncedNonNull } from '../runtime/strict-representation.js';
 import { columnNeverNullOnRead } from '../vtab/capabilities.js';
 import type { RuntimeContext } from '../runtime/types.js';
@@ -329,11 +330,12 @@ export async function getBackingConnection(
  * scan reuses `T`'s transaction connection and reads this statement's pending writes
  * (reads-own-writes) — the synchronous analogue of
  * `database-assertions.ts:executeResidualPerTuple`. Shared by the residual-recompute
- * (`'gk'`) and prefix-delete (`'pk'`) arms.
+ * (`'gk'`) and prefix-delete (`'pk'`) arms. The tuple picks the residual's form
+ * ({@link selectResidualVariant}): the seekable one unless a key component is NULL.
  */
 export async function runResidual(
 	ctx: MaterializedViewManagerContext,
-	residualScheduler: Scheduler,
+	residual: KeyedResidual<Scheduler>,
 	bindParamPrefix: 'gk' | 'pk',
 	keyTuple: readonly SqlValue[],
 ): Promise<Row[]> {
@@ -341,7 +343,7 @@ export async function runResidual(
 	for (let i = 0; i < keyTuple.length; i++) {
 		params[`${bindParamPrefix}${i}`] = keyTuple[i];
 	}
-	return runScheduler(ctx, residualScheduler, params);
+	return runScheduler(ctx, selectResidualVariant(residual, keyTuple), params);
 }
 
 /**
