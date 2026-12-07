@@ -3053,7 +3053,8 @@ export class MemoryTableManager {
 	 * - FOREIGN KEY appends the constraint and runs the pragma-gated existing-row
 	 *   validation (engine-side enforcement needs no physical structure).
 	 * - CHECK appends the constraint (no physical structure; the existing-row scan is
-	 *   the ENGINE's, run pre-dispatch for every module — see
+	 *   the ENGINE's, run pre-dispatch for every module that does not declare
+	 *   `delegatesAddCheckValidation`, which memory never does — see
 	 *   `rejectCheckViolatedByExistingRows` in `runtime/emit/add-constraint.ts`); it
 	 *   routes here, rather than being applied catalog-only, so the module-cached
 	 *   schema stays in lock-step with the catalog and a later `DROP/RENAME CONSTRAINT`
@@ -3100,8 +3101,9 @@ export class MemoryTableManager {
 	/**
 	 * CHECK arm of {@link addConstraint}. Schema-only HERE: a CHECK has no covering
 	 * structure, and the existing-row validation is not the module's job — the engine
-	 * runs it pre-dispatch for every module (`rejectCheckViolatedByExistingRows` in
-	 * `runtime/emit/add-constraint.ts`), so by the time this arm runs the rows are known
+	 * runs it pre-dispatch for every module that does not declare
+	 * `delegatesAddCheckValidation`, which memory never does
+	 * (`rejectCheckViolatedByExistingRows` in `runtime/emit/add-constraint.ts`), so by the time this arm runs the rows are known
 	 * to conform (or the engine is restoring the constraint during an unwind, and does not
 	 * ask) and this just appends the constraint to the cached schema. Forward
 	 * enforcement is engine-side at INSERT/UPDATE plan time. Runs under the same latch /

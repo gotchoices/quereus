@@ -967,6 +967,9 @@ async function revalidateChecksOverRecreatedObjects(db: Database, schemaName: st
 			return recreatedObjectBrokeCheck(reaching, schemaName, e);
 		}
 		if (!judged) {
+			// NOTE: the mark survives a later failure of this apply and its unwind (the undo journal
+			// restores declarations, not state). Conservative: the CHECK only stops lifting; revisit
+			// if a delegating module's CHECKs going unverified after a failed apply is reported.
 			db.schemaManager._markConstraintsUnverified(reaching.table.schemaName, reaching.table.name, { checks: [reaching.check] });
 		}
 		await pace();
