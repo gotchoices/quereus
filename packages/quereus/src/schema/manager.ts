@@ -2,7 +2,7 @@ import { Schema, type SchemaKind } from './schema.js';
 import { normalizeCollationName } from '../util/comparison.js';
 import type { IntegrityAssertionSchema } from './assertion.js';
 import type { Database } from '../core/database.js';
-import type { TableSchema, RowConstraintSchema, IndexSchema, IndexColumnSchema, MutationContextDefinition, ForeignKeyConstraintSchema, UniqueConstraintSchema } from './table.js';
+import type { TableSchema, RowConstraintSchema, IndexSchema, IndexColumnSchema, MutationContextDefinition, ForeignKeyConstraintSchema, UniqueConstraintSchema, PrimaryKeyColumnDefinition } from './table.js';
 import type { FunctionSchema } from './function.js';
 import { MisuseError, quereusError, QuereusError, RelationNotFoundError } from '../common/errors.js';
 import { StatusCode, type SqlValue } from '../common/types.js';
@@ -29,7 +29,7 @@ import type * as AST from '../parser/ast.js';
 import { Parser } from '../parser/parser.js';
 import { traverseAst } from '../parser/visitor.js';
 import { findUnbuildableCall, isQueryBoundary, resolveCallSchema } from './declaration-calls.js';
-import { FunctionFlags } from '../common/constants.js';
+import { FunctionFlags, type ConflictResolution } from '../common/constants.js';
 import { assertAnnouncedTableIsRegistered, SchemaChangeNotifier } from './change-events.js';
 import { foreignKeyMarkPending, tableAfterMarkingUnverified, tableAfterVerificationChange, type ConstraintVerificationChange, type UnverifiedConstraintTargets } from './constraint-verification.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
@@ -2013,8 +2013,8 @@ export class SchemaManager {
 		tableName: string,
 	): {
 		columns: ColumnSchema[];
-		pkDefinition: ReadonlyArray<import('./table.js').PrimaryKeyColumnDefinition>;
-		pkDefaultConflict: import('../common/constants.js').ConflictResolution | undefined;
+		pkDefinition: ReadonlyArray<PrimaryKeyColumnDefinition>;
+		pkDefaultConflict: ConflictResolution | undefined;
 	} {
 		// Gate an explicit column COLLATE against this connection's collation registry
 		// (accepts a registered custom collation; rejects an unregistered name for every
