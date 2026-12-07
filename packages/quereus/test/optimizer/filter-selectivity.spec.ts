@@ -64,6 +64,20 @@ function rawFilter(db: Database, sql: string): FilterNode {
 	return f;
 }
 
+/**
+ * Keep a Filter over a set operation where it is. `set-operation-predicate-pushdown`
+ * would otherwise move a plain conjunct into the operands, where it is (correctly)
+ * stamped from that operand's own table. The shape these tests need — a Filter left
+ * above the set operation — is what that rule produces for every conjunct it declines.
+ */
+function keepFiltersAboveSetOperations(db: Database): void {
+	const prev = db.optimizer.tuning;
+	db.optimizer.updateTuning({
+		...prev,
+		disabledRules: new Set([...(prev.disabledRules ?? []), 'set-operation-predicate-pushdown']),
+	});
+}
+
 /** Optimize `sql` against the current schema and return the first FilterNode. */
 function optimizedFilter(db: Database, sql: string): FilterNode | undefined {
 	const plan = (db as unknown as { getPlan(s: string): PlanNode }).getPlan(sql);
@@ -660,6 +674,7 @@ describe('multi-relation filter selectivity (filter over a join)', () => {
 		// `z.cat` forwards the left branch's attribute id but carries rows from BOTH
 		// branches, so `o`'s statistics do not describe it. Attributing it anyway would
 		// stamp 1/ndv(o.cat) for a relation whose distribution is a blend.
+		keepFiltersAboveSetOperations(db);
 		const f = optimizedFilter(db,
 			"SELECT * FROM (SELECT id, cat FROM o UNION ALL SELECT id, cat FROM r) z WHERE z.cat = 'a'");
 		expect(f, 'expected a Filter over the set operation').to.not.be.undefined;
@@ -667,6 +682,7 @@ describe('multi-relation filter selectivity (filter over a join)', () => {
 	});
 
 	it('still estimates the base-table side of a join whose other side is a set operation', () => {
+		keepFiltersAboveSetOperations(db);
 		const plan = (db as unknown as { getPlan(s: string): PlanNode }).getPlan(
 			"SELECT * FROM o JOIN (SELECT id, cat FROM r UNION ALL SELECT id, cat FROM r) z ON z.id = o.id "
 			+ "WHERE o.cat = 'a' AND z.cat = 'x'");
@@ -1233,6 +1249,7 @@ describe('set-operation attribution survives the async-gather rewrite', () => {
 	afterEach(async () => { await db.close(); });
 
 	it('leaves a filter over a gathered union all unstamped', () => {
+		keepFiltersAboveSetOperations(db);
 		const plan = (db as unknown as { getPlan(s: string): PlanNode }).getPlan(
 			"SELECT * FROM (SELECT id, cat FROM o UNION ALL SELECT id, cat FROM r) z WHERE z.cat = 'a'");
 

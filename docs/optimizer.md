@@ -655,7 +655,7 @@ to propagate `readonly=false`.
 | Category | Mode | Why |
 |---|---|---|
 | `subquery/` (decorrelation, FK-empty / FK-trivial) | aware | Decorrelation changes execution cardinality; FK-empty / -trivial drop subtrees. |
-| `predicate/` (pushdown, aggregate-pushdown, fold-empty, contradiction, inference) | aware | Pushdown moves rows under a side-effect subtree; folds drop subtrees. |
+| `predicate/` (pushdown, aggregate-pushdown, join-pushdown, set-operation-pushdown, fold-empty, contradiction) | aware | Pushdown moves rows under a side-effect subtree; folds drop subtrees. |
 | `cache/` (mutating-subquery-cache, nested-loop-right-cache, scalar-subquery-cache, materialization-advisory, scalar-cse) | aware | Cache injection is a run-once memoize; CSE dedups scalar expressions. |
 | `join/` (greedy-commute, physical-selection, fanout, quickpick, join-elimination, lateral-asof) | mixed | Commute / build-probe swap / index-NL seek-side swap reorder; elimination drops; FanOut clusters concurrently. |
 | `parallel/` (async-gather union-all / zip-by-key, eager-prefetch-probe, fanout-batched) | aware | Concurrent drivers interleave per-branch writes. |

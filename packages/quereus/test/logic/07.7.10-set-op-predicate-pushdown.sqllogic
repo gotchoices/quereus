@@ -1,0 +1,138 @@
+-- 07.7.10-set-op-predicate-pushdown.sqllogic - a filter over a set operation
+-- returns the same rows whether or not the optimizer moves it into the operands
+--
+-- `rule-set-operation-predicate-pushdown` moves each admissible conjunct of a
+-- Filter over union / union all / intersect / except into BOTH operands, and
+-- `rule-predicate-pushdown` splits a Filter across a Project so the conjuncts on
+-- plain columns go below while those on computed columns stay above. Every
+-- expected result here is what the unfiltered query, filtered afterwards, returns.
+--
+-- Sections:
+--   1. The reported shape: a three-arm union all view with a lateral json_each
+--      and a computed column, filtered on both
+--   2. An arm whose column is an expression
+--   3. union (distinct) over keyed tables, filtered by key
+--   4. Collation disagreement between union all operands (must stay above)
+--   5. De-duplicating operators over a NOCASE column (must stay above)
+--
+-- The plan-shape guard for section 1 is in test/plan/predicate-pushdown.spec.ts.
+
+-- =============================================================================
+-- 1. Three-arm union all view with a lateral json_each.
+-- =============================================================================
+
+create table Solid (entity_id integer primary key, parameters text);
+create table Instance (entity_id integer primary key, prototype_id integer);
+create table Component (entity_id integer primary key, parameters text);
+
+create view EffectiveParameter as
+select d.entity_id as entity_id, json_extract(decl.value, '$.name') as name, json_extract(decl.value, '$.v') as v
+from (select s.entity_id as entity_id, s.parameters as parameters from Solid s
+      union all select i.entity_id, s.parameters from Instance i join Solid s on s.entity_id = i.prototype_id
+      union all select i.entity_id, c.parameters from Instance i join Component c on c.entity_id = i.prototype_id) d
+cross join lateral json_each(d.parameters) decl;
+
+insert into Solid values (1, '[{"name":"flow","v":1},{"name":"size","v":2}]'), (2, '[{"name":"flow","v":3}]');
+insert into Component values (5, '[{"name":"flow","v":5},{"name":"size","v":6}]');
+insert into Instance values (10, 1), (11, 2), (12, 5);
+
+-- A Solid row, an Instance of a Solid, an Instance of a Component.
+select v from EffectiveParameter where entity_id = 1 and name = 'flow';
+→ [{"v":1}]
+
+select v from EffectiveParameter where entity_id = 10 and name = 'flow';
+→ [{"v":1}]
+
+select v from EffectiveParameter where entity_id = 12 and name = 'size';
+→ [{"v":6}]
+
+-- A key no arm holds.
+select v from EffectiveParameter where entity_id = 99 and name = 'flow';
+→ []
+
+-- Only the computed column filtered: every arm contributes.
+select entity_id, v from EffectiveParameter where name = 'flow' order by entity_id;
+→ [{"entity_id":1,"v":1},{"entity_id":2,"v":3},{"entity_id":10,"v":1},{"entity_id":11,"v":3},{"entity_id":12,"v":5}]
+
+-- =============================================================================
+-- 2. An arm whose column is an expression: that arm keeps the filter above its
+-- select list; the other arms still receive it.
+-- =============================================================================
+
+select entity_id, parameters from (
+	select s.entity_id as entity_id, s.parameters as parameters from Solid s
+	union all select i.entity_id + 0, c.parameters from Instance i join Component c on c.entity_id = i.prototype_id
+) where entity_id = 12;
+→ [{"entity_id":12,"parameters":"[{\"name\":\"flow\",\"v\":5},{\"name\":\"size\",\"v\":6}]"}]
+
+select entity_id from (
+	select s.entity_id as entity_id from Solid s
+	union all select i.entity_id + 0 from Instance i
+) where entity_id in (2, 11) order by entity_id;
+→ [{"entity_id":2},{"entity_id":11}]
+
+-- =============================================================================
+-- 3. union (distinct) over keyed tables, filtered by key: an integer column
+-- compares by value, so the filter goes into both arms.
+-- =============================================================================
+
+create table ua (id integer primary key, v text);
+create table ub (id integer primary key, v text);
+insert into ua values (1, 'a'), (2, 'b');
+insert into ub values (2, 'b'), (3, 'c');
+
+select id, v from (select id, v from ua union select id, v from ub) where id = 2;
+→ [{"id":2,"v":"b"}]
+
+select id, v from (select id, v from ua union select id, v from ub) where id >= 2 order by id;
+→ [{"id":2,"v":"b"},{"id":3,"v":"c"}]
+
+-- =============================================================================
+-- 4. union all of a NOCASE column with a BINARY one. The filter was planned
+-- against the union's resolved collation; re-pointed at either operand's own
+-- column it would compare differently, so it stays above the union.
+-- =============================================================================
+
+create table nc (id integer primary key, x text collate nocase);
+create table bin_default (id integer primary key, x text);
+create table bin_declared (id integer primary key, x text collate binary);
+insert into nc values (1, 'ABC');
+insert into bin_default values (1, 'ABC'), (2, 'abc');
+insert into bin_declared values (1, 'ABC'), (2, 'abc');
+
+-- Declared NOCASE wins over a defaulted BINARY: the union column is NOCASE, so
+-- all three spellings match (pushed, the BINARY arm would drop its 'ABC').
+select x from (select x from nc union all select x from bin_default) where x = 'abc' order by x collate binary;
+→ [{"x":"ABC"},{"x":"ABC"},{"x":"abc"}]
+
+-- Two declared collations conflict: union all carries no collation forward, so
+-- the comparison is BINARY (pushed, the NOCASE arm would keep its 'ABC').
+select x from (select x from nc union all select x from bin_declared) where x = 'abc';
+→ [{"x":"abc"}]
+
+-- =============================================================================
+-- 5. union / except over a NOCASE column keep ONE representative of the rows
+-- they call equal. A filter that can tell 'ABC' from 'abc' must run after that
+-- choice, not before it.
+-- =============================================================================
+
+create table nl (id integer primary key, x text collate nocase);
+create table nr (id integer primary key, x text collate nocase);
+insert into nl values (1, 'ABC'), (2, 'abc');
+insert into nr values (1, 'abc'), (2, 'zzz');
+
+-- union keeps the left 'ABC'; filtering the arms first would keep the right 'abc'.
+select x from (select x from nl where id = 1 union select x from nr where id = 1) where x collate binary = 'abc';
+→ []
+
+-- except de-duplicates its left arm, keeping 'ABC' (id 1, read first); filtering
+-- the arm first would keep 'abc' (id 2).
+select x from (select x from nl except select x from nr where id = 2) where x collate binary = 'abc';
+→ []
+
+-- The same queries without the case-sensitive filter, for reference.
+select x from (select x from nl where id = 1 union select x from nr where id = 1);
+→ [{"x":"ABC"}]
+
+select x from (select x from nl except select x from nr where id = 2);
+→ [{"x":"ABC"}]

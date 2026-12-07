@@ -89,7 +89,7 @@ describe('Predicate push-down (supported-only fragments)', () => {
 /**
  * Regression guard for `bug-correlated-subquery-cannot-read-outer-computed-column`.
  *
- * `canPushAcrossProject` used to build the predicate's dependency set from its own
+ * `rule-predicate-pushdown`'s Project gate used to build the predicate's dependency set from its own
  * scalar tree only, stopping at relational children. A correlated reference inside
  * an `exists (...)` operand lives in exactly that relational subtree, so the set came
  * back empty and the Filter was pushed BELOW the Project that computes the column the

@@ -190,7 +190,7 @@ LimitOffset(limit ?, offset)
 
 ### Set operations and growth boundaries
 
-- `SetOperation` (`UNION`, `INTERSECT`, `EXCEPT`, `DIFF`) is excluded from the grow-retrieve structural pass. Sliding a `Retrieve` boundary across set operations can cause structural oscillation and provides little benefit to index-style modules. Predicate push-down into the branches remains supported via the supported-only policy.
+- `SetOperation` (`UNION`, `INTERSECT`, `EXCEPT`, `DIFF`) is excluded from the grow-retrieve structural pass. Sliding a `Retrieve` boundary across set operations can cause structural oscillation and provides little benefit to index-style modules. Predicates reach the branches through `rule-set-operation-predicate-pushdown`, which moves a Filter over the set operation into both operands, where the ordinary pushdown and supported-only policy take over.
 
 ### Physicalization invariant
 

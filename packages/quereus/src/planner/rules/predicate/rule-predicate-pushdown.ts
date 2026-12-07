@@ -1,15 +1,16 @@
 /**
  * Rule: Predicate Pushdown (characteristic-driven)
  *
- * Goal: Move Filter predicates downward across safe commuting nodes (Sort, Distinct, eligible Project)
+ * Goal: Move Filter predicates downward across safe commuting nodes (Sort, Distinct, Alias, Project)
  * and into the Retrieve pipeline boundary so modules can execute or exploit them.
  *
  * Safe moves implemented now:
  * - Across Sort: always safe (ordering unaffected by selection)
  * - Across Distinct: safe for selection predicates (commute)
  * - Across Alias: safe because AliasNode only renames relationName; attribute IDs are unchanged
- * - Across Project: only if predicate references attribute IDs available below the Project source
- *   (we verify attribute-id coverage), and we keep predicate unchanged (IDs preserved by design)
+ * - Across Project: per conjunct — a conjunct whose attribute ids all exist below the Project
+ *   moves below it unchanged (ids are preserved by design); a conjunct reading a computed
+ *   column (or an outer id) stays in a residual Filter above
  * - Into Retrieve: wrap Retrieve.source with a Filter — EXCEPT when the Retrieve already
  *   carries an index-style moduleCtx (see the guard in tryPushDown), because that access
  *   path is already committed and `Retrieve.source` is no longer read at physicalization
@@ -18,11 +19,11 @@
  * - Across Limit/Offset (changes semantics)
  * - Across Aggregate/Window (requires deeper analysis)
  *
- * Join is handled by a SEPARATE rule — `rule-join-predicate-pushdown` — because
- * the join case is "split a predicate and distribute the parts per side", not
- * "slide one Filter past one commuting node". It registers just ahead of this
- * rule, so a conjunct it drops onto a join branch is picked up here and carried
- * across that branch's Alias / into its Retrieve.
+ * Join and set operations are handled by SEPARATE rules — `rule-join-predicate-pushdown`
+ * and `rule-set-operation-predicate-pushdown` — because those cases are "split a
+ * predicate and distribute the parts per input", not "slide one Filter past one
+ * commuting node". A conjunct either rule drops onto a branch is picked up here and
+ * carried across that branch's Alias / Project / into its Retrieve.
  */
 
 import { createLogger } from '../../../common/logger.js';
@@ -41,6 +42,7 @@ import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import type { ScalarPlanNode } from '../../nodes/plan-node.js';
 import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
 import { collectPredicateAttributeIds } from '../../analysis/predicate-dependencies.js';
+import { splitConjuncts, combineConjuncts } from '../../analysis/predicate-conjuncts.js';
 import { collectBindingsInExpr } from '../../analysis/binding-collector.js';
 import { extractConstraints, createTableInfoFromNode } from '../../analysis/constraint-extractor.js';
 import { isIndexStyleContext } from '../shared/index-style-context.js';
@@ -132,46 +134,58 @@ function tryPushDown(child: RelationalPlanNode, predicate: ScalarPlanNode, scope
 		return new DistinctNode(child.scope, newUnder);
 	}
 
-	// Across eligible Project
+	// Across Project: the conjuncts that read only the Project's input go below
 	if (child instanceof ProjectNode) {
-		if (canPushAcrossProject(child, predicate)) {
-			log('Pushing predicate below Project (eligible)');
-			const under = child.source;
-			const newUnder = new FilterNode(under.scope, under, predicate);
-			// Rebuild Project with same projections over the filtered source,
-			// preserving the original attribute IDs — a computed projection would
-			// otherwise be assigned a fresh attribute ID, stranding upstream
-			// column references that still point at the old one.
-			return new ProjectNode(child.scope, newUnder, child.projections, undefined, child.getAttributes(), child.preserveInputColumns);
-		}
-		return null;
+		return pushAcrossProject(child, predicate, scope);
 	}
 
 	// Default: do not push across other nodes
 	return null;
 }
 
-function canPushAcrossProject(project: ProjectNode, predicate: ScalarPlanNode): boolean {
-	// If project preserves input columns and all predicate-attested attributes exist below, it's safe.
+/**
+ * Split `predicate` across `project`: each conjunct whose dependencies all exist
+ * below the Project moves into a Filter over its source; the rest stays in a
+ * residual Filter above. Null when no conjunct can move. A residual re-visited
+ * over the rebuilt Project finds nothing movable, which terminates the rule.
+ */
+function pushAcrossProject(project: ProjectNode, predicate: ScalarPlanNode, scope: Scope): PlanNode | null {
+	const sourceAttrIds = new Set(project.source.getAttributes().map(a => a.id));
+	const pushable: ScalarPlanNode[] = [];
+	const residual: ScalarPlanNode[] = [];
+	for (const conjunct of splitConjuncts(predicate)) {
+		(readsOnlyProjectInput(conjunct, sourceAttrIds) ? pushable : residual).push(conjunct);
+	}
+	if (pushable.length === 0) return null;
+
+	log('Pushing %d/%d conjunct(s) below Project', pushable.length, pushable.length + residual.length);
+	const under = project.source;
+	const newUnder = new FilterNode(under.scope, under, combineConjuncts(pushable)!);
+	// Rebuild Project with same projections over the filtered source,
+	// preserving the original attribute IDs — a computed projection would
+	// otherwise be assigned a fresh attribute ID, stranding upstream
+	// column references that still point at the old one.
+	const newProject = new ProjectNode(project.scope, newUnder, project.projections, undefined, project.getAttributes(), project.preserveInputColumns);
+	if (residual.length === 0) return newProject;
+	return new FilterNode(scope, newProject, combineConjuncts(residual)!);
+}
+
+function readsOnlyProjectInput(conjunct: ScalarPlanNode, sourceAttrIds: ReadonlySet<number>): boolean {
 	// The dependency set spans sub-query operands too: a correlated reference inside
 	// `exists (…)` reads an outer attribute exactly like a top-level one does, and pushing
-	// below the Project that mints it strands it at runtime.
+	// below the Project that mints it strands it at runtime. A conjunct with no column
+	// reference at all (`:p > 0`) passes vacuously.
 	// NOTE: this refuses one case it could allow — a correlation onto a GRANDPARENT scope's
 	// attribute, which the Project neither produces nor consumes, so the push would be safe.
 	// It is refused because the gate's rule is "must exist below", and an outer-scope id does
 	// not. Buying it back means distinguishing "outer-scope id" from "id this Project defines",
 	// e.g. by testing membership in the Project's own output attributes first.
 	// NOTE: a column the Project repeats (`select id as x, id as y`) gets a fresh id at its
-	// second position (`uniqueOutputId`), so a predicate on `y` is refused here although it
+	// second position (`uniqueOutputId`), so a conjunct on `y` is refused here although it
 	// reads one source column. If that shape ever matters, map the fresh id back to its
 	// projection's column reference before the check.
-	const sourceAttrIds = new Set(project.source.getAttributes().map(a => a.id));
-	const referenced = collectPredicateAttributeIds(predicate);
-	for (const id of referenced) {
+	for (const id of collectPredicateAttributeIds(conjunct)) {
 		if (!sourceAttrIds.has(id)) return false;
 	}
 	return true;
 }
-
-
-

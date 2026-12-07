@@ -14,6 +14,7 @@ import { PlanNode, type RelationalPlanNode } from '../../src/planner/nodes/plan-
 import { FilterNode } from '../../src/planner/nodes/filter.js';
 import { ProjectNode } from '../../src/planner/nodes/project-node.js';
 import { CTEReferenceNode } from '../../src/planner/nodes/cte-reference-node.js';
+import { SetOperationNode } from '../../src/planner/nodes/set-operation-node.js';
 import { collectColumnOrigins, type ColumnOrigin, type RelationInstance } from '../../src/planner/util/column-origins.js';
 import type { TableSchema } from '../../src/schema/table.js';
 
@@ -160,10 +161,10 @@ describe('collectColumnOrigins', () => {
 		// A set operation forwards its LEFT branch's attribute ids while carrying rows
 		// from both branches, so those ids describe no single base-table column.
 		const plan = optimized(db, "select * from (select id, cat from o union all select id, cat from r) z where z.cat = 'a'");
-		const filter = findFirst(plan, FilterNode);
-		expect(filter, 'expected a Filter over the set operation').to.not.be.undefined;
+		const setOp = findFirst(plan, SetOperationNode);
+		expect(setOp, 'expected a set operation').to.not.be.undefined;
 
-		expect(collectColumnOrigins(filter!.source).size).to.equal(0);
+		expect(collectColumnOrigins(setOp!).size).to.equal(0);
 	});
 
 	it('attributes the base-table side of a join whose other side is a set operation', () => {

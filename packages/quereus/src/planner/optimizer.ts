@@ -29,6 +29,7 @@ import { ruleGrowRetrieve } from './rules/retrieve/rule-grow-retrieve.js';
 import { rulePredicatePushdown } from './rules/predicate/rule-predicate-pushdown.js';
 import { ruleAggregatePredicatePushdown } from './rules/predicate/rule-aggregate-predicate-pushdown.js';
 import { ruleJoinPredicatePushdown } from './rules/predicate/rule-join-predicate-pushdown.js';
+import { ruleSetOperationPredicatePushdown } from './rules/predicate/rule-set-operation-predicate-pushdown.js';
 import { ruleFilterMerge } from './rules/predicate/rule-filter-merge.js';
 import { rulePredicateInferenceEquivalence } from './rules/predicate/rule-predicate-inference-equivalence.js';
 import { ruleSargableRangeRewrite } from './rules/predicate/rule-sargable-range-rewrite.js';
@@ -310,9 +311,27 @@ export const RULE_MANIFEST: readonly RuleManifestEntry[] = [
 		nodeType: PlanNodeType.Filter,
 		phase: 'rewrite',
 		fn: rulePredicatePushdown,
-		// Slides Filter past Sort/Distinct/Project/Alias/Retrieve, changing
-		// which rows reach the layer below — refuses when the immediate child
-		// subtree carries a write.
+		// Slides Filter past Sort/Distinct/Alias/Retrieve, and splits it across a
+		// Project (conjuncts on the Project's input go below), changing which rows
+		// reach the layer below — refuses when the immediate child subtree
+		// carries a write.
+		sideEffectMode: 'aware',
+	},
+
+	// Set-operation predicate pushdown: moves each admissible conjunct of a Filter
+	// over a union / union all / intersect / except into BOTH operands (re-pointed
+	// onto the right operand's columns); `predicate-pushdown` then carries each
+	// operand's Filter down its arm. Declines a conjunct whose operand column types
+	// disagree with the set's resolved type, and — for the de-duplicating operators —
+	// one reading a column the set comparator does not compare by value identity.
+	{
+		pass: PassId.Structural,
+		id: 'set-operation-predicate-pushdown',
+		nodeType: PlanNodeType.Filter,
+		phase: 'rewrite',
+		fn: ruleSetOperationPredicatePushdown,
+		// Moves Filter conjuncts below a set operation, changing which rows reach
+		// each operand. Refuses when the set operation's subtree carries a write.
 		sideEffectMode: 'aware',
 	},
 

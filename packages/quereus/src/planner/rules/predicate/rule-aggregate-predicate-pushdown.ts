@@ -16,8 +16,7 @@
  */
 
 import { createLogger } from '../../../common/logger.js';
-import type { PlanNode, RelationalPlanNode, ScalarPlanNode, Attribute } from '../../nodes/plan-node.js';
-import { isRelationalNode } from '../../nodes/plan-node.js';
+import type { PlanNode, RelationalPlanNode, ScalarPlanNode } from '../../nodes/plan-node.js';
 import type { OptContext } from '../../framework/context.js';
 import { PlanNodeType } from '../../nodes/plan-node-type.js';
 import { FilterNode } from '../../nodes/filter.js';
@@ -28,6 +27,7 @@ import { ColumnReferenceNode } from '../../nodes/reference.js';
 import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
 import { collectPredicateDependencies } from '../../analysis/predicate-dependencies.js';
 import { splitConjuncts, combineConjuncts } from '../../analysis/predicate-conjuncts.js';
+import { remapColumnRefs, type ColumnRefTarget } from '../../analysis/remap-column-refs.js';
 import { computeClosure } from '../../util/fd-utils.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 
@@ -66,17 +66,16 @@ export function ruleAggregatePredicatePushdown(node: PlanNode, _context: OptCont
 	// Build the output → source mapping for bare-column GROUP BYs. Aggregate
 	// output columns (indices ≥ groupCount) have no source mapping. Non-column
 	// GROUP BY expressions (`group_${i}`) also have no source mapping.
-	const outputToSource = new Map<number, { sourceAttrId: number; sourceColIdx: number }>();
+	const outputToSource = new Map<number, ColumnRefTarget>();
 	const groupByOutputIndices = new Set<number>();
 
 	for (let i = 0; i < agg.groupBy.length; i++) {
 		const gbExpr = agg.groupBy[i];
 		if (!(gbExpr instanceof ColumnReferenceNode)) continue;
 		const outAttrId = aggAttrs[i].id;
-		const srcAttrId = gbExpr.attributeId;
-		const srcIdx = agg.source.getAttributeIndex().get(srcAttrId) ?? -1;
+		const srcIdx = agg.source.getAttributeIndex().get(gbExpr.attributeId) ?? -1;
 		if (srcIdx < 0) continue;
-		outputToSource.set(outAttrId, { sourceAttrId: srcAttrId, sourceColIdx: srcIdx });
+		outputToSource.set(outAttrId, { attr: sourceAttrs[srcIdx], columnIndex: srcIdx });
 		groupByOutputIndices.add(i);
 	}
 
@@ -113,7 +112,7 @@ export function ruleAggregatePredicatePushdown(node: PlanNode, _context: OptCont
 	if (pushable.length === 0) return null;
 
 	// Rewrite pushable conjuncts: rebind output column refs to source ones.
-	const rewrittenPushable = pushable.map(c => rewriteOutputToSource(c, outputToSource, sourceAttrs));
+	const rewrittenPushable = pushable.map(c => remapColumnRefs(c, outputToSource));
 	const pushedPredicate = combineConjuncts(rewrittenPushable)!;
 
 	const newSource = new FilterNode(agg.source.scope, agg.source, pushedPredicate);
@@ -133,7 +132,7 @@ export function ruleAggregatePredicatePushdown(node: PlanNode, _context: OptCont
 function isConjunctPushable(
 	conj: ScalarPlanNode,
 	outAttrIdToIndex: ReadonlyMap<number, number>,
-	outputToSource: ReadonlyMap<number, { sourceAttrId: number; sourceColIdx: number }>,
+	outputToSource: ReadonlyMap<number, ColumnRefTarget>,
 	pushableOutputIndices: ReadonlySet<number>,
 ): boolean {
 	const { direct, correlated } = collectPredicateDependencies(conj);
@@ -144,7 +143,7 @@ function isConjunctPushable(
 	// carries the correlated reference below the aggregate that defines the attribute
 	// it reads, and the query dies with "No row context found for column …".
 	// NOTE: this refuses a correlation onto a pushable GROUP BY column, which would in
-	// principle be legal. Buying it back means teaching `rewriteOutputToSource` to
+	// principle be legal. Buying it back means teaching `remapColumnRefs` to
 	// descend into relational children — it currently skips them, so the reference
 	// inside the sub-query would keep pointing at the aggregate's OUTPUT attribute id
 	// while the rest of the conjunct is rewritten onto source ids. See `remapOuterRefs`
@@ -165,42 +164,6 @@ function isConjunctPushable(
 		if (!outputToSource.has(attrId)) return false;
 	}
 	return true;
-}
-
-function rewriteOutputToSource(
-	expr: ScalarPlanNode,
-	outputToSource: ReadonlyMap<number, { sourceAttrId: number; sourceColIdx: number }>,
-	sourceAttrs: readonly Attribute[],
-): ScalarPlanNode {
-	if (expr instanceof ColumnReferenceNode) {
-		const mapping = outputToSource.get(expr.attributeId);
-		if (mapping === undefined) return expr;
-		const srcAttr = sourceAttrs.find(a => a.id === mapping.sourceAttrId);
-		// `sourceAttrs` was indexed against to build `outputToSource`; the lookup must hit.
-		if (!srcAttr) return expr;
-		return new ColumnReferenceNode(
-			expr.scope,
-			expr.expression,
-			srcAttr.type,
-			mapping.sourceAttrId,
-			mapping.sourceColIdx,
-		);
-	}
-	const children = expr.getChildren();
-	if (children.length === 0) return expr;
-	const newChildren: PlanNode[] = [];
-	let changed = false;
-	for (const c of children) {
-		if (isRelationalNode(c)) {
-			newChildren.push(c);
-			continue;
-		}
-		const replaced = rewriteOutputToSource(c as ScalarPlanNode, outputToSource, sourceAttrs);
-		newChildren.push(replaced);
-		if (replaced !== c) changed = true;
-	}
-	if (!changed) return expr;
-	return expr.withChildren(newChildren) as ScalarPlanNode;
 }
 
 function rebuildAggregate(agg: AnyAggregate, newSource: RelationalPlanNode): AnyAggregate {

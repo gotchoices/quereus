@@ -92,4 +92,38 @@ describe('Plan shape: predicate pushdown', () => {
 			}
 		});
 	});
+
+	describe('predicate pushed through a union all view with a computed column', () => {
+		beforeEach(async () => {
+			await db.exec("create table Solid (entity_id integer primary key, parameters text) using memory");
+			await db.exec("create table Instance (entity_id integer primary key, prototype_id integer) using memory");
+			await db.exec("create table Component (entity_id integer primary key, parameters text) using memory");
+			await db.exec(`create view EP as
+				select d.entity_id as entity_id, json_extract(decl.value, '$.name') as name, decl.value as value
+				from (select s.entity_id as entity_id, s.parameters as parameters from Solid s
+					union all select i.entity_id, s.parameters from Instance i join Solid s on s.entity_id = i.prototype_id
+					union all select i.entity_id, c.parameters from Instance i join Component c on c.entity_id = i.prototype_id) d
+				cross join lateral json_each(d.parameters) decl`);
+			await db.exec(`insert into Solid values (1, '[{"name":"flow","v":1},{"name":"size","v":2}]'), (2, '[{"name":"flow","v":3}]')`);
+			await db.exec(`insert into Component values (5, '[{"name":"flow","v":5}]')`);
+			await db.exec("insert into Instance values (10, 1), (11, 2), (12, 5)");
+		});
+
+		const q = "select value from EP where entity_id = :id and name = 'flow'";
+
+		it('seeks every table instead of scanning each arm', async () => {
+			const rows = await planRows(db, q);
+			const access = rows.filter(r => r.op === 'SEQSCAN' || r.op === 'INDEXSCAN' || r.op === 'INDEXSEEK');
+			expect(access.map(r => r.op), JSON.stringify(rows.map(r => `${r.op} ${r.object_name ?? ''}`)))
+				.to.satisfy((ops: string[]) => ops.every(op => op === 'INDEXSEEK'));
+			const sought = new Set(access.map(r => (r.object_name ?? '').toLowerCase().replace(/^main\./, '')));
+			expect([...sought].sort()).to.deep.equal(['component', 'instance', 'solid']);
+		});
+
+		it('returns the filtered rows', async () => {
+			const results: unknown[] = [];
+			for await (const r of db.eval(q, { id: 10 })) results.push(JSON.parse(String(r.value)));
+			expect(results).to.deep.equal([{ name: 'flow', v: 1 }]);
+		});
+	});
 });
