@@ -559,8 +559,7 @@ rewriting its inherited logical keys.
 - doc: [Functional Dependencies § Inclusion Dependency Tracking](optimizer-fd.md#inclusion-dependency-tracking)
 
 A declared foreign key is an inclusion dependency only when `foreignKeyTrusted` holds: the
-key is not marked `unverified`, and neither side's owning module declares
-`permitsOrphanedForeignKeyRows`. Both producers — `lookupCoveringFK` and
+key is not marked `unverified`. Both producers — `lookupCoveringFK` and
 `seedTableForeignKeyInds` — skip any other key, so no consumer (INNER join elimination, the
 semi/anti-join FK folds, `atMostOne-inner` fan-out, the coverage prover's no-row-loss
 obligation) concludes existence from it. The at-most-one claim (`checkFkPkAlignment`) is

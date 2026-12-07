@@ -932,11 +932,11 @@ function compileDecompositionBody(
  * multiple mandatory members produce distinct INDs (same `cols` = anchor key,
  * different `target.relationId`), so dedup is unaffected.
  *
- * NOT gated by `permitsOrphanedForeignKeyRows` (OPT-059): these INDs assert
- * `anchor.key ⊆ member.key` from the mapping advertisement's
+ * NOT gated by foreign-key verification state (`foreignKeyTrusted`, OPT-059):
+ * these INDs assert `anchor.key ⊆ member.key` from the mapping advertisement's
  * `presence: 'mandatory'` declaration — a different promise from a different
- * declarant than a declared SQL foreign key, so the FK-trust capability gate
- * deliberately does not apply here.
+ * declarant than a declared SQL foreign key, so the FK trust gate deliberately
+ * does not apply here.
  */
 function computeExistenceAnchorInds(
 	advertisement: MappingAdvertisement,

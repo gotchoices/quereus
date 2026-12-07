@@ -84,16 +84,15 @@
  * only because Quereus *enforces* referential integrity: `pragma foreign_keys`
  * defaults on, and the optimizer treats a declared FK as a hard inclusion
  * dependency (`child.fk ⊆ parent.pk` — see `util/ind-utils.ts`) — unless the FK
- * is marked unverified or either side's owning vtab module declares the
- * `permitsOrphanedForeignKeyRows` capability (`foreignKeyTrusted`, invariant
- * OPT-059), in which case both FK-existence producers (`lookupCoveringFK` and
+ * is marked unverified (`foreignKeyTrusted`, invariant OPT-059), in which case
+ * both FK-existence producers (`lookupCoveringFK` and
  * `seedTableForeignKeyInds`) skip it and this prover's IND-derived and
  * structural paths both decline. The INNER
  * branch of `rule-join-elimination` relies on exactly the same gated invariant
  * to drop an FK→PK join, so admitting the same shape here introduces no *new*
- * assumption; the residual exposure — orphans inserted with `pragma
- * foreign_keys` off on a non-declaring backend — remains a global optimizer
- * assumption, not one this prover owns.
+ * assumption; the residual exposure — orphans a module stores without marking
+ * the foreign key unverified — remains a global optimizer assumption, not one
+ * this prover owns.
  *
  * **NOT the `extractBindings` `'row'` classification.** A tempting-but-wrong
  * signal is the binding extractor's `'row'` class (`binding-extractor.ts`,

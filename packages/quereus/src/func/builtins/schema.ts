@@ -344,7 +344,7 @@ export const foreignKeyInfoFunc = createIntegratedTableValuedFunction(
 			// child's own schema, matching how enforcement resolves the parent.
 			const parentTable = db._findTable(fk.referencedTable, fk.referencedSchema ?? table.schemaName);
 			const toColNames = resolveForeignKeyParentColumnNames(fk, parentTable);
-			const verified = foreignKeyTrusted(table, fk, parentTable) ? 1 : 0;
+			const verified = foreignKeyTrusted(fk) ? 1 : 0;
 
 			for (let seq = 0; seq < fk.columns.length; seq++) {
 				const fromCol = table.columns[fk.columns[seq]];

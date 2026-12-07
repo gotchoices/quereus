@@ -466,8 +466,8 @@ function recognizeSubqueryBranch(
  *     by the caller's row/product guards in both cases.
  *
  * Aligned INNER lookups that fail the at-most-one *existence* proof (nullable
- * FK, non-row-preserving path, or a covering FK the trust gate skips — an
- * unverified FK or the `permitsOrphanedForeignKeyRows` capability, OPT-059) fall through
+ * FK, non-row-preserving path, or a covering FK the trust gate skips because it
+ * is marked unverified, OPT-059) fall through
  * to the `cross` path rather than bailing: `cross` is sound for an inner join
  * (inner-drop on an empty branch is exactly inner-join semantics), so only the
  * at-most-one cardinality claim is lost, and `crossGuardsPass` still gates the
@@ -547,7 +547,7 @@ function recognizeBranch(
 			}
 			// Fall through to the cross path — `cross` is sound for an inner join;
 			// only the at-most-one cardinality claim is lost (nullable FK,
-			// non-row-preserving path, or capability-gated FK — OPT-059), and
+			// non-row-preserving path, or unverified FK — OPT-059), and
 			// `crossGuardsPass` still gates the fan-out.
 		}
 		// An aligned `cross` join type (unusual: a cross join carrying an

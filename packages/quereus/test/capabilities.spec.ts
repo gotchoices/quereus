@@ -341,23 +341,27 @@ describe('Module Capabilities', () => {
 	});
 
 	it('registration refuses a module that sets a retired capability, naming its replacement', () => {
-		const declaring = (value: boolean): MemoryTableModule => {
+		const declaring = (key: string, value: boolean): MemoryTableModule => {
 			const declared = new MemoryTableModule();
-			const caps = { ...declared.getCapabilities(), permitsGrandfatheredCheckViolators: value };
+			const caps = { ...declared.getCapabilities(), [key]: value };
 			declared.getCapabilities = () => caps;
 			return declared;
 		};
-		let caught: unknown;
-		try {
-			db.registerModule('retired', declaring(true));
-		} catch (e) {
-			caught = e;
-		}
+		const refusal = (key: string): Error | undefined => {
+			try {
+				db.registerModule('retired', declaring(key, true));
+			} catch (e) {
+				return e as Error;
+			}
+			return undefined;
+		};
+		const caught = refusal('permitsGrandfatheredCheckViolators');
 		expect(caught).to.be.instanceOf(MisuseError);
-		expect((caught as Error).message).to.include('permitsGrandfatheredCheckViolators').and.include('delegatesAddCheckValidation');
+		expect(caught!.message).to.include('permitsGrandfatheredCheckViolators').and.include('delegatesAddCheckValidation');
 		expect(db.schemaManager.getModule('retired'), 'nothing registered').to.be.undefined;
+		expect(refusal('permitsOrphanedForeignKeyRows')?.message).to.include('permitsOrphanedForeignKeyRows').and.include('getReferencingForeignKeys');
 
-		db.registerModule('retired', declaring(false));
+		db.registerModule('retired', declaring('permitsGrandfatheredCheckViolators', false));
 		expect(db.schemaManager.getModule('retired')).to.not.be.undefined;
 	});
 });

@@ -208,12 +208,11 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 		// construction) no INDs are seeded.
 		//
 		// Seeds only for a trusted FK (`foreignKeyTrusted`): skipped when the FK
-		// is marked unverified, or either side's owning module declares the
-		// `permitsOrphanedForeignKeyRows` capability — the child rows may then
-		// include ones no parent matches, so the FK is not an inclusion dependency
-		// (invariant OPT-059). The gate lives centrally in `seedTableForeignKeyInds`;
-		// the node's own module reference is passed explicitly (it is resolved at
-		// construction, independent of the schema — same as the CHECK gate above).
+		// is marked unverified — the child rows may then include ones no parent
+		// matches, so the FK is not an inclusion dependency (invariant OPT-059).
+		// The gate lives centrally in `seedTableForeignKeyInds`; the node's own
+		// module reference is passed explicitly for the FK-nullability bit (it is
+		// resolved at construction, independent of the schema).
 		let inds: ReadonlyArray<InclusionDependency> = [];
 		if (this.schemaManager !== undefined) {
 			const sm = this.schemaManager;
