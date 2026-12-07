@@ -1,0 +1,48 @@
+-- A lateral table function whose argument holds a scalar subquery that reads the outer row.
+-- The subquery makes the function's sub-program async, and rewriting the subquery must not
+-- change the function's output column ids.
+
+create table Entity (id integer primary key);
+create table Instance (entity_id integer primary key, prototype_id integer);
+create table Solid (entity_id integer primary key, parameters text);
+insert into Entity values (1), (2), (3);
+insert into Solid values (1, '[10,11]'), (5, '[50]');
+insert into Instance values (2, 5);
+
+-- One correlated subquery
+select e.id, d.value from Entity e
+cross join lateral json_each(coalesce((select s.parameters from Solid s where s.entity_id = e.id), '[]')) d
+order by e.id, d.value;
+→ [{"id":1,"value":10},{"id":1,"value":11}]
+
+-- A correlated subquery with a join inside, under `join lateral ... on 1`
+select e.id, d.value from Entity e
+join lateral json_each(coalesce((select s.parameters from Instance i join Solid s on s.entity_id = i.prototype_id where i.entity_id = e.id), '[]')) d on 1
+order by e.id, d.value;
+→ [{"id":2,"value":50}]
+
+-- Two correlated subqueries, inside a view
+create view V as
+select e.id, d.value from Entity e
+cross join lateral json_each(coalesce(
+	(select s.parameters from Solid s where s.entity_id = e.id),
+	(select s.parameters from Instance i join Solid s on s.entity_id = i.prototype_id where i.entity_id = e.id),
+	'[]')) d;
+
+select * from V order by id, value;
+→ [{"id":1,"value":10},{"id":1,"value":11},{"id":2,"value":50}]
+
+select * from V where id = 2;
+→ [{"id":2,"value":50}]
+
+-- After a left join
+select e.id, d.value from Entity e
+left join Instance i on i.entity_id = e.id
+cross join lateral json_each(coalesce((select s.parameters from Solid s where s.entity_id = e.id), '[]')) d
+order by e.id, d.value;
+→ [{"id":1,"value":10},{"id":1,"value":11}]
+
+drop view V;
+drop table Entity;
+drop table Instance;
+drop table Solid;

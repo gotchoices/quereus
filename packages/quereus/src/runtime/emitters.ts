@@ -1,13 +1,14 @@
 import { QuereusError } from "../common/errors.js";
-import type { PlanNode } from "../planner/nodes/plan-node.js";
+import { isRelationalNode, type PlanNode } from "../planner/nodes/plan-node.js";
 import type { PlanNodeType } from "../planner/nodes/plan-node-type.js";
 import type { Instruction, InstructionRun, RuntimeContext } from "./types.js";
-import { StatusCode, type OutputValue, type Row, type RuntimeValue } from '../common/types.js';
+import { StatusCode, type OutputValue, type Row, type RuntimeValue, type SubProgram } from '../common/types.js';
 import { createLogger } from '../common/logger.js';
 import { Scheduler } from "./scheduler.js";
 import type { EmissionContext } from "./emission-context.js";
 import { isAsyncIterable } from "./utils.js";
 import { tryFuseScalar } from "./scalar-fusion.js";
+import { flattenPromisedIterable } from "./async-util.js";
 
 const log = createLogger('emitters');
 
@@ -133,11 +134,14 @@ export function emitPlanNode(plan: PlanNode, ctx: EmissionContext): Instruction 
  * This enables the scheduler to create separate programs for functions and pass them
  * as callbacks to other instructions.
  */
-export function emitCall(root: Instruction): Instruction {
+export function emitCall(root: Instruction, relational = false): Instruction {
 	const program = new Scheduler(root);
+	const callback: SubProgram = relational
+		? (innerCtx) => runRelationalProgram(program, innerCtx)
+		: (innerCtx) => program.run(innerCtx);
 
 	function run(_ctx: RuntimeContext): OutputValue {
-		return (innerCtx: RuntimeContext) => program.run(innerCtx);
+		return callback;
 	}
 
 	return {
@@ -146,6 +150,18 @@ export function emitCall(root: Instruction): Instruction {
 		note: `callback(${root.note})`,
 		programs: [program]
 	};
+}
+
+/**
+ * Runs a relational sub-program and guarantees an `AsyncIterable` back, so every consumer
+ * can `for await` the callback result. The program still runs eagerly here, while the
+ * caller's row slots are set; only a program that went async is wrapped, keeping the
+ * synchronous path allocation-free.
+ */
+function runRelationalProgram(program: Scheduler, ctx: RuntimeContext): OutputValue {
+	const result = program.run(ctx);
+	// A relational plan's root yields rows, so the settled value is an AsyncIterable<Row>.
+	return result instanceof Promise ? flattenPromisedIterable(result as Promise<AsyncIterable<Row>>) : result;
 }
 
 /**
@@ -161,10 +177,12 @@ export function emitCall(root: Instruction): Instruction {
  * asynchronous function calls, async literals, over-deep trees) falls back to the
  * sub-program path unchanged.
  *
- * A fused instruction returns the SAME closure on every invocation, where `emitCall`
- * allocates a fresh arrow each time; nothing keys on sub-program function identity
- * (verified across the runtime emitters), and identity per emit site is strictly
- * more stable than identity per invocation.
+ * Both paths return the SAME closure on every invocation (one per emit site); nothing
+ * keys on sub-program function identity (verified across the runtime emitters).
+ *
+ * A relational plan's callback always returns an `AsyncIterable<Row>`, even when an
+ * instruction inside the sub-program is async (see `runRelationalProgram`), so consumers
+ * may `for await` it directly. Scalar callbacks return `MaybePromise<SqlValue>` as before.
  *
  * NOTE: the three *debug introspection* surfaces emit unfused, but the two *observation*
  * surfaces that run a normal statement do not — `runtime_stats` metrics and a db-level
@@ -182,7 +200,7 @@ export function emitCallFromPlan(plan: PlanNode, emissionCtx: EmissionContext): 
 		}
 	}
 	const instruction = emitPlanNode(plan, emissionCtx);
-	return emitCall(instruction);
+	return emitCall(instruction, isRelationalNode(plan));
 }
 
 /**

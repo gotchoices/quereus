@@ -39,6 +39,19 @@ export function resolveMaybe<T, R>(value: MaybePromise<T>, fn: (v: T) => R): May
 }
 
 /**
+ * Present a pending row stream as a plain `AsyncIterable`.
+ *
+ * A relational sub-program normally returns its rows synchronously, but when any
+ * instruction inside it is async (a correlated scalar subquery in a table function's
+ * argument, say) the scheduler finishes on its async loop and hands back
+ * `Promise<AsyncIterable>`. Consumers `for await` the callback result directly, so the
+ * promise is awaited inside the generator; the work behind it already started eagerly.
+ */
+export async function* flattenPromisedIterable<T>(pending: Promise<AsyncIterable<T>>): AsyncIterable<T> {
+	yield* await pending;
+}
+
+/**
  * Transform rows using a mapping function
  */
 export async function* mapRows<T extends Row, R>(

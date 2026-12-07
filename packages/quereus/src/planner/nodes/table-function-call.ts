@@ -41,11 +41,16 @@ export class TableFunctionCallNode extends PlanNode implements RelationalPlanNod
     public readonly operands: readonly ScalarPlanNode[],
     public readonly alias?: string,
     public readonly aliasColumns?: readonly string[],
-    estimatedCostOverride?: number
+    estimatedCostOverride?: number,
+    /** Reused by `withChildren` so an operand rewrite keeps every output attribute id (OPT-012). */
+    predefinedAttributes?: readonly Attribute[]
   ) {
     super(scope, estimatedCostOverride ?? 1); // Default cost for function calls
 
     this.attributesCache = new Cached(() => {
+      if (predefinedAttributes) {
+        return predefinedAttributes.slice();
+      }
       // Create attributes from function schema return type
       if (isTableValuedFunctionSchema(this.functionSchema)) {
         const renamed = this.functionSchema.returnType.columns.map((col, i) => ({
@@ -142,7 +147,9 @@ export class TableFunctionCallNode extends PlanNode implements RelationalPlanNod
       this.functionSchema,
       newChildren as ScalarPlanNode[],
       this.alias,
-      this.aliasColumns
+      this.aliasColumns,
+      this.estimatedCost,
+      this.getAttributes()
     );
   }
 

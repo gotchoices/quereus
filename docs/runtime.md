@@ -673,6 +673,16 @@ generator — laziness there is the point. Statements whose effect is purely voi
 third route: the builder wraps them in a `SinkNode`, whose emitter drains the child
 (`buildPragmaStmt` does this for `pragma x = y`).
 
+**A relational callback always returns an `AsyncIterable`.** `emitCallFromPlan` on a
+relational plan gives a callback whose result you may `for await` directly, even when an
+instruction inside the sub-program is async (a correlated scalar subquery in a lateral
+table function's argument, for example). The scheduler would otherwise hand back
+`Promise<AsyncIterable<Row>>` once any instruction returns a Promise; the callback wraps
+only that case (`flattenPromisedIterable`, `src/runtime/async-util.ts`), and the program
+still starts eagerly at call time, while the caller's row slots are set. Scalar callbacks
+keep returning `MaybePromise<SqlValue>`, so consumers branch on `instanceof Promise` (see
+below).
+
 ## Schema Resolution (Build-Time)
 
 Quereus resolves all schema dependencies during the planning phase and tracks them for automatic plan invalidation:
