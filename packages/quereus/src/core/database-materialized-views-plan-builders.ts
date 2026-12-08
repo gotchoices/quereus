@@ -678,11 +678,13 @@ function buildScalarDeltaAggregatePlan(
 	// For an empty key the key-filtered residual IS the whole body (and `compileResidual`
 	// cannot inject an empty key filter), so one compilation serves as both the residual
 	// and the degrade-to-rebuild scheduler.
+	// NOTE: the cold inline path (a change with no statement batch, e.g. REPLACE eviction)
+	// runs this whole-body residual once per change, unchecked by the row threshold; if that
+	// shows up slow over a large source, apply cold changes through the delta arithmetic.
 	const body = compileOverSources(ctx, analyzed);
 	const hasPredicate = collectBodyFilters(analyzed).length > 0;
 	const sourceStats = estimateMaintenanceStats(ctx, tableRef.tableSchema, backing.columns.length, hasPredicate);
 	sourceStats.residualExecutionCost = body.cost;
-	const chosenStrategy = selectMaintenanceStrategy(['delta-aggregate'], Math.max(1, sourceStats.tableRows * 0.01), sourceStats);
 
 	return {
 		kind: 'residual-recompute',
@@ -690,9 +692,10 @@ function buildScalarDeltaAggregatePlan(
 		sourceBase,
 		backingSchema: mv.schemaName,
 		backingTableName: mv.name,
-		chosenStrategy,
+		// The sole sound strategy, so there is nothing for the cost gate to choose between.
+		chosenStrategy: 'delta-aggregate',
 		sourceStats,
-		binding: { kind: 'group', groupColumns: [] },
+		binding: { kind: 'global' },
 		residualScheduler: { seek: body.scheduler },
 		fullRebuildScheduler: body.scheduler,
 		bindParamPrefix: 'gk',

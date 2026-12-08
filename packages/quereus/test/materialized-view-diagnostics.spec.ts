@@ -515,6 +515,22 @@ describe('Materialized view full-rebuild size reject + threshold option', () => 
 		expect(rows).to.deep.equal([1, 2, 3, 4, 5, 6]);
 	});
 
+	it('does not size-reject a scalar aggregate that retracts by arithmetic, only one left on the floor', async () => {
+		await db.exec('create table sz (id integer primary key, v integer);');
+		await db.exec('insert into sz values (1,1),(2,2),(3,3),(4,4),(5,5);');
+		await drain('analyze sz;');
+		await db.exec('pragma materialized_view_rebuild_row_threshold = 2;');
+
+		await db.exec('create materialized view sz_count as select count(*) as n, sum(v) as s from sz;');
+		await db.exec('delete from sz where id = 5;');
+		const rows: number[][] = [];
+		for await (const row of db.eval('select n, s from sz_count')) rows.push([Number(row.n), Number(row.s)]);
+		expect(rows).to.deep.equal([[4, 10]]);
+
+		const err = await captureError('create materialized view sz_min as select count(*) as n, min(v) as m from sz;');
+		expect(err.message).to.contain('materialized_view_rebuild_row_threshold');
+	});
+
 	it('gates on the LARGEST participating source for a multi-source full-rebuild body', async () => {
 		await db.exec('create table tiny (id integer primary key, x integer);');
 		await db.exec('create table huge (id integer primary key, x integer);');
