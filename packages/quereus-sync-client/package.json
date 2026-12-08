@@ -1,6 +1,6 @@
 {
   "name": "@quereus/sync-client",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "type": "module",
   "description": "WebSocket sync client for Quereus - handles connection, reconnection, and change synchronization",
   "keywords": [
