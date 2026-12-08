@@ -884,7 +884,10 @@ table. The memory module is the default and the reference implementation.
 
 A module that advertises the capability must provide primary-key-ordered storage with
 O(log n) keyed upsert, delete, and point lookup, plus an ordered prefix-range scan that
-seeks to a leading-key equality prefix, walks in key order, and terminates early. That cost
+seeks to a leading-key equality prefix, walks in key order, and terminates early. The prefix
+matches by key identity — a NULL component matches stored NULLs, as a key lookup would —
+because every caller addresses stored rows by key, and a nullable group key stores one NULL
+group. That cost
 contract is what keeps every maintenance arm and the covering-UNIQUE prefix probe
 module-agnostic; the engine does not gate per arm. A module that cannot provide the ordered
 prefix scan must not advertise the capability at all — there is no partial conformance.

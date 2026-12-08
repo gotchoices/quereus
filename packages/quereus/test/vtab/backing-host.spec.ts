@@ -26,8 +26,9 @@ describe('backing-host capability (memory reference implementation)', () => {
 
 	beforeEach(async () => {
 		db = new Database();
-		// Composite PK (a, b) so equalityPrefix has a leading column to range on.
-		await db.exec("create table comp (a integer, b integer, v text, primary key (a, b)) using memory");
+		// Composite PK (a, b) so equalityPrefix has a leading column to range on; `a` is
+		// nullable so a stored key can hold NULL (equalityPrefix matches by key identity).
+		await db.exec("create table comp (a integer null, b integer, v text, primary key (a, b)) using memory");
 		await db.exec("insert into comp values (1,1,'a'),(1,2,'b'),(2,1,'c')");
 	});
 	afterEach(async () => { await db.close(); });
@@ -176,6 +177,11 @@ describe('backing-host capability (memory reference implementation)', () => {
 		expect(await collect(host.scanEffective(conn, { equalityPrefix: [99] }))).to.deep.equal([]);
 		expect(await collect(host.scanEffective(conn, { descending: true }))).to.deep.equal(
 			[[2, 1, 'c'], [1, 2, 'b'], [1, 1, 'a']]);
+
+		// Key identity, not SQL `= NULL`: a NULL prefix component finds the stored NULL key.
+		await db.exec("insert into comp values (null, 1, 'n')");
+		expect(await collect(host.scanEffective(host.connect(), { equalityPrefix: [null] }))).to.deep.equal(
+			[[null, 1, 'n']]);
 	});
 
 	it('replaceContents atomically replaces the committed contents', async () => {

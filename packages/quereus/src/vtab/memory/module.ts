@@ -402,6 +402,7 @@ class MemoryBackingHost implements BackingHost {
 			indexName: 'primary',
 			descending: req.descending ?? false,
 			equalityPrefix: req.equalityPrefix,
+			prefixMatchesNull: true,
 		});
 	}
 

@@ -47,6 +47,13 @@ export interface ScanPlan {
 	 */
 	equalityPrefix?: SqlValue[];
 	/**
+	 * Match {@link equalityPrefix} by key identity: a NULL component matches stored NULLs.
+	 * Set only by the backing-host surface (`scanEffective`, `delete-by-prefix`), whose
+	 * callers address stored rows by key. SQL scans leave it unset, so a prefix bound to
+	 * NULL (`k = ?` with a NULL argument) matches nothing.
+	 */
+	prefixMatchesNull?: boolean;
+	/**
 	 * A multi-seek (plan=5) whose keys are shorter than the scanned structure's key: each
 	 * names a leading part of the key, and the scan walks every row sharing it as one
 	 * {@link equalityPrefix} group. Always tuples, even one column wide, since the structure

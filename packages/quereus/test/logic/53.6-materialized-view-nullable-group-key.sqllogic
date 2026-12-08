@@ -40,9 +40,10 @@ select k, count(*) as c, sum(v) as s from agn group by k order by k;
 → [{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
 
 -- Without HAVING the body takes the delta-aggregate fast path, which reads each affected
--- group's stored row by key. A NULL key cannot be read that way (an equality seek on NULL
--- matches nothing), so the NULL group re-derives from the residual instead: inserting into,
--- and deleting from, an existing NULL group keeps its count and sum.
+-- group's stored row by key and folds the statement's delta into it. The backing scan
+-- matches a NULL key component by key identity, so the NULL group is read like any other:
+-- inserting into, and deleting from, an existing NULL group keeps its count and sum
+-- (backing-scan-null-key-prefix).
 create materialized view agn_delta as select k, count(*) as c, sum(v) as s from agn group by k;
 insert into agn values (5, null, 2), (6, null, 3);
 select k, c, s from agn_delta order by k;

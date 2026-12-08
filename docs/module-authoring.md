@@ -684,7 +684,9 @@ the privileged per-table surface the engine drives MV maintenance through:
   post-swap state, never partial.
 - `scanEffective(conn, { equalityPrefix?, descending? })` — reads-own-writes
   scan over `conn`'s effective state in PK order, honoring `equalityPrefix` as a
-  seek + early-terminate leading-PK prefix range.
+  seek + early-terminate leading-PK prefix range. The prefix matches by key
+  identity: a NULL component matches stored NULLs (not SQL `= NULL`, which
+  matches nothing).
 - `readDerivationStamp?()` / `stageDerivationStamp?(conn, stamp)` — optional,
   both or neither. A host that stores rows durably keeps the engine's
   **derivation stamp** with them: the engine stages it on `conn` after every full

@@ -1758,7 +1758,9 @@ export class MemoryTableManager {
 					// per-row bookkeeping (secondary indexes, change tracking) the point
 					// `delete-key` arm uses, over a prefix range instead of a point.
 					// Collect-then-delete avoids mutating the tree mid-iteration.
-					const scanPlan: ScanPlan = { indexName: 'primary', descending: false, equalityPrefix: op.keyPrefix };
+					const scanPlan: ScanPlan = {
+						indexName: 'primary', descending: false, equalityPrefix: op.keyPrefix, prefixMatchesNull: true,
+					};
 					const matched: Array<{ key: BTreeKeyForPrimary; row: Row }> = [];
 					for (const row of scanLayerImpl(layer, scanPlan)) {
 						matched.push({ key: this.primaryKeyFunctions.extractFromRow(row), row });

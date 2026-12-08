@@ -949,9 +949,7 @@ export function accumulateDeltaAggregates(
  *    retraction, so decoding it is unsound. A group with no stored row needs no fallback
  *    here — a pure abelian net-fold from identity is exact.
  *
- * A group whose key holds a NULL always re-derives from the residual: the stored-row read is
- * an equality seek, which matches a NULL component against nothing.
- *
+
  * Zero source reads, no residual execution on the arithmetic path — this is why the
  * delta path also BYPASSES the per-statement degrade-to-rebuild crossover (it is
  * already O(affected groups)).
@@ -968,18 +966,10 @@ export async function computeDeltaAggregateOps(
 	const ops: MaintenanceOp[] = [];
 	const residualFallbackKeys: ForwardResidualKey[] = [];
 	for (const [dedupKey, g] of entry.delta) {
-		// A NULL group key cannot be point-read: the host's equality-prefix scan matches a NULL
-		// component against nothing (SQL `= NULL`), so the stored row would read as absent and
-		// the delta would fold from the identity. Re-derive such a group from the residual,
-		// whose NULL-safe form selects it. NOTE: a workaround for the memory host's scan; drop it
-		// once `fix/backing-scan-null-key-prefix` makes the prefix scan match by key identity.
-		if (g.keyVals.some(v => v === null)) {
-			residualFallbackKeys.push(forwardKeyFor(plan, entry, dedupKey));
-			continue;
-		}
 		// Effective point read: the full-PK equality prefix selects at most one row
 		// (BINARY collations on every PK column are a descriptor gate, so the binary
-		// prefix compare in the host's scan is exact).
+		// prefix compare in the host's scan is exact; the prefix matches by key identity,
+		// so a NULL group key reads its stored row like any other).
 		let stored: Row | undefined;
 		for await (const row of host.scanEffective(connection, { equalityPrefix: [...g.keyVals] })) {
 			stored = row;

@@ -122,7 +122,7 @@ export function planAppliesToKey(
 	// ordering), so `col > ?` bound to NULL would admit every row, and a NULL
 	// prefix component would equality-match stored NULL index entries.
 	if (plan.lowerBound?.value === null || plan.upperBound?.value === null) return false;
-	if (plan.equalityPrefix?.some(v => v === null)) return false;
+	if (!plan.prefixMatchesNull && plan.equalityPrefix?.some(v => v === null)) return false;
 
 	// Prefix-range: check prefix equality + trailing column bounds. The prefix and
 	// bound compares run under the index columns' typed comparators (resolved once per

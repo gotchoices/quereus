@@ -441,7 +441,8 @@ function* scanLayerResolved(
 	// A NULL prefix value is UNKNOWN ⇒ no row matches. `planAppliesToKey` would reject
 	// every row anyway, but the prefix comparators treat NULL as equal to NULL, so the walk
 	// would visit the whole group of stored NULLs before its early termination fires.
-	if (plan.equalityPrefix?.some(v => v === null)) return;
+	// A key-identity plan wants exactly that group, which the same comparators seek to.
+	if (!plan.prefixMatchesNull && plan.equalityPrefix?.some(v => v === null)) return;
 
 	const schema = layer.getSchema();
 	const { primaryKeyExtractorFromRow, primaryKeyComparator } = layer.getPkExtractorsAndComparators(schema);

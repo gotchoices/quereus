@@ -217,8 +217,11 @@ export type BackingRowChange =
 
 /** Scan request for the reads-own-writes effective-state scan. */
 export interface BackingScanRequest {
-	/** Leading-PK equality values to seek to (the ordered-PK contract);
-	 *  omit for a full scan in PK order. */
+	/** Leading-PK values to seek to (the ordered-PK contract); omit for a full
+	 *  scan in PK order. Matched by **key identity**, not SQL `=`: a NULL
+	 *  component matches the stored rows whose key holds NULL there. A caller
+	 *  that wants SQL `= NULL` semantics (matches nothing) excludes NULLs itself,
+	 *  as covering UNIQUE enforcement does. */
 	equalityPrefix?: SqlValue[];
 	descending?: boolean;
 }
@@ -255,7 +258,8 @@ export interface BackingHost {
 	replaceContents(rows: readonly Row[], onDuplicateKey?: () => QuereusError): Promise<void>;
 	/** Reads-own-writes scan over `conn`'s effective state (pending transaction
 	 *  state layered over committed), in PK order, honoring `equalityPrefix`
-	 *  as a seek + early-terminate prefix range. */
+	 *  as a seek + early-terminate prefix range matched by key identity (a NULL
+	 *  component matches stored NULLs — see {@link BackingScanRequest}). */
 	scanEffective(conn: VirtualTableConnection, req: BackingScanRequest): AsyncIterable<Row>;
 	/** When true, the engine validates at create that every function AND every
 	 *  collation in a materialized-view / derivation body hosted here is REPLICABLE
