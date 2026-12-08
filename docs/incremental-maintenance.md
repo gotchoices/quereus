@@ -53,10 +53,11 @@ covering structure answers it.
 > uniformly. (`incremental-maintenance-plan-abstraction` landed the first step of the
 > fold: `applyRowTimeChange` is now `applyMaintenancePlan`, which dispatches on
 > `MaintenancePlan.kind`; the cascade flow is unchanged: `applyMaintenancePlan` →
-> the backing host's `applyMaintenance` → `BackingRowChange[]` → `maintainRowTime`. Five arms are
+> the backing host's `applyMaintenance` → `BackingRowChange[]` → `maintainRowTime`. Six arms are
 > wired today: `'inverse-projection'` (the covering-index shape), `'residual-recompute'`
 > (single-source aggregates, below), `'prefix-delete'` (single-source lateral-TVF
-> fan-out, below), `'join-residual'` (1:1 inner/cross join, below), and `'full-rebuild'` (the
+> fan-out, below), `'join-residual'` (1:1 inner/cross join, below), `'shared-key-join'` (two
+> tables joined on a key unique on both, below), and `'full-rebuild'` (the
 > always-correct floor — re-evaluate the whole body and `'replace-all'` the backing, below).
 > All are gated by the maintenance-equivalence property harness
 > `test/incremental/maintenance-equivalence.spec.ts`.)
@@ -145,6 +146,17 @@ covering structure answers it.
 > still declined (filtering `P` for the reverse residual would drop their null-extended rows), and a
 > **fanning** (non-1:1) keyed join is declined too — the builder returns `null` and the body falls
 > to the full-rebuild floor.
+>
+> **The `'shared-key-join'` arm — the forward kernel from both sides.** When the two tables are
+> joined on columns that are a unique key of **each** and the backing key is exactly those columns
+> (an inner, left, right, `exists` or `not exists` join of two tables keyed alike — e.g. an anti
+> join of two `group by entity_id` MVs), the output at key `x` is a function of the two rows at
+> `x` alone. Then there is no lookup-side problem to solve: the residual carries the key filter on
+> **both** table references (`injectKeyFilterVariantsOnAll`), and a write to either side derives
+> its affected key(s) from its own key columns and runs the *same* `applyForwardResidual` — upsert
+> the recomputed row or delete the emptied key. Outer joins are admitted here because no reverse
+> residual filters the other side. A body fitting both join arms takes this one (it is tried
+> first). See [mv-maintenance.md § `'shared-key-join'`](mv-maintenance.md#shared-key-join-two-tables-joined-on-a-key-unique-on-both).
 >
 > **The `'prefix-delete'` arm — point-keyed vs prefix-keyed slice replacement.** A
 > single-source lateral-TVF fan-out body (`select T.pk…, f.* from T cross join lateral

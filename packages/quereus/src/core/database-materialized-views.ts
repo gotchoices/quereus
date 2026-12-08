@@ -84,6 +84,7 @@ import {
 	applyForwardResidual,
 	applyJoinResidual,
 	applyPrefixDelete,
+	sharedKeySide,
 	accumulateResidualKeys,
 	computeResidualBatchOps,
 	computeDeltaAggregateOps,
@@ -805,8 +806,8 @@ export class MaterializedViewManager {
 	 * plan re-evaluates the WHOLE body, so applying it per source row is O(rows × body) —
 	 * pathological; when the DML boundary supplies a `deferred` set it is instead marked
 	 * dirty here (no per-row apply) and rebuilt exactly once at the end-of-statement
-	 * {@link flushDeferredMaintenance} boundary. The three **residual** arms
-	 * (`'residual-recompute'`, `'prefix-delete'`, `'join-residual'`) are likewise per-key
+	 * {@link flushDeferredMaintenance} boundary. The four **residual** arms
+	 * (`'residual-recompute'`, `'prefix-delete'`, `'join-residual'`, `'shared-key-join'`) are likewise per-key
 	 * recomputes whose per-row apply costs a scheduler run each; when the DML boundary
 	 * supplies a `residualBatch`, they accumulate their affected binding keys (deduped
 	 * across the statement) and recompute once per distinct key at the same flush.
@@ -1201,8 +1202,9 @@ export class MaterializedViewManager {
 	 * apply it, and return the **effective** {@link BackingRowChange}(s) the backing
 	 * layer realized (so the cascade can drive this plan's own dependents). The builder
 	 * yields `'inverse-projection'` (covering-index shape), `'residual-recompute'`
-	 * (single-source aggregate), `'prefix-delete'` (single-source lateral-TVF fan-out), and
-	 * `'full-rebuild'` (the floor — re-evaluate the whole body and replace the backing). The
+	 * (single-source aggregate), `'prefix-delete'` (single-source lateral-TVF fan-out),
+	 * `'join-residual'` (1:1 inner join), `'shared-key-join'` (join of two tables on a key
+	 * unique on both), and `'full-rebuild'` (the floor — re-evaluate the whole body and replace the backing). The
 	 * floor ignores the specific `change` (it rebuilds wholesale); the others derive a
 	 * bounded per-row delta from it.
 	 *
@@ -1226,6 +1228,8 @@ export class MaterializedViewManager {
 				return applyPrefixDelete(this.ctx, plan, change, cache);
 			case 'join-residual':
 				return applyJoinResidual(this.ctx, plan, change, changedBase, cache);
+			case 'shared-key-join':
+				return applyForwardResidual(this.ctx, plan, change, cache, sharedKeySide(plan, changedBase));
 			case 'full-rebuild':
 				return this.applyFullRebuild(plan, cache);
 			default: {

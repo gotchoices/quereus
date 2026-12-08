@@ -33,7 +33,8 @@ import { INTEGER_TYPE } from '../../src/types/builtin-types.js';
  *
  * Shape sets covered: covering-index (`'inverse-projection'`), single-source aggregate
  * (`'residual-recompute'`), single-source lateral-TVF fan-out (`'prefix-delete'`), 1:1
- * inner/cross join with/without a partial WHERE (`'join-residual'`), and — via real
+ * inner/cross join with/without a partial WHERE (`'join-residual'`), inner / outer / semi / anti
+ * joins of two tables on a shared key (`'shared-key-join'`), and — via real
  * `create materialized view` since the eligibility flip — the always-correct full-rebuild
  * floor over every formerly-rejected shape (DISTINCT / set-op / recursive CTE / outer /
  * >2-source join / scalar aggregate), full-rebuild→full-rebuild chains and diamonds (the
@@ -714,6 +715,207 @@ describe('Materialized-view join-residual partial-WHERE plan selection', () => {
 		expect(caught, 'a volatile WHERE join must reject').to.be.instanceOf(QuereusError);
 		expect((caught as QuereusError).code).to.equal(StatusCode.UNSUPPORTED);
 		expect((caught as QuereusError).message).to.contain('non-deterministic');
+	});
+});
+
+/* ──────────────────── shared-key join (two tables on one key) ──────────────────── */
+
+/**
+ * Joins of `t (id pk, a)` and `p (id pk, b)` on their shared primary key, maintained by the
+ * `'shared-key-join'` arm: a write to either side at key `x` recomputes the body with both
+ * references pinned to `x`. One property suite per join form — every one admits the arm, and
+ * each form exercises a different way the output at `x` reacts to `p[x]` appearing or going
+ * (an inner row appears/disappears, a left row's `p` columns go NULL, an anti row
+ * appears/disappears, a semi row the reverse). Key-changing updates on both sides move a row
+ * between keys, recomputing both.
+ */
+type SharedKeyMutation =
+	| { readonly kind: 'insert' | 'update'; readonly table: 't' | 'p'; readonly id: number; readonly v: string }
+	| { readonly kind: 'updateKey'; readonly table: 't' | 'p'; readonly oldId: number; readonly newId: number }
+	| { readonly kind: 'delete'; readonly table: 't' | 'p'; readonly id: number }
+	| { readonly kind: 'updateRange'; readonly table: 't' | 'p'; readonly fromId: number; readonly v: string };
+
+const sharedKeyMutationArb: fc.Arbitrary<SharedKeyMutation> = (() => {
+	const tableArb = fc.constantFrom('t' as const, 'p' as const);
+	const keyArb = fc.integer({ min: 1, max: 5 });
+	const vArb = fc.constantFrom('a', 'b', 'c', 'z');
+	return fc.oneof(
+		fc.record({ kind: fc.constantFrom('insert' as const, 'update' as const), table: tableArb, id: keyArb, v: vArb }),
+		fc.record({ kind: fc.constant('updateKey' as const), table: tableArb, oldId: keyArb, newId: keyArb }),
+		fc.record({ kind: fc.constant('delete' as const), table: tableArb, id: keyArb }),
+		// Multi-row statement: several keys of one side recompute in one flush.
+		fc.record({ kind: fc.constant('updateRange' as const), table: tableArb, fromId: keyArb, v: vArb }),
+	);
+})();
+
+function sharedKeySqlFor(m: SharedKeyMutation): string {
+	const col = m.table === 't' ? 'a' : 'b';
+	switch (m.kind) {
+		case 'insert': return `insert into ${m.table} (id, ${col}) values (${m.id}, '${m.v}')`;
+		case 'update': return `update ${m.table} set ${col} = '${m.v}' where id = ${m.id}`;
+		case 'updateKey': return `update ${m.table} set id = ${m.newId} where id = ${m.oldId}`;
+		case 'delete': return `delete from ${m.table} where id = ${m.id}`;
+		case 'updateRange': return `update ${m.table} set ${col} = '${m.v}' where id >= ${m.fromId}`;
+	}
+}
+
+const SHARED_KEY_SHAPES: readonly BodyShape[] = [
+	{ label: 'inner join', body: 'select t.id, t.a, p.b from t join p on p.id = t.id' },
+	{ label: 'left join', body: 'select t.id, t.a, p.b from t left join p on p.id = t.id' },
+	{ label: 'right join (key read from the right input)', body: 'select p.id, t.a, p.b from t right join p on p.id = t.id' },
+	{ label: 'anti join (not exists)', body: 'select t.id, t.a from t where not exists (select 1 from p where p.id = t.id)' },
+	{ label: 'anti join (left join … where p.id is null)', body: 'select t.id, t.a from t left join p on p.id = t.id where p.id is null' },
+	{ label: 'semi join (exists)', body: 'select t.id, t.a from t where exists (select 1 from p where p.id = t.id)' },
+];
+
+describe('Materialized-view maintenance equivalence (shared-key join)', () => {
+	for (const shape of SHARED_KEY_SHAPES) {
+		describe(shape.label, () => {
+			let db: Database;
+
+			beforeEach(async () => {
+				db = new Database();
+				await db.exec('create table t (id integer primary key, a text)');
+				await db.exec('create table p (id integer primary key, b text)');
+				// Keys 1, 2 on both sides; 3 only on t; 4 only on p.
+				await db.exec("insert into t (id, a) values (1, 'a'), (2, 'b'), (3, 'c')");
+				await db.exec("insert into p (id, b) values (1, 'a'), (2, 'b'), (4, 'z')");
+				await db.exec(`create materialized view mv as ${shape.body}`);
+			});
+			afterEach(async () => { await db.close(); });
+
+			it("registers the 'shared-key-join' arm", () => {
+				expect(registeredPlanKind(db, 'mv')).to.equal('shared-key-join');
+			});
+
+			it('deleting a p row whose t row stays converges the output at that key', async () => {
+				await db.exec('delete from p where id = 1');
+				await assertEquivalent(db, shape.body, 'after p delete');
+			});
+
+			it('read(MV) == evaluate(body) across random t/p mutations, in-txn and after rollback', async () => {
+				await fc.assert(fc.asyncProperty(
+					fc.array(sharedKeyMutationArb, { minLength: 1, maxLength: 12 }),
+					async (mutations) => {
+						await assertEquivalent(db, shape.body, 'baseline');
+						await db.exec('begin');
+						try {
+							for (const m of mutations) await execTolerant(db, sharedKeySqlFor(m));
+							await assertEquivalent(db, shape.body, 'in-transaction');
+						} finally {
+							await db.exec('rollback');
+						}
+						await assertEquivalent(db, shape.body, 'post-rollback');
+					},
+				), { numRuns: 40 });
+			});
+		});
+	}
+
+	it("an inner join that also fits 'join-residual' (its foreign key is both primary keys) takes the shared-key arm", async () => {
+		const db = new Database();
+		try {
+			await db.exec('create table p (id integer primary key, b text)');
+			await db.exec('create table t (id integer primary key references p(id), a text)');
+			await db.exec('create materialized view mv as select t.id, t.a, p.b from t join p on t.id = p.id');
+			expect(registeredPlanKind(db, 'mv')).to.equal('shared-key-join');
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('a composite key declared in a different column order on each side maps through the join pairs', async () => {
+		const db = new Database();
+		const body = 'select c2a.y, c2a.x, c2a.v, c2b.w from c2a join c2b on c2a.x = c2b.x and c2a.y = c2b.y';
+		try {
+			await db.exec('create table c2a (x integer, y integer, v text, primary key (x, y))');
+			await db.exec('create table c2b (y integer, x integer, w text, primary key (y, x))');
+			await db.exec("insert into c2a (x, y, v) values (1, 1, 'a'), (1, 2, 'b'), (2, 1, 'c')");
+			await db.exec("insert into c2b (y, x, w) values (1, 1, 'p'), (2, 1, 'q'), (2, 2, 'r')");
+			await db.exec(`create materialized view mv as ${body}`);
+			expect(registeredPlanKind(db, 'mv')).to.equal('shared-key-join');
+			await assertEquivalent(db, body, 'baseline');
+			const steps = [
+				'update c2a set y = 2 where x = 2 and y = 1',          // left key move: (2,1) → (2,2), now matched
+				"update c2b set w = 's' where y = 2 and x = 1",         // right payload at (1,2)
+				'update c2b set x = 3 where y = 1 and x = 1',           // right key move: (1,1) unmatched
+				"insert into c2b (y, x, w) values (1, 2, 't')",         // right row at a key with no left row
+				'delete from c2a where x = 1 and y = 2',                // left delete
+			];
+			for (const sql of steps) {
+				await db.exec(sql);
+				await assertEquivalent(db, body, sql);
+			}
+		} finally {
+			await db.close();
+		}
+	});
+});
+
+/**
+ * The tag-view chain that motivated the arm: per-entity tag counts and shared-tag counts as
+ * `group by entity_id` MVs, an anti join of the two (entities none of whose tags is shared),
+ * and an inner join of that with the entity table. Both join MVs read maintained backings, so
+ * a tag write cascades into both count MVs and then into the joins. `EntityTag.entity_id` is
+ * nullable, so the count MVs carry a NULL group, which the joins must treat as unmatched.
+ */
+describe('Materialized-view maintenance equivalence (shared-key join over maintained group-by sources)', () => {
+	let db: Database;
+	const bodies: Readonly<Record<string, string>> = {
+		EntityTagN: 'select entity_id, count(*) as n from EntityTag group by entity_id',
+		EntitySharedN: 'select entity_id, count(*) as n from EntityTag where shared = 1 group by entity_id',
+		Loose: 'select e.entity_id from EntityTagN e where not exists (select 1 from EntitySharedN s where s.entity_id = e.entity_id)',
+		LooseRows: 'select l.entity_id, lower(e.name) as sort_key, e.sibling_order from Loose l join Entity e on e.id = l.entity_id',
+	};
+
+	async function assertAllEquivalent(phase: string): Promise<void> {
+		for (const [name, body] of Object.entries(bodies)) {
+			expect(await readMultiset(db, `select * from ${name}`), `${phase}: ${name} diverged from its body`)
+				.to.deep.equal(await readGroundTruth(db, body));
+		}
+	}
+
+	beforeEach(async () => {
+		db = new Database();
+		await db.exec('create table Entity (id integer primary key, name text, sibling_order integer)');
+		await db.exec('create table EntityTag (id integer primary key, entity_id integer null, tag text, shared integer)');
+		await db.exec("insert into Entity values (1, 'One', 1), (2, 'Two', 2), (3, 'Three', 3), (4, 'Four', 4)");
+		// Entity 1: one unshared tag. Entity 2: one shared tag. Entities 3, 4: no tags.
+		await db.exec("insert into EntityTag values (1, 1, 'x', 0), (2, 2, 'y', 1)");
+		for (const [name, body] of Object.entries(bodies)) {
+			await db.exec(`create materialized view ${name} as ${body}`);
+		}
+	});
+	afterEach(async () => { await db.close(); });
+
+	it("both joins register the 'shared-key-join' arm", () => {
+		expect(registeredPlanKind(db, 'Loose')).to.equal('shared-key-join');
+		expect(registeredPlanKind(db, 'LooseRows')).to.equal('shared-key-join');
+	});
+
+	it('tag and entity writes cascade through both joins, in-txn and after rollback', async () => {
+		await assertAllEquivalent('baseline');
+		await db.exec('begin');
+		try {
+			// One statement: entity 1 gains its first shared tag (both count MVs change at key 1),
+			// entity 3 gains an unshared tag (only the tag count changes at key 3).
+			await db.exec("insert into EntityTag values (3, 1, 'z', 1), (4, 3, 'x', 0)");
+			await assertAllEquivalent('first shared tag + first tag');
+			// Entity 1 loses its last shared tag.
+			await db.exec('delete from EntityTag where id = 3');
+			await assertAllEquivalent('last shared tag removed');
+			// Entity 3's row goes while its tags remain.
+			await db.exec('delete from Entity where id = 3');
+			await assertAllEquivalent('entity deleted, tags kept');
+			// Tags with no entity form a NULL group the joins never match.
+			await db.exec("insert into EntityTag values (5, null, 'q', 0), (6, null, 'r', 1)");
+			await assertAllEquivalent('NULL-entity tags');
+			await db.exec('delete from EntityTag where id = 6');
+			await assertAllEquivalent('NULL group loses its shared tag');
+		} finally {
+			await db.exec('rollback');
+		}
+		await assertAllEquivalent('post-rollback');
 	});
 });
 

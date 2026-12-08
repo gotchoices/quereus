@@ -17,6 +17,7 @@ import { ColumnReferenceNode, type TableReferenceNode } from '../planner/nodes/r
 import { FilterNode } from '../planner/nodes/filter.js';
 import { AggregateNode } from '../planner/nodes/aggregate-node.js';
 import { TableFunctionCallNode } from '../planner/nodes/table-function-call.js';
+import { JoinNode } from '../planner/nodes/join-node.js';
 import { PlanNodeType } from '../planner/nodes/plan-node-type.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
 import { emitPlanNode } from '../runtime/emitters.js';
@@ -50,14 +51,14 @@ export function mvKey(schemaName: string, name: string): string {
 }
 
 /** Every source base (lowercased `schema.table`) a plan must be indexed under in
- *  `rowTimeBySource`. Single-source arms read one base; the 1:1-join arm also reads
+ *  `rowTimeBySource`. Single-source arms read one base; the two join arms also read
  *  the lookup base, so a write to `P` fires maintenance too; the full-rebuild floor reads
  *  every source its body touches (set-op legs, all join sources). */
 export function planSourceBases(plan: MaintenancePlan): string[] {
 	if (plan.kind === 'full-rebuild') {
 		return plan.sourceBases;
 	}
-	if (plan.kind === 'join-residual' && plan.lookupBase !== plan.sourceBase) {
+	if ((plan.kind === 'join-residual' || plan.kind === 'shared-key-join') && plan.lookupBase !== plan.sourceBase) {
 		return [plan.sourceBase, plan.lookupBase];
 	}
 	return [plan.sourceBase];
@@ -226,6 +227,17 @@ export function findTableFunctionCall(node: PlanNode): TableFunctionCallNode | u
 	if (node instanceof TableFunctionCallNode) return node;
 	for (const child of node.getChildren()) {
 		const found = findTableFunctionCall(child as unknown as PlanNode);
+		if (found) return found;
+	}
+	return undefined;
+}
+
+/** Find the first logical {@link JoinNode} anywhere in the plan, or `undefined`. The
+ *  analyzed plan stops before physical join selection, so a join body carries one. */
+export function findLogicalJoin(node: PlanNode): JoinNode | undefined {
+	if (node instanceof JoinNode) return node;
+	for (const child of node.getChildren()) {
+		const found = findLogicalJoin(child as unknown as PlanNode);
 		if (found) return found;
 	}
 	return undefined;

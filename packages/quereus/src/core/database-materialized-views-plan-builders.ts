@@ -9,7 +9,7 @@
 import { QuereusError } from '../common/errors.js';
 import { StatusCode, type SqlValue, type Row } from '../common/types.js';
 import { BlockNode } from '../planner/nodes/block.js';
-import { type PlanNode, type RowDescriptor, type ScalarPlanNode } from '../planner/nodes/plan-node.js';
+import { type Attribute, type PlanNode, type RowDescriptor, type ScalarPlanNode } from '../planner/nodes/plan-node.js';
 import { ColumnReferenceNode, TableReferenceNode } from '../planner/nodes/reference.js';
 import { AggregateFunctionCallNode } from '../planner/nodes/aggregate-function.js';
 import { isAggregateFunctionSchema } from '../schema/function.js';
@@ -21,9 +21,11 @@ import { emitPlanNode } from '../runtime/emitters.js';
 import { EmissionContext } from '../runtime/emission-context.js';
 import { Scheduler } from '../runtime/scheduler.js';
 import { PlanNodeType } from '../planner/nodes/plan-node-type.js';
-import { injectKeyFilterVariants, type KeyedResidual } from '../planner/analysis/key-filter.js';
-import { collectTableReferences, relationKeyOf, type RelationKey } from '../planner/analysis/relation-key.js';
-import { keysOf } from '../planner/util/fd-utils.js';
+import { injectKeyFilterVariants, injectKeyFilterVariantsOnAll, type KeyedResidual, type KeyFilterTarget } from '../planner/analysis/key-filter.js';
+import { collectTableReferences, relationBaseName, relationKeyOf, type RelationKey } from '../planner/analysis/relation-key.js';
+import { keysOf, isUnique } from '../planner/util/fd-utils.js';
+import { extractEquiPairs } from '../planner/rules/join/equi-pair-extractor.js';
+import type { JoinNode, JoinType } from '../planner/nodes/join-node.js';
 import { deriveCoarsenedBackingKey, resolveValuePreservingSourceCol } from '../planner/analysis/coarsened-key.js';
 import { proveOneToOneJoin } from '../planner/analysis/coverage-prover.js';
 import { CapabilityDetectors } from '../planner/framework/characteristics.js';
@@ -56,6 +58,7 @@ import {
 	countNodeType,
 	countJoins,
 	findTableFunctionCall,
+	findLogicalJoin,
 	collectProducingExprs,
 	resolveTransitiveSourceCol,
 	bodyWhereReferencesLookup,
@@ -82,7 +85,7 @@ import type {
 	DeltaDecomposeColumn,
 } from './database-materialized-views-plans.js';
 import type { CollationResolver } from '../types/logical-type.js';
-import { BINARY_COLLATION } from '../util/comparison.js';
+import { BINARY_COLLATION, collationRefines } from '../util/comparison.js';
 
 /** Fallback source row estimate when the StatsProvider has no count (mirrors the
  *  optimizer's naive default). Only feeds the create-time maintenance cost gate. */
@@ -230,7 +233,7 @@ export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: Ma
 	// degrade-to-rebuild escape: when a statement's distinct affected-key count makes k
 	// residual runs cost more than one rebuild (`shouldDegradeToRebuild`), the flush runs
 	// this and applies a single `'replace-all'` diff instead. Compiled here (not per arm
-	// builder) so the three residual arms share one compilation site; inverse-projection
+	// builder) so the residual arms share one compilation site; inverse-projection
 	// never degrades (always the cheapest arm) and the floor has its own bodyScheduler.
 	// NOTE: adds one whole-body optimize+emit per residual-MV (re)registration; if
 	// registration latency ever matters (e.g. bulk catalog import), compile this lazily
@@ -279,12 +282,16 @@ export function tryBuildBoundedDeltaArm(ctx: MaterializedViewManagerContext, mv:
 		return buildLateralTvfPrefixDeletePlan(ctx, mv, analyzed, tableRef, sourceBase);
 	}
 
-	// Any join → the provably-1:1 join-residual arm. A fanning (non-1:1) join, an outer
-	// join, a >2-source join, an aggregate over a join, or a partial WHERE returns `null`
-	// from the builder → floor. (The lateral-TVF fan-out above is matched first because
-	// it also surfaces a join node.)
+	// Any join → the shared-key join arm (two tables joined on a key unique on both), then
+	// the provably-1:1 join-residual arm. Shared-key is tried first: where both fit (an inner
+	// join whose foreign key is also both tables' primary key) its other-side write is one key
+	// recompute instead of a reverse residual plus membership pass. A fanning (non-1:1) join,
+	// an outer join not on a shared key, a >2-source join, or an aggregate over a join returns
+	// `null` from both → floor. (The lateral-TVF fan-out above is matched first because it also
+	// surfaces a join node.)
 	if (containsAnyJoin(analyzed)) {
-		return buildJoinResidualPlan(ctx, mv, analyzed, tableRefs);
+		return buildSharedKeyJoinPlan(ctx, mv, analyzed, tableRefs)
+			?? buildJoinResidualPlan(ctx, mv, analyzed, tableRefs);
 	}
 	// A non-join multi-source body (e.g. a WHERE-subquery over a second table) has no
 	// bounded-delta arm → floor.
@@ -1044,17 +1051,7 @@ export function buildJoinResidualPlan(
 	const joinType = topJoin && CapabilityDetectors.isJoin(topJoin) ? topJoin.getJoinType() : undefined;
 	if (joinType !== 'inner' && joinType !== 'cross') return null;
 
-	// Determinism: the residual must reproduce exactly what `select <body>` returns, so a
-	// volatile projection (random()/now()/volatile UDF) is a HARD reject.
-	for (const attr of rootAttrs) {
-		const producing = attr ? producingByAttrId.get(attr.id) : undefined;
-		if (!producing) continue; // a bare passthrough column has no producing expr to check
-		const det = checkDeterministic(producing);
-		if (!det.valid) {
-			throw cannotMaterialize(mv.name,
-				`it projects a non-deterministic expression (${det.expression}); a row-time backing value must be reproducible from the source rows`);
-		}
-	}
+	assertDeterministicJoinProjection(mv, rootAttrs, producingByAttrId);
 
 	// Forward (`T`) residual: the body with `T.pk = :pk0 AND …` injected on `T`. Recomputes
 	// the one joined row for a changed `T` row (delegated to `applyForwardResidual`).
@@ -1128,6 +1125,276 @@ export function buildJoinResidualPlan(
 		lookupBindColumns: pPkCols,
 		lookupBindParamPrefix: 'pk',
 	};
+}
+
+/**
+ * Determinism gate shared by the join arms: every residual must reproduce exactly what
+ * `select <body>` returns, so a volatile projection (random()/now()/volatile UDF) is a HARD
+ * reject — the arm-specific diagnostic survives instead of falling to the floor's generic one.
+ */
+function assertDeterministicJoinProjection(
+	mv: MaintainedTableSchema,
+	rootAttrs: readonly Attribute[],
+	producingByAttrId: Map<number, ScalarPlanNode>,
+): void {
+	for (const attr of rootAttrs) {
+		const producing = attr ? producingByAttrId.get(attr.id) : undefined;
+		if (!producing) continue; // a bare passthrough column has no producing expr to check
+		const det = checkDeterministic(producing);
+		if (!det.valid) {
+			throw cannotMaterialize(mv.name,
+				`it projects a non-deterministic expression (${det.expression}); a row-time backing value must be reproducible from the source rows`);
+		}
+	}
+}
+
+/** One base table reference of a join body with its attribute → source-column map (a bare
+ *  `TableReferenceNode`, so output-column index == source-column index). */
+interface JoinRefInfo {
+	readonly ref: TableReferenceNode;
+	readonly attrToCol: Map<number, number>;
+}
+
+/** An `ON` equality usable as a shared-key pair: the left input's source column and the
+ *  right input's, compared under a collation and type that keep each side's key unique. */
+interface SharedKeyPair {
+	readonly leftCol: number;
+	readonly rightCol: number;
+}
+
+/** The two inputs of a shared-key join and its usable key pairs. */
+interface SharedKeyJoinInputs {
+	readonly left: JoinRefInfo;
+	readonly right: JoinRefInfo;
+	readonly pairs: readonly SharedKeyPair[];
+}
+
+/** Which inputs a join type preserves — the sides a backing key may be read from (the other
+ *  side's columns are NULL-extended, or absent from the output). `null` for a join type the
+ *  shared-key arm does not admit: `full` (neither side keys every row) and `cross` (no `ON`
+ *  equi-pairs). */
+function preservedJoinSides(joinType: JoinType): { readonly left: boolean; readonly right: boolean } | null {
+	switch (joinType) {
+		case 'inner': return { left: true, right: true };
+		case 'left':
+		case 'semi':
+		case 'anti': return { left: true, right: false };
+		case 'right': return { left: false, right: true };
+		default: return null;
+	}
+}
+
+/**
+ * Build a `'shared-key-join'` plan for a body joining two tables on a key unique on both
+ * (`select … from L [left|right] join R on R.k = L.k`, `… where [not] exists (select … from R
+ * where R.k = L.k)`), or return `null` on a shape mismatch — the caller then tries
+ * {@link buildJoinResidualPlan}, then the floor. See {@link SharedKeyJoinPlan} and
+ * `docs/mv-maintenance.md` § `'shared-key-join'`.
+ *
+ * Gates: two distinct base tables, one join, no aggregate; join type inner / left / right /
+ * semi / anti; every backing-PK column resolves to a column of a side the join preserves and
+ * lands on its own `ON` equi-pair whose two columns share a logical type and a collation that
+ * refines both columns' declared collations; and the paired columns are a unique key of each
+ * table (`isUnique` — a primary key or a non-partial UNIQUE over NOT NULL columns). A
+ * non-deterministic projection is the one hard reject; a non-deterministic `ON` or `WHERE`
+ * returns `null` (the floor applies the pragma-gated whole-body reject).
+ */
+export function buildSharedKeyJoinPlan(
+	ctx: MaterializedViewManagerContext,
+	mv: MaintainedTableSchema,
+	analyzed: BlockNode,
+	tableRefs: TableReferenceNode[],
+): MaintenancePlan | null {
+	if (tableRefs.length !== 2) return null;
+	if (countJoins(analyzed) !== 1 || findAggregate(analyzed)) return null;
+	const join = findLogicalJoin(analyzed);
+	if (!join) return null;
+	// NOTE: a cross join keyed in the WHERE (`from l cross join r where l.k = r.k`) has no `ON`
+	// equi-pairs and floors here; if such bodies (or comma joins, once parsed) matter, also read
+	// equi-pairs from a Filter directly above an inner/cross join.
+	const preserved = preservedJoinSides(join.joinType);
+	if (!preserved) return null;
+	if (join.condition && !checkDeterministic(join.condition).valid) return null;
+
+	const producingByAttrId = collectProducingExprs(analyzed);
+	const refInfos: JoinRefInfo[] = tableRefs.map(ref => {
+		const attrToCol = new Map<number, number>();
+		ref.getAttributes().forEach((a, i) => attrToCol.set(a.id, i));
+		return { ref, attrToCol };
+	});
+	const inputs = collectSharedKeyPairs(join, refInfos, producingByAttrId);
+	if (!inputs) return null;
+	const sourceBase = relationBaseName(inputs.left.ref.tableSchema);
+	const lookupBase = relationBaseName(inputs.right.ref.tableSchema);
+	if (sourceBase === lookupBase) return null; // self-join → floor
+
+	const backing = ctx._findTable(mv.name, mv.schemaName);
+	if (!backing) {
+		throw new QuereusError(
+			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
+			StatusCode.INTERNAL,
+		);
+	}
+	const backingPkDefinition = resolveBackingPkColumns(backing, ctx.getCollationResolver());
+	const rootAttrs = relationalAttributes(analyzed);
+	if (!rootAttrs) return null;
+
+	const keyCols = mapBackingKeyToPairs(backingPkDefinition, rootAttrs, producingByAttrId, inputs, preserved);
+	if (!keyCols) return null;
+	const { leftKeyCols, rightKeyCols } = keyCols;
+	if (!isUnique(leftKeyCols, inputs.left.ref) || !isUnique(rightKeyCols, inputs.right.ref)) return null;
+
+	assertDeterministicJoinProjection(mv, rootAttrs, producingByAttrId);
+	const hasWhere = collectBodyFilters(analyzed).length > 0;
+	if (hasWhere && bodyWhereIsNonDeterministic(analyzed)) return null;
+
+	// The residual pins BOTH references to the key, so each side is a key seek whatever join
+	// order the optimizer picks. A filter below the right input is sound for every admitted join
+	// type: the right row at the key is the only right row that could match.
+	const residual = compileResidualOnAll(ctx, analyzed, [
+		{ relationKey: relationKeyOf(inputs.left.ref), keyColumns: leftKeyCols },
+		{ relationKey: relationKeyOf(inputs.right.ref), keyColumns: rightKeyCols },
+	], 'pk');
+	if (!residual) return null;
+
+	// ── Cost gate (parity with the other residual arms) ──
+	const soundStrategies: MaintenanceStrategy[] = ['residual-recompute'];
+	const sourceStats = estimateMaintenanceStats(ctx, inputs.left.ref.tableSchema, backing.columns.length, hasWhere);
+	sourceStats.residualExecutionCost = residual.cost;
+	const estimatedChangeCardinality = Math.max(1, sourceStats.tableRows * 0.01);
+	const chosenStrategy = selectMaintenanceStrategy(soundStrategies, estimatedChangeCardinality, sourceStats);
+	if (chosenStrategy !== 'residual-recompute') {
+		throw new QuereusError(
+			`Internal error: cost gate selected unwired strategy '${chosenStrategy}' for materialized view '${mv.name}'`,
+			StatusCode.INTERNAL,
+		);
+	}
+
+	return {
+		kind: 'shared-key-join',
+		mv,
+		sourceBase,
+		backingSchema: mv.schemaName,
+		backingTableName: mv.name,
+		chosenStrategy,
+		sourceStats,
+		binding: { kind: 'row', keyColumns: [...leftKeyCols] },
+		residualScheduler: residual.schedulers,
+		bindParamPrefix: 'pk',
+		// The key columns are already in backing-PK order, so they are both the binding and
+		// the backing-key source of each side.
+		bindColumns: leftKeyCols,
+		backingPkDefinition,
+		backingPkSourceCols: leftKeyCols,
+		lookupBase,
+		lookupSide: { bindColumns: rightKeyCols, backingPkSourceCols: rightKeyCols },
+	};
+}
+
+/**
+ * The join's `ON` equi-pairs usable as shared-key pairs, each resolved to a source column of
+ * the left input's table and of the right input's, or `null` when none is. Which table
+ * reference is the left input is read off the pairs, not off the reference order. A pair is
+ * dropped (it still filters, it just cannot key) when either column does not resolve, when the
+ * two collations differ, or when {@link pairKeepsKeysUnique} fails.
+ */
+function collectSharedKeyPairs(
+	join: JoinNode,
+	refInfos: readonly JoinRefInfo[],
+	producingByAttrId: Map<number, ScalarPlanNode>,
+): SharedKeyJoinInputs | null {
+	const leftAttrs = join.left.getAttributes();
+	const rightAttrs = join.right.getAttributes();
+	const extraction = extractEquiPairs(
+		join.condition,
+		new Set(leftAttrs.map(a => a.id)),
+		new Set(rightAttrs.map(a => a.id)),
+	);
+	if (!extraction) return null;
+	const attrById = new Map<number, Attribute>([...leftAttrs, ...rightAttrs].map(a => [a.id, a]));
+	const resolve = (attrId: number): { refIndex: number; col: number } | undefined => {
+		for (let i = 0; i < refInfos.length; i++) {
+			const col = resolveTransitiveSourceCol(attrId, refInfos[i].attrToCol, producingByAttrId);
+			if (col !== undefined) return { refIndex: i, col };
+		}
+		return undefined;
+	};
+
+	let leftIndex: number | undefined;
+	let rightIndex: number | undefined;
+	const pairs: SharedKeyPair[] = [];
+	for (const pair of extraction.equiPairs) {
+		if (!pair.collationsMatch) continue;
+		const l = resolve(pair.leftAttrId);
+		const r = resolve(pair.rightAttrId);
+		if (!l || !r || l.refIndex === r.refIndex) continue;
+		if (leftIndex !== undefined && (l.refIndex !== leftIndex || r.refIndex !== rightIndex)) continue;
+		const lAttr = attrById.get(pair.leftAttrId)!;
+		const rAttr = attrById.get(pair.rightAttrId)!;
+		if (!pairKeepsKeysUnique(lAttr, rAttr, refInfos[l.refIndex].ref.tableSchema, l.col, refInfos[r.refIndex].ref.tableSchema, r.col)) continue;
+		leftIndex = l.refIndex;
+		rightIndex = r.refIndex;
+		pairs.push({ leftCol: l.col, rightCol: r.col });
+	}
+	if (leftIndex === undefined || rightIndex === undefined) return null;
+	return { left: refInfos[leftIndex], right: refInfos[rightIndex], pairs };
+}
+
+/**
+ * True when an `ON` equality between `lAttr` and `rAttr` matches at most one row per side at a
+ * key that is unique on each: both columns have the same logical type (a cross-type equality
+ * can match several stored forms of one value), and the comparison collation refines each
+ * column's declared collation — the collation its relation keys are unique under (a NOCASE
+ * equality over a BINARY key would match both `'a'` and `'A'`). The caller has already
+ * required `collationsMatch`, so the comparison collation is either side's.
+ */
+function pairKeepsKeysUnique(
+	lAttr: Attribute,
+	rAttr: Attribute,
+	lSchema: TableSchema,
+	lCol: number,
+	rSchema: TableSchema,
+	rCol: number,
+): boolean {
+	if (lAttr.type.logicalType.name !== rAttr.type.logicalType.name) return false;
+	const comparison = lAttr.type.collationName;
+	return collationRefines(comparison, lSchema.columns[lCol]?.collation)
+		&& collationRefines(comparison, rSchema.columns[rCol]?.collation);
+}
+
+/**
+ * Map each backing-PK column, in backing-PK order, through the body's passthrough lineage to a
+ * column of a side the join preserves and then to its own shared-key pair, yielding the key
+ * columns of both inputs in backing-PK order. `null` when a backing-PK column resolves to no
+ * preserved side (a NULL-extended column, a computed column) or to a column no unused pair
+ * carries (a backing key wider than the shared key).
+ */
+function mapBackingKeyToPairs(
+	backingPkDefinition: ReadonlyArray<BackingPkColumn>,
+	rootAttrs: readonly Attribute[],
+	producingByAttrId: Map<number, ScalarPlanNode>,
+	inputs: SharedKeyJoinInputs,
+	preserved: { readonly left: boolean; readonly right: boolean },
+): { leftKeyCols: number[]; rightKeyCols: number[] } | null {
+	const used = new Set<SharedKeyPair>();
+	const leftKeyCols: number[] = [];
+	const rightKeyCols: number[] = [];
+	for (const d of backingPkDefinition) {
+		const attr = rootAttrs[d.index];
+		if (!attr) return null;
+		const leftCol = preserved.left ? resolveTransitiveSourceCol(attr.id, inputs.left.attrToCol, producingByAttrId) : undefined;
+		const rightCol = leftCol === undefined && preserved.right
+			? resolveTransitiveSourceCol(attr.id, inputs.right.attrToCol, producingByAttrId)
+			: undefined;
+		const pair = inputs.pairs.find(p => !used.has(p)
+			&& (leftCol !== undefined ? p.leftCol === leftCol : rightCol !== undefined && p.rightCol === rightCol));
+		if (!pair) return null;
+		used.add(pair);
+		leftKeyCols.push(pair.leftCol);
+		rightKeyCols.push(pair.rightCol);
+	}
+	if (leftKeyCols.length === 0) return null;
+	return { leftKeyCols, rightKeyCols };
 }
 
 /**
@@ -1340,7 +1607,28 @@ export function compileResidual(
 	bindColumns: readonly number[],
 	paramPrefix: 'gk' | 'pk',
 ): CompiledResidual | null {
-	const variants = injectKeyFilterVariants(analyzed, relKey, bindColumns, paramPrefix);
+	return compileKeyedResidual(ctx, injectKeyFilterVariants(analyzed, relKey, bindColumns, paramPrefix));
+}
+
+/**
+ * {@link compileResidual} with the key filter injected on every target at once
+ * ({@link injectKeyFilterVariantsOnAll}) — the shared-key join's residual, which pins both
+ * inputs to one key. Returns `null` if any target could not be found.
+ */
+export function compileResidualOnAll(
+	ctx: MaterializedViewManagerContext,
+	analyzed: BlockNode,
+	targets: readonly KeyFilterTarget[],
+	paramPrefix: 'gk' | 'pk',
+): CompiledResidual | null {
+	return compileKeyedResidual(ctx, injectKeyFilterVariantsOnAll(analyzed, targets, paramPrefix));
+}
+
+/** Optimize + emit both key-null forms of an injected residual; `null` passes through. */
+function compileKeyedResidual(
+	ctx: MaterializedViewManagerContext,
+	variants: KeyedResidual<BlockNode> | null,
+): CompiledResidual | null {
 	if (!variants) return null; // could not parameterize the residual → floor
 	const seek = compileOverSources(ctx, variants.seek);
 	// NOTE: a nullable key costs a second optimize + emit pass here at plan build; if

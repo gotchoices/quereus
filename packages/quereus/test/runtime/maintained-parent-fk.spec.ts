@@ -164,8 +164,9 @@ describe('Parent-side referential enforcement for maintained-table maintenance w
 	/* ──────────────────── full-rebuild floor arm ──────────────────── */
 
 	describe('full-rebuild floor arm (enforcement fires at the flush boundary)', () => {
-		// A multi-source non-join body (the WHERE `in` subquery reads a second table) fits no
-		// bounded-delta arm and routes to the full-rebuild floor, while the projection keeps
+		// A WHERE `in` subquery over a second table (a semi join on `gate.g`, which is not a key
+		// of `gate`, so the shared-key join arm declines it) fits no bounded-delta arm and routes
+		// to the full-rebuild floor, while the projection keeps
 		// `src`'s single-column key `id` as the backing PK — so an FK can reference m(id) and
 		// each deferred rebuild realizes a clean per-key delete diff.
 		const floorBody = 'select id, v from src where id in (select g from gate)';
@@ -173,10 +174,10 @@ describe('Parent-side referential enforcement for maintained-table maintenance w
 		async function seedFloor(childFk: string): Promise<void> {
 			await db.exec(`
 				create table src (id integer primary key, v text);
-				create table gate (g integer primary key);
+				create table gate (gid integer primary key, g integer);
 				create table m (id integer primary key, v text) maintained as ${floorBody};
 				create table c (cid integer primary key, m_id integer, ${childFk});
-				insert into gate values (1), (2);
+				insert into gate values (1, 1), (2, 2);
 				insert into src values (1, 'a'), (2, 'b');
 				insert into c values (100, 1);
 			`);

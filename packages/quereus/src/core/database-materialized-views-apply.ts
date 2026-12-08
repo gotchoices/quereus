@@ -35,10 +35,12 @@ import type {
 	MaintenancePlan,
 	InverseProjectionPlan,
 	ForwardResidualPlan,
+	ForwardKeySide,
 	JoinResidualPlan,
 	PrefixDeletePlan,
 	ResidualMaintenancePlan,
 	ResidualRecomputePlan,
+	SharedKeyJoinPlan,
 	ForwardResidualKey,
 	PrefixDeleteKey,
 	ResidualKeyBatch,
@@ -385,9 +387,11 @@ export async function runScheduler(ctx: MaterializedViewManagerContext, schedule
  * for the MV-over-MV cascade — a real same-key change now reports one `update`.
  *
  * Shared by the single-source aggregate (`'residual-recompute'`, group key, ≤1 row per
- * key) and the 1:1-join (`'join-residual'`, the driving table `T`'s PK, exactly the one
- * joined row per key) arms — both bind on the forward driving source via
- * {@link ForwardResidualPlan}; the only difference is the binding (group vs PK).
+ * key), the 1:1-join (`'join-residual'`, the driving table `T`'s PK, exactly the one
+ * joined row per key) and the shared-key join (`'shared-key-join'`, ≤1 row per shared key)
+ * arms — all bind via {@link ForwardResidualPlan}; the only difference is the binding
+ * (group vs PK). `side` names the changed row's key columns: the plan's own by default, the
+ * shared-key join's other input when that input was written.
  *
  * This is the **cold** (no statement batch in scope) inline path. A statement-batched
  * caller instead accumulates the same deduped keys via
@@ -401,9 +405,10 @@ export async function applyForwardResidual(
 	plan: ForwardResidualPlan,
 	change: BackingRowChange,
 	cache?: BackingConnectionCache,
+	side: ForwardKeySide = plan,
 ): Promise<BackingRowChange[]> {
 	const affected = new Map<string, ForwardResidualKey>();
-	collectForwardResidualKeys(plan, change, affected);
+	collectForwardResidualKeys(plan, change, affected, side);
 	const ops = await computeForwardResidualOps(ctx, plan, affected.values());
 	if (ops.length === 0) return [];
 
@@ -416,19 +421,21 @@ export async function applyForwardResidual(
  * them to `into`, deduped on the canonical backing-key values: a non-key-changing update
  * recomputes the group once; a key-changing update recomputes both the old and the new
  * group. `into` may span a whole statement (the per-statement {@link ResidualKeyBatch})
- * or a single change (the cold inline path) — the dedup is identical either way.
+ * or a single change (the cold inline path) — the dedup is identical either way. `side`
+ * names which columns of the changed row carry the key (see {@link applyForwardResidual}).
  */
 export function collectForwardResidualKeys(
 	plan: ForwardResidualPlan,
 	change: BackingRowChange,
 	into: Map<string, ForwardResidualKey>,
+	side: ForwardKeySide = plan,
 ): void {
 	const addFrom = (row: Row): void => {
-		const keyVals = plan.backingPkSourceCols.map(sc => row[sc]);
+		const keyVals = side.backingPkSourceCols.map(sc => row[sc]);
 		const dedupKey = canonKeyValues(keyVals);
 		if (into.has(dedupKey)) return;
 		into.set(dedupKey, {
-			keyTuple: plan.bindColumns.map(c => row[c]),
+			keyTuple: side.bindColumns.map(c => row[c]),
 			keyVals,
 			deleteKey: buildPrimaryKeyFromValues(keyVals, plan.backingPkDefinition),
 		});
@@ -782,7 +789,8 @@ export function residualRowMatchesBasePrefix(plan: PrefixDeletePlan, row: Row, p
  * the deferred-accumulate counterpart of the cold per-row appliers above. Which
  * variant map receives the keys follows the plan kind; a `'join-residual'` change
  * routes on **which source changed** (forward for the driving `T`, lookup for `P`),
- * exactly as {@link applyJoinResidual} dispatches. `planKey` is the MV key
+ * exactly as {@link applyJoinResidual} dispatches; a `'shared-key-join'` change reads its
+ * key through the written input's columns into the forward map. `planKey` is the MV key
  * (lowercased `schema.name`) the manager indexes the plan under.
  */
 export function accumulateResidualKeys(
@@ -815,7 +823,18 @@ export function accumulateResidualKeys(
 			else collectLookupResidualKeys(plan, change, entry.lookup);
 			break;
 		}
+		case 'shared-key-join':
+			// Both inputs feed the one forward map, so a statement writing both at the same
+			// key recomputes it once.
+			collectForwardResidualKeys(plan, change, entry.forward, sharedKeySide(plan, changedBase));
+			break;
 	}
+}
+
+/** The key columns a write to `changedBase` carries for a `'shared-key-join'` plan: the
+ *  plan's own for the left input, {@link SharedKeyJoinPlan.lookupSide} for the right. */
+export function sharedKeySide(plan: SharedKeyJoinPlan, changedBase: string): ForwardKeySide {
+	return changedBase === plan.sourceBase ? plan : plan.lookupSide;
 }
 
 /**
@@ -930,6 +949,9 @@ export function accumulateDeltaAggregates(
  *    retraction, so decoding it is unsound. A group with no stored row needs no fallback
  *    here — a pure abelian net-fold from identity is exact.
  *
+ * A group whose key holds a NULL always re-derives from the residual: the stored-row read is
+ * an equality seek, which matches a NULL component against nothing.
+ *
  * Zero source reads, no residual execution on the arithmetic path — this is why the
  * delta path also BYPASSES the per-statement degrade-to-rebuild crossover (it is
  * already O(affected groups)).
@@ -946,6 +968,14 @@ export async function computeDeltaAggregateOps(
 	const ops: MaintenanceOp[] = [];
 	const residualFallbackKeys: ForwardResidualKey[] = [];
 	for (const [dedupKey, g] of entry.delta) {
+		// A NULL group key cannot be point-read: the host's equality-prefix scan matches a NULL
+		// component against nothing (SQL `= NULL`), so the stored row would read as absent and
+		// the delta would fold from the identity. Re-derive such a group from the residual,
+		// whose NULL-safe form selects it.
+		if (g.keyVals.some(v => v === null)) {
+			residualFallbackKeys.push(forwardKeyFor(plan, entry, dedupKey));
+			continue;
+		}
 		// Effective point read: the full-PK equality prefix selects at most one row
 		// (BINARY collations on every PK column are a descriptor gate, so the binary
 		// prefix compare in the host's scan is exact).
@@ -967,16 +997,7 @@ export async function computeDeltaAggregateOps(
 		// non-extreme deletes on the arithmetic path. Not built now (see docs/mv-maintenance.md
 		// § Tighten-only columns).
 		if (g.retracted && (d.hasTighten || (stored && !d.retractionSafe))) {
-			const fk = entry.forward.get(dedupKey);
-			if (!fk) {
-				// Impossible: accumulateResidualKeys collects the forward key for every
-				// change before the delta contribution, over the same canonical key.
-				throw new QuereusError(
-					`Internal error: delta-aggregate group of materialized view '${plan.mv.name}' has no forward residual key`,
-					StatusCode.INTERNAL,
-				);
-			}
-			residualFallbackKeys.push(fk);
+			residualFallbackKeys.push(forwardKeyFor(plan, entry, dedupKey));
 			continue;
 		}
 		const finals: SqlValue[] = new Array(d.aggColumns.length);
@@ -1018,6 +1039,21 @@ export async function computeDeltaAggregateOps(
 		ops.push(...await computeForwardResidualOps(ctx, plan, residualFallbackKeys));
 	}
 	return ops;
+}
+
+/** The residual key a delta-aggregate group falls back to — always accumulated beside its
+ *  delta, over the same canonical key. */
+function forwardKeyFor(plan: ResidualRecomputePlan, entry: ResidualKeyBatchEntry, dedupKey: string): ForwardResidualKey {
+	const fk = entry.forward.get(dedupKey);
+	if (!fk) {
+		// Impossible: accumulateResidualKeys collects the forward key for every
+		// change before the delta contribution, over the same canonical key.
+		throw new QuereusError(
+			`Internal error: delta-aggregate group of materialized view '${plan.mv.name}' has no forward residual key`,
+			StatusCode.INTERNAL,
+		);
+	}
+	return fk;
 }
 
 /**

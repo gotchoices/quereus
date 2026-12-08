@@ -3,7 +3,8 @@
  *
  * Shared machinery for delta-driven consumers (assertions, materialized views)
  * that compile a *residual* plan: the original body with a key-equality filter
- * injected onto one `TableReferenceNode`, parameterized by `pk0..`/`gk0..`. The
+ * injected onto one `TableReferenceNode` (or, for a join of two tables on their shared
+ * key, onto both — {@link injectKeyFilterVariantsOnAll}), parameterized by `pk0..`/`gk0..`. The
  * consumer then binds one changed binding tuple per run and executes the residual
  * to evaluate/maintain only the affected slice.
  *
@@ -40,10 +41,16 @@ export interface KeyedResidual<T> {
 	readonly nullKey?: T;
 }
 
-/** Which predicate {@link injectKeyFilter} builds on each key column. */
-interface KeyFilterSpec {
-	readonly targetRelationKey: string;
+/** One table read a key filter is injected on: its relation key and the source columns
+ *  bound, in order, to `${paramPrefix}0…`. */
+export interface KeyFilterTarget {
+	readonly relationKey: string;
 	readonly keyColumns: readonly number[];
+}
+
+/** Which predicate {@link injectKeyFilter} builds on each target's key columns. */
+interface KeyFilterSpec {
+	readonly targets: readonly KeyFilterTarget[];
 	readonly paramPrefix: 'pk' | 'gk';
 	/** `true`: NULL-safe form on nullable key columns; `false`: plain equality on all. */
 	readonly nullSafe: boolean;
@@ -62,12 +69,27 @@ export function injectKeyFilterVariants(
 	keyColumns: readonly number[],
 	paramPrefix: 'pk' | 'gk',
 ): KeyedResidual<BlockNode> | null {
-	const spec = { targetRelationKey, keyColumns, paramPrefix };
-	const seek = injectKeyFilter(block, { ...spec, nullSafe: false });
-	if (seek === block) return null;
+	return injectKeyFilterVariantsOnAll(block, [{ relationKey: targetRelationKey, keyColumns }], paramPrefix);
+}
+
+/**
+ * Inject one key filter on EVERY target in both forms: the i-th key column of every
+ * target binds the same `${paramPrefix}{i}`, so one bound tuple pins each target to the
+ * same key value. The null-key form exists iff any target's key reads nullable, and
+ * applies the NULL-safe predicate on every target. Returns `null` when any target was not
+ * found (or has no key columns).
+ */
+export function injectKeyFilterVariantsOnAll(
+	block: BlockNode,
+	targets: readonly KeyFilterTarget[],
+	paramPrefix: 'pk' | 'gk',
+): KeyedResidual<BlockNode> | null {
+	if (targets.length === 0) return null;
+	const seek = injectKeyFilter(block, { targets, paramPrefix, nullSafe: false });
+	if (!seek) return null;
 	// All key columns NOT NULL ⇒ the NULL-safe form is the seek form; don't build it twice.
-	if (!keyReadsNullable(block, targetRelationKey, keyColumns)) return { seek };
-	return { seek, nullKey: injectKeyFilter(block, { ...spec, nullSafe: true }) };
+	if (!targets.some(t => keyReadsNullable(block, t.relationKey, t.keyColumns))) return { seek };
+	return { seek, nullKey: injectKeyFilter(block, { targets, paramPrefix, nullSafe: true })! };
 }
 
 /**
@@ -92,33 +114,36 @@ function keyReadsNullable(block: BlockNode, targetRelationKey: string, keyColumn
 	return attributes !== undefined && keyColumns.some(c => columnReadsNullable(attributes[c]));
 }
 
-/** Rewritten block, or `block` itself when the target reference was not found. */
-function injectKeyFilter(block: BlockNode, spec: KeyFilterSpec): BlockNode {
-	const newStatements = block.getChildren().map(stmt => rewriteForKeyFilter(stmt, spec));
-	if (newStatements.every((s, i) => s === block.getChildren()[i])) return block;
+/** Rewritten block, or `null` when some target reference was not found (or wrapped nothing). */
+function injectKeyFilter(block: BlockNode, spec: KeyFilterSpec): BlockNode | null {
+	const wrapped = new Set<string>();
+	const newStatements = block.getChildren().map(stmt => rewriteForKeyFilter(stmt, spec, wrapped));
+	if (!spec.targets.every(t => wrapped.has(t.relationKey))) return null;
 	return new BlockNode(block.scope, newStatements, block.parameters);
 }
 
-function rewriteForKeyFilter(node: PlanNode, spec: KeyFilterSpec): PlanNode {
-	const maybe = tryWrapTableReference(node, spec);
+function rewriteForKeyFilter(node: PlanNode, spec: KeyFilterSpec, wrapped: Set<string>): PlanNode {
+	const maybe = tryWrapTableReference(node, spec, wrapped);
 	if (maybe) return maybe;
 
 	const originalChildren = node.getChildren();
 	if (!originalChildren || originalChildren.length === 0) return node;
 
-	const rewrittenChildren = originalChildren.map(child => rewriteForKeyFilter(child, spec));
+	const rewrittenChildren = originalChildren.map(child => rewriteForKeyFilter(child, spec, wrapped));
 	const changed = rewrittenChildren.some((c, i) => c !== originalChildren[i]);
 	return changed ? node.withChildren(rewrittenChildren) : node;
 }
 
-function tryWrapTableReference(node: PlanNode, spec: KeyFilterSpec): PlanNode | null {
+function tryWrapTableReference(node: PlanNode, spec: KeyFilterSpec, wrapped: Set<string>): PlanNode | null {
 	if (!(node instanceof TableReferenceNode)) return null;
 
 	const tableSchema = node.tableSchema;
 	const schemaName = tableSchema.schemaName;
 	const tableName = tableSchema.name;
 
-	if (relationKeyOf(node) !== spec.targetRelationKey) return null;
+	const relationKey = relationKeyOf(node);
+	const target = spec.targets.find(t => t.relationKey === relationKey);
+	if (!target) return null;
 
 	const relational = node as RelationalPlanNode;
 	const scope = relational.scope;
@@ -144,8 +169,8 @@ function tryWrapTableReference(node: PlanNode, spec: KeyFilterSpec): PlanNode | 
 	// pushes to a module (the `:prefix_i IS NULL` branch names no column), which is why
 	// the seek form exists for tuples without a NULL.
 	let predicate: ScalarPlanNode | null = null;
-	for (let i = 0; i < spec.keyColumns.length; i++) {
-		const colIdx = spec.keyColumns[i];
+	for (let i = 0; i < target.keyColumns.length; i++) {
+		const colIdx = target.keyColumns[i];
 		const left = makeColumnRef(colIdx);
 		const right = makeParamRef(i, attributes[colIdx].type);
 		const eqAst: AST.BinaryExpr = { type: 'binary', operator: '=', left: left.expression, right: right.expression };
@@ -179,5 +204,6 @@ function tryWrapTableReference(node: PlanNode, spec: KeyFilterSpec): PlanNode | 
 	// global re-evaluation, so this residual is normally never dispatched.)
 	if (!predicate) return null;
 
+	wrapped.add(relationKey);
 	return new FilterNode(scope, relational, predicate);
 }

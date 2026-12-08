@@ -293,7 +293,7 @@ There is no `with check option` and no `instead of` trigger — the body `where`
 
 ## Maintenance (row-time, per-statement)
 
-Maintenance is driven from the runtime DML write boundary, immediately after each source row is recorded, and applies inside the writing statement's savepoint. Five arms are wired — `'inverse-projection'` (per-row-immediate), `'residual-recompute'`, `'prefix-delete'`, `'join-residual'` (per-statement key-batched: affected keys dedup across the statement and recompute once each at the end-of-statement flush), and `'full-rebuild'` (deferred to the same flush) — and a maintenance write into one maintained table cascades into every materialized view reading it.
+Maintenance is driven from the runtime DML write boundary, immediately after each source row is recorded, and applies inside the writing statement's savepoint. Six arms are wired — `'inverse-projection'` (per-row-immediate), `'residual-recompute'`, `'prefix-delete'`, `'join-residual'`, `'shared-key-join'` (per-statement key-batched: affected keys dedup across the statement and recompute once each at the end-of-statement flush), and `'full-rebuild'` (deferred to the same flush) — and a maintenance write into one maintained table cascades into every materialized view reading it.
 
 See [Materialized-View Maintenance](mv-maintenance.md#maintenance-row-time-per-statement) for each arm's per-row delta, [value-identical write suppression](mv-maintenance.md#value-identical-no-op-write-suppression), the [MV-over-MV cascade](mv-maintenance.md#mv-over-mv-cascade), and the [per-statement / enforcement-visibility contract](mv-maintenance.md#synchronous-transactional-per-statement).
 

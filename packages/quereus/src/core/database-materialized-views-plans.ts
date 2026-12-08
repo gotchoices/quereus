@@ -76,12 +76,13 @@ export interface MaterializedViewManagerContext {
  * keeps an MV's backing table consistent with a source row-write. A tagged union over
  * the maintenance strategies the incremental substrate names (the spike's
  * `incremental-maintenance-substrate-spike` design). The builder
- * ({@link MaterializedViewManager.buildMaintenancePlan}) produces four bounded-delta arms:
+ * ({@link MaterializedViewManager.buildMaintenancePlan}) produces five bounded-delta arms:
  * `'inverse-projection'` (the covering-index shape), `'residual-recompute'` (single-source
- * aggregates), `'prefix-delete'` (single-source lateral-TVF fan-out), and `'join-residual'`
- * (the provably-1:1 inner join). Only `'inverse-projection'` is applied **per source row,
- * immediately** — its backing is read mid-statement by covering-UNIQUE enforcement, and its
- * delta is a cheap pure projection. The three **residual** arms accumulate their affected
+ * aggregates), `'prefix-delete'` (single-source lateral-TVF fan-out), `'join-residual'`
+ * (the provably-1:1 inner join), and `'shared-key-join'` (an inner / outer / semi / anti
+ * join of two tables on a key unique on both). Only `'inverse-projection'` is applied **per
+ * source row, immediately** — its backing is read mid-statement by covering-UNIQUE
+ * enforcement, and its delta is a cheap pure projection. The four **residual** arms accumulate their affected
  * binding keys into the per-statement {@link ResidualKeyBatch} (deduped across the
  * statement's changes) and recompute once per distinct key at the end-of-statement flush.
  * The `'full-rebuild'` floor (the always-correct convergence point for bodies no
@@ -94,7 +95,8 @@ export type MaintenancePlan =
 	| FullRebuildPlan
 	| ResidualRecomputePlan
 	| PrefixDeletePlan
-	| JoinResidualPlan;
+	| JoinResidualPlan
+	| SharedKeyJoinPlan;
 
 /** How the transaction change log keys a maintenance write: see {@link maintenanceChangeLogKey}. */
 export interface MaintenanceChangeLogKey {
@@ -131,16 +133,16 @@ export interface BackingPkColumn extends PrimaryKeyColumnDefinition {
 }
 
 /**
- * The three **residual** (key-filtered recompute) arms — every {@link MaintenancePlan}
+ * The four **residual** (key-filtered recompute) arms — every {@link MaintenancePlan}
  * kind except `'inverse-projection'` and `'full-rebuild'`. These are the arms the
  * per-statement {@link ResidualKeyBatch} defers: their affected binding keys accumulate
  * (deduped) during the statement's row loop and each distinct key's residual runs once
  * at the end-of-statement flush ({@link MaterializedViewManager.flushDeferredMaintenance}).
  */
-export type ResidualMaintenancePlan = ResidualRecomputePlan | PrefixDeletePlan | JoinResidualPlan;
+export type ResidualMaintenancePlan = ResidualRecomputePlan | PrefixDeletePlan | JoinResidualPlan | SharedKeyJoinPlan;
 
 /**
- * Fields shared by the three residual arms. `fullRebuildScheduler` is the per-statement
+ * Fields shared by the residual arms. `fullRebuildScheduler` is the per-statement
  * **degrade-to-rebuild escape**: when the statement's distinct affected-key count makes
  * k residual runs cost more than one whole-body rebuild (`shouldDegradeToRebuild` against
  * {@link MaintenancePlanCommon.sourceStats}), the flush runs this scheduler to completion
@@ -155,10 +157,11 @@ export interface ResidualArmCommon {
 
 /**
  * Structural subset of the fields the forward (driving-source) residual-recompute
- * apply path reads — shared by the aggregate {@link ResidualRecomputePlan} and the
- * 1:1-join {@link JoinResidualPlan} so both drive {@link applyForwardResidual}
- * unchanged. For an aggregate the forward key is the group key (`'gk'`); for a join
- * it is the driving table `T`'s PK (`'pk'`).
+ * apply path reads — shared by the aggregate {@link ResidualRecomputePlan}, the
+ * 1:1-join {@link JoinResidualPlan} and the {@link SharedKeyJoinPlan} so all drive
+ * {@link applyForwardResidual} unchanged. For an aggregate the forward key is the group
+ * key (`'gk'`); for a join it is the driving table `T`'s PK (`'pk'`); for a shared-key
+ * join it is the shared key, read off whichever input was written ({@link ForwardKeySide}).
  */
 export interface ForwardResidualPlan {
 	mv: MaintainedTableSchema;
@@ -471,6 +474,46 @@ export interface JoinResidualPlan extends MaintenancePlanCommon, ForwardResidual
 	lookupBindParamPrefix: 'pk';
 }
 
+/** The columns of one source row a forward residual key is read from — the binding
+ *  tuple and the backing-PK values. {@link ForwardResidualPlan} is one (its driving
+ *  source's); a {@link SharedKeyJoinPlan} carries a second for its other input. */
+export interface ForwardKeySide {
+	/** Source-column indices bound to `pk0…` in the residual, in backing-PK order. */
+	readonly bindColumns: readonly number[];
+	/** Source column supplying each backing-PK column, in backing-PK order. */
+	readonly backingPkSourceCols: readonly number[];
+}
+
+/**
+ * The **shared-key join** arm: a body joining two tables `L` and `R` on columns that form a
+ * unique key of each (a primary key, or a UNIQUE constraint over NOT NULL columns), with the
+ * backing primary key being exactly that shared key, read from a side the join preserves.
+ * Join type `inner`, `left`, `right`, `semi` (`exists`) or `anti` (`not exists`, or
+ * `left join … where r.k is null`).
+ *
+ * For a key value `x`, the body's output at `x` depends only on `L`'s row at `x` and `R`'s
+ * row at `x`: the join can match `L[x]` only with `R[x]`, and every other `ON` conjunct or
+ * `WHERE` term reads only those two rows. So a write to either input at key `x` (OLD ∪ NEW
+ * images) is maintained by recomputing the body with the key filter injected on **both**
+ * table references (`L.key = :pk0 … and R.key = :pk0 …`, {@link injectKeyFilterVariantsOnAll})
+ * and applying the forward keyed diff ({@link applyForwardResidual}): upsert the returned
+ * row, or delete key `x` when it returns nothing. Both inputs drive the same forward kernel;
+ * there is no reverse residual (contrast {@link JoinResidualPlan}). A write to `L` reads the
+ * key through the plan's own {@link ForwardResidualPlan} columns, a write to `R` through
+ * {@link lookupSide}. `chosenStrategy` is `'residual-recompute'`.
+ */
+export interface SharedKeyJoinPlan extends MaintenancePlanCommon, ForwardResidualPlan, ResidualArmCommon {
+	readonly kind: 'shared-key-join';
+	/** Substrate parity: the left input's shared-key `'row'` binding. */
+	binding: BindingMode;
+	bindParamPrefix: 'pk';
+	/** Lowercased `schema.table` of the right input `R` (`sourceBase` is the left input `L`). */
+	lookupBase: string;
+	/** How a write to `R` derives its forward key. `L`'s side is the plan's own
+	 *  `bindColumns` / `backingPkSourceCols`. */
+	lookupSide: ForwardKeySide;
+}
+
 /**
  * Per-statement cache of resolved backing {@link VirtualTableConnection}s, keyed by the
  * lowercased backing `schema.table`. Created **once per DML generator run** (one
@@ -652,7 +695,8 @@ export interface DeltaGroupState {
  * driving-source keys (`'residual-recompute'` group keys; `'join-residual'` `T`-PK keys),
  * `lookup` holds a `'join-residual'` plan's lookup-side (`P`-PK) keys (which run the
  * reverse residual variant at flush), and `prefix` holds a `'prefix-delete'` plan's base
- * keys. Exactly one map is populated for the single-variant arms; a `'join-residual'` MV
+ * keys (a `'shared-key-join'` plan's keys from either input land in `forward`).
+ * Exactly one map is populated for the single-variant arms; a `'join-residual'` MV
  * may accumulate `forward` and `lookup` in one statement (e.g. an FK cascade writing both
  * sides). Each map is keyed on the canonical key bytes (`canonKeyValues`) — the same
  * dedup the per-row appliers do within one change, extended across the whole statement.

@@ -38,3 +38,22 @@ select k, c, s from agn_sum order by k;
 → [{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
 select k, count(*) as c, sum(v) as s from agn group by k order by k;
 → [{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+
+-- Without HAVING the body takes the delta-aggregate fast path, which reads each affected
+-- group's stored row by key. A NULL key cannot be read that way (an equality seek on NULL
+-- matches nothing), so the NULL group re-derives from the residual instead: inserting into,
+-- and deleting from, an existing NULL group keeps its count and sum.
+create materialized view agn_delta as select k, count(*) as c, sum(v) as s from agn group by k;
+insert into agn values (5, null, 2), (6, null, 3);
+select k, c, s from agn_delta order by k;
+→ [{"k":null,"c":2,"s":5},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+
+insert into agn values (7, null, 4);
+select k, c, s from agn_delta order by k;
+→ [{"k":null,"c":3,"s":9},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+
+delete from agn where id = 5;
+select k, c, s from agn_delta order by k;
+→ [{"k":null,"c":2,"s":7},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+select k, count(*) as c, sum(v) as s from agn group by k order by k;
+→ [{"k":null,"c":2,"s":7},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
