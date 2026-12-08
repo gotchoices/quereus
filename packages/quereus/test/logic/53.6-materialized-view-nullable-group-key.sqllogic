@@ -57,3 +57,31 @@ select k, c, s from agn_delta order by k;
 → [{"k":null,"c":2,"s":7},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
 select k, count(*) as c, sum(v) as s from agn group by k order by k;
 → [{"k":null,"c":2,"s":7},{"k":1,"c":1,"s":10},{"k":2,"c":1,"s":7}]
+
+-- A fan-out view over a grouped view whose group key holds NULL. The fan-out is kept by
+-- the prefix-delete arm: on each change it reads the stored rows sharing the changed
+-- group's key (a backing-key prefix scan) and deletes the ones the new body no longer
+-- produces. The NULL group's prefix scan must find its stored rows, or its old fan-out
+-- is never deleted (backing-scan-null-key-prefix).
+create table fs (id integer primary key, k integer null, j text);
+insert into fs values (1, null, '[1,2]'), (2, 1, '[3]');
+create materialized view fg as select k, max(j) as j from fs group by k;
+create materialized view ff as select fg.k, e.key as ek, e.value as v from fg cross join lateral json_each(fg.j) e;
+select k, ek, v from ff order by k, ek;
+→ [{"k":null,"ek":0,"v":1},{"k":null,"ek":1,"v":2},{"k":1,"ek":0,"v":3}]
+
+update fs set j = '[9]' where id = 1;
+select k, ek, v from ff order by k, ek;
+→ [{"k":null,"ek":0,"v":9},{"k":1,"ek":0,"v":3}]
+
+insert into fs values (3, null, '[7,8]');
+select k, ek, v from ff order by k, ek;
+→ [{"k":null,"ek":0,"v":9},{"k":1,"ek":0,"v":3}]
+
+delete from fs where id = 1;
+select k, ek, v from ff order by k, ek;
+→ [{"k":null,"ek":0,"v":7},{"k":null,"ek":1,"v":8},{"k":1,"ek":0,"v":3}]
+
+delete from fs where k is null;
+select k, ek, v from ff order by k, ek;
+→ [{"k":1,"ek":0,"v":3}]
