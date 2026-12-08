@@ -949,7 +949,6 @@ export function accumulateDeltaAggregates(
  *    retraction, so decoding it is unsound. A group with no stored row needs no fallback
  *    here — a pure abelian net-fold from identity is exact.
  *
-
  * Zero source reads, no residual execution on the arithmetic path — this is why the
  * delta path also BYPASSES the per-statement degrade-to-rebuild crossover (it is
  * already O(affected groups)).

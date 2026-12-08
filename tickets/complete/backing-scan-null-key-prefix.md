@@ -1,0 +1,27 @@
+description: The in-memory store now finds stored rows whose key holds NULL when a materialized view reads them by key, so a fan-out view over a grouped view with a NULL group no longer keeps stale rows. The aggregate fast path's workaround for NULL groups is removed.
+architecture: docs/mv-maintenance.md#maintenance-row-time-per-statement
+files: packages/quereus/src/vtab/memory/layer/scan-plan.ts, packages/quereus/src/vtab/memory/layer/scan-layer.ts, packages/quereus/src/vtab/memory/layer/plan-filter.ts, packages/quereus/src/vtab/memory/module.ts, packages/quereus/src/vtab/memory/layer/manager.ts, packages/quereus/src/vtab/backing-host.ts, packages/quereus/src/core/database-materialized-views-apply.ts, packages/quereus/src/core/database-materialized-views.ts, packages/quereus/test/logic/53.6-materialized-view-nullable-group-key.sqllogic, packages/quereus/test/vtab/backing-host.spec.ts, packages/quereus-store/test/backing-host.spec.ts, docs/mv-maintenance.md, docs/mv-backing-host.md, docs/module-authoring.md, docs/invariants.md
+----
+
+# Backing-table prefix scan matches a NULL key component by key identity
+
+## What shipped
+
+`BackingHost.scanEffective(conn, { equalityPrefix })` and the `delete-by-prefix` maintenance op match their prefix by **key identity**: a NULL component returns the stored rows whose key holds NULL there. This is not SQL `= NULL`, which matches nothing. The store host already behaved this way because its key encoding gives NULL its own bytes. The memory host now opts in through `ScanPlan.prefixMatchesNull`, which only the backing-host surface sets (memory `scanEffective` and memory `delete-by-prefix`). SQL scans never set it, so `where k = ?` bound to NULL still matches nothing.
+
+With the scan fixed, `computeDeltaAggregateOps` no longer sends NULL-keyed groups to the residual. The keyed-diff fan-out arm (`'prefix-delete'` plan, `computePrefixDeleteOps`) now finds the stored fan-out slice of a NULL group, which fixes the stale-row bug reproduced at the end of `53.6-materialized-view-nullable-group-key.sqllogic`. The contract is documented on `BackingScanRequest`, `BackingHost.scanEffective`, in `docs/mv-backing-host.md`, `docs/module-authoring.md`, `docs/invariants.md` (MV-015) and `docs/mv-maintenance.md`.
+
+## Review findings
+
+Read the diff from `ticket(implement): backing-scan-null-key-prefix` before the handoff, along with the callers of `scanEffective` (`computePrefixDeleteOps`, `computeDeltaAggregateOps`, `lookupCoveringConflicts`), the store host's `scanEffective`/`delete-by-prefix`, and the memory scan path (`scanLayerResolved`, `planAppliesToKey`).
+
+- **Correctness / regressions:** the memory flag is consulted at both places that rejected a NULL prefix (the early return in `scanLayerResolved` and `planAppliesToKey`). No other site in the memory layer rejects a NULL prefix: the remaining NULL checks cover range bounds and `equalityKey`, and those stay SQL-semantic. SQL scans cannot set the flag, so the SQL NULL behaviour is unchanged. The store host needed no change. No issues found.
+- **Covering UNIQUE enforcement (fixed):** `lookupCoveringConflicts` wants SQL semantics. Before this change, its correctness relied on both callers (memory `checkUniqueViaMaterializedView`, store `findUniqueConflictViaCoveringMv`) dropping NULL-bearing rows first. Added a guard at the top of `lookupCoveringConflicts` (`database-materialized-views.ts`) that returns no conflicts when any UNIQUE value is NULL, so the method is correct on its own and no longer depends on its callers. This also makes the `BackingScanRequest` doc's "as covering UNIQUE enforcement does" literally true.
+- **Docs (fixed):** the `delete-by-prefix` contract bullet in `backing-host.ts` still said "leading PK columns equal `keyPrefix`"; it now says key identity, as `equalityPrefix` matches. The `planAppliesToKey` comment that explains the NULL-prefix rejection now names the `prefixMatchesNull` exception. The other touched docs read correctly against the code.
+- **Source hygiene (fixed):** removing the old NULL paragraph left a bare blank line inside the `computeDeltaAggregateOps` JSDoc; restored the ` *` line.
+- **Tests:** the two backing-host spec assertions each pin the new contract once per host and are worth keeping. The 53.6 additions reproduce the original bug. No tests were cut. No test was added for the `lookupCoveringConflicts` guard: both callers already exclude NULLs, so no query can reach it. No test was added for `delete-by-prefix` with a NULL prefix: the engine emits no `delete-by-prefix` today, and it shares the flag with `scanEffective`, which is tested.
+- **Non-BINARY PK collations:** memory `scanEffective` still passes no prefix collations, so its compares are BINARY. This behaviour is unchanged and is still gated engine-side (the delta path's BINARY descriptor gate, the fan-out arm's collation gate, and `tryBuildCoveringPrefix`). Nothing to do.
+- **Performance / resource cleanup / type safety:** a NULL-prefix seek now walks only the NULL group and terminates early, the same as any other prefix. Nothing to release. The flag is an optional boolean on an internal type. No issues.
+- **Tripwires:** none recorded.
+
+Validation: `yarn workspace @quereus/quereus run lint` exits 0. `@quereus/quereus` test suite: 11291 passing, 23 pending. Store-mode logic subset (`node test-runner.mjs --store --grep "53.6|covering|unique"`): 351 passing, 1 pending. `@quereus/store` tests: 2027 passing.

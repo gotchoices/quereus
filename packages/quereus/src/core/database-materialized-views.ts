@@ -1416,6 +1416,10 @@ export class MaterializedViewManager {
 		newRow: Row,
 		newSourcePk: readonly SqlValue[],
 	): Promise<Array<{ pk: SqlValue[]; row?: Row }>> {
+		// SQL UNIQUE treats NULLs as distinct, so a NULL-bearing row conflicts with nothing.
+		// Required here, not only at the callers: the backing prefix scan below matches a
+		// NULL component by key identity and would return every stored NULL-keyed row.
+		if (uc.columns.some(c => newRow[c] === null)) return [];
 		const plan = this.rowTime.get(mvKey(mv.schemaName, mv.name));
 		if (!plan) return [];
 		// Covering-conflict resolution reads the inverse projection (source↔backing

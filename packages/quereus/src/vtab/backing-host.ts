@@ -159,7 +159,9 @@ import type { BTreeKeyForPrimary } from './memory/types.js';
  *   diff below, whose identical-row skip is collation-aware per its own pinned
  *   semantics (`test/vtab/maintenance-replace-all.spec.ts`).
  * - `delete-by-prefix` removes **every** row whose leading PK columns equal
- *   `keyPrefix` (no-op when nothing matches). It replaces a whole prefix-keyed
+ *   `keyPrefix` by key identity, as {@link BackingScanRequest.equalityPrefix}
+ *   matches (a NULL component matches stored NULLs; no-op when nothing
+ *   matches). It replaces a whole prefix-keyed
  *   *slice* — one base row mapping to many backing rows sharing the base-PK
  *   prefix. The backing storage is ordered by the composite PK with the base-PK
  *   columns leading, so the slice is a contiguous range the scan seeks to and

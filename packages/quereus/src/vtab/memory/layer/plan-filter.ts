@@ -120,7 +120,8 @@ export function planAppliesToKey(
 	// declines range bounds; the access-path rule emits EmptyResult for seeks).
 	// Without this, the key comparators rank every key above a NULL bound (key
 	// ordering), so `col > ?` bound to NULL would admit every row, and a NULL
-	// prefix component would equality-match stored NULL index entries.
+	// prefix component would equality-match stored NULL index entries — which is
+	// exactly what a key-identity plan (`prefixMatchesNull`) asks for.
 	if (plan.lowerBound?.value === null || plan.upperBound?.value === null) return false;
 	if (!plan.prefixMatchesNull && plan.equalityPrefix?.some(v => v === null)) return false;
 
