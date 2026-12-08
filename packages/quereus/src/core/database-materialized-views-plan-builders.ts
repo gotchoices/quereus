@@ -301,8 +301,8 @@ export function tryBuildBoundedDeltaArm(ctx: MaterializedViewManagerContext, mv:
 	// first: where both fit (an inner join whose foreign key is also both tables' primary key)
 	// its other-side write is one key recompute instead of a reverse residual. A join that fans
 	// out the driving table, an outer join not on a shared key, a >2-source join, or an
-	// aggregate over a join returns `null` from both → floor. (The lateral-TVF fan-out above is matched first because it also
-	// surfaces a join node.)
+	// aggregate over a join returns `null` from both → floor. (The lateral-TVF fan-out above
+	// is matched first because it also surfaces a join node.)
 	if (containsAnyJoin(analyzed)) {
 		return buildSharedKeyJoinPlan(ctx, mv, analyzed, tableRefs)
 			?? buildJoinResidualPlan(ctx, mv, analyzed, tableRefs);
@@ -939,6 +939,10 @@ function hasFilterAboveAggregate(node: PlanNode): boolean {
 	}
 	return false;
 }
+
+// NOTE: this module is ~1950 lines (wc -l, 2026-12-07); the join arms below, from
+// buildJoinResidualPlan through mapBackingKeyToPairs (~560 lines), are the unit to move into
+// their own module if it grows further.
 
 /**
  * Build a `'join-residual'` plan for an **inner/cross join keyed by its driving table**

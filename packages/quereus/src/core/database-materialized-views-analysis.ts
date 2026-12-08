@@ -341,10 +341,10 @@ function collectColumnRefAttrs(node: PlanNode, out: Set<number>): void {
  * True iff any {@link FilterNode} predicate in the body (the body WHERE) is non-deterministic.
  * The join-residual arm embeds the body WHERE in its forward and reverse residuals, so a volatile
  * predicate (`random()`/`now()`/a volatile UDF) would make them irreproducible and diverge from
- * the plain view. The arm therefore declines such a body (returns `null` → the full-rebuild floor, which applies the **pragma-gated**
- * whole-body determinism reject — rejected without `pragma nondeterministic_schema`, accepted as a
- * wholesale rebuild with it), preserving the pre-WHERE-widening behavior rather than building an
- * unsound bounded-delta residual.
+ * the plain view. The arm therefore declines such a body (returns `null` → the full-rebuild
+ * floor, which applies the **pragma-gated** whole-body determinism reject — rejected without
+ * `pragma nondeterministic_schema`, accepted as a wholesale rebuild with it) rather than
+ * building an unsound bounded-delta residual.
  */
 export function bodyWhereIsNonDeterministic(analyzed: BlockNode): boolean {
 	const visit = (node: PlanNode): boolean => {
