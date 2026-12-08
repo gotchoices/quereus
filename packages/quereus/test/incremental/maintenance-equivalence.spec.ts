@@ -850,6 +850,32 @@ describe('Materialized-view maintenance equivalence (shared-key join)', () => {
 			await db.close();
 		}
 	});
+
+	it('a composite key with NULL components (two grouped MVs) creates and deletes NULL-keyed rows', async () => {
+		const db = new Database();
+		const body = 'select ga.x, ga.y, ga.n from ga where not exists (select 1 from gb where gb.x = ga.x and gb.y = ga.y)';
+		try {
+			await db.exec('create table g (id integer primary key, x integer null, y integer null, s integer)');
+			await db.exec('insert into g values (1, 1, null, 1), (2, null, null, 0), (3, 1, 2, 1)');
+			await db.exec('create materialized view ga as select x, y, count(*) as n from g group by x, y');
+			await db.exec('create materialized view gb as select x, y, count(*) as n from g where s = 1 group by x, y');
+			await db.exec(`create materialized view mv as ${body}`);
+			expect(registeredPlanKind(db, 'mv')).to.equal('shared-key-join');
+			await assertEquivalent(db, body, 'baseline');
+			const steps = [
+				'insert into g values (4, null, null, 1)', // gb gains the (NULL, NULL) group; never matches
+				'update g set s = 0 where id = 1',         // gb loses (1, NULL)
+				'delete from g where id in (2, 4)',        // ga loses (NULL, NULL): the mv deletes a NULL key
+				'delete from g where id = 1',              // ga loses (1, NULL)
+			];
+			for (const sql of steps) {
+				await db.exec(sql);
+				await assertEquivalent(db, body, sql);
+			}
+		} finally {
+			await db.close();
+		}
+	});
 });
 
 /**

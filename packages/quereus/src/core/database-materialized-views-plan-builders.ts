@@ -87,6 +87,19 @@ import type {
 import type { CollationResolver } from '../types/logical-type.js';
 import { BINARY_COLLATION, collationRefines } from '../util/comparison.js';
 
+/** The MV's backing table — registered before any plan is built, so its absence is an
+ *  internal error. */
+function requireBackingTable(ctx: MaterializedViewManagerContext, mv: MaintainedTableSchema): TableSchema {
+	const backing = ctx._findTable(mv.name, mv.schemaName);
+	if (!backing) {
+		throw new QuereusError(
+			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
+			StatusCode.INTERNAL,
+		);
+	}
+	return backing;
+}
+
 /** Fallback source row estimate when the StatsProvider has no count (mirrors the
  *  optimizer's naive default). Only feeds the create-time maintenance cost gate. */
 const DEFAULT_SOURCE_ROWS = 1000;
@@ -334,13 +347,7 @@ export function buildInverseProjectionPlan(
 	const sourcePkCols = sourceSchema.primaryKeyDefinition.map(d => d.index);
 	if (sourcePkCols.length === 0) return null; // source has no PK → floor
 
-	const backing = ctx._findTable(mv.name, mv.schemaName);
-	if (!backing) {
-		throw new QuereusError(
-			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
-			StatusCode.INTERNAL,
-		);
-	}
+	const backing = requireBackingTable(ctx, mv);
 
 	// Projection classification: each backing output column is either a passthrough
 	// source column (a pure permutation entry) or a deterministic scalar expression
@@ -535,13 +542,7 @@ export function buildAggregateResidualPlan(
 
 	// Backing table + its physical PK. The aggregate's group-key FD
 	// (`propagateAggregateFds`) makes the group key the backing key (via `keysOf`).
-	const backing = ctx._findTable(mv.name, mv.schemaName);
-	if (!backing) {
-		throw new QuereusError(
-			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
-			StatusCode.INTERNAL,
-		);
-	}
+	const backing = requireBackingTable(ctx, mv);
 	const backingPkDefinition = resolveBackingPkColumns(backing, ctx.getCollationResolver());
 
 	// Map each backing-PK column back to the source group column it projects, so a
@@ -976,13 +977,7 @@ export function buildJoinResidualPlan(
 	if (tableRefs.length !== 2) return null;
 	if (findAggregate(analyzed)) return null;
 
-	const backing = ctx._findTable(mv.name, mv.schemaName);
-	if (!backing) {
-		throw new QuereusError(
-			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
-			StatusCode.INTERNAL,
-		);
-	}
+	const backing = requireBackingTable(ctx, mv);
 	const backingPkDefinition = resolveBackingPkColumns(backing, ctx.getCollationResolver());
 
 	const rootAttrs = relationalAttributes(analyzed);
@@ -1228,13 +1223,7 @@ export function buildSharedKeyJoinPlan(
 	const lookupBase = relationBaseName(inputs.right.ref.tableSchema);
 	if (sourceBase === lookupBase) return null; // self-join → floor
 
-	const backing = ctx._findTable(mv.name, mv.schemaName);
-	if (!backing) {
-		throw new QuereusError(
-			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
-			StatusCode.INTERNAL,
-		);
-	}
+	const backing = requireBackingTable(ctx, mv);
 	const backingPkDefinition = resolveBackingPkColumns(backing, ctx.getCollationResolver());
 	const rootAttrs = relationalAttributes(analyzed);
 	if (!rootAttrs) return null;
@@ -1515,13 +1504,7 @@ export function buildFullRebuildPlan(ctx: MaterializedViewManagerContext, mv: Ma
 	const sourceBases = [...new Set(planRefs.map(r => r.base))];
 	if (sourceBases.length === 0) throw cannotMaterialize(mv.name, 'its body reads no source table');
 
-	const backing = ctx._findTable(mv.name, mv.schemaName);
-	if (!backing) {
-		throw new QuereusError(
-			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
-			StatusCode.INTERNAL,
-		);
-	}
+	const backing = requireBackingTable(ctx, mv);
 
 	// ── Cost gate + size reject ──
 	// Full-rebuild is the floor: an EMPTY sound set resolves to it (`selectMaintenanceStrategy`).
@@ -1731,13 +1714,7 @@ export function buildLateralTvfPrefixDeletePlan(
 	if (sourcePkCols.length === 0) return null;
 
 	// Backing table + its physical PK (the composite product key).
-	const backing = ctx._findTable(mv.name, mv.schemaName);
-	if (!backing) {
-		throw new QuereusError(
-			`Internal error: backing table '${mv.name}' for materialized view '${mv.name}' not found`,
-			StatusCode.INTERNAL,
-		);
-	}
+	const backing = requireBackingTable(ctx, mv);
 	const backingPkDefinition = resolveBackingPkColumns(backing, ctx.getCollationResolver());
 
 	// Map each output attribute to a base-T source column (or `undefined` for a TVF

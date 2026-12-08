@@ -971,7 +971,8 @@ export async function computeDeltaAggregateOps(
 		// A NULL group key cannot be point-read: the host's equality-prefix scan matches a NULL
 		// component against nothing (SQL `= NULL`), so the stored row would read as absent and
 		// the delta would fold from the identity. Re-derive such a group from the residual,
-		// whose NULL-safe form selects it.
+		// whose NULL-safe form selects it. NOTE: a workaround for the memory host's scan; drop it
+		// once `fix/backing-scan-null-key-prefix` makes the prefix scan match by key identity.
 		if (g.keyVals.some(v => v === null)) {
 			residualFallbackKeys.push(forwardKeyFor(plan, entry, dedupKey));
 			continue;
