@@ -284,8 +284,25 @@ const LATERAL_TVF_SHAPES: readonly BodyShape[] = [
 	{ label: 'lateral fan-out driven by k (column other than a)', body: 'select src.id, f.value from src cross join lateral generate_series(1, src.k) f' },
 ];
 
+/**
+ * Scalar aggregate (no `group by`) shapes on the delta-aggregate fast path: one backing row
+ * keyed by the empty key, which must stay present (count 0, sum/avg NULL) when `deleteWhere`
+ * and collisions empty `src`. `src.a` is NOT NULL (the default), so `sum(a)` is
+ * retraction-safe. The scalar floor shape (`… min, max`) is in `FULL_REBUILD_SQL_SHAPES`.
+ */
+const SCALAR_AGGREGATE_SHAPES: readonly BodyShape[] = [
+	{ label: 'scalar count + sum', body: 'select count(*) as c, sum(a) as s from src' },
+	{ label: 'scalar count + sum + avg (decompose over the empty-input row)', body: 'select count(*) as c, sum(a) as s, avg(a) as av from src' },
+	{ label: 'scalar count + partial WHERE k > 5', body: 'select count(*) as c from src where k > 5' },
+];
+
 defineEquivalenceSuite('Materialized-view maintenance equivalence (covering-index shapes)', SHAPES);
 defineEquivalenceSuite('Materialized-view maintenance equivalence (single-source aggregate shapes)', AGGREGATE_SHAPES);
+defineEquivalenceSuite(
+	'Materialized-view maintenance equivalence (scalar aggregate shapes, delta path)',
+	SCALAR_AGGREGATE_SHAPES,
+	db => expect(registeredDeltaPlan(db, 'mv').chosenStrategy, 'scalar shape on the delta path').to.equal('delta-aggregate'),
+);
 defineEquivalenceSuite('Materialized-view maintenance equivalence (lateral-TVF fan-out shapes)', LATERAL_TVF_SHAPES);
 
 /**

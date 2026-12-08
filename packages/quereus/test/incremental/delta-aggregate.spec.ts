@@ -31,6 +31,7 @@ interface DeltaPlanLike {
 		readonly hasTighten: boolean;
 		readonly aggColumns: readonly { readonly retractionSafe: boolean; readonly deltaClass: string }[];
 		readonly multiplicityIndex: number;
+		readonly scalar: boolean;
 	};
 }
 interface ManagerHandle { readonly materializedViewManager: { rowTime: Map<string, DeltaPlanLike> } }
@@ -224,6 +225,72 @@ describe('Delta-aggregate fast path (arithmetic maintenance inside residual-reco
 			const plan = deltaPlan(db, 'mv')!;
 			expect(plan.chosenStrategy).to.equal('residual-recompute');
 			expect(plan.delta).to.equal(undefined);
+		});
+
+		it('a scalar body that would recompute on retraction stays on the full-rebuild floor', async () => {
+			// For an empty group key the recompute is a whole-source read, which the floor's
+			// row-threshold reject guards — so these must not take the delta path.
+			await db.exec('create table srcn (id integer primary key, a integer null)');
+			const floorBodies = {
+				mv_nullable_sum: 'select count(*) as c, sum(a) as s from srcn',
+				mv_min: 'select count(*) as c, min(a) as m from src',
+				mv_no_witness: 'select sum(a) as s from src',
+			};
+			for (const [name, body] of Object.entries(floorBodies)) {
+				await db.exec(`create materialized view ${name} as ${body}`);
+				expect(deltaPlan(db, name)!.chosenStrategy, body).to.equal('full-rebuild');
+			}
+		});
+	});
+
+	describe('scalar aggregate (no group by): the one row is never deleted', () => {
+		let db: Database;
+
+		beforeEach(async () => {
+			db = new Database();
+			await db.exec('create table src (id integer primary key, v integer null, w integer)');
+		});
+		afterEach(async () => { await db.close(); });
+
+		it('emptying the source rewrites the row to the empty-input values (count 0, sum/avg NULL)', async () => {
+			const body = 'select count(*) as n, count(v) as cv, sum(w) as s, avg(w) as av from src';
+			await db.exec(`create materialized view mv as ${body}`);
+			const plan = deltaPlan(db, 'mv')!;
+			expect(plan.chosenStrategy).to.equal('delta-aggregate');
+			expect(plan.delta!.scalar).to.equal(true);
+			await assertEq(db, 'mv', body, 'created over an empty source');
+			await db.exec('insert into src (id, v, w) values (1, 5, 10)');
+			await assertEq(db, 'mv', body, 'first insert decodes the stored empty row');
+			await db.exec('insert into src (id, v, w) values (2, null, 3)');
+			await assertEq(db, 'mv', body, 'NULL v counts toward count(*) only');
+			await db.exec('delete from src');
+			await assertEq(db, 'mv', body, 'source emptied');
+			expect(await readMultiset(db, 'select * from mv')).to.deep.equal([canonRow([0, 0, null, null])]);
+		});
+
+		it('an OR FAIL abort mid-statement (poisoned delta → whole-body residual) keeps the row equal to the body', async () => {
+			const body = 'select count(*) as n, sum(w) as s from src';
+			await db.exec(`create materialized view mv as ${body}`);
+			await db.exec('insert into src (id, v, w) values (1, 1, 1)');
+			let threw = false;
+			try { await db.exec('insert or fail into src (id, v, w) values (2, 2, 2), (1, 9, 9), (3, 3, 3)'); } catch { threw = true; }
+			expect(threw, 'OR FAIL surfaces the conflict').to.equal(true);
+			await assertEq(db, 'mv', body, 'after OR FAIL abort with a surviving row');
+		});
+
+		it('a scalar count over a grouped maintained table follows its producer', async () => {
+			await db.exec('create materialized view mv1 as select w, count(*) as c from src group by w');
+			await db.exec('create materialized view mv2 as select count(*) as n, sum(c) as total from mv1');
+			expect(deltaPlan(db, 'mv2')!.chosenStrategy, 'consumer on delta').to.equal('delta-aggregate');
+			const oracle = 'select count(*) as n, sum(c) as total from (select w, count(*) as c from src group by w)';
+			await db.exec('insert into src (id, v, w) values (1, 1, 1), (2, 2, 1), (3, 3, 2)');
+			await assertEq(db, 'mv2', oracle, 'two groups');
+			await db.exec('delete from src where w = 1');
+			await assertEq(db, 'mv2', oracle, 'one producer group deleted');
+			await db.exec('update src set w = 5 where id = 3');
+			await assertEq(db, 'mv2', oracle, 'producer group key moved');
+			await db.exec('delete from src');
+			await assertEq(db, 'mv2', oracle, 'producer emptied');
 		});
 	});
 

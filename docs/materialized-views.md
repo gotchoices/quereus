@@ -369,7 +369,7 @@ See [Derived-Row Constraints and Covering Structures](mv-constraints.md#covering
 What a materialized view does **not** do today. The design detail for each — what would have to
 be built, and what makes it hard — lives in [`docs/todo.md` § Materialized views](todo.md#materialized-views).
 
-- **No bounded-delta arm for a join that fans out its driving table, an outer join not on a shared key, or a scalar aggregate.** They are maintained correctly by the [full-rebuild floor](mv-maintenance.md#full-rebuild-floor); a bounded-delta arm would only make them cheaper.
+- **No bounded-delta arm for a join that fans out its driving table, an outer join not on a shared key, or a scalar (no `group by`) aggregate that cannot retract by arithmetic** — one with `min`/`max`, a `sum` over a nullable column, no `count(*)`, or a `having`; see [scalar aggregates](mv-maintenance.md#scalar-aggregates-no-group-by). They are maintained correctly by the [full-rebuild floor](mv-maintenance.md#full-rebuild-floor); a bounded-delta arm would only make them cheaper.
 - **The `'inverse-projection'` arm applies per source row, never coalesced across a statement** — its per-row backing visibility is load-bearing for covering-UNIQUE enforcement. The [residual arms and the full-rebuild floor](mv-maintenance.md#synchronous-transactional-per-statement) flush once per statement (their backings are never read by enforcement mid-statement).
 - **A body with no provable unique key — and no [coarsened lineage key](#coarsened-backing-keys) — is rejected at create.** There is no row identity to materialize on. Bag (multiplicity-keyed) backings would lift this.
 - **No concurrent refresh** beyond the current atomic base-layer swap.

@@ -249,11 +249,12 @@ export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: Ma
 	// this and applies a single `'replace-all'` diff instead. Compiled here (not per arm
 	// builder) so the residual arms share one compilation site; inverse-projection
 	// never degrades (always the cheapest arm) and the floor has its own bodyScheduler.
+	// A scalar aggregate's builder already set it (its residual is the whole body).
 	// NOTE: adds one whole-body optimize+emit per residual-MV (re)registration; if
 	// registration latency ever matters (e.g. bulk catalog import), compile this lazily
 	// on the first degrade instead.
 	if (boundedDelta && boundedDelta.kind !== 'inverse-projection' && boundedDelta.kind !== 'full-rebuild') {
-		boundedDelta.fullRebuildScheduler = compileWholeBodyScheduler(ctx, analyzed);
+		boundedDelta.fullRebuildScheduler ??= compileWholeBodyScheduler(ctx, analyzed);
 	}
 	return boundedDelta ?? buildFullRebuildPlan(ctx, mv, analyzed);
 }
@@ -313,8 +314,9 @@ export function tryBuildBoundedDeltaArm(ctx: MaterializedViewManagerContext, mv:
 
 	// Single-source aggregate (`group by` over bare columns) → residual-recompute arm.
 	// Each changed source row belongs to exactly one group; maintenance recomputes that
-	// group's backing row from live state. A scalar aggregate (no GROUP BY) falls to the
-	// floor.
+	// group's backing row from live state. A scalar aggregate (no GROUP BY) is the one
+	// group with an empty key: it takes the delta-aggregate fast path when its columns
+	// retract arithmetically, else the floor.
 	const aggregate = findAggregate(analyzed);
 	if (aggregate) {
 		return buildAggregateResidualPlan(ctx, mv, analyzed, tableRef, sourceBase, aggregate);
@@ -485,10 +487,11 @@ export function buildInverseProjectionPlan(
  * emptied). See {@link ResidualRecomputePlan} and `docs/incremental-maintenance.md`
  * § residual-recompute.
  *
+ * A scalar aggregate (no GROUP BY) is handed to {@link buildScalarDeltaAggregatePlan}.
+ *
  * A **non-deterministic** group/aggregate expression is the one hard reject (the
- * arm-specific determinism diagnostic must survive); every other mismatch — a scalar
- * aggregate, a computed group key, a backing key that is not the group key — returns
- * `null` → the floor.
+ * arm-specific determinism diagnostic must survive); every other mismatch — a computed
+ * group key, a backing key that is not the group key — returns `null` → the floor.
  *
  * NOTE: the group binding is derived **directly** from the aggregate node's bare GROUP
  * BY columns, not via `extractBindings`. `analyzeRowSpecific`'s `'group'` classification
@@ -504,9 +507,9 @@ export function buildAggregateResidualPlan(
 	sourceBase: string,
 	aggregate: AggregateLike,
 ): MaintenancePlan | null {
-	// A scalar aggregate (no GROUP BY) is one global row keyed by the empty key — no
-	// bounded-delta group binding, so it falls to the floor.
-	if (aggregate.groupBy.length === 0) return null;
+	if (aggregate.groupBy.length === 0) {
+		return buildScalarDeltaAggregatePlan(ctx, mv, analyzed, tableRef, sourceBase, aggregate);
+	}
 
 	// Map T's output attributes to source column indices. T is a bare
 	// `TableReferenceNode`, so output-column index == source-column index.
@@ -530,16 +533,7 @@ export function buildAggregateResidualPlan(
 		groupColumns.push(sourceCol);
 	}
 
-	// Determinism: a residual must reproduce exactly what `select <body>` returns, so a
-	// volatile group/aggregate expression (random()/now()/volatile UDF) is a HARD reject.
-	for (const expr of aggregate.groupBy) {
-		const det = checkDeterministic(expr);
-		if (!det.valid) throw cannotMaterialize(mv.name, `it groups by a non-deterministic expression (${det.expression})`);
-	}
-	for (const agg of aggregate.aggregates) {
-		const det = checkDeterministic(agg.expression);
-		if (!det.valid) throw cannotMaterialize(mv.name, `it aggregates a non-deterministic expression (${det.expression})`);
-	}
+	assertDeterministicAggregate(mv, aggregate);
 
 	// Backing table + its physical PK. The aggregate's group-key FD
 	// (`propagateAggregateFds`) makes the group key the backing key (via `keysOf`).
@@ -619,6 +613,93 @@ export function buildAggregateResidualPlan(
 		backingPkDefinition,
 		backingPkSourceCols,
 		delta: chosenStrategy === 'delta-aggregate' ? delta : undefined,
+	};
+}
+
+/**
+ * Determinism hard reject shared by both aggregate builders: a residual must reproduce
+ * exactly what `select <body>` returns, so a volatile group/aggregate expression
+ * (random()/now()/volatile UDF) fails with the arm-specific diagnostic rather than falling
+ * to the floor's generic one.
+ */
+function assertDeterministicAggregate(mv: MaintainedTableSchema, aggregate: AggregateLike): void {
+	for (const expr of aggregate.groupBy) {
+		const det = checkDeterministic(expr);
+		if (!det.valid) throw cannotMaterialize(mv.name, `it groups by a non-deterministic expression (${det.expression})`);
+	}
+	for (const agg of aggregate.aggregates) {
+		const det = checkDeterministic(agg.expression);
+		if (!det.valid) throw cannotMaterialize(mv.name, `it aggregates a non-deterministic expression (${det.expression})`);
+	}
+}
+
+/**
+ * Build the `'residual-recompute'` plan for a **scalar** aggregate (no GROUP BY) on the
+ * delta-aggregate fast path, or return `null` → the floor. A scalar aggregate is the one
+ * group whose key is empty: the backing's primary key is empty, every source change folds
+ * into that group, and its row always exists (over an empty source the body still yields
+ * `count` 0 / `sum` NULL — see {@link DeltaAggregateDescriptor.scalar}).
+ *
+ * Only a descriptor that is retraction-safe and has no tighten column qualifies. A min/max
+ * or nullable-argument-sum body would re-derive the group from the residual on a
+ * retraction, and for an empty key the residual is the whole body: a whole-source read per
+ * write that would also slip past the floor's row-threshold reject, which exists to stop
+ * exactly that. So the residual is deliberately left out of the sound set; it is carried
+ * only for the poisoned-accumulation (OR FAIL revert) and cold inline paths.
+ */
+function buildScalarDeltaAggregatePlan(
+	ctx: MaterializedViewManagerContext,
+	mv: MaintainedTableSchema,
+	analyzed: BlockNode,
+	tableRef: TableReferenceNode,
+	sourceBase: string,
+	aggregate: AggregateLike,
+): MaintenancePlan | null {
+	assertDeterministicAggregate(mv, aggregate);
+
+	const backing = requireBackingTable(ctx, mv);
+	const backingPkDefinition = resolveBackingPkColumns(backing, ctx.getCollationResolver());
+	// A user-declared key on the maintained table (`alter table … set maintained`) makes the
+	// one row move between keys as its values change — the floor maintains that.
+	if (backingPkDefinition.length > 0) return null;
+
+	const rootAttrs = relationalAttributes(analyzed);
+	if (!rootAttrs) return null;
+	const sourceAttrToCol = new Map<number, number>();
+	tableRef.getAttributes().forEach((a, i) => sourceAttrToCol.set(a.id, i));
+	const producingByAttrId = collectProducingExprs(analyzed);
+
+	const delta = buildDeltaAggregateDescriptor(
+		ctx as unknown as Database, mv, analyzed, tableRef, [], backingPkDefinition, [],
+		rootAttrs, sourceAttrToCol, producingByAttrId, ctx.getCollationResolver(),
+	);
+	if (!delta || !delta.retractionSafe || delta.hasTighten) return null;
+
+	// For an empty key the key-filtered residual IS the whole body (and `compileResidual`
+	// cannot inject an empty key filter), so one compilation serves as both the residual
+	// and the degrade-to-rebuild scheduler.
+	const body = compileOverSources(ctx, analyzed);
+	const hasPredicate = collectBodyFilters(analyzed).length > 0;
+	const sourceStats = estimateMaintenanceStats(ctx, tableRef.tableSchema, backing.columns.length, hasPredicate);
+	sourceStats.residualExecutionCost = body.cost;
+	const chosenStrategy = selectMaintenanceStrategy(['delta-aggregate'], Math.max(1, sourceStats.tableRows * 0.01), sourceStats);
+
+	return {
+		kind: 'residual-recompute',
+		mv,
+		sourceBase,
+		backingSchema: mv.schemaName,
+		backingTableName: mv.name,
+		chosenStrategy,
+		sourceStats,
+		binding: { kind: 'group', groupColumns: [] },
+		residualScheduler: { seek: body.scheduler },
+		fullRebuildScheduler: body.scheduler,
+		bindParamPrefix: 'gk',
+		bindColumns: [],
+		backingPkDefinition,
+		backingPkSourceCols: [],
+		delta,
 	};
 }
 
@@ -886,6 +967,7 @@ export function buildDeltaAggregateDescriptor(
 		backingColumnCount: rootAttrs.length,
 		retractionSafe: aggColumns.every(c => c.retractionSafe),
 		hasTighten: aggColumns.some(c => c.deltaClass === 'tighten'),
+		scalar: groupColumns.length === 0,
 		predicate,
 	};
 }

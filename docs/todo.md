@@ -372,7 +372,7 @@ Everything below is unimplemented. The one-line pointers under
 name each item; the design detail lives here.
 
 **Bounded-delta arms for floor-covered shapes.** A join that fans out its driving table, an
-outer join not on a shared key, and a scalar (no-`GROUP BY`) aggregate are maintained correctly by the
+outer join not on a shared key, and a scalar (no-`GROUP BY`) aggregate that cannot retract by arithmetic ([which ones](mv-maintenance.md#scalar-aggregates-no-group-by)) are maintained correctly by the
 [full-rebuild floor](mv-maintenance.md#full-rebuild-floor) but have no *bounded-delta* arm.
 These are pure performance refinements — they shrink the rebuild fallback without changing
 coverage:

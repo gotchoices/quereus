@@ -581,7 +581,8 @@ export interface DeltaAggregateColumn {
 	/** Source column feeding `step()`; `undefined` for a zero-arg (count(*)-shaped) call. */
 	readonly argSourceCol: number | undefined;
 	/** True iff this is the zero-arg multiplicity witness (count(*)): its finalized value
-	 *  counts the group's rows, so 0 ⇔ the group emptied (delete the backing row). */
+	 *  counts the group's rows, so 0 ⇔ the group emptied (delete the backing row, or for a
+	 *  {@link DeltaAggregateDescriptor.scalar} body rewrite it to the empty-input values). */
 	readonly isMultiplicity: boolean;
 	/** True when a RETRACTION may be applied through `decode` of the stored value:
 	 *  either the algebra declares `decodeExact` (decode is a full inverse), or the
@@ -652,6 +653,10 @@ export interface DeltaAggregateDescriptor {
 	 *  merely not-retraction-safe abelian column, whose no-stored net-fold stays exact). A
 	 *  purely group-column descriptor (`false`) never takes the tighten fallback branch. */
 	readonly hasTighten: boolean;
+	/** No `group by`: the one backing row always exists (the body yields a row over an
+	 *  empty source), so a multiplicity of 0 rewrites it to the empty-input values instead
+	 *  of deleting it. */
+	readonly scalar: boolean;
 	/** Compiled single-source-row body WHERE; a row whose predicate is not
 	 *  unambiguously TRUE contributes nothing (mirrors the inverse-projection arm).
 	 *  Absent ⇒ every row is in scope. */

@@ -47,6 +47,7 @@ import type {
 	ResidualKeyBatchEntry,
 	BackingConnectionCache,
 	BackingPkColumn,
+	DeltaAggregateColumn,
 	DeltaGroupState,
 } from './database-materialized-views-plans.js';
 import { maintenanceChangeLogKey } from './database-materialized-views-plans.js';
@@ -943,9 +944,10 @@ export function accumulateDeltaAggregates(
  *  2. per aggregate column: base = stored ? `decode(stored[col])` : a fresh identity
  *     accumulator; finalized = `finalize(merge(base, delta))`;
  *  3. the multiplicity witness finalizing to 0 ⇔ the group emptied → `delete-key`
- *     (skipped when no row was stored); otherwise upsert the rebuilt row (group-key
- *     values + finalized aggregates) — the host's value-identical skip suppresses a
- *     net-identity delta (MV-016).
+ *     (skipped when no row was stored) — or, for a scalar body (no GROUP BY, whose one
+ *     row always exists), an upsert of the empty-input row; otherwise upsert the rebuilt
+ *     row (group-key values + finalized aggregates) — the host's value-identical skip
+ *     suppresses a net-identity delta (MV-016).
  *
  * **Retraction fallback.** A group that accumulated a retraction re-derives from its
  * residual key (always accumulated alongside, same canonical map key) instead of the
@@ -1013,20 +1015,27 @@ export async function computeDeltaAggregateOps(
 		}
 		const mult = finals[d.multiplicityIndex];
 		if (mult === 0 || mult === 0n) {
-			// Group emptied. The delete is emitted only when a row is stored (a group
-			// created and emptied within one statement writes nothing).
-			if (stored) ops.push({ kind: 'delete-key', key: g.deleteKey });
-			continue;
+			if (d.scalar) {
+				// A scalar body's row never goes away: it becomes the empty-input row, built
+				// from each column's identity (not the arithmetic result — sum's absorbing
+				// decode witness would finalize the last retraction to 0, not NULL).
+				for (let i = 0; i < d.aggColumns.length; i++) finals[i] = finalizeIdentity(d.aggColumns[i]);
+			} else {
+				// Group emptied. The delete is emitted only when a row is stored (a group
+				// created and emptied within one statement writes nothing).
+				if (stored) ops.push({ kind: 'delete-key', key: g.deleteKey });
+				continue;
+			}
 		}
 		const row: Row = new Array(d.backingColumnCount).fill(null);
 		for (const gc of d.groupColumns) row[gc.backingCol] = g.keyVals[gc.pkPos];
 		for (let i = 0; i < d.aggColumns.length; i++) row[d.aggColumns[i].backingCol] = finals[i];
 		// Decomposition-maintained columns (the avg class): derived from the finalized
 		// partials, never accumulated. `combine` reproduces the aggregate's own finalize —
-		// incl. the empty-group / divide-by-zero case (avg → count 0/NULL ⇒ NULL). The group
-		// is non-empty here (multiplicity > 0), so a fully-emptied group is deleted above
-		// before combine could divide by zero; a non-empty all-NULL group finalizes count(x)
-		// = 0 and combine yields NULL, matching native avg.
+		// incl. the empty-group / divide-by-zero case (avg → count 0/NULL ⇒ NULL). A grouped
+		// body's group is non-empty here (an emptied one is deleted above); a scalar body's
+		// emptied row combines its identity finals, and a non-empty all-NULL group finalizes
+		// count(x) = 0 — combine yields NULL in both, matching native avg.
 		// NOTE: byte-exactness vs a live re-fold holds while a group's integer sum stays
 		// ≤ 2^53. `avg`'s live finalize accumulates its own sum as a float, whereas this
 		// recombine reads the exact (bigint-capable) stored `sum` partial; the two round
@@ -1042,6 +1051,12 @@ export async function computeDeltaAggregateOps(
 		ops.push(...await computeForwardResidualOps(ctx, plan, residualFallbackKeys));
 	}
 	return ops;
+}
+
+/** A column's value over no input rows (`count` 0, `sum` NULL) — exact for an emptied
+ *  scalar body, since multiplicity 0 means no in-scope source row. */
+function finalizeIdentity(c: DeltaAggregateColumn): SqlValue {
+	return c.schema.finalizeFunction(cloneInitialValue(c.schema.initialValue));
 }
 
 /** The residual key a delta-aggregate group falls back to — always accumulated beside its

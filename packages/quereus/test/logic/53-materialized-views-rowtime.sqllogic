@@ -214,10 +214,26 @@ create materialized view ok_distinct as select distinct v from g;
 select v from ok_distinct order by v;
 → [{"v":5}]
 
--- scalar aggregate (no GROUP BY) — one global row, full-rebuild floor.
+-- scalar aggregate (no GROUP BY) — one global row with an empty key, maintained by the
+-- delta-aggregate arm (count(*) + a sum over a NOT NULL column).
 create materialized view ok_scalar as select count(*) as c, sum(v) as s from g;
 select c, s from ok_scalar;
 → [{"c":1,"s":5}]
+
+-- Its row is never deleted: emptying the source rewrites it to count 0 / sum NULL, and the
+-- next insert folds into that row (the flush reads it with an empty key prefix — run on the
+-- store host too by `yarn test:store`).
+create table gs (id integer primary key, v integer);
+create materialized view ok_scalar_writes as select count(*) as c, sum(v) as s from gs;
+insert into gs values (1, 4), (2, 6);
+select c, s from ok_scalar_writes;
+→ [{"c":2,"s":10}]
+delete from gs;
+select c, s from ok_scalar_writes;
+→ [{"c":0,"s":null}]
+insert into gs values (3, 7);
+select c, s from ok_scalar_writes;
+→ [{"c":1,"s":7}]
 
 -- UNION over two tables — a set, full-rebuild floor.
 create materialized view ok_union as select id, v from g union select id, w from g2;
