@@ -387,8 +387,8 @@ export async function runScheduler(ctx: MaterializedViewManagerContext, schedule
  * for the MV-over-MV cascade — a real same-key change now reports one `update`.
  *
  * Shared by the single-source aggregate (`'residual-recompute'`, group key, ≤1 row per
- * key), the 1:1-join (`'join-residual'`, the driving table `T`'s PK, exactly the one
- * joined row per key) and the shared-key join (`'shared-key-join'`, ≤1 row per shared key)
+ * key), the driving-table join (`'join-residual'`, the driving table `T`'s PK, at most
+ * one joined row per key) and the shared-key join (`'shared-key-join'`, ≤1 row per shared key)
  * arms — all bind via {@link ForwardResidualPlan}; the only difference is the binding
  * (group vs PK). `side` names the changed row's key columns: the plan's own by default, the
  * shared-key join's other input when that input was written.
@@ -521,38 +521,38 @@ export async function applyJoinResidual(
 
 /**
  * Maintain a `'join-residual'` MV for a **lookup-side (`P`)** change: refresh the joined
- * rows referencing each affected `P` key. Derive the affected `P` key(s) from the changed
- * row (OLD ∪ NEW, deduped on `P`'s PK), and for each run the in-scope lookup-keyed residual
- * (`… where P.pk = :pk0`, the body's WHERE retained) against live source state — returning
- * every currently in-scope joined row, each carrying its `T.pk` backing key — and **upsert**
- * each.
+ * rows affected by each changed `P` key. Derive the affected key(s) from the changed row
+ * (OLD ∪ NEW, deduped on `lookupBindColumns`), and for each run the in-scope reverse residual
+ * (the body, WHERE retained, keyed on `P`) against live source state — every currently
+ * in-scope joined row, each carrying its `T` backing key — and **upsert** each (the host's
+ * value-identical skip suppresses the unchanged ones).
  *
- * **Upsert-only is sound for a no-WHERE / `T`-only-WHERE body.** For an inner/cross join with
- * enforced RI and a predicate that cannot reference `P`, the *set* of backing rows referencing
- * a given `P` row is `{ T : T.fk = P.pk }`, determined entirely by `T.fk` (a `T` column the
- * `P` write cannot change), and the WHERE — over `T` only — cannot flip on a `P` write. So a
- * `P` change can only re-derive the lookup-projected columns of those existing backing rows
- * (an upsert at the unchanged `T.pk` key), never add or remove one: a `P` insert with no
+ * **Upsert-only mode** (`lookupCandidateScheduler` absent). For an inner/cross join with
+ * enforced RI and a WHERE that cannot reference `P`, the *set* of backing rows referencing a
+ * given `P` row is `{ T : T.fk = P.pk }`, determined entirely by `T.fk` (a `T` column the `P`
+ * write cannot change), and the WHERE — over `T` only — cannot flip on a `P` write. So a `P`
+ * change can only re-derive the lookup-projected columns of those existing backing rows (an
+ * upsert at the unchanged `T.pk` key), never add or remove one: a `P` insert with no
  * referencing `T` rows yields an empty residual (no-op); a `P` delete is only admissible (RI)
  * when no `T` references it (empty residual); a `P` payload update upserts the affected rows
  * with the new value.
  *
- * **A `P`-referencing WHERE needs the delete-capable pass.** When the body WHERE references
- * `P`, a `P` write can flip a joined row's WHERE truth and so add or remove its backing row —
- * which the in-scope upsert above (it returns *only* in-scope rows) could never delete. The
- * builder then supplies `lookupMembershipResidualScheduler` (the body with the WHERE stripped,
- * keyed on `P`). Per affected `P` key this runs both residuals against the same live state and
- * applies the **keyed diff**: it **deletes** only the membership keys the in-scope recompute no
- * longer produces (rows that left scope — the delete keys come from live `T` via the join, so
- * they match existing backing keys and touch nothing belonging to another `P`; membership and
- * in-scope rows read the same live state, so their key bytes match exactly), and **upserts**
- * every in-scope row. A row leaving scope is deleted (removed); a row entering scope is
- * upserted (added); an unchanged in-scope row's upsert is suppressed by the host's
- * value-identical skip (vtab/backing-host.ts) — ZERO effective changes instead of the former
- * delete+insert refresh churn; a changed in-scope row reports one `update`. The membership
- * residual MUST ignore the WHERE — else a row leaving scope would never be deleted.
+ * **Candidate-diff mode** (`lookupCandidateScheduler` present: no foreign key, or a WHERE that
+ * references `P`). The join's key pairs `T.a = P.b` put a unique key of `P` on `P`'s side and
+ * compare under one collation, so a `T` row `t` can join only `P[t.a]`, and every other `ON`
+ * conjunct and WHERE term reads only `t` and that row: `t`'s output row (at most one, keyed by
+ * `t`'s primary key) is a function of `t` and `P[t.a]` alone. Per changed key `k` this runs the
+ * candidate residual — the primary keys of every `T` row with `T.a = k`, read from `T` alone,
+ * so it answers whether or not `P[k]` still exists — and **deletes** each candidate the reverse
+ * residual did not produce: such a `t` can only join `P[k]`, and that join produced nothing, so
+ * `t` has no output row. Every op therefore states the live truth for its key, so when the
+ * forward path (`T` writes) and this path emit ops for one `T` key in one flush, the ops agree
+ * and their order does not matter — the case of one statement changing a `T` row and, through
+ * a cascade, its `P` row. A key with a NULL component is never collected (the join's `=` never
+ * matches NULL). Both residuals read the same live `T` bytes, so a produced row's key matches
+ * its candidate's byte-for-byte.
  *
- * A `T`-side membership change (insert/delete/FK-move) is the *forward* path's job and fires
+ * A `T`-side change (insert/delete/join-column move) is the *forward* path's job and fires
  * its own maintenance. Returns the effective {@link BackingRowChange}(s) for the MV-over-MV
  * cascade. This is the cold inline path; a statement-batched caller accumulates via
  * {@link collectLookupResidualKeys} and recomputes at flush ({@link computeLookupResidualOps})
@@ -576,16 +576,20 @@ export async function applyLookupResidual(
 
 /**
  * Derive one changed lookup-side (`P`) row's affected lookup key(s) (OLD ∪ NEW) and add
- * them to `into`, deduped on `P`'s canonical PK values. The statement-batch counterpart
- * of the derivation inside {@link applyLookupResidual}.
+ * them to `into`, deduped on the canonical `lookupBindColumns` values. In candidate-diff mode
+ * a key with a NULL component is skipped: no output row can be joined to it, and binding it
+ * would need the null-safe residual form, a whole-source scan. The statement-batch
+ * counterpart of the derivation inside {@link applyLookupResidual}.
  */
 export function collectLookupResidualKeys(
 	plan: JoinResidualPlan,
 	change: BackingRowChange,
 	into: Map<string, SqlValue[]>,
 ): void {
+	const skipNullKeys = plan.lookupCandidateScheduler !== undefined;
 	const addFrom = (row: Row): void => {
 		const keyTuple = plan.lookupBindColumns.map(c => row[c]);
+		if (skipNullKeys && keyTuple.some(v => v === null)) return;
 		const dedupKey = canonKeyValues(keyTuple);
 		if (!into.has(dedupKey)) into.set(dedupKey, keyTuple);
 	};
@@ -595,11 +599,11 @@ export function collectLookupResidualKeys(
 }
 
 /**
- * Run the lookup-keyed residual variant once per affected `P` key and build the ops —
- * the delete-capable membership diff when the plan carries
- * `lookupMembershipResidualScheduler`, upsert-only otherwise (see
- * {@link applyLookupResidual} for the soundness argument). Pure op computation; the
- * caller owns connection resolution and the single applyMaintenance call.
+ * Run the reverse residual once per affected `P` key and build the ops — preceded, in
+ * candidate-diff mode, by the deletes of the candidates it no longer produces
+ * ({@link staleCandidateDeletes}); see {@link applyLookupResidual} for the soundness argument.
+ * Pure op computation; the caller owns connection resolution and the single
+ * applyMaintenance call.
  */
 export async function computeLookupResidualOps(
 	ctx: MaterializedViewManagerContext,
@@ -609,25 +613,34 @@ export async function computeLookupResidualOps(
 	const ops: MaintenanceOp[] = [];
 	for (const keyTuple of keys) {
 		const recomputed = await runResidual(ctx, plan.lookupResidualScheduler, plan.lookupBindParamPrefix, keyTuple);
-		// Delete-capable (P-referencing WHERE): keyed diff of the membership residual
-		// (WHERE stripped) against the in-scope recompute — delete ONLY the membership
-		// keys the recompute no longer produces (rows that left the WHERE scope), not
-		// every member. Both residuals read the same live state, so a surviving row's
-		// key bytes match exactly (the byte-canonical set lookup is exact). Deletes
-		// precede upserts, preserving the prior arm's ordering discipline.
-		if (plan.lookupMembershipResidualScheduler) {
-			const produced = new Set(recomputed.map(row =>
-				canonKeyValues(plan.backingPkDefinition.map(d => row[d.index]))));
-			const members = await runResidual(ctx, plan.lookupMembershipResidualScheduler, plan.lookupBindParamPrefix, keyTuple);
-			for (const row of members) {
-				const keyVals = plan.backingPkDefinition.map(d => row[d.index]);
-				if (produced.has(canonKeyValues(keyVals))) continue; // still in scope — upserted below
-				ops.push({ kind: 'delete-key', key: buildPrimaryKeyFromValues(keyVals, plan.backingPkDefinition) });
-			}
+		if (plan.lookupCandidateScheduler) {
+			ops.push(...await staleCandidateDeletes(ctx, plan, plan.lookupCandidateScheduler, keyTuple, recomputed));
 		}
-		// Upsert every in-scope row; the host's value-identical skip suppresses the
-		// unchanged ones (an in-scope refresh that changed nothing reports nothing).
 		for (const row of recomputed) ops.push({ kind: 'upsert', row });
+	}
+	return ops;
+}
+
+/**
+ * Candidate-diff deletes for one lookup key: run the candidate residual (the backing keys of
+ * every `T` row at `keyTuple`, read from `T` alone) and delete each one `recomputed` (the
+ * reverse residual's rows at that key) does not produce.
+ */
+async function staleCandidateDeletes(
+	ctx: MaterializedViewManagerContext,
+	plan: JoinResidualPlan,
+	candidates: KeyedResidual<Scheduler>,
+	keyTuple: readonly SqlValue[],
+	recomputed: readonly Row[],
+): Promise<MaintenanceOp[]> {
+	const produced = new Set(recomputed.map(row =>
+		canonKeyValues(plan.backingPkDefinition.map(d => row[d.index]))));
+	const ops: MaintenanceOp[] = [];
+	// Candidate rows are backing-key tuples already (the residual projects `T`'s primary key
+	// in backing-key order).
+	for (const keyVals of await runResidual(ctx, candidates, plan.lookupBindParamPrefix, keyTuple)) {
+		if (produced.has(canonKeyValues(keyVals))) continue;
+		ops.push({ kind: 'delete-key', key: buildPrimaryKeyFromValues(keyVals, plan.backingPkDefinition) });
 	}
 	return ops;
 }

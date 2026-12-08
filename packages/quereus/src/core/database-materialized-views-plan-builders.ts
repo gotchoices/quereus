@@ -22,7 +22,7 @@ import { EmissionContext } from '../runtime/emission-context.js';
 import { Scheduler } from '../runtime/scheduler.js';
 import { PlanNodeType } from '../planner/nodes/plan-node-type.js';
 import { injectKeyFilterVariants, injectKeyFilterVariantsOnAll, type KeyedResidual, type KeyFilterTarget } from '../planner/analysis/key-filter.js';
-import { collectTableReferences, relationBaseName, relationKeyOf, type RelationKey } from '../planner/analysis/relation-key.js';
+import { collectTableReferences, relationBaseName, relationKeyOf } from '../planner/analysis/relation-key.js';
 import { keysOf, isUnique } from '../planner/util/fd-utils.js';
 import { extractEquiPairs } from '../planner/rules/join/equi-pair-extractor.js';
 import type { JoinNode, JoinType } from '../planner/nodes/join-node.js';
@@ -147,8 +147,9 @@ function resolveBackingPkColumns(backing: TableSchema, resolver: CollationResolv
  * `Retrieve` pipeline) and the coverage prover's inner-join no-row-loss precondition
  * (`resolveFullScanTableRef`, which requires the LOOKUP branch to expose `P`'s full row
  * set — a pushed `P`-side conjunct disqualifies it). Without this every WHERE-bearing
- * 1:1 join MV silently drops from the bounded-delta arm to the full-rebuild floor:
- * still correct, but a whole-source rescan per write.
+ * foreign-key join MV silently loses its upsert-only lookup side — to the candidate diff
+ * (an extra `T` read per changed `P` key), or to the full-rebuild floor when that mode does
+ * not fit (a whole-source rescan per write). Still correct either way.
  *
  * This constrains only the CLASSIFICATION input. Every residual the arms compile goes
  * back through the full `optimize()` pipeline (`compileResidual` /
@@ -296,11 +297,11 @@ export function tryBuildBoundedDeltaArm(ctx: MaterializedViewManagerContext, mv:
 	}
 
 	// Any join → the shared-key join arm (two tables joined on a key unique on both), then
-	// the provably-1:1 join-residual arm. Shared-key is tried first: where both fit (an inner
-	// join whose foreign key is also both tables' primary key) its other-side write is one key
-	// recompute instead of a reverse residual plus membership pass. A fanning (non-1:1) join,
-	// an outer join not on a shared key, a >2-source join, or an aggregate over a join returns
-	// `null` from both → floor. (The lateral-TVF fan-out above is matched first because it also
+	// the join-residual arm (an inner join keyed by its driving table). Shared-key is tried
+	// first: where both fit (an inner join whose foreign key is also both tables' primary key)
+	// its other-side write is one key recompute instead of a reverse residual. A join that fans
+	// out the driving table, an outer join not on a shared key, a >2-source join, or an
+	// aggregate over a join returns `null` from both → floor. (The lateral-TVF fan-out above is matched first because it also
 	// surfaces a join node.)
 	if (containsAnyJoin(analyzed)) {
 		return buildSharedKeyJoinPlan(ctx, mv, analyzed, tableRefs)
@@ -940,30 +941,19 @@ function hasFilterAboveAggregate(node: PlanNode): boolean {
 }
 
 /**
- * Build a `'join-residual'` plan for a provably-1:1 row-preserving **inner/cross join**
- * body (`select … from T join P on T.fk = P.id`), or return `null` on a shape mismatch
- * (the caller falls through to the full-rebuild floor). The driving table `T` is the one
- * whose PK the optimizer surfaced as the backing key (the 1:1 join collapses the composite
- * product key to `T`'s PK); the other base ref is the lookup `P`. See {@link JoinResidualPlan}
- * and `docs/incremental-maintenance.md` § join-residual.
+ * Build a `'join-residual'` plan for an **inner/cross join keyed by its driving table**
+ * (`select … from T join P on T.a = P.b`, the backing keyed on `T`'s primary key), or return
+ * `null` on a shape mismatch (the caller falls through to the full-rebuild floor). The driving
+ * table `T` is the one whose primary key the optimizer surfaced as the backing key; the other
+ * base ref is the lookup `P`. See {@link JoinResidualPlan} and `docs/mv-maintenance.md`
+ * § join-residual.
  *
- * Soundness gates (a mismatch on any returns `null` → floor): exactly two base tables; no
- * aggregate over the join; the backing PK is exactly `T`'s PK projected as passthrough
- * columns (so each changed `T` row maps to one backing row and the reverse residual's rows
- * carry the backing key); the join is provably 1:1 on `T` ({@link proveOneToOneJoin} — no
- * row loss via NOT-NULL FK→PK RI, no fan-out via the join-frame `isUnique(T.pk)`); and the
- * join is **inner/cross** (an outer join would make the lookup-side reverse residual unsound
- * — filtering `P` drops the null-extended rows). A **non-deterministic** projection is the
- * one hard reject (its arm-specific determinism diagnostic must survive).
- *
- * **A body WHERE is now accepted** (it is no longer a blanket reject): the predicate is
- * classified by which base table(s) its columns reference (reusing the per-base-ref
- * attribute→source-column maps below). A `T`-only predicate needs nothing extra — the
- * forward residual already carries it and the membership set `{ T : T.fk = P.pk }` cannot
- * move on a `P` write, so the lookup side stays upsert-only. A predicate referencing `P` (or
- * both sides) switches the lookup side to a **delete-capable** reverse residual by building
- * `lookupMembershipResidualScheduler` (the body with the WHERE stripped, keyed on `P`). See
- * {@link JoinResidualPlan}'s "WHERE handling" note and {@link applyLookupResidual}.
+ * Shared gates (a mismatch on any returns `null` → floor): exactly two distinct base tables; no
+ * aggregate over the join; the backing primary key is exactly `T`'s, projected as passthrough
+ * columns (each changed `T` row maps to one backing row, and every residual row carries its
+ * backing key); a deterministic `ON` and WHERE; and a lookup mode ({@link selectLookupMode}). A
+ * **non-deterministic** projection is the one hard reject (its arm-specific determinism
+ * diagnostic must survive).
  */
 export function buildJoinResidualPlan(
 	ctx: MaterializedViewManagerContext,
@@ -972,8 +962,6 @@ export function buildJoinResidualPlan(
 	tableRefs: TableReferenceNode[],
 ): MaintenancePlan | null {
 	// A >2-source join or an aggregate over the join has no join-residual binding → floor.
-	// A body WHERE is no longer rejected here — it is classified (T-only vs P-referencing)
-	// below, after `T`/`P` are identified, and routed to the matching lookup-side strategy.
 	if (tableRefs.length !== 2) return null;
 	if (findAggregate(analyzed)) return null;
 
@@ -983,109 +971,59 @@ export function buildJoinResidualPlan(
 	const rootAttrs = relationalAttributes(analyzed);
 	if (!rootAttrs) return null;
 	const producingByAttrId = collectProducingExprs(analyzed);
+	const refInfos = joinRefInfos(tableRefs);
 
-	// Per-base-ref attribute → source-column maps. `T` and `P` are bare
-	// TableReferenceNodes (output-col index == source-col index).
-	const refInfos = tableRefs.map(ref => {
-		const attrToCol = new Map<number, number>();
-		ref.getAttributes().forEach((a, i) => attrToCol.set(a.id, i));
-		return { ref, attrToCol };
-	});
-
-	// Identify the driving table `T` as the one every backing-PK column resolves to, and
-	// map each backing-PK column to its `T` source column (the delete key the forward arm
-	// builds). A backing-PK column resolving to neither ref — or columns spanning both —
-	// means the backing is not keyed on a single source's PK (the join is not provably
-	// 1:1, or `keysOf` fell back to all-columns): reject.
-	let tIndex: number | undefined;
-	const backingPkSourceCols: number[] = [];
-	for (const d of backingPkDefinition) {
-		const attr = rootAttrs[d.index];
-		let resolvedRef: number | undefined;
-		let resolvedCol: number | undefined;
-		for (let i = 0; i < refInfos.length; i++) {
-			const sc = attr ? resolveTransitiveSourceCol(attr.id, refInfos[i].attrToCol, producingByAttrId) : undefined;
-			if (sc !== undefined) { resolvedRef = i; resolvedCol = sc; break; }
-		}
-		// A backing-PK column resolving to neither ref, or columns spanning both, means the
-		// backing is not keyed on a single source's PK (not provably 1:1) → fall to the floor.
-		if (resolvedRef === undefined) return null;
-		if (tIndex === undefined) tIndex = resolvedRef;
-		else if (tIndex !== resolvedRef) return null;
-		backingPkSourceCols.push(resolvedCol!);
-	}
-	if (tIndex === undefined) return null;
-
-	const tRef = refInfos[tIndex].ref;
-	const pRef = refInfos[tIndex === 0 ? 1 : 0].ref;
-	const tSchema = tRef.tableSchema;
-	const pSchema = pRef.tableSchema;
-	const sourceBase = `${tSchema.schemaName}.${tSchema.name}`.toLowerCase();
-	const lookupBase = `${pSchema.schemaName}.${pSchema.name}`.toLowerCase();
+	const driving = resolveDrivingTable(backingPkDefinition, rootAttrs, refInfos, producingByAttrId);
+	if (!driving) return null;
+	const { backingPkSourceCols } = driving;
+	const t = refInfos[driving.tIndex];
+	const p = refInfos[driving.tIndex === 0 ? 1 : 0];
+	const tSchema = t.ref.tableSchema;
+	const sourceBase = relationBaseName(tSchema);
+	const lookupBase = relationBaseName(p.ref.tableSchema);
 	if (sourceBase === lookupBase) return null; // self-join → floor
 
 	// The backing key must be EXACTLY the driving source's PK (each `T` row → one backing
-	// row). `keysOf` surfaced `T.pk` for the 1:1 join; verify it resolved to a real PK key
-	// (not the all-columns fallback) by set-equality with `T`'s declared PK.
+	// row). Verify it resolved to a real PK key (not the all-columns fallback) by
+	// set-equality with `T`'s declared PK.
 	const tPkCols = tSchema.primaryKeyDefinition.map(d => d.index);
 	if (tPkCols.length === 0) return null;
 	const backingPkSet = new Set(backingPkSourceCols);
 	if (backingPkSet.size !== tPkCols.length || !tPkCols.every(c => backingPkSet.has(c))) return null;
 
-	// Prove the join is 1:1 on `T` (no row loss + no fan-out), reusing the coverage
-	// prover's shared join predicates over the analyzed body. A fanning / non-1:1 join
-	// falls to the floor.
-	const root = rootRelationalNode(analyzed);
-	if (!root) return null;
-	const proof = proveOneToOneJoin(root, tSchema);
-	if (!proof.ok) return null;
-
-	// Restrict to inner/cross: the lookup-side reverse residual filters `P`, which would
-	// drop an outer join's null-extended rows (unsound). An outer 1:1 join falls to the floor.
-	const topJoin = proof.topJoin;
-	const joinType = topJoin && CapabilityDetectors.isJoin(topJoin) ? topJoin.getJoinType() : undefined;
-	if (joinType !== 'inner' && joinType !== 'cross') return null;
-
-	assertDeterministicJoinProjection(mv, rootAttrs, producingByAttrId);
-
-	// Forward (`T`) residual: the body with `T.pk = :pk0 AND …` injected on `T`. Recomputes
-	// the one joined row for a changed `T` row (delegated to `applyForwardResidual`).
-	const tRelKey = relationKeyOf(tRef);
-	const forwardResidual = compileResidual(ctx, analyzed, tRelKey, tPkCols, 'pk');
-	if (!forwardResidual) return null;
-	// The forward (T-keyed) residual is the per-key unit the degrade crossover trades
-	// against a rebuild, so its compiled cost is the one stamped into sourceStats below.
-
-	// Reverse (`P`) **in-scope** residual: the body — WHERE retained — with `P.pk = :pk0 AND …`
-	// injected on `P`. Drives lookup-side maintenance — finds every currently in-scope joined
-	// row referencing a changed `P` row.
-	const pPkCols = pSchema.primaryKeyDefinition.map(d => d.index);
-	if (pPkCols.length === 0) return null;
-	const pRelKey = relationKeyOf(pRef);
-	const reverseResidual = compileResidual(ctx, analyzed, pRelKey, pPkCols, 'pk');
-	if (!reverseResidual) return null;
-
-	// Classify the body WHERE by which base table(s) its columns reference: a predicate that
-	// references `P` (or both sides) can flip a row's WHERE membership on a `P` write, so the
-	// lookup side must become delete-capable; a `T`-only predicate cannot move membership, so
-	// the upsert-only reverse residual above stays sound. The membership residual is the body
-	// with the WHERE **stripped** and the key filter on `P` — it returns every currently
-	// referencing `T` row (regardless of scope) so its backing key can be deleted before the
-	// in-scope survivors are re-upserted. Absent for a no-WHERE / `T`-only-WHERE body.
+	// A volatile `ON` would make every residual irreproducible → the floor's pragma-gated reject.
+	const join = findLogicalJoin(analyzed);
+	if (join?.condition && !checkDeterministic(join.condition).valid) return null;
 	// Any row filter on the plan spine counts — a view the body reads carries its WHERE in
 	// the plan, not on the body's AST.
 	const hasWhere = collectBodyFilters(analyzed).length > 0;
+	const lookup = selectLookupMode(analyzed, join, t, p, refInfos, producingByAttrId, hasWhere);
+	if (!lookup) return null;
+
+	assertDeterministicJoinProjection(mv, rootAttrs, producingByAttrId);
 	// A volatile WHERE would make every residual (which embeds it) irreproducible → fall to
 	// the floor's pragma-gated whole-body determinism reject, not an unsound bounded-delta arm.
 	if (hasWhere && bodyWhereIsNonDeterministic(analyzed)) return null;
-	const whereReferencesLookup = hasWhere
-		&& bodyWhereReferencesLookup(analyzed, refInfos[tIndex].attrToCol, producingByAttrId);
-	let lookupMembershipResidual: KeyedResidual<Scheduler> | undefined;
-	if (whereReferencesLookup) {
-		const membership = compileLookupMembershipResidual(ctx, mv, lookupBase, pPkCols);
-		if (!membership) return null; // could not strip + re-key the membership residual → floor
-		lookupMembershipResidual = membership.schedulers;
-	}
+
+	// Forward (`T`) residual: the body with `T.pk = :pk0 AND …` injected on `T`. Recomputes
+	// the one joined row for a changed `T` row (delegated to `applyForwardResidual`). It is
+	// the per-key unit the degrade crossover trades against a rebuild, so its compiled cost
+	// is the one stamped into sourceStats below.
+	const forwardResidual = compileResidual(ctx, analyzed, relationKeyOf(t.ref), tPkCols, 'pk');
+	if (!forwardResidual) return null;
+
+	// Reverse (`P`) residual: the body — WHERE retained — with the lookup key filter injected
+	// on `P`; per changed `P` key it returns every currently in-scope joined row. Candidate mode
+	// skips NULL lookup keys (the join's `=` never matches NULL), so it needs no null-key form.
+	const pRelKey = relationKeyOf(p.ref);
+	const reverseResidual = lookup.kind === 'candidate'
+		? compileSeekResidual(ctx, analyzed, pRelKey, lookup.pCols, 'pk')
+		: compileResidual(ctx, analyzed, pRelKey, lookup.pCols, 'pk');
+	if (!reverseResidual) return null;
+	const candidateResidual = lookup.kind === 'candidate'
+		? compileLookupCandidateResidual(ctx, tSchema, backingPkSourceCols, lookup.tCols)
+		: undefined;
+	if (candidateResidual === null) return null;
 
 	// ── Cost gate (parity with the other residual arms) ──
 	const soundStrategies: MaintenanceStrategy[] = ['residual-recompute'];
@@ -1116,10 +1054,178 @@ export function buildJoinResidualPlan(
 		backingPkSourceCols,
 		lookupBase,
 		lookupResidualScheduler: reverseResidual.schedulers,
-		lookupMembershipResidualScheduler: lookupMembershipResidual,
-		lookupBindColumns: pPkCols,
+		lookupCandidateScheduler: candidateResidual?.schedulers,
+		lookupBindColumns: [...lookup.pCols],
 		lookupBindParamPrefix: 'pk',
 	};
+}
+
+/** Each base table reference of a join body with its attribute → source-column map. */
+function joinRefInfos(tableRefs: readonly TableReferenceNode[]): JoinRefInfo[] {
+	return tableRefs.map(ref => {
+		const attrToCol = new Map<number, number>();
+		ref.getAttributes().forEach((a, i) => attrToCol.set(a.id, i));
+		return { ref, attrToCol };
+	});
+}
+
+/**
+ * Identify the driving table `T` of a join body as the one reference every backing-PK column
+ * resolves to, and map each backing-PK column to its `T` source column (the delete key the
+ * forward arm builds), in backing-PK order. `null` when a backing-PK column resolves to
+ * neither reference, or the columns span both — the backing is not keyed on one source's
+ * columns (`keysOf` found no such key, or fell back to all columns).
+ */
+function resolveDrivingTable(
+	backingPkDefinition: ReadonlyArray<BackingPkColumn>,
+	rootAttrs: readonly Attribute[],
+	refInfos: readonly JoinRefInfo[],
+	producingByAttrId: Map<number, ScalarPlanNode>,
+): { tIndex: number; backingPkSourceCols: number[] } | null {
+	let tIndex: number | undefined;
+	const backingPkSourceCols: number[] = [];
+	for (const d of backingPkDefinition) {
+		const attr = rootAttrs[d.index];
+		let resolvedRef: number | undefined;
+		let resolvedCol: number | undefined;
+		for (let i = 0; i < refInfos.length; i++) {
+			const sc = attr ? resolveTransitiveSourceCol(attr.id, refInfos[i].attrToCol, producingByAttrId) : undefined;
+			if (sc !== undefined) { resolvedRef = i; resolvedCol = sc; break; }
+		}
+		if (resolvedRef === undefined || resolvedCol === undefined) return null;
+		if (tIndex === undefined) tIndex = resolvedRef;
+		else if (tIndex !== resolvedRef) return null;
+		backingPkSourceCols.push(resolvedCol);
+	}
+	return tIndex === undefined ? null : { tIndex, backingPkSourceCols };
+}
+
+/**
+ * How a `'join-residual'` plan maintains writes to its lookup table `P`, with the `P` columns
+ * a changed `P` row's key is read from (bound to `pk0…` in the reverse residual):
+ *  - `'upsert-only'` keys on `P`'s primary key; the reverse residual's rows are upserted.
+ *  - `'candidate'` keys on `P`'s join columns; `tCols` are the `T` columns paired with them, in
+ *    the same order, which the candidate residual binds to the same key tuple.
+ */
+type JoinLookupMode =
+	| { readonly kind: 'upsert-only'; readonly pCols: readonly number[] }
+	| { readonly kind: 'candidate'; readonly pCols: readonly number[]; readonly tCols: readonly number[] };
+
+/**
+ * Choose the lookup mode, or `null` when neither is sound (→ floor):
+ *  - **upsert-only** when a write to `P` cannot change which `T` rows have an output row
+ *    ({@link lookupWritesKeepMembership});
+ *  - otherwise **candidate diff** when the join admits it ({@link candidateLookupMode}).
+ */
+function selectLookupMode(
+	analyzed: BlockNode,
+	join: JoinNode | undefined,
+	t: JoinRefInfo,
+	p: JoinRefInfo,
+	refInfos: readonly JoinRefInfo[],
+	producingByAttrId: Map<number, ScalarPlanNode>,
+	hasWhere: boolean,
+): JoinLookupMode | null {
+	if (lookupWritesKeepMembership(analyzed, t, producingByAttrId, hasWhere)) {
+		const pPkCols = p.ref.tableSchema.primaryKeyDefinition.map(d => d.index);
+		if (pPkCols.length > 0) return { kind: 'upsert-only', pCols: pPkCols };
+	}
+	return join ? candidateLookupMode(join, t, p, refInfos, producingByAttrId) : null;
+}
+
+/**
+ * True when a write to `P` can only re-derive existing output rows, never add or remove one:
+ * the join is inner/cross and provably 1:1 on `T` ({@link proveOneToOneJoin} — a NOT-NULL
+ * foreign key from `T` to `P`'s primary key under enforced referential integrity, and no
+ * fan-out), and the WHERE does not reference `P`. Then the `T` rows joined to a `P` row are
+ * `{ t : t.fk = P.pk }`, fixed by a `T` column, and the WHERE cannot flip on a `P` write.
+ */
+function lookupWritesKeepMembership(
+	analyzed: BlockNode,
+	t: JoinRefInfo,
+	producingByAttrId: Map<number, ScalarPlanNode>,
+	hasWhere: boolean,
+): boolean {
+	const root = rootRelationalNode(analyzed);
+	if (!root) return false;
+	const proof = proveOneToOneJoin(root, t.ref.tableSchema);
+	if (!proof.ok) return false;
+	// An outer join keeps null-extended rows the reverse residual (which filters `P`) drops.
+	const topJoin = proof.topJoin;
+	const joinType = topJoin && CapabilityDetectors.isJoin(topJoin) ? topJoin.getJoinType() : undefined;
+	if (joinType !== 'inner' && joinType !== 'cross') return false;
+	return !hasWhere || !bodyWhereReferencesLookup(analyzed, t.attrToCol, producingByAttrId);
+}
+
+/**
+ * The candidate-diff lookup mode, or `null` when the join does not admit it: an **inner** join
+ * whose usable key equalities ({@link collectKeyEquiPairs}) put a
+ * unique key of `P` on the `P` side (all usable pairs; a superset of a key is fine; nothing is
+ * required of `T`'s side), each pair's two columns declaring the same collation.
+ *
+ * Then a `T` row `t` can join only the one `P` row whose pair columns equal `t`'s, and every
+ * other `ON` conjunct and WHERE term reads only `t` and that row — so `t`'s output row is a
+ * function of `t` and `P[t.a]` alone, and the `T` rows a changed `P` key `k` can affect are
+ * exactly those with `t.a = k`, found by reading `T` at `k` whether or not `P[k]` still exists.
+ * The candidate read, the reverse residual's key filter, and the join must compare under
+ * collations that agree: the key filters compare under each column's declared collation, hence
+ * the equal-collation gate (the join's comparison collation refines it — `pairKeepsKeysUnique`).
+ *
+ * NOTE: a foreign-key join whose WHERE references `P` used to keep a delete-capable lookup
+ * through a membership residual reaching `T` via the join; it now takes this mode, so if its
+ * pair columns differ in collation it falls to the floor instead. Accepted: one delete-capable
+ * mechanism instead of two; revisit if such a body shows up slow.
+ */
+function candidateLookupMode(
+	join: JoinNode,
+	t: JoinRefInfo,
+	p: JoinRefInfo,
+	refInfos: readonly JoinRefInfo[],
+	producingByAttrId: Map<number, ScalarPlanNode>,
+): JoinLookupMode | null {
+	if (join.joinType !== 'inner') return null;
+	const inputs = collectKeyEquiPairs(join, refInfos, producingByAttrId);
+	if (!inputs) return null;
+	const tIsLeft = inputs.left === t;
+	const tCols = inputs.pairs.map(pair => tIsLeft ? pair.leftCol : pair.rightCol);
+	const pCols = inputs.pairs.map(pair => tIsLeft ? pair.rightCol : pair.leftCol);
+	const tColumns = t.ref.tableSchema.columns;
+	const pColumns = p.ref.tableSchema.columns;
+	const collationsAgree = tCols.every((tc, i) =>
+		normalizeCollation(tColumns[tc]?.collation) === normalizeCollation(pColumns[pCols[i]]?.collation));
+	if (!collationsAgree || !isUnique(pCols, p.ref)) return null;
+	return { kind: 'candidate', pCols, tCols };
+}
+
+/**
+ * Compile the candidate-diff lookup mode's **candidate residual**: `select <T's primary key,
+ * in backing-key order> from T where T.a_i = :pk_i`, reading `T` alone, so it answers whether
+ * or not the `P` row at that key still exists. Built from a synthesized AST over `T`'s
+ * schema-qualified name and planned through the full optimizer ({@link compileOverSources}),
+ * so an index whose leading columns are `T`'s join columns turns it into a seek. `null` when
+ * the key filter could not target `T`.
+ */
+function compileLookupCandidateResidual(
+	ctx: MaterializedViewManagerContext,
+	tSchema: TableSchema,
+	backingPkSourceCols: readonly number[],
+	tCols: readonly number[],
+): CompiledResidual | null {
+	const db = ctx as unknown as Database;
+	const selectAst: AST.SelectStmt = {
+		type: 'select',
+		columns: backingPkSourceCols.map(c => ({ type: 'column', expr: { type: 'column', name: tSchema.columns[c].name } })),
+		from: [{ type: 'table', table: { type: 'identifier', name: tSchema.name, schema: tSchema.schemaName } }],
+	};
+	const analyzed = db.schemaManager.withSuppressedMaterializedViewRewrite(() => {
+		const { plan } = ctx._buildPlan([selectAst], undefined, db._homeSchemaPath(tSchema.schemaName));
+		// No join to classify, so no rule needs suppressing (unlike `ANALYSIS_DISABLED_RULES`).
+		return ctx.optimizer.optimizeForAnalysis(plan, db) as BlockNode;
+	});
+	const tBase = relationBaseName(tSchema);
+	const tRead = [...collectTableReferences(analyzed)].find(([, ref]) => ref.base === tBase);
+	if (!tRead) return null;
+	return compileSeekResidual(ctx, analyzed, tRead[0], tCols, 'pk');
 }
 
 /**
@@ -1150,18 +1256,18 @@ interface JoinRefInfo {
 	readonly attrToCol: Map<number, number>;
 }
 
-/** An `ON` equality usable as a shared-key pair: the left input's source column and the
- *  right input's, compared under a collation and type that keep each side's key unique. */
-interface SharedKeyPair {
+/** An `ON` equality usable as a key pair: the left input's source column and the right
+ *  input's, compared under a collation and type that keep a key unique on either side. */
+interface KeyEquiPair {
 	readonly leftCol: number;
 	readonly rightCol: number;
 }
 
-/** The two inputs of a shared-key join and its usable key pairs. */
-interface SharedKeyJoinInputs {
+/** The two inputs of a join and its usable key pairs. */
+interface KeyEquiJoinInputs {
 	readonly left: JoinRefInfo;
 	readonly right: JoinRefInfo;
-	readonly pairs: readonly SharedKeyPair[];
+	readonly pairs: readonly KeyEquiPair[];
 }
 
 /** Which inputs a join type preserves — the sides a backing key may be read from (the other
@@ -1212,12 +1318,8 @@ export function buildSharedKeyJoinPlan(
 	if (join.condition && !checkDeterministic(join.condition).valid) return null;
 
 	const producingByAttrId = collectProducingExprs(analyzed);
-	const refInfos: JoinRefInfo[] = tableRefs.map(ref => {
-		const attrToCol = new Map<number, number>();
-		ref.getAttributes().forEach((a, i) => attrToCol.set(a.id, i));
-		return { ref, attrToCol };
-	});
-	const inputs = collectSharedKeyPairs(join, refInfos, producingByAttrId);
+	const refInfos = joinRefInfos(tableRefs);
+	const inputs = collectKeyEquiPairs(join, refInfos, producingByAttrId);
 	if (!inputs) return null;
 	const sourceBase = relationBaseName(inputs.left.ref.tableSchema);
 	const lookupBase = relationBaseName(inputs.right.ref.tableSchema);
@@ -1281,17 +1383,19 @@ export function buildSharedKeyJoinPlan(
 }
 
 /**
- * The join's `ON` equi-pairs usable as shared-key pairs, each resolved to a source column of
- * the left input's table and of the right input's, or `null` when none is. Which table
- * reference is the left input is read off the pairs, not off the reference order. A pair is
- * dropped (it still filters, it just cannot key) when either column does not resolve, when the
- * two collations differ, or when {@link pairKeepsKeysUnique} fails.
+ * The join's `ON` equi-pairs usable as key pairs, each resolved to a source column of the left
+ * input's table and of the right input's, or `null` when none is. Which table reference is the
+ * left input is read off the pairs, not off the reference order. A pair is dropped (it still
+ * filters, it just cannot key) when either column does not resolve, when the two collations
+ * differ, or when {@link pairKeepsKeysUnique} fails. Shared by the shared-key join arm (a key
+ * unique on both sides) and the join-residual arm's candidate lookup mode (unique on the lookup
+ * side).
  */
-function collectSharedKeyPairs(
+function collectKeyEquiPairs(
 	join: JoinNode,
 	refInfos: readonly JoinRefInfo[],
 	producingByAttrId: Map<number, ScalarPlanNode>,
-): SharedKeyJoinInputs | null {
+): KeyEquiJoinInputs | null {
 	const leftAttrs = join.left.getAttributes();
 	const rightAttrs = join.right.getAttributes();
 	const extraction = extractEquiPairs(
@@ -1311,7 +1415,7 @@ function collectSharedKeyPairs(
 
 	let leftIndex: number | undefined;
 	let rightIndex: number | undefined;
-	const pairs: SharedKeyPair[] = [];
+	const pairs: KeyEquiPair[] = [];
 	for (const pair of extraction.equiPairs) {
 		if (!pair.collationsMatch) continue;
 		const l = resolve(pair.leftAttrId);
@@ -1330,12 +1434,13 @@ function collectSharedKeyPairs(
 }
 
 /**
- * True when an `ON` equality between `lAttr` and `rAttr` matches at most one row per side at a
- * key that is unique on each: both columns have the same logical type (a cross-type equality
- * can match several stored forms of one value), and the comparison collation refines each
- * column's declared collation — the collation its relation keys are unique under (a NOCASE
- * equality over a BINARY key would match both `'a'` and `'A'`). The caller has already
- * required `collationsMatch`, so the comparison collation is either side's.
+ * True when an `ON` equality between `lAttr` and `rAttr` matches at most one row of a side at a
+ * key that is unique on that side: both columns have the same logical type (a cross-type
+ * equality can match several stored forms of one value), and the comparison collation refines
+ * each column's declared collation — the collation its relation keys are unique under (a NOCASE
+ * equality over a BINARY key would match both `'a'` and `'A'`). Checked for both columns, so it
+ * holds whichever side the caller needs unique. The caller has already required
+ * `collationsMatch`, so the comparison collation is either side's.
  */
 function pairKeepsKeysUnique(
 	lAttr: Attribute,
@@ -1362,10 +1467,10 @@ function mapBackingKeyToPairs(
 	backingPkDefinition: ReadonlyArray<BackingPkColumn>,
 	rootAttrs: readonly Attribute[],
 	producingByAttrId: Map<number, ScalarPlanNode>,
-	inputs: SharedKeyJoinInputs,
+	inputs: KeyEquiJoinInputs,
 	preserved: { readonly left: boolean; readonly right: boolean },
 ): { leftKeyCols: number[]; rightKeyCols: number[] } | null {
-	const used = new Set<SharedKeyPair>();
+	const used = new Set<KeyEquiPair>();
 	const leftKeyCols: number[] = [];
 	const rightKeyCols: number[] = [];
 	for (const d of backingPkDefinition) {
@@ -1384,51 +1489,6 @@ function mapBackingKeyToPairs(
 	}
 	if (leftKeyCols.length === 0) return null;
 	return { leftKeyCols, rightKeyCols };
-}
-
-/**
- * Compile the **lookup membership** residual for the join-residual arm's delete-capable
- * lookup side: the MV body with its top-level WHERE **stripped** (membership only) and a
- * key-equality filter injected on the lookup `P`, keyed `pk0…`. The WHERE is stripped at the
- * AST level (a shallow clone dropping `where`) and the body re-built + re-analyzed, so only
- * the WHERE is removed — the join, its `ON` condition, and any projection sub-expressions are
- * preserved. Re-analysis assigns fresh node ids, so `P`'s reference is re-located by base name
- * to compute the injection target. Returns `null` if the lookup ref or the key-filter
- * injection could not be resolved (the caller then falls to the full-rebuild floor).
- *
- * Run per affected `P` key, this residual returns **every** `T` row currently joined to `P`
- * via the join's `ON` condition — irrespective of the WHERE — so {@link applyLookupResidual}
- * can delete each one's `T.pk` backing key before the in-scope residual re-upserts the
- * survivors (the membership set the WHERE-bearing reverse residual would otherwise never
- * shrink).
- */
-export function compileLookupMembershipResidual(
-	ctx: MaterializedViewManagerContext,
-	mv: MaintainedTableSchema,
-	lookupBase: string,
-	pPkCols: readonly number[],
-): CompiledResidual | null {
-	const db = ctx as unknown as Database;
-	const strippedAst = { ...(mv.derivation.selectAst as AST.SelectStmt), where: undefined };
-	const stripped = db.schemaManager.withSuppressedMaterializedViewRewrite(() => {
-		const { plan } = ctx._buildPlan([strippedAst as AST.Statement], undefined, db._homeSchemaPath(mv.schemaName));
-		return ctx.optimizer.optimizeForAnalysis(plan, db, ANALYSIS_DISABLED_RULES) as BlockNode;
-	});
-	// Re-locate `P` in the WHERE-stripped plan by base name (fresh node ids) to build the
-	// injection target key the way `compileResidual`'s callers do.
-	let pRelKey: RelationKey | undefined;
-	for (const [relKey, ref] of collectTableReferences(stripped)) {
-		if (ref.base === lookupBase) {
-			pRelKey = relKey;
-			break;
-		}
-	}
-	if (pRelKey === undefined) return null;
-	// Stripping the body AST's `where` cannot reach a WHERE inside a view or FROM subquery
-	// the body reads; a filter left on the spine would keep this residual from returning
-	// the whole membership set → decline (floor).
-	if (collectBodyFilters(stripped).length > 0) return null;
-	return compileResidual(ctx, stripped, pRelKey, pPkCols, 'pk');
 }
 
 /**
@@ -1594,6 +1654,21 @@ export function compileResidual(
 }
 
 /**
+ * {@link compileResidual} without the null-key form: for a caller that never binds a key tuple
+ * with a NULL component (one would run the seek form and match nothing). Saves the second
+ * optimize + emit pass.
+ */
+export function compileSeekResidual(
+	ctx: MaterializedViewManagerContext,
+	analyzed: BlockNode,
+	relKey: string,
+	bindColumns: readonly number[],
+	paramPrefix: 'gk' | 'pk',
+): CompiledResidual | null {
+	return compileKeyedResidual(ctx, injectKeyFilterVariants(analyzed, relKey, bindColumns, paramPrefix), { seekOnly: true });
+}
+
+/**
  * {@link compileResidual} with the key filter injected on every target at once
  * ({@link injectKeyFilterVariantsOnAll}) — the shared-key join's residual, which pins both
  * inputs to one key. Returns `null` if any target could not be found.
@@ -1607,17 +1682,20 @@ export function compileResidualOnAll(
 	return compileKeyedResidual(ctx, injectKeyFilterVariantsOnAll(analyzed, targets, paramPrefix));
 }
 
-/** Optimize + emit both key-null forms of an injected residual; `null` passes through. */
+/** Optimize + emit both key-null forms of an injected residual (the seek form alone with
+ *  `seekOnly`); `null` passes through. */
 function compileKeyedResidual(
 	ctx: MaterializedViewManagerContext,
 	variants: KeyedResidual<BlockNode> | null,
+	opts: { readonly seekOnly?: boolean } = {},
 ): CompiledResidual | null {
 	if (!variants) return null; // could not parameterize the residual → floor
 	const seek = compileOverSources(ctx, variants.seek);
+	if (opts.seekOnly || !variants.nullKey) return { schedulers: { seek: seek.scheduler }, cost: seek.cost };
 	// NOTE: a nullable key costs a second optimize + emit pass here at plan build; if
 	// plan-build time on modules that report NOT NULL unverified becomes noticeable,
 	// compile the null-key form lazily on the first NULL key tuple.
-	const nullKey = variants.nullKey && compileOverSources(ctx, variants.nullKey).scheduler;
+	const nullKey = compileOverSources(ctx, variants.nullKey).scheduler;
 	return { schedulers: { seek: seek.scheduler, nullKey }, cost: seek.cost };
 }
 

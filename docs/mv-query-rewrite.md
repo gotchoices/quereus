@@ -56,7 +56,7 @@ A **rollup with a residual** is sound and admitted: the residual references only
 
 ### Join subsumption
 
-A query whose join is the **same 1:1 row-preserving inner/cross join** as an MV body's join (the row-time [`'join-residual'`](mv-maintenance.md#join-residual-11-innercross-join-shape) shape — eligibility shape 4) is answered from the maintained table, **eliminating the join at read time**.
+A query whose join is the **same 1:1 row-preserving inner/cross join** as an MV body's join (the upsert-only form of the row-time [`'join-residual'`](mv-maintenance.md#join-residual-inner-join-keyed-by-its-driving-table) shape — eligibility shape 4) is answered from the maintained table, **eliminating the join at read time**.
 
 ```sql
 create materialized view enriched as

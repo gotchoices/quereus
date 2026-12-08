@@ -33,13 +33,15 @@ sitting at or above the join:
 `join-predicate-pushdown` (landed by `feat-filter-pushdown-through-join`) moves a `WHERE`
 condition that mentions only one of the joined tables down onto that table's side of the
 join — exactly the relocation both inspections cannot follow. The consequence is not a wrong
-answer: every affected view silently falls back to the full-rebuild strategy, so each write
-re-runs the whole view query.
+answer: an affected foreign-key join view silently loses its cheapest (upsert-only) handling of
+writes to the looked-up table — to the candidate diff (an extra read of the driving table per
+changed key, since `mv-maintains-join-that-drops-unmatched-rows`), or to the full-rebuild
+strategy when that does not fit, where each write re-runs the whole view query.
 
 ## What ships today
 
-`buildMaintenancePlan` and `compileLookupMembershipResidual` build their inspection plan with
-that one optimizer rule disabled (`ANALYSIS_DISABLED_RULES`). That restores the previous
+`buildMaintenancePlan` builds its inspection plan with that one optimizer rule disabled
+(`ANALYSIS_DISABLED_RULES`). That restores the previous
 strategy choice and is correct — the plans that actually run are compiled separately through
 the full optimizer and do keep the pushdown. It is a workaround, not a fix, and it carries
 two liabilities:

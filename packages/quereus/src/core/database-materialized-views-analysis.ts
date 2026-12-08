@@ -300,8 +300,8 @@ export function resolveTransitiveSourceCol(
 
 /**
  * True iff the analyzed join body's WHERE references the lookup table `P` (or any base other
- * than the driving `T`) — the classification the join-residual arm uses to decide whether the
- * lookup side must be delete-capable (see {@link MaterializedViewManager.buildJoinResidualPlan}).
+ * than the driving `T`) — the classification the join-residual arm uses to decide whether its
+ * lookup side may stay upsert-only (see {@link MaterializedViewManager.buildJoinResidualPlan}).
  * The body WHERE — possibly split by predicate-pushdown — surfaces as one or more
  * {@link FilterNode}s above/around the join; the join's own `ON` condition lives inside the
  * JoinNode (not a Filter) and so is excluded. Each column a filter predicate references is
@@ -339,10 +339,9 @@ function collectColumnRefAttrs(node: PlanNode, out: Set<number>): void {
 
 /**
  * True iff any {@link FilterNode} predicate in the body (the body WHERE) is non-deterministic.
- * The join-residual arm embeds the body WHERE in every residual (forward, in-scope reverse, and
- * — when delete-capable — membership), so a volatile predicate (`random()`/`now()`/a volatile
- * UDF) would make them irreproducible and diverge from the plain view. The arm therefore declines
- * such a body (returns `null` → the full-rebuild floor, which applies the **pragma-gated**
+ * The join-residual arm embeds the body WHERE in its forward and reverse residuals, so a volatile
+ * predicate (`random()`/`now()`/a volatile UDF) would make them irreproducible and diverge from
+ * the plain view. The arm therefore declines such a body (returns `null` → the full-rebuild floor, which applies the **pragma-gated**
  * whole-body determinism reject — rejected without `pragma nondeterministic_schema`, accepted as a
  * wholesale rebuild with it), preserving the pre-WHERE-widening behavior rather than building an
  * unsound bounded-delta residual.

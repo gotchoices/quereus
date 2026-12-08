@@ -79,7 +79,7 @@ export interface MaterializedViewManagerContext {
  * ({@link MaterializedViewManager.buildMaintenancePlan}) produces five bounded-delta arms:
  * `'inverse-projection'` (the covering-index shape), `'residual-recompute'` (single-source
  * aggregates), `'prefix-delete'` (single-source lateral-TVF fan-out), `'join-residual'`
- * (the provably-1:1 inner join), and `'shared-key-join'` (an inner / outer / semi / anti
+ * (an inner join keyed by its driving table), and `'shared-key-join'` (an inner / outer / semi / anti
  * join of two tables on a key unique on both). Only `'inverse-projection'` is applied **per
  * source row, immediately** — its backing is read mid-statement by covering-UNIQUE
  * enforcement, and its delta is a cheap pure projection. The four **residual** arms accumulate their affected
@@ -158,7 +158,7 @@ export interface ResidualArmCommon {
 /**
  * Structural subset of the fields the forward (driving-source) residual-recompute
  * apply path reads — shared by the aggregate {@link ResidualRecomputePlan}, the
- * 1:1-join {@link JoinResidualPlan} and the {@link SharedKeyJoinPlan} so all drive
+ * driving-table join {@link JoinResidualPlan} and the {@link SharedKeyJoinPlan} so all drive
  * {@link applyForwardResidual} unchanged. For an aggregate the forward key is the group
  * key (`'gk'`); for a join it is the driving table `T`'s PK (`'pk'`); for a shared-key
  * join it is the shared key, read off whichever input was written ({@link ForwardKeySide}).
@@ -407,48 +407,36 @@ export interface PrefixDeletePlan extends MaintenancePlanCommon, ResidualArmComm
 }
 
 /**
- * The 1:1 row-preserving **inner/cross join** arm: a body
- * `select … from T join P on T.fk = P.id` where `T` contributes **exactly one** MV row
- * per governed `T` row (proven by {@link proveOneToOneJoin} — no row loss via NOT-NULL
- * FK→PK referential integrity, no fan-out via `isUnique(T.pk)` at the join frame). The
- * backing is keyed on `T`'s PK (the composite product key `keysOf` advertises across the
- * 1:1 join collapses to `T`'s PK), so each changed `T` row maps to one backing row.
+ * The **join keyed by its driving table** arm: a body `select … from T join P on T.a = P.b`
+ * (inner or cross) where each `T` row has at most one output row, keyed by `T`'s primary key —
+ * the backing primary key is exactly `T`'s (`keysOf` collapses the join's composite product key
+ * to it), so each changed `T` row maps to one backing row.
  *
- * Reuses the residual kernel of {@link ResidualRecomputePlan} on its **driving (`T`)**
- * side via {@link ForwardResidualPlan}: a `T`-keyed (`'pk'`) residual recomputes the one
- * joined row for a changed `T` row (run residual → upsert the recomputed row, or delete
- * the key when it returns nothing), identical to a `'row'`-binding aggregate of size 1.
- * `applyForwardResidual` drives it.
+ * Reuses the residual kernel of {@link ResidualRecomputePlan} on its **driving (`T`)** side via
+ * {@link ForwardResidualPlan}: a `T`-keyed (`'pk'`) residual recomputes the one joined row for a
+ * changed `T` row (run residual → upsert the recomputed row, or delete the key when it returns
+ * nothing), identical to a `'row'`-binding aggregate of size 1. `applyForwardResidual` drives it.
  *
- * The **lookup (`P`)** side is the join arm's distinct problem: the MV's `sourceTables`
- * includes `P`, so a write to `P` also fires maintenance, but the forward residual is
- * keyed on `T`'s PK and a `P` row joins *many* `T` rows. This plan therefore carries a
- * **second residual keyed on `P`'s PK** (`lookupResidualScheduler`): for a `P` change it
- * runs `… where P.pk = :pk0` (the body **including** its WHERE) against live state,
- * returning every currently in-scope joined row (each carrying its `T.pk` backing key), and
- * **upserts** each.
+ * The **lookup (`P`)** side is the join arm's distinct problem: a write to `P` also fires
+ * maintenance, but the forward residual is keyed on `T`'s primary key and a `P` row joins
+ * *many* `T` rows. This plan therefore carries a **reverse residual** (`lookupResidualScheduler`):
+ * the body — WHERE retained — with a key filter on `P`, which for a changed `P` key returns
+ * every currently in-scope joined row (each carrying its `T` backing key). The builder picks one
+ * of two lookup modes ({@link MaterializedViewManager.buildJoinResidualPlan}):
+ *  - **upsert-only** (`lookupCandidateScheduler` absent) — the join is provably 1:1 on `T` by a
+ *    NOT-NULL foreign key to `P`'s primary key and the WHERE does not reference `P`, so a `P`
+ *    write cannot change which `T` rows have an output row. Keyed on `P`'s primary key; every
+ *    reverse row is upserted.
+ *  - **candidate diff** (`lookupCandidateScheduler` present) — an inner join whose `ON`
+ *    equalities pair `T` columns with a unique key of `P`, no foreign key needed. A `T` row can
+ *    join only the `P` row at its own pair-column values, so the `T` rows a changed `P` key `k`
+ *    can affect are read from `T` alone (the candidate residual), whether or not `P[k]` still
+ *    exists. Keyed on `P`'s pair columns; each candidate the reverse residual does not produce is
+ *    deleted, every reverse row is upserted. See
+ *    {@link MaterializedViewManager.applyLookupResidual} for the soundness argument.
  *
- * **WHERE handling — bounded-delta over a partial-WHERE 1:1 join.** A body WHERE is
- * classified at build by which base table(s) its columns reference
- * ({@link MaterializedViewManager.buildJoinResidualPlan}):
- *  - **`T`-only predicate** — no extra machinery. The forward (`T`) residual already injects
- *    + applies the WHERE (an out-of-scope `T` row recomputes to zero residual rows ⇒ its
- *    delete-without-upsert removes the backing row), and a `T`-column predicate cannot move
- *    the membership set `{ T : T.fk = P.pk }`, so the lookup side stays **upsert-only**
- *    (`lookupMembershipResidualScheduler` absent) — sound for the same reason the no-WHERE
- *    arm is.
- *  - **`P`-referencing predicate** (or both sides) — a `P` write can flip a row's WHERE truth
- *    and so add/remove a backing row, which upsert-only could never delete. The lookup side
- *    becomes **delete-capable**: `lookupMembershipResidualScheduler` is the body with
- *    `injectKeyFilterVariants` on `P` but the WHERE **stripped** (membership only). Per affected `P`
- *    key {@link MaterializedViewManager.applyLookupResidual} diffs it against the in-scope
- *    `lookupResidualScheduler` (WHERE retained): membership keys the in-scope recompute no
- *    longer produces are deleted, the in-scope rows are upserted — a keyed diff that converges
- *    the membership both ways without churning the unchanged rows.
- *
- * Still inner/cross only; outer joins and **fanning** (non-1:1) joins continue to fall to the
- * full-rebuild floor. See `docs/incremental-maintenance.md` § join-residual and the soundness
- * note in {@link MaterializedViewManager.applyLookupResidual}.
+ * Outer joins and joins that fan a `T` row out (no unique key of `P` on the join) fall to the
+ * full-rebuild floor. See `docs/mv-maintenance.md` § join-residual.
  */
 export interface JoinResidualPlan extends MaintenancePlanCommon, ForwardResidualPlan, ResidualArmCommon {
 	readonly kind: 'join-residual';
@@ -458,17 +446,18 @@ export interface JoinResidualPlan extends MaintenancePlanCommon, ForwardResidual
 	/** Lowercased `schema.table` of the lookup source `P` (distinct from `sourceBase` = `T`). */
 	lookupBase: string;
 	/** Cached scheduler for the in-scope lookup-keyed residual (the body — WHERE **retained** —
-	 *  with `injectKeyFilterVariants` applied on `P`, `'pk'` prefix). Re-run per affected `P` key;
-	 *  returns the currently in-scope joined rows to upsert. */
+	 *  with `injectKeyFilterVariants` applied on `P`'s `lookupBindColumns`, `'pk'` prefix). Re-run
+	 *  per affected `P` key; returns the currently in-scope joined rows to upsert. Seek form only
+	 *  in candidate mode, which never binds a NULL key. */
 	lookupResidualScheduler: KeyedResidual<Scheduler>;
-	/** Delete-capable lookup membership residual (the body with the WHERE **stripped** and
-	 *  `injectKeyFilterVariants` on `P`). Present **iff** the body WHERE references `P`: the lookup side
-	 *  must then delete the backing key of every currently-referencing `T` row (regardless of
-	 *  scope) before re-upserting the in-scope survivors, so a `P` write that flips a row's WHERE
-	 *  membership adds/removes its backing row. Absent for a no-WHERE or `T`-only-WHERE body
-	 *  (the lookup side is sound upsert-only — membership cannot move on a `P` write). */
-	lookupMembershipResidualScheduler?: KeyedResidual<Scheduler>;
-	/** Source-`P` PK column indices (the lookup key). The affected key tuple for a `P`
+	/** Candidate residual — `select <T's primary key, in backing-key order> from T where
+	 *  T.a_i = :pk_i`, the `T` pair columns bound in `lookupBindColumns` order (seek form only).
+	 *  Present **iff** candidate-diff mode: per affected `P` key it lists every `T` row that could
+	 *  be joined to that key, so each one the reverse residual no longer produces is deleted.
+	 *  Absent in upsert-only mode. */
+	lookupCandidateScheduler?: KeyedResidual<Scheduler>;
+	/** Source-`P` columns the lookup key is read from: `P`'s primary key in upsert-only mode,
+	 *  its join-pair columns (in pair order) in candidate mode. The affected key tuple for a `P`
 	 *  change is `lookupBindColumns.map(c => changedRow[c])`, bound to `pk{i}`. */
 	lookupBindColumns: number[];
 	lookupBindParamPrefix: 'pk';
@@ -693,7 +682,7 @@ export interface DeltaGroupState {
  * The per-statement key accumulation for one residual-arm MV — which distinct binding
  * keys this statement's source changes affected, per residual variant. `forward` holds
  * driving-source keys (`'residual-recompute'` group keys; `'join-residual'` `T`-PK keys),
- * `lookup` holds a `'join-residual'` plan's lookup-side (`P`-PK) keys (which run the
+ * `lookup` holds a `'join-residual'` plan's lookup-side (`P`) keys (which run the
  * reverse residual variant at flush), and `prefix` holds a `'prefix-delete'` plan's base
  * keys (a `'shared-key-join'` plan's keys from either input land in `forward`).
  * Exactly one map is populated for the single-variant arms; a `'join-residual'` MV

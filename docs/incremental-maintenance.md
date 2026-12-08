@@ -56,7 +56,7 @@ covering structure answers it.
 > the backing host's `applyMaintenance` → `BackingRowChange[]` → `maintainRowTime`. Six arms are
 > wired today: `'inverse-projection'` (the covering-index shape), `'residual-recompute'`
 > (single-source aggregates, below), `'prefix-delete'` (single-source lateral-TVF
-> fan-out, below), `'join-residual'` (1:1 inner/cross join, below), `'shared-key-join'` (two
+> fan-out, below), `'join-residual'` (inner join keyed by its driving table, below), `'shared-key-join'` (two
 > tables joined on a key unique on both, below), and `'full-rebuild'` (the
 > always-correct floor — re-evaluate the whole body and `'replace-all'` the backing, below).
 > All are gated by the maintenance-equivalence property harness
@@ -99,53 +99,46 @@ covering structure answers it.
 > group recomputes it from live state, so the last write wins.
 >
 > **The `'join-residual'` arm — the same kernel with a `'row'`/`'pk'` binding, plus a
-> reverse residual for the lookup side.** A **1:1 row-preserving inner/cross join** body
-> (`select … from T join P on T.fk = P.id`, where `T` contributes *exactly one* MV row per
-> governed `T` row — proven by the coverage prover's shared `proveOneToOneJoin`: no row loss
-> via NOT-NULL FK→PK referential integrity, no fan-out via `isUnique(T.pk)` at the join
-> frame) is maintained on the **same residual kernel** as the aggregate arm, with the binding
-> set to `T`'s PK (`'row'`/`'pk'`). The 1:1 join collapses the composite product key `keysOf`
-> advertises to `T`'s PK, so the backing is keyed on `T`'s PK and each changed `T` row maps to
-> one backing row. A write to `T` (the **driving** side) is therefore identical to a size-1
+> reverse residual for the lookup side.** An **inner/cross join keyed by its driving table**
+> (`select … from T join P on T.a = P.b`, where each `T` row has at most one output row and the
+> backing is keyed on `T`'s PK — `keysOf` collapses the join's composite product key to it) is
+> maintained on the **same residual kernel** as the aggregate arm, with the binding set to `T`'s
+> PK (`'row'`/`'pk'`). A write to `T` (the **driving** side) is therefore identical to a size-1
 > group: run the `T`-keyed residual (`… where T.pk = :pk0`, ≤1 joined row), upsert the
 > recomputed row (or delete the key when it returns nothing) — driven by the *same*
 > `applyForwardResidual` the aggregate arm uses.
 >
 > The join arm's distinct problem is the **lookup side (`P`)**: the MV's `sourceTables`
 > includes `P`, so a write to `P` fires maintenance too, but the forward residual is keyed on
-> `T`'s PK and one `P` row joins *many* `T` rows. The plan therefore carries a **second
-> residual keyed on `P`'s PK** (the body with `injectKeyFilterVariants` applied on `P` instead of
-> `T`): for a `P` change it runs `… where P.pk = :pk0` against live state, returning every
-> currently in-scope joined row — each carrying its `T.pk` backing key — and **upserts** each.
-> For a no-`WHERE` (or `T`-only-`WHERE`) body **no delete is needed**, and that is the soundness
-> crux: with an inner/cross join + enforced RI and a predicate that cannot reference `P`, the
-> *set* of `T` rows joined to a given `P` row is `{ T : T.fk = P.pk }`, determined entirely by
-> `T.fk` (a `T` column a `P` write cannot change). So a `P` change only re-derives the
-> lookup-projected columns of existing backing rows (an upsert at the unchanged `T.pk`), never
-> adds or removes one. A `T`-side membership change is the forward path's job. The plan is
-> registered under **both** source bases (`rowTimeBySource[T]` *and* `rowTimeBySource[P]`), and
-> `maintainRowTime` passes the changed base to `applyMaintenancePlan` so it routes to the
-> forward (`T`) or reverse (`P`) path.
+> `T`'s PK and one `P` row joins *many* `T` rows. The plan therefore carries a **reverse
+> residual** (the body, `WHERE` retained, with `injectKeyFilterVariants` applied on `P` instead
+> of `T`): for a `P` change it returns every currently in-scope joined row — each carrying its
+> `T.pk` backing key — and **upserts** each. The plan is registered under **both** source bases
+> (`rowTimeBySource[T]` *and* `rowTimeBySource[P]`), and `maintainRowTime` passes the changed
+> base to `applyMaintenancePlan` so it routes to the forward (`T`) or reverse (`P`) path. Two
+> lookup modes:
 >
-> **A partial `WHERE` is supported (`mv-join-where-widening`).** The body `WHERE` is classified
-> at build by which base table(s) its columns reference. A predicate over the **driving `T`
-> only** needs nothing extra: the forward residual already injects + applies it (an out-of-scope
-> `T` row recomputes to zero rows ⇒ its delete-without-upsert removes the backing row), and a
-> `T`-column predicate cannot move the membership set above, so the lookup side stays upsert-only.
-> A predicate referencing the **lookup `P`** (or both sides) *can* flip a row's `WHERE` truth on a
-> `P` write — adding or removing a backing row the upsert-only path could never delete — so the
-> reverse path becomes **delete-capable**: the plan carries a third residual, the body with the
-> `WHERE` **stripped** and `injectKeyFilterVariants` on `P` (membership only). Per affected `P` key it runs
-> both residuals against the same live state and applies the keyed diff: `delete` only the
-> membership `T.pk` backing keys the in-scope recompute no longer produces (rows that left scope —
-> the delete keys come from live `T` via the join, so they match existing backing keys and never
-> touch another `P`'s rows), and `upsert` every in-scope row (`WHERE` retained; an unchanged row's
-> upsert is suppressed by the host's skip-identical contract) — converging the membership both ways
-> without churning the unchanged members. The membership residual **must** ignore the `WHERE`,
-> else a row leaving scope would never be deleted. Outer joins are
-> still declined (filtering `P` for the reverse residual would drop their null-extended rows), and a
-> **fanning** (non-1:1) keyed join is declined too — the builder returns `null` and the body falls
-> to the full-rebuild floor.
+> - **Upsert-only** — the join is provably 1:1 on `T` (the coverage prover's shared
+>   `proveOneToOneJoin`: no row loss via NOT-NULL FK→PK referential integrity, no fan-out via
+>   `isUnique(T.pk)` at the join frame) and the `WHERE`, if any, reads `T` only. Then the *set*
+>   of `T` rows joined to a given `P` row is `{ T : T.fk = P.pk }`, determined entirely by
+>   `T.fk` (a `T` column a `P` write cannot change), so a `P` change only re-derives the
+>   lookup-projected columns of existing backing rows and **no delete is needed**.
+> - **Candidate diff** (`mv-maintains-join-that-drops-unmatched-rows`) — otherwise, when the
+>   join's `ON` equalities `T.a = P.b` put a unique key of `P` on `P`'s side under one declared
+>   collation: no foreign key, or a `WHERE` that references `P`. A `T` row can join only `P[t.a]`,
+>   so its output row is a function of `t` and that row alone. Per changed `P` key `k` the plan
+>   reads the primary keys of every `T` row at `k` from `T` alone (the *candidate residual*,
+>   which answers whether or not `P[k]` still exists), deletes each candidate the reverse
+>   residual did not produce, and upserts the reverse residual's rows. Every op states the live
+>   truth for its key, so forward and lookup ops for one `T` key in one flush agree in either
+>   order. This replaced an earlier *membership residual* (the body with its `WHERE` stripped,
+>   keyed on `P`), which reached `T` through the join and so returned nothing once `P[k]` was
+>   gone. See [mv-maintenance.md § `'join-residual'`](mv-maintenance.md#join-residual-inner-join-keyed-by-its-driving-table).
+>
+> Outer joins are still declined (filtering `P` for the reverse residual would drop their
+> null-extended rows), and a join that fans out a `T` row (no unique key of `P` on the join) is
+> declined too — the builder returns `null` and the body falls to the full-rebuild floor.
 >
 > **The `'shared-key-join'` arm — the forward kernel from both sides.** When the two tables are
 > joined on columns that are a unique key of **each** and the backing key is exactly those columns

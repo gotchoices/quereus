@@ -32,8 +32,9 @@ import { INTEGER_TYPE } from '../../src/types/builtin-types.js';
  * `yarn test` (Mocha + ts-node/esm), no separate config.
  *
  * Shape sets covered: covering-index (`'inverse-projection'`), single-source aggregate
- * (`'residual-recompute'`), single-source lateral-TVF fan-out (`'prefix-delete'`), 1:1
- * inner/cross join with/without a partial WHERE (`'join-residual'`), inner / outer / semi / anti
+ * (`'residual-recompute'`), single-source lateral-TVF fan-out (`'prefix-delete'`), inner/cross
+ * join keyed by its driving table, with or without a foreign key or a partial WHERE
+ * (`'join-residual'`), inner / outer / semi / anti
  * joins of two tables on a shared key (`'shared-key-join'`), and — via real
  * `create materialized view` since the eligibility flip — the always-correct full-rebuild
  * floor over every formerly-rejected shape (DISTINCT / set-op / recursive CTE / outer /
@@ -500,10 +501,9 @@ describe('Materialized-view maintenance equivalence (1:1 inner-join shape)', () 
  * `t` only relaxes the gate (the forward `t`-keyed residual already injects + applies it; the
  * lookup side stays upsert-only since a `t`-column predicate cannot move the membership set
  * `{ t : t.fk = p.id }`). A `WHERE` referencing the lookup `p` (or both sides) switches the
- * lookup side to a **delete-capable** reverse residual: per affected `p` key the membership
- * residual (WHERE stripped) deletes every currently-referencing `t.id` backing key, then the
- * in-scope residual re-upserts the survivors — so a `p` write that flips a row's WHERE
- * membership adds/removes its backing row.
+ * lookup side to the **candidate diff**: per affected `p` key the `t` rows at that key are read
+ * from `t` alone and each one the in-scope reverse residual no longer produces is deleted — so a
+ * `p` write that flips a row's WHERE membership adds/removes its backing row.
  *
  * Both sources carry a predicate column straddling the boundary 5 (`t.amt`, `p.score`), so the
  * shared mutation generator drives every transition: a `t.amt` update moves a row across a
@@ -606,8 +606,8 @@ defineJoinWhereSuite(
 /**
  * Deterministic membership-flip edges of the partial-WHERE join arm — the cases the property
  * suites only reach incidentally, pinned in both directions. The body
- * `select t.id, t.fk, p.name, p.score from t join p on t.fk = p.id where p.score > 5` is
- * delete-capable (P-referencing WHERE): a `p.score` update that crosses the boundary must add
+ * `select t.id, t.fk, p.name, p.score from t join p on t.fk = p.id where p.score > 5` takes the
+ * candidate diff (P-referencing WHERE): a `p.score` update that crosses the boundary must add
  * the newly-qualifying joined rows and remove the newly-disqualified ones.
  */
 describe('Materialized-view maintenance equivalence (1:1 inner-join, P-WHERE membership flips)', () => {
@@ -657,9 +657,10 @@ describe('Materialized-view maintenance equivalence (1:1 inner-join, P-WHERE mem
 
 /**
  * White-box check that the WHERE classification routes to the right lookup strategy (and is not
- * silently floored): a `T`-only WHERE stays upsert-only (no membership residual built); a
- * `P`-referencing or both-sides WHERE is delete-capable (membership residual present). Reaches
- * into the registered `'join-residual'` plan via the manager internals.
+ * silently floored): a `T`-only WHERE stays upsert-only (no candidate residual built); a
+ * `P`-referencing or both-sides WHERE takes the candidate diff (candidate residual present), as
+ * does a join with no foreign key at all. Reaches into the registered `'join-residual'` plan via
+ * the manager internals.
  */
 describe('Materialized-view join-residual partial-WHERE plan selection', () => {
 	let db: Database;
@@ -673,7 +674,7 @@ describe('Materialized-view join-residual partial-WHERE plan selection', () => {
 	});
 	afterEach(async () => { await db.close(); });
 
-	interface JoinPlanLike { readonly kind: string; readonly lookupMembershipResidualScheduler?: unknown }
+	interface JoinPlanLike { readonly kind: string; readonly lookupCandidateScheduler?: unknown }
 	const planFor = (name: string): JoinPlanLike => {
 		const mgr = (db as unknown as ManagerHandle).materializedViewManager as unknown as {
 			rowTime: Map<string, JoinPlanLike>;
@@ -683,25 +684,33 @@ describe('Materialized-view join-residual partial-WHERE plan selection', () => {
 		return plan!;
 	};
 
-	it('a T-only WHERE selects join-residual with an upsert-only lookup (no membership residual)', async () => {
+	it('a T-only WHERE selects join-residual with an upsert-only lookup (no candidate residual)', async () => {
 		await db.exec('create materialized view mv as select t.id, t.fk, p.name from t join p on t.fk = p.id where t.amt > 5');
 		const plan = planFor('mv');
 		expect(plan.kind, 'bounded-delta join arm, not floored').to.equal('join-residual');
-		expect(plan.lookupMembershipResidualScheduler, 'T-only WHERE stays upsert-only').to.be.undefined;
+		expect(plan.lookupCandidateScheduler, 'T-only WHERE stays upsert-only').to.be.undefined;
 	});
 
-	it('a P-referencing WHERE selects join-residual with a delete-capable lookup (membership residual present)', async () => {
+	it('a P-referencing WHERE selects join-residual with a candidate-diff lookup', async () => {
 		await db.exec('create materialized view mv as select t.id, t.fk, p.name, p.score from t join p on t.fk = p.id where p.score > 5');
 		const plan = planFor('mv');
 		expect(plan.kind, 'bounded-delta join arm, not floored').to.equal('join-residual');
-		expect(plan.lookupMembershipResidualScheduler, 'P-referencing WHERE is delete-capable').to.exist;
+		expect(plan.lookupCandidateScheduler, 'P-referencing WHERE is delete-capable').to.exist;
 	});
 
-	it('a both-sides WHERE is classified P-referencing (delete-capable)', async () => {
+	it('a both-sides WHERE is classified P-referencing (candidate diff)', async () => {
 		await db.exec('create materialized view mv as select t.id, t.fk, t.amt, p.name from t join p on t.fk = p.id where t.amt > 5 and p.score > 5');
 		const plan = planFor('mv');
 		expect(plan.kind, 'bounded-delta join arm, not floored').to.equal('join-residual');
-		expect(plan.lookupMembershipResidualScheduler, 'both-sides WHERE is delete-capable').to.exist;
+		expect(plan.lookupCandidateScheduler, 'both-sides WHERE is delete-capable').to.exist;
+	});
+
+	it('a join with no foreign key selects join-residual with a candidate-diff lookup', async () => {
+		await db.exec('create table u (id integer primary key, pid integer null)');
+		await db.exec('create materialized view mv as select u.id, p.name from u join p on u.pid = p.id');
+		const plan = planFor('mv');
+		expect(plan.kind, 'bounded-delta join arm, not floored').to.equal('join-residual');
+		expect(plan.lookupCandidateScheduler, 'no foreign key needs the candidate diff').to.exist;
 	});
 
 	it('a volatile WHERE is declined by the arm (falls to the floor → rejected without the pragma)', async () => {
@@ -715,6 +724,210 @@ describe('Materialized-view join-residual partial-WHERE plan selection', () => {
 		expect(caught, 'a volatile WHERE join must reject').to.be.instanceOf(QuereusError);
 		expect((caught as QuereusError).code).to.equal(StatusCode.UNSUPPORTED);
 		expect((caught as QuereusError).message).to.contain('non-deterministic');
+	});
+});
+
+/* ──────────────────── inner join that drops unmatched rows ──────────────────── */
+
+/**
+ * Inner joins with no foreign key from `t` to `p`, so a `t` row with no matching `p` row has no
+ * output row — maintained by the `'join-residual'` arm's candidate diff: a write to `p` at key
+ * `k` reads the `t` rows at `k` from `t` alone and deletes each one the reverse residual no
+ * longer produces. `t`'s join columns are nullable and indexed. Mutations move `t` rows between
+ * matched, unmatched and NULL keys, and insert / rename / re-key / delete `p` rows that `t` rows
+ * still match (nothing stops a `p` delete — there is no foreign key).
+ */
+interface DroppingJoinShape {
+	readonly label: string;
+	readonly ddl: readonly string[];
+	readonly body: string;
+	/** `p`'s key columns and the `t` columns paired with them, in pair order. */
+	readonly pCols: readonly string[];
+	readonly tCols: readonly string[];
+	/** The join key tuple for key index `k` (1…5). */
+	readonly keyOf: (k: number) => readonly number[];
+}
+
+const DROPPING_JOIN_SHAPES: readonly DroppingJoinShape[] = [
+	{
+		label: 'single-column key',
+		ddl: [
+			'create table p (id integer primary key, name text)',
+			'create table t (id integer primary key, fk integer null)',
+			'create index t_fk on t(fk)',
+		],
+		body: 'select t.id, t.fk, p.name from t join p on t.fk = p.id',
+		pCols: ['id'],
+		tCols: ['fk'],
+		keyOf: k => [k],
+	},
+	{
+		label: 'composite key + P-referencing WHERE',
+		ddl: [
+			'create table p (a integer, b integer, name text, primary key (a, b))',
+			'create table t (id integer primary key, a integer null, b integer null)',
+			'create index t_ab on t(a, b)',
+		],
+		body: "select t.id, t.a, t.b, p.name from t join p on t.a = p.a and t.b = p.b where p.name <> 'z'",
+		pCols: ['a', 'b'],
+		tCols: ['a', 'b'],
+		// Keys 1…5 → (1,1) (2,1) (1,2) (2,2) (1,3): neighbours share a component.
+		keyOf: k => [(k - 1) % 2 + 1, Math.floor((k - 1) / 2) + 1],
+	},
+];
+
+type DroppingJoinMutation =
+	| { readonly kind: 't-insert' | 't-move'; readonly id: number; readonly key: number | null }
+	| { readonly kind: 't-updateKey'; readonly oldId: number; readonly newId: number }
+	| { readonly kind: 't-delete'; readonly id: number }
+	| { readonly kind: 't-moveAll'; readonly fromKey: number; readonly toKey: number }
+	| { readonly kind: 'p-insert' | 'p-rename'; readonly key: number; readonly name: string }
+	| { readonly kind: 'p-updateKey'; readonly oldKey: number; readonly newKey: number }
+	| { readonly kind: 'p-delete'; readonly key: number }
+	| { readonly kind: 'p-deleteByName'; readonly name: string };
+
+const droppingJoinMutationArb: fc.Arbitrary<DroppingJoinMutation> = (() => {
+	const idArb = fc.integer({ min: 1, max: 6 });
+	const keyArb = fc.integer({ min: 1, max: 5 });
+	const nameArb = fc.constantFrom('a', 'b', 'z');
+	return fc.oneof(
+		fc.record({ kind: fc.constantFrom('t-insert' as const, 't-move' as const), id: idArb, key: fc.option(keyArb, { nil: null }) }),
+		fc.record({ kind: fc.constant('t-updateKey' as const), oldId: idArb, newId: idArb }),
+		fc.record({ kind: fc.constant('t-delete' as const), id: idArb }),
+		fc.record({ kind: fc.constant('t-moveAll' as const), fromKey: keyArb, toKey: keyArb }),
+		fc.record({ kind: fc.constantFrom('p-insert' as const, 'p-rename' as const), key: keyArb, name: nameArb }),
+		fc.record({ kind: fc.constant('p-updateKey' as const), oldKey: keyArb, newKey: keyArb }),
+		fc.record({ kind: fc.constant('p-delete' as const), key: keyArb }),
+		fc.record({ kind: fc.constant('p-deleteByName' as const), name: nameArb }),
+	);
+})();
+
+function droppingJoinSqlFor(shape: DroppingJoinShape, m: DroppingJoinMutation): string {
+	const values = (key: number | null): readonly (number | null)[] => key === null ? shape.tCols.map(() => null) : shape.keyOf(key);
+	const sqlVal = (v: number | null): string => v === null ? 'null' : String(v);
+	const assign = (cols: readonly string[], key: number | null): string =>
+		cols.map((c, i) => `${c} = ${sqlVal(values(key)[i])}`).join(', ');
+	const match = (cols: readonly string[], key: number): string =>
+		cols.map((c, i) => `${c} = ${shape.keyOf(key)[i]}`).join(' and ');
+	switch (m.kind) {
+		case 't-insert': return `insert into t (id, ${shape.tCols.join(', ')}) values (${m.id}, ${values(m.key).map(sqlVal).join(', ')})`;
+		case 't-move': return `update t set ${assign(shape.tCols, m.key)} where id = ${m.id}`;
+		case 't-updateKey': return `update t set id = ${m.newId} where id = ${m.oldId}`;
+		case 't-delete': return `delete from t where id = ${m.id}`;
+		case 't-moveAll': return `update t set ${assign(shape.tCols, m.toKey)} where ${match(shape.tCols, m.fromKey)}`;
+		case 'p-insert': return `insert into p (${shape.pCols.join(', ')}, name) values (${shape.keyOf(m.key).join(', ')}, '${m.name}')`;
+		case 'p-rename': return `update p set name = '${m.name}' where ${match(shape.pCols, m.key)}`;
+		case 'p-updateKey': return `update p set ${assign(shape.pCols, m.newKey)} where ${match(shape.pCols, m.oldKey)}`;
+		case 'p-delete': return `delete from p where ${match(shape.pCols, m.key)}`;
+		case 'p-deleteByName': return `delete from p where name = '${m.name}'`;
+	}
+}
+
+describe('Materialized-view maintenance equivalence (inner join that drops unmatched rows)', () => {
+	for (const shape of DROPPING_JOIN_SHAPES) {
+		describe(shape.label, () => {
+			let db: Database;
+			const exec = (m: DroppingJoinMutation): Promise<void> => execTolerant(db, droppingJoinSqlFor(shape, m));
+
+			beforeEach(async () => {
+				db = new Database();
+				for (const sql of shape.ddl) await db.exec(sql);
+				// p at keys 1…3; t rows at keys 1 (twice), 2, 4 (no p row) and NULL.
+				for (const [key, name] of [[1, 'a'], [2, 'b'], [3, 'z']] as const) await exec({ kind: 'p-insert', key, name });
+				for (const [id, key] of [[1, 1], [2, 1], [3, 2], [4, 4], [5, null]] as const) await exec({ kind: 't-insert', id, key });
+				await db.exec(`create materialized view mv as ${shape.body}`);
+			});
+			afterEach(async () => { await db.close(); });
+
+			it("registers the 'join-residual' arm", () => {
+				expect(registeredPlanKind(db, 'mv')).to.equal('join-residual');
+			});
+
+			it('deleting a p row two t rows still match deletes both output rows', async () => {
+				await exec({ kind: 'p-delete', key: 1 });
+				await assertEquivalent(db, shape.body, 'after p delete');
+				expect((await readMultiset(db, 'select * from mv')).length, 'only the key-2 row is left').to.equal(1);
+			});
+
+			it('read(MV) == evaluate(body) across random t/p mutations, in-txn and after rollback', async () => {
+				await fc.assert(fc.asyncProperty(
+					fc.array(droppingJoinMutationArb, { minLength: 1, maxLength: 12 }),
+					async (mutations) => {
+						await assertEquivalent(db, shape.body, 'baseline');
+						await db.exec('begin');
+						try {
+							for (const m of mutations) await exec(m);
+							await assertEquivalent(db, shape.body, 'in-transaction');
+						} finally {
+							await db.exec('rollback');
+						}
+						await assertEquivalent(db, shape.body, 'post-rollback');
+					},
+				), { numRuns: 60 });
+			});
+		});
+	}
+});
+
+/**
+ * The tag-view chain the candidate diff was built for: tag counts, the tags at least two
+ * entities share, and the entity-tag rows whose tag is shared — an inner join of `EntityTag`
+ * with a maintained table it feeds, so one `EntityTag` write changes the join's driving table
+ * directly and its looked-up table through two cascade levels, in later flush rounds.
+ */
+describe('Materialized-view maintenance equivalence (join on a shared tag, fed by its own driving table)', () => {
+	let db: Database;
+	const bodies: Readonly<Record<string, string>> = {
+		TagCount: 'select tag, count(*) as n from EntityTag group by tag',
+		SharedTag: 'select tag from TagCount where n >= 2',
+		EntityShared: 'select et.entity_id, et.tag from EntityTag et join SharedTag s on s.tag = et.tag',
+	};
+
+	async function assertAllEquivalent(phase: string): Promise<void> {
+		for (const [name, body] of Object.entries(bodies)) {
+			expect(await readMultiset(db, `select * from ${name}`), `${phase}: ${name} diverged from its body`)
+				.to.deep.equal(await readGroundTruth(db, body));
+		}
+	}
+
+	beforeEach(async () => {
+		db = new Database();
+		await db.exec('create table EntityTag (entity_id integer, tag text, primary key (entity_id, tag))');
+		await db.exec('create index EntityTag_tag on EntityTag(tag)');
+		await db.exec("insert into EntityTag values (10, 'x'), (11, 'x'), (12, 'y')");
+		for (const [name, body] of Object.entries(bodies)) {
+			await db.exec(`create materialized view ${name} as ${body}`);
+		}
+	});
+	afterEach(async () => { await db.close(); });
+
+	it("EntityShared registers the 'join-residual' arm", () => {
+		expect(registeredPlanKind(db, 'EntityShared')).to.equal('join-residual');
+	});
+
+	it('tags becoming and ceasing to be shared converge every view, in-txn and after rollback', async () => {
+		await assertAllEquivalent('baseline');
+		const steps = [
+			"insert into EntityTag values (1, 'a')",                        // a: count 1, not shared
+			"insert into EntityTag values (2, 'a')",                        // a reaches 2: T row and, by cascade, P row
+			"insert into EntityTag values (3, 'a')",                        // a second entity gains an already-shared tag
+			"insert into EntityTag values (4, 'd'), (5, 'd')",              // d reaches 2 within one statement
+			"delete from EntityTag where entity_id in (2, 3) and tag = 'a'", // a drops to 1: P row deleted, (1, a) still matches
+			"insert into EntityTag values (1, 'b'), (2, 'b')",              // b shared by entities 1 and 2
+			"update EntityTag set tag = 'c' where entity_id = 1 and tag = 'b'", // shared → unshared: b drops to 1
+			"update EntityTag set tag = 'b' where entity_id = 1 and tag = 'c'", // and back
+			"update EntityTag set tag = 'y' where entity_id = 10",           // x drops to 1 while y reaches 2
+		];
+		await db.exec('begin');
+		try {
+			for (const sql of steps) {
+				await db.exec(sql);
+				await assertAllEquivalent(sql);
+			}
+		} finally {
+			await db.exec('rollback');
+		}
+		await assertAllEquivalent('post-rollback');
 	});
 });
 

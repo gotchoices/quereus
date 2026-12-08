@@ -27,7 +27,7 @@
  *     consistent *synchronously* with each source row-write, driven from the
  *     runtime DML boundary (not at COMMIT). Each MV's maintenance is **cost-gated with a
  *     floor**: the builder matches the body to a bounded-delta arm (the covering-index
- *     inverse projection, an aggregate / lateral-TVF / 1:1-join residual) when one fits —
+ *     inverse projection, an aggregate / lateral-TVF / join residual) when one fits —
  *     each source row then maps to a bounded backing delta, no full scan — and otherwise
  *     falls through to the always-correct **full-rebuild floor** (re-evaluate the whole
  *     body, replace the backing). **No body is rejected for its shape;** the only
@@ -412,7 +412,7 @@ export class MaterializedViewManager {
 		plan.coarseningWatch = this.buildCoarseningWatch(mv);
 		this.rowTime.set(key, plan);
 		// Index the plan under every source base it reads. Single-source arms index
-		// under `sourceBase` only; the 1:1-join arm also indexes under the lookup base
+		// under `sourceBase` only; the join-residual arm also indexes under the lookup base
 		// so a write to `P` fires maintenance too (handled by the reverse residual).
 		for (const base of planSourceBases(plan)) {
 			let set = this.rowTimeBySource.get(base);
@@ -1134,6 +1134,10 @@ export class MaterializedViewManager {
 		entry: ResidualKeyBatchEntry,
 		cache?: BackingConnectionCache,
 	): Promise<BackingRowChange[]> {
+		// NOTE: lookup keys are counted at the forward residual's cost, though a candidate-diff
+		// lookup key runs a candidate read plus a reverse residual over every `T` row at that
+		// key; if a wide `P`-key fan-out shows up slow, weight lookup keys by candidate count or
+		// stamp a lookup residual cost into sourceStats.
 		const distinctKeys = entry.forward.size + entry.lookup.size + entry.prefix.size;
 		if (distinctKeys === 0) return [];
 		// Delta-aggregate fast path: an eligible aggregate MV's accumulated per-group
@@ -1203,7 +1207,7 @@ export class MaterializedViewManager {
 	 * layer realized (so the cascade can drive this plan's own dependents). The builder
 	 * yields `'inverse-projection'` (covering-index shape), `'residual-recompute'`
 	 * (single-source aggregate), `'prefix-delete'` (single-source lateral-TVF fan-out),
-	 * `'join-residual'` (1:1 inner join), `'shared-key-join'` (join of two tables on a key
+	 * `'join-residual'` (inner join keyed by its driving table), `'shared-key-join'` (join of two tables on a key
 	 * unique on both), and `'full-rebuild'` (the floor — re-evaluate the whole body and replace the backing). The
 	 * floor ignores the specific `change` (it rebuilds wholesale); the others derive a
 	 * bounded per-row delta from it.
