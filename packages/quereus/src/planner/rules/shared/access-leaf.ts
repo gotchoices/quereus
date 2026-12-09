@@ -7,21 +7,28 @@
  * commute with that substitution: Alias (renames only), trivial Project (bare
  * column refs), Filter (two row-level predicates commute), and Distinct. For a
  * row-level predicate `p`, `Distinct(σ_p(R)) = σ_p(Distinct(R))`:
- * Distinct is a set operation over whole rows and `σ_p` tests one row at a
- * time, so neither cares which ran first. Note the admission criterion is
- * commutation with a restriction, NOT multiplicity preservation — a Distinct
+ * de-duplication compares whole rows against one another and `σ_p` tests one
+ * row at a time, so neither cares which ran first. Note the admission criterion
+ * is commutation with a restriction, NOT multiplicity preservation — a Distinct
  * collapses duplicates, which is why it is sound here and why a limit (whose
  * own peel lives in `rule-monotonic-limit-pushdown`) must still decline on one.
  *
  * The one requirement the peel itself cannot check: the restriction's column
  * must survive to `chainRoot`'s output, since a trivial Project or a Distinct
- * can expose fewer columns than the leaf. Each caller enforces it independently
- * — `index-nested-loop`'s `resolvePairs` and `rule-key-set-seek`'s
- * `resolveSeekColumns` both require the key attribute to be a leaf column AND
- * an output column of the chain root.
+ * can expose fewer columns than the leaf. For both rewriting callers it holds by
+ * PROVENANCE rather than by an explicit test — each resolves its restriction
+ * column from a join equi-pair extracted against the chain root's own
+ * `getAttributes()`, then requires that same attribute id to be a leaf column
+ * (`index-nested-loop`'s `resolvePairs`, `rule-key-set-seek`'s
+ * `resolveSeekColumns`), and an id present in both sets survived every wrapper
+ * between them. A caller that derives its restriction from anywhere else must
+ * check this itself.
  *
- * Still declining: an Aggregate, a Sort, a set operation — these change row
- * identity, or (for Sort) carry an emission order a seek would not reproduce.
+ * Still declining: an Aggregate and the set operations (UNION / INTERSECT /
+ * EXCEPT), which a leaf-level restriction does not in general commute with; and
+ * a Sort, kept out as unneeded rather than unsound — a Sort re-orders whatever
+ * rows reach it, but no caller has a shape that gains from descending one, and a
+ * Sort inside a per-outer-row inner would re-sort on every outer row.
  */
 
 import type { PlanNode, RelationalPlanNode } from '../../nodes/plan-node.js';
@@ -83,12 +90,11 @@ export function peelToSeekableAccessLeaf(chainRoot: RelationalPlanNode): Seekabl
 			cursor = cursor.source;
 			continue;
 		}
-		// A Distinct commutes with restricting the leaf (see the module header):
-		// de-duplicating the surviving rows gives the same set either way. This is
-		// what lets the existence-flag LEFT join built by
-		// `exists-in-select-decorrelation` — whose fan-out guard tops the inner side
-		// with a Distinct — reach its leaf and be priced as a per-outer-row seek
-		// instead of one cached full scan.
+		// Admitted on the commutation argument in the module header. The shape that
+		// needs it is `exists-in-select-decorrelation`'s existence-flag LEFT join,
+		// whose fan-out guard tops the inner side with a Distinct: without this arm
+		// the join is priced only as a plain loop over a full scan and the whole
+		// inner table ends up materialized behind a CacheNode.
 		if (cursor instanceof DistinctNode) {
 			cursor = cursor.source;
 			continue;

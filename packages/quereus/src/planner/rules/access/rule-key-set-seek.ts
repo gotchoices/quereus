@@ -7,7 +7,7 @@
  * `key-set-seek-merge`; one rule function serves both anchors):
  *
  *   BloomJoinNode | MergeJoinNode (semi, exactly one equi-pair, no residual)
- *     ├─ left:  (FilterNode | trivial ProjectNode | AliasNode)*
+ *     ├─ left:  (FilterNode | trivial ProjectNode | AliasNode | DistinctNode)*
  *     │           over  SeqScan(fullScan) | ordering-only IndexScan(plan=0)
  *     │                 | IndexSeek carrying pushedConstraints
  *     └─ right: uncorrelated, deterministic, side-effect-free key source
@@ -15,10 +15,21 @@
  * On a successful match the left chain is rebuilt with the leaf replaced by a
  * `KeySetSemiJoinNode(leaf, right)` — the semi join slides below the peeled
  * wrappers (a filter and a semi-filter commute; a trivial Project / Alias
- * preserves rows and attribute ids):
+ * preserves rows and attribute ids; a Distinct de-duplicates the same set
+ * either way — `shared/access-leaf.ts` carries the full admission argument):
  *
  *   HashJoin(semi, Project(Filter(leaf)), right)
  *     →  Project(Filter(KeySetSemiJoin(leaf, right)))
+ *
+ * NOTE: the Distinct arm is sound but inert on this anchor — no query is known
+ * to reach it. `rule-predicate-pushdown` pushes any WHERE predicate below a
+ * `DistinctNode` unconditionally, so the `IN` is already inside the derived
+ * table by the time decorrelation mints the semi join, which therefore lands
+ * BELOW the Distinct rather than above it (checked on
+ * `select d.v from (select distinct v from big) d where d.v in (select id from small)`,
+ * which rewrites identically with the arm disabled). The arm exists because the
+ * peel is shared with `index-nested-loop`, where it is load-bearing; if a shape
+ * that reaches it here ever turns up, it wants its own row-result test.
  *
  * An `IndexSeek` leaf is admitted UNCHANGED, with the predicate its
  * `FilterInfo` enforces (recorded in `pushedConstraints`, dropped from the
