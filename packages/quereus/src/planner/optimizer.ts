@@ -312,9 +312,9 @@ export const RULE_MANIFEST: readonly RuleManifestEntry[] = [
 		phase: 'rewrite',
 		fn: rulePredicatePushdown,
 		// Slides Filter past Sort/Distinct/Alias/Retrieve, and splits it across a
-		// Project (conjuncts on the Project's input go below), changing which rows
-		// reach the layer below — refuses when the immediate child subtree
-		// carries a write.
+		// Project (a conjunct goes below unless it reads an id the Project's
+		// subtree mints), changing which rows reach the layer below — refuses
+		// when the immediate child subtree carries a write.
 		sideEffectMode: 'aware',
 	},
 

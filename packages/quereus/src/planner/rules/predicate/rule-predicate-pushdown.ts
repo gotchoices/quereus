@@ -9,9 +9,9 @@
  * - Across Distinct: safe for selection predicates (commute)
  * - Across Alias: safe because AliasNode only renames relationName; attribute IDs are unchanged
  * - Across Project: per conjunct — a conjunct moves below unchanged (ids are preserved by
- *   design) unless it reads an id the Project's subtree mints, a computed column's id above
- *   all; a conjunct correlating onto an enclosing query's row still moves (see
- *   canPushBelowProject). What cannot move stays in a residual Filter above
+ *   design) unless it reads an id the Project's subtree mints, typically a computed
+ *   column's own output id; a conjunct correlating onto an enclosing query's row still
+ *   moves (see canPushBelowProject). What cannot move stays in a residual Filter above
  * - Into Retrieve: wrap Retrieve.source with a Filter — EXCEPT when the Retrieve already
  *   carries an index-style moduleCtx (see the guard in tryPushDown), because that access
  *   path is already committed and `Retrieve.source` is no longer read at physicalization
@@ -136,7 +136,7 @@ function tryPushDown(child: RelationalPlanNode, predicate: ScalarPlanNode, scope
 		return new DistinctNode(child.scope, newUnder);
 	}
 
-	// Across Project: the conjuncts that read only the Project's input go below
+	// Across Project: per conjunct, see canPushBelowProject
 	if (child instanceof ProjectNode) {
 		return pushAcrossProject(child, predicate, scope);
 	}
@@ -146,7 +146,7 @@ function tryPushDown(child: RelationalPlanNode, predicate: ScalarPlanNode, scope
 }
 
 /**
- * Split `predicate` across `project`: each conjunct `canPushBelowProject` admits moves
+ * Split `predicate` across `project`: every conjunct `canPushBelowProject` admits goes
  * into a Filter over its source; the rest stays in a residual Filter above. Null when no
  * conjunct can move. A residual re-visited over the rebuilt Project finds nothing
  * movable, which terminates the rule.
@@ -155,6 +155,17 @@ function pushAcrossProject(project: ProjectNode, predicate: ScalarPlanNode, scop
 	const sourceAttrIds = new Set(project.source.getAttributes().map(a => a.id));
 	// Only a conjunct carrying an id from outside the Project's input needs the
 	// subtree walk, which is the uncommon path — so pay for it at most once, lazily.
+	// NOTE: collectDefinedAttrIds descends `getChildren()` only, while the sibling walk
+	// in cache/correlation-detector.ts (`collectDefinedAttributes`) deliberately covers
+	// `getRelations()` as well. A node exposing a relational input ONLY through
+	// getRelations() would hide the ids it mints from this set, and canPushBelowProject
+	// would read them as outer-scope and admit the conjunct — the unsafe direction.
+	// Every such node today is DML/DDL (InsertNode / DeleteNode / DmlExecutorNode /
+	// ConstraintCheckNode hide their TableReference per OPT-009), and tryPushDown has
+	// already declined on `subtreeHasSideEffects`; LensAuxiliaryAccessNode.auxScan's
+	// fresh ids are nameable by no predicate until rule-lens-auxiliary-access splices
+	// them, and that rule is registered ahead of this one. Widen the walk to
+	// getRelations() if a side-effect-free node ever hides a relational input.
 	let definedAttrIds: Set<number> | undefined;
 	const definedBelow = (): Set<number> => (definedAttrIds ??= collectDefinedAttrIds(project));
 
@@ -209,6 +220,8 @@ function canPushBelowProject(
 	definedBelow: () => ReadonlySet<number>,
 ): boolean {
 	for (const id of collectPredicateAttributeIds(conjunct)) {
+		// Order matters: `definedBelow()` CONTAINS the Project's input, so the first
+		// kind has to be taken before the second, not after.
 		if (sourceAttrIds.has(id)) continue;
 		if (definedBelow().has(id)) return false;
 	}
