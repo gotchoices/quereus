@@ -427,7 +427,10 @@ There are two tools, picked by which side must win at the moment of the next pul
   The operator re-`set`s its descriptor (re-winning the index) just before it
   yields. `emit/asof-scan.ts` (merge variant) calls `rightSlot.reactivate()`
   before yielding the matched / null-padded row, so downstream reads the matched
-  row rather than the right scan's look-ahead cursor.
+  row rather than the right scan's look-ahead cursor. `emit/merge-join.ts` calls
+  it once per left row, after advancing the right input and before emitting that
+  key's run or its LEFT null padding — one call covers the whole run because
+  nothing between it and those yields pulls the right input again.
 
 The **operator-shadows-child** direction (tear-down-before-pull) is checked at
 runtime by the off-by-default `QUEREUS_CONTEXT_STRICT` harness — see § Strict

@@ -36,14 +36,139 @@ function compareKeys(
 	return 0;
 }
 
+/** True when any key column of `row` is NULL — a key that matches nothing in an equi-join. */
+function hasNullKey(row: Row, indices: number[]): boolean {
+	for (let i = 0; i < indices.length; i++) {
+		if (row[indices[i]] === null) return true;
+	}
+	return false;
+}
+
+/** Shared empty result for a left key the right cursor has no rows for. */
+const NO_MATCHES: readonly Row[] = [];
+
+/**
+ * Release one merge-join input. Called from the generator's `finally`, where a
+ * throw would both mask the error already unwinding and leave the other input
+ * open — so a failure is logged rather than propagated.
+ */
+async function closeInput(iter: AsyncIterator<Row>, side: 'left' | 'right'): Promise<void> {
+	try {
+		await iter.return?.(undefined);
+	} catch (e) {
+		log('Failed to close %s input of merge join: %s', side, e);
+	}
+}
+
+/**
+ * Reads the right input of a merge join on demand, buffering only the run of
+ * rows whose key values are equal, plus one lookahead row.
+ *
+ * Premise, unchanged from the fully-materialized form this replaces: both inputs
+ * arrive sorted ascending under the key comparators, so a key the cursor has
+ * passed is never asked for again and the right input is never read ahead of the
+ * left key being matched. Nothing is read until the first {@link RightRunCursor.rowsFor}, which
+ * is what makes an empty left side cost no right-side rows at all.
+ *
+ * Memory is bounded by the largest run of equal right-hand keys rather than by
+ * the whole right input.
+ */
+class RightRunCursor {
+	/** The right rows whose key equals the key this cursor is parked on. */
+	private run: Row[] = [];
+	/** One row already read but belonging to a later key; re-examined on the next advance. */
+	private pending: Row | null = null;
+	/** Set once the right input has reported `done`. */
+	private drained = false;
+
+	constructor(
+		private readonly iter: AsyncIterator<Row>,
+		private readonly leftIndices: number[],
+		private readonly rightIndices: number[],
+		private readonly comparators: Array<(a: SqlValue, b: SqlValue) => number>,
+	) {}
+
+	/**
+	 * No run buffered and no right row left to read, so no later left key can ever
+	 * match. INNER and SEMI use this to stop pulling the left input.
+	 */
+	get atEnd(): boolean {
+		return this.drained && this.pending === null && this.run.length === 0;
+	}
+
+	/**
+	 * Park on `leftRow`'s key and return the right rows that match it, empty when
+	 * none do. `leftRow` must have no NULL key column: a NULL key matches nothing
+	 * and must not move the cursor off a run a later left row still needs.
+	 */
+	async rowsFor(leftRow: Row): Promise<readonly Row[]> {
+		if (this.run.length > 0) {
+			// The run never holds a NULL-key row (the pull loop below skips them) and the
+			// caller screens NULL left keys, so the comparison is total here; `null` is
+			// handled as "not equal" only to keep the branch exhaustive.
+			const cmp = compareKeys(leftRow, this.run[0], this.leftIndices, this.rightIndices, this.comparators);
+			// A duplicate left key reuses the run as it stands — that is what reproduces
+			// the cross-product the materialized form produced.
+			if (cmp === 0) return this.run;
+			// Below the run: no match, but keep the run buffered in case a left input
+			// that is not in fact ascending comes back to it.
+			if (cmp !== null && cmp < 0) return NO_MATCHES;
+			this.run = [];
+		}
+
+		while (true) {
+			const row = await this.nextRight();
+			if (row === null) break;
+			const cmp = compareKeys(leftRow, row, this.leftIndices, this.rightIndices, this.comparators);
+			// A NULL right key never matches, and — since ASC sorts NULLs to one end —
+			// cannot end a run either: skip it and keep collecting.
+			if (cmp === null) continue;
+			// Right key below the left key: it cannot match a later, greater left key either.
+			if (cmp > 0) continue;
+			if (cmp < 0) {
+				// Above the left key, so the run ends here. Hold the row for the next advance.
+				this.pending = row;
+				break;
+			}
+			this.run.push(row);
+		}
+		return this.run;
+	}
+
+	/** Release the right input. See {@link closeInput}. */
+	async close(): Promise<void> {
+		await closeInput(this.iter, 'right');
+	}
+
+	/** The next right row, from the lookahead slot if one is held, else from the input. */
+	private async nextRight(): Promise<Row | null> {
+		if (this.pending !== null) {
+			const row = this.pending;
+			this.pending = null;
+			return row;
+		}
+		if (this.drained) return null;
+		const next = await this.iter.next();
+		if (next.done) {
+			this.drained = true;
+			return null;
+		}
+		return next.value;
+	}
+}
+
 /**
  * Emits a merge join instruction.
  *
- * Classic merge-join algorithm:
- * 1. Advance both iterators in sorted order
- * 2. When keys match, collect the "run" of equal keys from the right side
+ * Classic merge-join algorithm, streaming both inputs:
+ * 1. Pull the left input one row at a time
+ * 2. For each left key, advance the right input just far enough to collect the
+ *    "run" of right rows with an equal key, plus the one lookahead row that ends it
  * 3. Produce cross-product of matching left rows × right run
  * 4. LEFT JOIN: emit null-padded rows for left rows with no match
+ * 5. INNER / SEMI: stop pulling the left input once the right input is exhausted
+ *    and no run is buffered — nothing later can match, and neither type emits an
+ *    unmatched left row
  */
 export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instruction {
 	const leftAttributes = plan.left.getAttributes();
@@ -116,62 +241,55 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 		log('Starting %s merge join: %d equi-pairs', plan.joinType.toUpperCase(), plan.equiPairs.length);
 
 		const isSemiOrAnti = plan.joinType === 'semi' || plan.joinType === 'anti';
+		// INNER and SEMI emit nothing for an unmatched left row, so once the right
+		// cursor can no longer match anything the rest of the left input is dead
+		// weight. LEFT and ANTI must keep draining it — their unmatched rows are output.
+		const stopsWhenRightEnds = plan.joinType === 'inner' || plan.joinType === 'semi';
 		const leftSlot = createRowSlot(rctx, leftRowDescriptor);
 		const rightSlot = createRowSlot(rctx, rightRowDescriptor);
 
+		// Explicit iterators rather than `for await`: the right side is advanced from
+		// inside the left loop, so the generator must close both itself (see the
+		// `finally`). Acquired inside the `try` so a throw from one still closes the other.
+		let leftIter: AsyncIterator<Row> | undefined;
+		let rightCursor: RightRunCursor | undefined;
 		try {
-			// Materialize right side into sorted array for run detection.
-			// We need random access to handle duplicate key runs.
-			const rightRows: Row[] = [];
-			for await (const row of rightSource) {
-				rightRows.push(row);
-			}
+			leftIter = leftSource[Symbol.asyncIterator]();
+			rightCursor = new RightRunCursor(
+				rightSource[Symbol.asyncIterator](),
+				leftIndices,
+				rightIndices,
+				keyComparators,
+			);
 
-			log('Right side materialized: %d rows', rightRows.length);
-
-			let rightIdx = 0;
-
-			for await (const leftRow of leftSource) {
+			while (true) {
+				const next = await leftIter.next();
+				if (next.done) break;
+				const leftRow = next.value;
 				leftSlot.set(leftRow);
 				let matched = false;
 
-				// Check for NULL keys on the left side
-				let leftHasNull = false;
-				for (let i = 0; i < leftIndices.length; i++) {
-					if (leftRow[leftIndices[i]] === null) {
-						leftHasNull = true;
-						break;
-					}
-				}
-
-				if (leftHasNull) {
-					// NULL keys never match; skip ahead
-				} else {
-					// Advance right pointer past rows that are less than the current left key
-					while (rightIdx < rightRows.length) {
-						const cmp = compareKeys(leftRow, rightRows[rightIdx], leftIndices, rightIndices, keyComparators);
-						if (cmp === null) {
-							// Right row has NULL key — skip it
-							rightIdx++;
-							continue;
-						}
-						if (cmp <= 0) break; // right >= left, stop advancing
-						rightIdx++;
-					}
-
-					// Collect the run of matching right rows
-					let runStart = rightIdx;
-					while (runStart < rightRows.length) {
-						const cmp = compareKeys(leftRow, rightRows[runStart], leftIndices, rightIndices, keyComparators);
-						if (cmp !== 0) break; // No longer equal
-						runStart++;
-					}
-					const runEnd = runStart; // runEnd is exclusive
-
-					// Emit matches for [rightIdx, runEnd)
-					for (let ri = rightIdx; ri < runEnd; ri++) {
-						const rightRow = rightRows[ri];
+				// A NULL in any key column matches nothing and must leave the right
+				// cursor where it is, so the next non-NULL left key still finds its run.
+				if (!hasNullKey(leftRow, leftIndices)) {
+					for (const rightRow of await rightCursor.rowsFor(leftRow)) {
 						rightSlot.set(rightRow);
+						// The right input's scan is still open, and its row context —
+						// parked on the lookahead row that ended this run — wins the
+						// attribute IDs it shares with this slot. Re-claim them so the
+						// residual below, and whoever consumes the yielded row, read the
+						// matched row and not the scan's cursor position: the
+						// child-shadows-operator direction of docs/runtime.md
+						// § "Invariant: source-attr contexts and child pulls". Per row,
+						// not per run: a consumer that reads a right-side column in an
+						// `ORDER BY` installs and drops its own context around each row,
+						// and the drop rebuilds the index in insertion order, handing
+						// these IDs back to the scan.
+						// NOTE: one index re-claim per emitted row. If merge join shows
+						// up in a profile, re-inserting the descriptor once per advance
+						// (delete + set, as `promote()` does in emit/window.ts) wins
+						// those rebuilds for a whole run instead.
+						rightSlot.reactivate();
 
 						// Evaluate residual condition if present. Resolve without a
 						// per-row microtask hop: `await` only when the sub-program is
@@ -191,11 +309,19 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 				}
 
 				const postRow = joinOutputRow(plan.joinType, matched, isSemiOrAnti, leftRow, rightColCount, rightSlot);
-				if (postRow) yield postRow;
+				if (postRow) {
+					// Same re-claim, for the NULL padding `joinOutputRow` just set.
+					rightSlot.reactivate();
+					yield postRow;
+				}
+
+				if (stopsWhenRightEnds && rightCursor.atEnd) break;
 			}
 		} finally {
 			leftSlot.close();
 			rightSlot.close();
+			if (leftIter) await closeInput(leftIter, 'left');
+			if (rightCursor) await rightCursor.close();
 		}
 	}
 
