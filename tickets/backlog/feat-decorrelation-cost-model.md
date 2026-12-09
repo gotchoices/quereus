@@ -24,3 +24,11 @@ families consistently, with a tuning escape hatch.
 
 Not urgent: no report of the inverse case in practice; the ratio only matters
 at extreme outer/inner skew.
+
+## Evidence, and why it narrows rather than promotes this ticket (2026-12-09)
+
+The inverse case has now been reported: a select-list correlated `exists` over one outer row found by key read the whole inner table (20,000 rows) where the scalar-subquery spelling sought one row (ticket `bug-a-correlated-exists-in-a-select-list-scans-the-inner-table`, filed from the SiteCAD board).
+
+It turned out **not** to need a cost gate. `rule-join-physical-selection` already prices an index-nested-loop candidate against the scan-based alternatives for exactly this join, and deliberately admits existence-flag joins to that path. The seek candidate was simply never constructed: the rewrite's fan-out guard puts a `Distinct` on the join's right side, and `peelToSeekableAccessLeaf` declines on a `Distinct`, so the comparison only ever saw scan-based candidates. Fixed at that site by `implement/bug-exists-in-select-list-reads-whole-inner-table` — measured 500 → 0 inner rows for the non-matching case.
+
+So this ticket's premise still holds in the form stated (both decorrelation rewrites fire unconditionally), but the one reported regression is accounted for elsewhere. Before designing a gate here, check whether the shape in question is one where the existing physical-selection comparison already has the cheaper candidate available — "the rewrite always fires" and "the rewrite's output cannot be planned cheaply" are different problems, and the second is the one that has shown up in practice.
