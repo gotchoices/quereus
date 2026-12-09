@@ -1,6 +1,6 @@
 {
 	"name": "@quereus/isolation",
-	"version": "6.1.0",
+	"version": "6.1.1",
 	"type": "module",
 	"description": "Generic transaction isolation layer for Quereus virtual table modules",
 	"keywords": [

@@ -1,6 +1,6 @@
 {
   "name": "@quereus/plugin-react-native-leveldb",
-  "version": "6.1.0",
+  "version": "6.1.1",
   "type": "module",
   "description": "React Native LevelDB storage plugin for Quereus - mobile persistent storage",
   "keywords": [
