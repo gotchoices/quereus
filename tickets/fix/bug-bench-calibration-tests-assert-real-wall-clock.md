@@ -19,7 +19,7 @@ Both pass alone on an idle machine. Details of the second are in `tickets/.pre-e
 
 ## Fix
 
-Already landed (from the interrupted triage, committed with this ticket): `collectSamples` takes a `now` clock parameter (default `realClock`), and the `realClock` doc comment says why. The tests do not pass it yet.
+Already landed (from the interrupted triage, committed with this ticket): `collectSamples` takes a `now` clock parameter (default `realClock`), and the `realClock` doc comment says why. The `collectSamples` MEAN test now runs on `virtual` and asserts the mean exactly, and the file's header comment states the rule (policy tests use `virtual`; real-clock tests assert only in the direction load pushes). Left: the `warmUp` duration-target test (`calls > 1000` fails under load), plus any other real-clock assertion in the file that breaks that rule.
 
 
 Drive both tests with the `virtual(perCallMs)` clock the `sizeBatch` tests already use, so each assertion checks the calibration logic (call counts, mean vs. total) against a deterministic clock. If `warmUp` or `collectSamples` does not take a `now` parameter yet, thread one through the same way `sizeBatch` does (default `performance.now`). Keep the assertions' meaning: warmup loops by duration, not by a call cap; samples report the per-call mean, not the batch total. Do not loosen bounds or skip tests.

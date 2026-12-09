@@ -8,9 +8,14 @@
  * calibration with a synthetic function of known cost and a shrunken config rather than
  * by running a real benchmark.
  *
- * Timing tests are written to be robust on a loaded machine: they assert BOUNDS and
- * ORDERING (at least the floor, at most the ceiling, a mean rather than a total), never
- * an exact duration.
+ * Timing tests are written to be robust on a loaded machine, and the rule is which clock
+ * they read. A test of the POLICY (how the batch grows, that a sample is divided by its
+ * batch) drives the loop with `virtual` and asserts the number exactly — every loop in
+ * `calibrate.mjs` takes its clock as a parameter for this. A test of REAL elapsed
+ * behaviour (that warmup honours a duration target, that the timed loop respects its
+ * wall-clock ceiling) reads the real clock, and may only assert in the direction load
+ * pushes it — a floor on elapsed, an early stop — never a ceiling on a measurement,
+ * which is unbounded above however much headroom it is given.
  */
 import { expect } from 'chai';
 import {
