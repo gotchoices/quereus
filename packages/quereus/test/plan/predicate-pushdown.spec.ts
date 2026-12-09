@@ -83,6 +83,33 @@ describe('Plan shape: predicate pushdown', () => {
 			expect(ops).to.not.include('FILTER', 'No residual FILTER after PK pushdown');
 		});
 
+		/**
+		 * Regression guard for `bug-correlated-filter-not-pushed-into-view-with-computed-column`.
+		 *
+		 * `twice` keeps the view's Project in the plan (an identity projection is elided), and
+		 * the lookup key is a column of the ENCLOSING query's row. That id is neither in the
+		 * Project's input nor defined anywhere in its subtree, so the conjunct must still move
+		 * below the Project and reach the base table as a seek — before the fix the whole view
+		 * was scanned once per outer row.
+		 */
+		it('pushes a correlated predicate through a view that also computes a column', async () => {
+			await db.exec("CREATE TABLE o (oid INTEGER PRIMARY KEY) USING memory");
+			await db.exec("INSERT INTO o VALUES (2), (3), (9)");
+			await db.exec("CREATE VIEW vb AS SELECT id, x, name, x * 2 AS twice FROM a");
+			const q = "SELECT o.oid, (SELECT v.name FROM vb v WHERE v.id = o.oid) AS n FROM o";
+
+			const rows = await planRows(db, q);
+			const detail = JSON.stringify(rows.map(r => `${r.op} ${r.object_name ?? ''}`));
+			const accessOfA = rows.filter(r => (r.object_name ?? '').toLowerCase().endsWith('.a'));
+			expect(accessOfA.map(r => r.op), detail).to.include('INDEXSEEK');
+			expect(accessOfA.map(r => r.op), detail).to.not.include('INDEXSCAN');
+			expect(rows.map(r => r.op), detail).to.not.include('FILTER');
+
+			expect(await allRows<{ oid: number; n: string | null }>(db, q)).to.deep.equal([
+				{ oid: 2, n: 'mid' }, { oid: 3, n: 'hi' }, { oid: 9, n: null },
+			]);
+		});
+
 		it('returns correct results when predicate is pushed through projection', async () => {
 			const q = "SELECT * FROM (SELECT a.*, a.x + 1 AS y FROM a) v WHERE v.x > 10";
 			const results = await allRows<{ id: number; x: number; name: string; y: number }>(db, q);

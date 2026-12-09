@@ -8,9 +8,10 @@
  * - Across Sort: always safe (ordering unaffected by selection)
  * - Across Distinct: safe for selection predicates (commute)
  * - Across Alias: safe because AliasNode only renames relationName; attribute IDs are unchanged
- * - Across Project: per conjunct — a conjunct whose attribute ids all exist below the Project
- *   moves below it unchanged (ids are preserved by design); a conjunct reading a computed
- *   column (or an outer id) stays in a residual Filter above
+ * - Across Project: per conjunct — a conjunct moves below unchanged (ids are preserved by
+ *   design) unless it reads an id the Project's subtree mints, a computed column's id above
+ *   all; a conjunct correlating onto an enclosing query's row still moves (see
+ *   canPushBelowProject). What cannot move stays in a residual Filter above
  * - Into Retrieve: wrap Retrieve.source with a Filter — EXCEPT when the Retrieve already
  *   carries an index-style moduleCtx (see the guard in tryPushDown), because that access
  *   path is already committed and `Retrieve.source` is no longer read at physicalization
@@ -42,6 +43,7 @@ import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import type { ScalarPlanNode } from '../../nodes/plan-node.js';
 import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
 import { collectPredicateAttributeIds } from '../../analysis/predicate-dependencies.js';
+import { collectDefinedAttrIds } from '../../analysis/equi-correlation.js';
 import { splitConjuncts, combineConjuncts } from '../../analysis/predicate-conjuncts.js';
 import { collectBindingsInExpr } from '../../analysis/binding-collector.js';
 import { extractConstraints, createTableInfoFromNode } from '../../analysis/constraint-extractor.js';
@@ -144,17 +146,22 @@ function tryPushDown(child: RelationalPlanNode, predicate: ScalarPlanNode, scope
 }
 
 /**
- * Split `predicate` across `project`: each conjunct whose dependencies all exist
- * below the Project moves into a Filter over its source; the rest stays in a
- * residual Filter above. Null when no conjunct can move. A residual re-visited
- * over the rebuilt Project finds nothing movable, which terminates the rule.
+ * Split `predicate` across `project`: each conjunct `canPushBelowProject` admits moves
+ * into a Filter over its source; the rest stays in a residual Filter above. Null when no
+ * conjunct can move. A residual re-visited over the rebuilt Project finds nothing
+ * movable, which terminates the rule.
  */
 function pushAcrossProject(project: ProjectNode, predicate: ScalarPlanNode, scope: Scope): PlanNode | null {
 	const sourceAttrIds = new Set(project.source.getAttributes().map(a => a.id));
+	// Only a conjunct carrying an id from outside the Project's input needs the
+	// subtree walk, which is the uncommon path — so pay for it at most once, lazily.
+	let definedAttrIds: Set<number> | undefined;
+	const definedBelow = (): Set<number> => (definedAttrIds ??= collectDefinedAttrIds(project));
+
 	const pushable: ScalarPlanNode[] = [];
 	const residual: ScalarPlanNode[] = [];
 	for (const conjunct of splitConjuncts(predicate)) {
-		(readsOnlyProjectInput(conjunct, sourceAttrIds) ? pushable : residual).push(conjunct);
+		(canPushBelowProject(conjunct, sourceAttrIds, definedBelow) ? pushable : residual).push(conjunct);
 	}
 	if (pushable.length === 0) return null;
 
@@ -170,22 +177,40 @@ function pushAcrossProject(project: ProjectNode, predicate: ScalarPlanNode, scop
 	return new FilterNode(scope, newProject, combineConjuncts(residual)!);
 }
 
-function readsOnlyProjectInput(conjunct: ScalarPlanNode, sourceAttrIds: ReadonlySet<number>): boolean {
-	// The dependency set spans sub-query operands too: a correlated reference inside
-	// `exists (…)` reads an outer attribute exactly like a top-level one does, and pushing
-	// below the Project that mints it strands it at runtime. A conjunct with no column
-	// reference at all (`:p > 0`) passes vacuously.
-	// NOTE: this refuses one case it could allow — a correlation onto a GRANDPARENT scope's
-	// attribute, which the Project neither produces nor consumes, so the push would be safe.
-	// It is refused because the gate's rule is "must exist below", and an outer-scope id does
-	// not. Buying it back means distinguishing "outer-scope id" from "id this Project defines",
-	// e.g. by testing membership in the Project's own output attributes first.
-	// NOTE: a column the Project repeats (`select id as x, id as y`) gets a fresh id at its
-	// second position (`uniqueOutputId`), so a conjunct on `y` is refused here although it
-	// reads one source column. If that shape ever matters, map the fresh id back to its
-	// projection's column reference before the check.
+/**
+ * May this conjunct move below `project`? Each attribute id it needs in scope falls
+ * into one of three kinds, and only the middle one refuses the move:
+ *
+ * - **In the Project's input** — safe. Attribute ids are preserved across the move,
+ *   so the reference reads the same attribute below as above.
+ * - **Defined somewhere in the Project's subtree, but not in its input** — refuse.
+ *   That is the Project's own output id for a computed or re-aliased column, or an
+ *   attribute of a deeper node the Project does not expose; pushing below the node
+ *   that mints the id strands the reference at runtime with "No row context found
+ *   for column …".
+ * - **Defined nowhere in the Project's subtree** — a correlated reference onto an
+ *   enclosing query's row. Safe. A Project is not a correlation boundary: such a
+ *   reference resolves by attribute id off the live runtime context stack, and
+ *   moving the Filter from just above the Project to just below it does not change
+ *   which outer row context is installed, so it resolves identically either side.
+ *
+ * The dependency set spans sub-query operands too: a correlated reference inside
+ * `exists (…)` reads an attribute exactly like a top-level one does. A conjunct with
+ * no column reference at all (`:p > 0`) passes vacuously.
+ *
+ * NOTE: a column the Project repeats (`select id as x, id as y`) gets a fresh id at its
+ * second position (`uniqueOutputId`), so a conjunct on `y` is refused here although it
+ * reads one source column. If that shape ever matters, map the fresh id back to its
+ * projection's column reference before the check.
+ */
+function canPushBelowProject(
+	conjunct: ScalarPlanNode,
+	sourceAttrIds: ReadonlySet<number>,
+	definedBelow: () => ReadonlySet<number>,
+): boolean {
 	for (const id of collectPredicateAttributeIds(conjunct)) {
-		if (!sourceAttrIds.has(id)) return false;
+		if (sourceAttrIds.has(id)) continue;
+		if (definedBelow().has(id)) return false;
 	}
 	return true;
 }
