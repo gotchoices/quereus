@@ -215,7 +215,7 @@ interface AdmittedLeaf {
 function admitLeaf(left: RelationalPlanNode): AdmittedLeaf | null {
 	const leaf = peelToSeekableAccessLeaf(left);
 	if (!leaf) {
-		log('decline: left does not peel to an access leaf through Alias/Project/Filter');
+		log('decline: left does not peel to an access leaf through Alias/Project/Filter/Distinct');
 		return null;
 	}
 	if (leaf instanceof IndexSeekNode) {

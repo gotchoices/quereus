@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
-import { planNodeTypes, allRows } from './_helpers.js';
+import { planNodeTypes, planRows, allRows } from './_helpers.js';
 
 /**
  * Plan-shape assertions for `exists-in-select-decorrelation`: a correlated
@@ -59,6 +59,32 @@ describe('Plan shape: SELECT-list EXISTS/IN decorrelation', () => {
 
 		const rows = await allRows<{ id: number; f: boolean }>(db, q + ' ORDER BY o.id');
 		expect(rows.map(r => r.f)).to.deep.equal([true, false, false]);
+	});
+
+	it('seeks the inner table per outer row when the correlation column is indexed', async () => {
+		// The DISTINCT fan-out guard must not blind physical selection: with an index
+		// on the correlation column the flag join is priced and built as an
+		// index-nested-loop, so the inner side is sought per outer row instead of
+		// scanned whole and frozen behind a CacheNode.
+		await db.exec("CREATE INDEX c_fk ON c (fk)");
+		const q = "SELECT o.id, EXISTS (SELECT 1 FROM c WHERE c.fk = o.k) AS f FROM o";
+		const rows = await planRows(db, q);
+		const accessOps = new Set(['SEQSCAN', 'INDEXSCAN', 'INDEXSEEK']);
+		const innerAccess = rows.filter(r => r.object_name === 'main.c' && accessOps.has(r.op));
+
+		expect(innerAccess.map(r => r.op), 'inner side must be sought, never scanned')
+			.to.deep.equal(['INDEXSEEK']);
+		expect(innerAccess[0].detail).to.contain('c_fk');
+		expect(rows.map(r => r.op), 'a per-outer-row seek must not be cached')
+			.to.not.include('CACHE');
+
+		// Shape alone does not prove the seek keys resolve per outer row.
+		const result = await allRows<{ id: number; f: boolean }>(db, q + ' ORDER BY o.id');
+		expect(result).to.deep.equal([
+			{ id: 1, f: true },
+			{ id: 2, f: true },
+			{ id: 3, f: false },
+		]);
 	});
 
 	it('keeps a nullable-side IN on the correlated per-row path', async () => {

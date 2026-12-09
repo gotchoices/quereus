@@ -159,7 +159,7 @@ function offerConstraints(
 function admitLeaf(inner: RelationalPlanNode): AdmittedLeaf | null {
 	const leaf = peelToSeekableAccessLeaf(inner);
 	if (!leaf) {
-		log('decline: inner does not peel to an access leaf through Alias/Project/Filter');
+		log('decline: inner does not peel to an access leaf through Alias/Project/Filter/Distinct');
 		return null;
 	}
 	return leaf instanceof IndexSeekNode ? admitSeekLeaf(leaf) : admitWalkLeaf(leaf);

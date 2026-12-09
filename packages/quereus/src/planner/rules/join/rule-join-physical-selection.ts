@@ -107,12 +107,13 @@ function sideRows(side: RelationalPlanNode, tuning: OptimizerTuning): number {
 /**
  * Rows a side pulls from storage when drained once. A side that peels to a
  * single access leaf reads that leaf's whole yield — a Filter above a scan
- * still pulls every row the scan returns, so the side's own (filtered) estimate
- * would under-count — hence the leaf's count is the honest figure (an unknown
- * leaf at the same default `sideRows` starts from). A side that does not peel
- * (a join, an aggregate) falls back to its own estimate `rows`, which
- * under-counts rows read beneath a filter or aggregate inside it: a known
- * approximation, stated in docs/optimizer-joins.md.
+ * still pulls every row the scan returns, and a Distinct above one de-duplicates
+ * rows it has already read, so the side's own (narrowed) estimate would
+ * under-count — hence the leaf's count is the honest figure (an unknown leaf at
+ * the same default `sideRows` starts from). A side that does not peel (a join,
+ * an aggregate) falls back to its own estimate `rows`, which under-counts rows
+ * read beneath a filter or aggregate inside it: a known approximation, stated in
+ * docs/optimizer-joins.md.
  */
 function rowsRead(side: RelationalPlanNode, rows: number, tuning: OptimizerTuning): number {
 	const leaf = peelToSeekableAccessLeaf(side);

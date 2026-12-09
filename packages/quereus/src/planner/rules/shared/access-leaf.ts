@@ -1,13 +1,27 @@
 /**
  * Shared helpers for rules that anchor on a bare table-access leaf reached
- * through row-preserving wrappers (`rule-key-set-seek`, `index-nested-loop`).
+ * through admissible wrappers (`rule-key-set-seek`, `index-nested-loop`).
  *
- * The peel admits exactly the wrappers that commute with replacing the leaf's
- * access method: Alias (renames only), trivial Project (bare column refs —
- * preserves row count, order, and attribute ids), and Filter (a predicate and
- * a leaf-level row restriction commute). Anything else — an Aggregate, Sort,
- * Distinct, set operation — changes row identity or multiplicity and must
- * decline.
+ * Every caller replaces the leaf with a *restriction of itself* — the rows it
+ * already returned, minus some — so the peel admits exactly the wrappers that
+ * commute with that substitution: Alias (renames only), trivial Project (bare
+ * column refs), Filter (two row-level predicates commute), and Distinct. For a
+ * row-level predicate `p`, `Distinct(σ_p(R)) = σ_p(Distinct(R))`:
+ * Distinct is a set operation over whole rows and `σ_p` tests one row at a
+ * time, so neither cares which ran first. Note the admission criterion is
+ * commutation with a restriction, NOT multiplicity preservation — a Distinct
+ * collapses duplicates, which is why it is sound here and why a limit (whose
+ * own peel lives in `rule-monotonic-limit-pushdown`) must still decline on one.
+ *
+ * The one requirement the peel itself cannot check: the restriction's column
+ * must survive to `chainRoot`'s output, since a trivial Project or a Distinct
+ * can expose fewer columns than the leaf. Each caller enforces it independently
+ * — `index-nested-loop`'s `resolvePairs` and `rule-key-set-seek`'s
+ * `resolveSeekColumns` both require the key attribute to be a leaf column AND
+ * an output column of the chain root.
+ *
+ * Still declining: an Aggregate, a Sort, a set operation — these change row
+ * identity, or (for Sort) carry an emission order a seek would not reproduce.
  */
 
 import type { PlanNode, RelationalPlanNode } from '../../nodes/plan-node.js';
@@ -16,6 +30,7 @@ import { SeqScanNode, IndexScanNode, IndexSeekNode } from '../../nodes/table-acc
 import { AliasNode } from '../../nodes/alias-node.js';
 import { ProjectNode } from '../../nodes/project-node.js';
 import { FilterNode } from '../../nodes/filter.js';
+import { DistinctNode } from '../../nodes/distinct-node.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
 import type { BestAccessPlanRequest, ColumnMeta, PredicateConstraint } from '../../../vtab/best-access-plan.js';
 import type { TableSchema } from '../../../schema/table.js';
@@ -43,9 +58,9 @@ export function isTrivialProject(project: ProjectNode): boolean {
 
 /**
  * Walk down from `chainRoot` toward the access leaf, descending only through
- * Alias / trivial Project / Filter wrappers, admitting constrained seek leaves
- * as well as every-row walks. Returns null when anything else appears before
- * an admissible leaf.
+ * Alias / trivial Project / Filter / Distinct wrappers, admitting constrained
+ * seek leaves as well as every-row walks. Returns null when anything else
+ * appears before an admissible leaf.
  *
  * Every caller must be able to honour an `IndexSeekNode`'s pushed predicates
  * (see {@link SeekableAccessLeafNode}); a caller that cannot must decline on
@@ -65,6 +80,16 @@ export function peelToSeekableAccessLeaf(chainRoot: RelationalPlanNode): Seekabl
 			continue;
 		}
 		if (cursor instanceof FilterNode) {
+			cursor = cursor.source;
+			continue;
+		}
+		// A Distinct commutes with restricting the leaf (see the module header):
+		// de-duplicating the surviving rows gives the same set either way. This is
+		// what lets the existence-flag LEFT join built by
+		// `exists-in-select-decorrelation` — whose fan-out guard tops the inner side
+		// with a Distinct — reach its leaf and be priced as a per-outer-row seek
+		// instead of one cached full scan.
+		if (cursor instanceof DistinctNode) {
 			cursor = cursor.source;
 			continue;
 		}
