@@ -344,13 +344,18 @@ describe('bench/lib/calibrate.mjs', () => {
 		});
 
 		it('calls fn batch times per sample and reports the MEAN, not the total', async () => {
+			// On an exact clock the mean is exact, and the total it must not be is `batch`
+			// times larger. Asserted against the real clock this was a latent flake: the
+			// ceiling separating the two is 4x the per-call cost, and a GC pause inside one
+			// timed batch put a 1 ms call's mean at 11 ms during a full-suite run.
 			const perCall = 1;
-			const fn = counting(costing(perCall));
-			const timings = await collectSamples(fn, { warmup: 0, batch: 4, samples: 3, maxTotalMs: Infinity }, FAST);
+			const batch = 4;
+			const { now, fn: timed } = virtual(perCall);
+			const fn = counting(timed);
+			const timings = await collectSamples(fn, { warmup: 0, batch, samples: 3, maxTotalMs: Infinity }, FAST, now);
 			expect(fn.calls).to.equal(12);
 			for (const t of timings) {
-				expect(t).to.be.greaterThanOrEqual(perCall * 0.5);
-				expect(t).to.be.lessThan(perCall * 4);
+				expect(t).to.be.closeTo(perCall, 1e-9);
 			}
 		});
 

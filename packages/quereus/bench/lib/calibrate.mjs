@@ -114,12 +114,16 @@ function clamp(n, lo, hi) {
  * The clock the calibration loops read.
  *
  * It is a parameter rather than a direct `performance.now()` call because a test that
- * pins the POLICY — that the batch grows when one call falls short of `minSampleMs` —
- * cannot express that against the real clock. Whether a measurement lands under the
- * threshold depends on the scheduler, not on `fn`: a synthetic call costing an eighth
- * of `minSampleMs` was measured at 1.9 ms on a loaded machine, so the loop returned a
- * batch of 1 and the assertion failed. Passing a clock that advances only by `fn`'s
- * nominal cost makes that test measure the policy instead of the machine.
+ * pins the POLICY — that the batch grows when one call falls short of `minSampleMs`,
+ * that a sample is divided by its batch — cannot express that against the real clock.
+ * What a measurement comes out at depends on the scheduler, not on `fn`: a synthetic
+ * call costing an eighth of `minSampleMs` was measured at 1.9 ms on a loaded machine,
+ * so the loop returned a batch of 1 and the assertion failed; a 1 ms call inside a
+ * batch of 4 reported an 11 ms mean under a full-suite GC pause, over a ceiling set at
+ * 4 ms. Passing a clock that advances only by `fn`'s nominal cost makes those tests
+ * measure the policy instead of the machine. Every loop here takes one, so a policy
+ * test never has to assert an upper bound on real elapsed time — that bound is
+ * unbounded above and the assertion is a latent flake.
  *
  * Production never passes one — `yarn bench` must read the real high-resolution clock.
  *
@@ -287,20 +291,21 @@ export async function runPinnedWarmup(fn, plan) {
  * @param {() => unknown | Promise<unknown>} fn
  * @param {SamplePlan} plan
  * @param {CalibrationConfig} [config]
+ * @param {() => number} [now] clock to measure elapsed with — see `realClock`
  * @returns {Promise<number[]>} per-sample milliseconds
  */
-export async function collectSamples(fn, plan, config = CALIBRATION) {
+export async function collectSamples(fn, plan, config = CALIBRATION, now = realClock) {
 	const { batch, samples, maxTotalMs } = plan;
 	/** @type {number[]} */
 	const timings = [];
-	const timedStart = performance.now();
+	const timedStart = now();
 	for (let s = 0; s < samples; s++) {
-		const start = performance.now();
+		const start = now();
 		for (let b = 0; b < batch; b++) {
 			await fn();
 		}
-		timings.push((performance.now() - start) / batch);
-		if (timings.length >= config.minSamples && performance.now() - timedStart > maxTotalMs) {
+		timings.push((now() - start) / batch);
+		if (timings.length >= config.minSamples && now() - timedStart > maxTotalMs) {
 			break;
 		}
 	}

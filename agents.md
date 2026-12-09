@@ -17,6 +17,7 @@
 - No janky half-baked parsers; full parser or brainstorm alt approach w/ dev
 - Think cross-platform (browser, node, RN, etc.)
 - `.editorconfig` = formatting source (tabs for code)
+- Never kill processes by image name (`taskkill /IM node.exe`, `pkill node`, `killall`) — other tess runners and test sessions share this machine. Kill only PIDs you started
 
 ## Tickets (tess)
 
