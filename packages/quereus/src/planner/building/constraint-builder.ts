@@ -118,10 +118,18 @@ export function buildConstraintChecks(
         // Write-time CHECK comparisons must resolve the column's declared
         // collation, matching read-path queries, ALTER backfill validation,
         // and assertion enforcement (all compile plain SQL over the schema).
-        // The declared nullability is honest here: these checks read the row only
-        // after NOT NULL has passed (`evaluateRowConstraints`), so `is null` over a
-        // NOT NULL column may fold.
-        const newColumnType = columnSchemaToScalarType(tableColumn);
+        // Nullability is honest only where a real row passed NOT NULL. For INSERT and
+        // UPDATE these checks read the row after `evaluateRowConstraints`, so `is null`
+        // over a NOT NULL column may fold. On DELETE there is no new row at all — the
+        // NEW section of the expanded 2N row is all NULL (see
+        // test/logic/43.2-deferred-check-new-on-delete.sqllogic) — so the declared
+        // nullability would be a lie and `new.<not null col> is null` would fold to
+        // false, refusing deletes a `new.<pk> is null` guard was written to allow (and
+        // the `is not null` form accepting ones it was written to refuse).
+        const newColumnType = columnSchemaToScalarType(
+          tableColumn,
+          operation === RowOpFlag.DELETE ? { nullable: true } : undefined,
+        );
 
         // NEW.column
         constraintScope.registerSymbol(`new.${colNameLower}`, (exp, s) =>

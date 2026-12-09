@@ -841,6 +841,8 @@ await withAsyncRowContext(rctx, flatRowDescriptor, () => flatRow, async () => {
 - Qualified `OLD.column` → OLD section of flat row
 - Qualified `NEW.column` → NEW section of flat row
 
+**Row-image nullability**: a DELETE has no new row — the NEW section is all NULL — and an INSERT has no old row, so `NEW.column` on a DELETE and `OLD.column` on an INSERT are typed **nullable whatever the column declares** (`planner/building/constraint-builder.ts`). This matters because the optimizer folds `x is null` to false over a type that says `nullable: false` ([Optimizer constant folding § 5a](optimizer-const.md#5a-type-driven-scalar-simplification)): a CHECK shared by insert and delete commonly tells the two apart with `new.<primary key> is null`, which must stay a real runtime test on the delete. The fold is retained for `NEW` on INSERT/UPDATE, where the row is real and NOT NULL has already been enforced.
+
 **Constraint Evaluation**: All constraints (CHECK, NOT NULL) evaluate against the flat row context without conditional logic. CHECK constraints that reference other relations automatically defer to transaction boundaries via the `DeferredConstraintQueue`, so emitters simply enqueue the evaluator and continue streaming. Deferred rows reuse a single runtime context and row slot for efficiency while preserving scope isolation.
 
 ### Rejected alternatives

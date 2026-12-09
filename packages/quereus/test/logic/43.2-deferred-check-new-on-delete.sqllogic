@@ -93,3 +93,97 @@ select rkey from registry;
 drop table guarded;
 drop table registry;
 -- run
+
+-- ===================================================================
+-- NOT NULL columns: the NEW image of a DELETE must be typed NULLABLE.
+--
+-- Everything above deliberately reads a NULLABLE non-key column (`rkey`),
+-- which is why it missed this: the constant-folding rule that rewrites
+-- `x is null` to false when x's type says `nullable: false` only fires over
+-- a column declared NOT NULL. On a DELETE no row ever passed NOT NULL --
+-- the NEW section is all NULL -- so typing it from the declaration made
+-- `new.<not null col> is null` fold to false (refusing deletes an
+-- insert-vs-delete guard was written to allow) and the `is not null` form
+-- fold to true (accepting deletes it was written to refuse).
+-- ===================================================================
+
+-- A guard spelled `new.<single-column primary key> is null`: the common way
+-- a rule shared by insert and delete tells the two apart. On a delete the
+-- test is TRUE, so the delete is allowed.
+create table pk_guard (k text primary key, v text null,
+  constraint delete_only check on delete (new.k is null));
+insert into pk_guard values ('a', 'x');
+-- run
+
+delete from pk_guard where k = 'a';
+-- run
+
+select count(*) from pk_guard;
+→ [{"count(*)":0}]
+
+-- The same over a plain NOT NULL non-key column, with no key involved.
+create table nn_guard (k integer primary key, s text not null,
+  constraint delete_only check on delete (new.s is null));
+insert into nn_guard values (1, 's');
+-- run
+
+delete from nn_guard where k = 1;
+-- run
+
+select count(*) from nn_guard;
+→ [{"count(*)":0}]
+
+-- The opposite form must REFUSE: `new.k is not null` is false on a delete,
+-- so the check fails. (Folding it to true was the silent-accept half of the
+-- same bug -- this delete used to go through.)
+create table not_null_form (k text primary key, v text null,
+  constraint never_delete check on delete (new.k is not null));
+insert into not_null_form values ('a', 'x');
+-- run
+
+delete from not_null_form where k = 'a';
+-- error: CHECK constraint failed: never_delete
+
+select k from not_null_form;
+→ [{"k":"a"}]
+
+-- The deferred (subquery-bearing) `on insert, delete` shape, over a NOT NULL
+-- primary key: each arm uses `is null` on the OTHER image to select itself.
+-- On delete, `new.k is null` picks the second arm and checks the registry
+-- against old.k.
+create table dreg (k text primary key);
+create table dguard (k text primary key, v text null,
+  constraint registered check on insert, delete (
+    (old.k is null and exists (select 1 from dreg where dreg.k = new.k))
+    or (new.k is null and exists (select 1 from dreg where dreg.k = old.k))
+  ));
+insert into dreg values ('a');
+insert into dguard values ('a', 'x');
+commit;
+-- run
+
+begin;
+delete from dguard where k = 'a';
+commit;
+-- run
+
+select count(*) from dguard;
+→ [{"count(*)":0}]
+
+-- The fold is retained where it is sound: on INSERT a NOT NULL column really
+-- cannot be NULL by the time the check runs, so `new.k is null` is false and
+-- this insert is refused.
+create table insert_guard (k text primary key, v text null,
+  constraint impossible check on insert (new.k is null));
+-- run
+
+insert into insert_guard values ('a', 'x');
+-- error: CHECK constraint failed: impossible
+
+drop table pk_guard;
+drop table nn_guard;
+drop table not_null_form;
+drop table dguard;
+drop table dreg;
+drop table insert_guard;
+-- run
