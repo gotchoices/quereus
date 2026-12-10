@@ -213,9 +213,10 @@ export interface ColumnAttributeChange {
 	dropStaleDefaultFirst?: true;
 	/**
 	 * Desired metadata tag set (whole-set replacement) when the declared column
-	 * tags differ from actual. Omitted = no change; `{}` = clear all tags. Rename
-	 * hints (`quereus.id` / `quereus.previous_name`) are excluded from the drift
-	 * comparison but kept verbatim in the emitted set.
+	 * tags differ from actual. Omitted = no change; `{}` = clear all tags.
+	 * `quereus.previous_name` is excluded from the drift comparison but kept verbatim
+	 * in the emitted set; `quereus.id` is compared like any other tag (see
+	 * {@link DRIFT_EXEMPT_TAG_KEYS}).
 	 */
 	tags?: Record<string, SqlValue>;
 }
@@ -280,7 +281,9 @@ export interface TableAlterDiff {
 	tableTagsChange?: Record<string, SqlValue>;
 	/**
 	 * Per named table-level constraint whose declared tags drifted from actual.
-	 * Whole-set replacement; `tags: {}` clears. Name-matched constraints only.
+	 * Whole-set replacement; `tags: {}` clears. Keyed by the DECLARED (post-rename)
+	 * name — a constraint this diff also renames is included, and its SET TAGS runs
+	 * after the RENAME CONSTRAINT.
 	 */
 	constraintTagsChanges?: Array<{ constraintName: string; tags: Record<string, SqlValue> }>;
 	/**
@@ -445,6 +448,53 @@ function duplicateDeclaredNameError(dup: DuplicateDeclaredName, schemaName: stri
 	);
 }
 
+/** English plural of a differ kind noun — `index` is the only irregular one here. */
+function pluralKind(noun: string): string {
+	return noun === 'index' ? 'indexes' : `${noun}s`;
+}
+
+/**
+ * Throws when two declared objects of ONE kind carry the same `quereus.id`.
+ *
+ * Rename pairing resolves an id to at most one object, so a declaration carrying
+ * one id twice within a kind has no meaning — and applying it would store the
+ * duplicate on both objects, after which `resolveRenames` throws on EVERY later
+ * diff and the state cannot be left by fixing the declaration. Refusing up front
+ * keeps the catalog reachable.
+ *
+ * Deliberately NOT inside {@link resolveRenames}: that is never called for the
+ * columns or constraints of a table the diff creates, and it returns early under
+ * `rename_policy = 'deny'` — exactly the fresh-create cases that could otherwise
+ * store a duplicate. The check runs under every policy, `'deny'` included: `'deny'`
+ * ignores hints for pairing but the tags are still stored, and a later apply under
+ * another policy would hit the stored-side throw.
+ *
+ * Ids are read through {@link readQuereusHint}, so trimmed and case-sensitive —
+ * the same way rename pairing reads them.
+ *
+ * `ownerTable` names the table for the per-table kinds (columns, constraints).
+ */
+function assertDeclaredIdsUnique(
+	noun: 'table' | 'view' | 'index' | 'column' | 'constraint',
+	entries: Iterable<{ name: string; tags?: Readonly<Record<string, SqlValue>> }>,
+	ownerTable?: string,
+): void {
+	const byId = new Map<string, string>();
+	for (const entry of entries) {
+		const id = readQuereusHint(entry.tags, 'id');
+		if (!id) continue;
+		const first = byId.get(id);
+		if (first !== undefined) {
+			const owner = ownerTable ? ` of table '${ownerTable}'` : '';
+			throw new QuereusError(
+				`Duplicate quereus.id '${id}' on declared ${pluralKind(noun)} '${first}' and '${entry.name}'${owner}`,
+				StatusCode.ERROR,
+			);
+		}
+		byId.set(id, entry.name);
+	}
+}
+
 /**
  * Computes the difference between declared schema and actual catalog
  */
@@ -521,8 +571,9 @@ export function computeSchemaDiff(
 	// index → physical-index, table constraint (named or not) → physical-constraint.
 	// Assertions carry no `tags` field (no site). The rename hints
 	// (quereus.id / quereus.previous_name) are first-class specs valid at each of
-	// these physical sites; an MV's hint validates (over-permissive: the differ
-	// supports no MV rename and simply ignores it — harmless, see Decision 1).
+	// these physical sites; an MV's hint is honoured like a table's — a declared
+	// materialized view is normalized into the table category below and renamed
+	// through the same resolution.
 	const tagDiagnostics: TagDiagnostic[] = [];
 	// Every `declared*` map below is keyed schema-wide by lowercased name, so a
 	// repeated declaration would silently last-writer-wins and half-apply the
@@ -605,6 +656,35 @@ export function computeSchemaDiff(
 		// namespace across table / view / materialized view, so a declared table of
 		// this name has already raised.
 		declaredTables.set(name, materializedViewToDeclaredTable(declaredMv));
+	}
+
+	// Refuse a declaration that carries one `quereus.id` on two objects of a kind,
+	// BEFORE anything is paired or planned — see {@link assertDeclaredIdsUnique}.
+	// Tables and materialized views share one pass: the loop above folded the MVs
+	// into `declaredTables`, and they pair against ONE stored map.
+	assertDeclaredIdsUnique('table', [...declaredTables.values()].map(
+		d => ({ name: d.tableStmt.table.name, tags: d.tableStmt.tags })));
+	assertDeclaredIdsUnique('view', [...declaredViews.values()].map(
+		d => ({ name: d.viewStmt.view.name, tags: d.viewStmt.tags })));
+	assertDeclaredIdsUnique('index', [...declaredIndexes.values()].map(
+		d => ({ name: d.indexStmt.index.name, tags: d.indexStmt.tags })));
+	for (const declaredTable of declaredTables.values()) {
+		const owner = declaredTable.tableStmt.table.name;
+		assertDeclaredIdsUnique('column', declaredTable.tableStmt.columns, owner);
+		// `() => false` — "no column is new" — makes this return every user-named
+		// constraint, table-level and inline, which is the whole set the declaration
+		// could store an id on.
+		// NOTE: this is a second `collectDeclaredConstraints` pass per declared table
+		// (`computeTableAlterDiff` runs its own, with a different `isAddedColumn`
+		// predicate that depends on column-rename resolution, so the two cannot share a
+		// result). Each pass canonicalizes every constraint body. If diffing a
+		// large-schema declaration ever shows up as slow, collect names and tags here
+		// without the body render instead of reusing this function.
+		assertDeclaredIdsUnique(
+			'constraint',
+			collectDeclaredConstraints(declaredTable, targetSchemaName, () => false).named.values(),
+			owner,
+		);
 	}
 
 	// Build maps of actual items
@@ -950,6 +1030,11 @@ export function computeSchemaDiff(
 			continue;
 		}
 		// Body unchanged → in-place tag change (pure name match only — renames `continue` above).
+		// NOTE: on a module that keeps its own index catalog, `alter index … set tags` is
+		// catalog-only until `feat-index-tag-verbs-reach-the-owning-module` lands, so an id
+		// declared on an existing index re-emits one SET TAGS on the first apply after each
+		// reopen. It converges within a session and loses nothing (a hinted index rename is
+		// drop + recreate with or without a stored id).
 		if (tagsDrifted(declaredIndex.indexStmt.tags, matchedActual.tags)) {
 			diff.indexTagsChanges.push({ name: declaredIndex.indexStmt.index.name, tags: desiredTagSet(declaredIndex.indexStmt.tags) });
 		}
@@ -1157,9 +1242,16 @@ function resolveRenames<D, A>(args: {
 	for (const [, a] of actual) {
 		const id = readQuereusHint(getActualTags(a), 'id');
 		if (id) {
-			if (actualById.has(id)) {
+			const first = actualById.get(id);
+			if (first !== undefined) {
+				// NOTE: only imperative DDL can store one id on two objects of a kind — the
+				// declarative path refuses it up front (assertDeclaredIdsUnique). Every diff
+				// fails here until one tag is removed by hand
+				// (alter … drop tags ("quereus.id")); if hosts reach this, validate
+				// uniqueness in the tag verbs.
 				throw new QuereusError(
-					`Duplicate quereus.id '${id}' on ${noun}s in actual catalog`,
+					`Duplicate quereus.id '${id}' on ${pluralKind(noun)} '${getActualName(first)}'`
+						+ ` and '${getActualName(a)}' in actual catalog`,
 					StatusCode.ERROR,
 				);
 			}
@@ -2589,17 +2681,23 @@ function computeTableAlterDiff(
 		enforceRequireHint(`constraint (${actualTable.name})`, pureCreateCount, pureDropCount);
 	}
 
-	// Detect named-constraint tag drift (name-matched constraints only — a
-	// renamed constraint is not addressable by ALTER CONSTRAINT, see the runtime
-	// emitter). Whole-set replacement; rename hints excluded from the compare. A
-	// constraint that is being body-change-recreated is skipped: its recreate
-	// fragment already carries the declared tags, so a separate SET TAGS would be
-	// redundant (and would target a constraint that no longer exists at that point).
+	// Detect named-constraint tag drift against the constraint this diff pairs the
+	// declaration to — name-matched OR rename-matched, so a constraint renamed in
+	// THIS diff gets its tag change in the same plan. That is addressable: the plan
+	// runs RENAME CONSTRAINT in stage 2 and every SET TAGS in stage 5 (see
+	// `pushTableAlters`), and the undo journal resolves the pre-rename name
+	// (`UndoRenderer.restoreConstraintTags`). Pairing by declared name alone left the
+	// tags to the NEXT apply, so `diff schema` straight after `apply schema` was not
+	// empty. Whole-set replacement; {@link DRIFT_EXEMPT_TAG_KEYS} excluded from the
+	// compare. A constraint that is being body-change-recreated is skipped: its
+	// recreate fragment already carries the declared tags, so a separate SET TAGS
+	// would be redundant (and would target a constraint that no longer exists at that
+	// point).
 	const constraintTagsChanges: Array<{ constraintName: string; tags: Record<string, SqlValue> }> = [];
 	for (const [name, declaredConstraint] of declaredNamedConstraints) {
 		if (bodyChangedNames.has(name)) continue;
-		const actualConstraint = actualNamedConstraints.get(name);
-		if (!actualConstraint) continue; // a rename/create — not a same-name tag change
+		const actualConstraint = constraintRenames.pairs.get(name);
+		if (!actualConstraint) continue; // a create — its ADD fragment carries the declared tags
 		if (tagsDrifted(declaredConstraint.tags, actualConstraint.tags)) {
 			constraintTagsChanges.push({
 				constraintName: declaredConstraint.name,
@@ -2611,7 +2709,7 @@ function computeTableAlterDiff(
 		diff.constraintTagsChanges = constraintTagsChanges;
 	}
 
-	// Detect table-level tag drift (whole-set replacement; rename hints excluded).
+	// Detect table-level tag drift (whole-set replacement; DRIFT_EXEMPT_TAG_KEYS excluded).
 	if (tagsDrifted(declaredTable.tableStmt.tags, actualTable.tags)) {
 		diff.tableTagsChange = desiredTagSet(declaredTable.tableStmt.tags);
 	}
@@ -3249,29 +3347,39 @@ function stableStringify(v: unknown): string {
 }
 
 /**
- * Rename-hint keys excluded from tag-drift comparison: they drive rename
- * detection ({@link resolveRenames}), not data state, so a tag set carrying only
- * a hint must not churn out a `SET TAGS` after the rename completes. All other
+ * Tag keys left out of tag-drift comparison. `quereus.previous_name` is read only
+ * from the declaration and is spent once its rename has run, so storing or
+ * clearing it must not cost a statement. `quereus.id` is NOT here: rename
+ * detection reads it from the STORED catalog (`resolveRenames` builds its id index
+ * from each catalog object's tags), so an id that is never stored can never pair a
+ * rename — it is schema state and is compared like any other tag. All other
  * reserved tags (`quereus.lens.*`, `quereus.expose_implicit_index`, …) are real
  * schema state and ARE compared.
+ *
+ * Exact-key match, deliberately: tag keys are stored as written, and both the hint
+ * reader ({@link readQuereusHint}) and the reserved-tag registry index the exact
+ * lowercase key. A differently cased `"Quereus.Previous_Name"` is an ordinary
+ * free-form tag, not a hint, so it must be compared.
  */
-const RENAME_HINT_KEYS = new Set([QUEREUS_TAG_PREFIX + 'id', QUEREUS_TAG_PREFIX + 'previous_name']);
+const DRIFT_EXEMPT_TAG_KEYS: ReadonlySet<string> = new Set([QUEREUS_TAG_PREFIX + 'previous_name']);
 
-/** A tag record with the rename-hint keys stripped, for drift comparison. */
+/** A tag record with the {@link DRIFT_EXEMPT_TAG_KEYS} stripped, for drift comparison. */
 function tagsForDriftCompare(tags: Readonly<Record<string, SqlValue>> | undefined): Record<string, SqlValue> {
 	const out: Record<string, SqlValue> = {};
 	if (tags) {
 		for (const [k, v] of Object.entries(tags)) {
-			if (!RENAME_HINT_KEYS.has(k.toLowerCase())) out[k] = v;
+			if (!DRIFT_EXEMPT_TAG_KEYS.has(k)) out[k] = v;
 		}
 	}
 	return out;
 }
 
 /**
- * True when the declared and actual tag sets differ (order-independent, rename
- * hints ignored). On drift the differ emits a `SET TAGS` carrying the full
- * declared set (hints included — they are stored verbatim).
+ * True when the declared and actual tag sets differ (order-independent,
+ * {@link DRIFT_EXEMPT_TAG_KEYS} ignored). On drift the differ emits a `SET TAGS`
+ * carrying the full declared set — a declared `quereus.previous_name` rides along
+ * and is stored verbatim, so a stored one can outlive its removal from the
+ * declaration (its absence is not drift).
  */
 function tagsDrifted(
 	declared: Readonly<Record<string, SqlValue>> | undefined,
@@ -3350,7 +3458,7 @@ function computeColumnAttributeChange(
 		any = true;
 	}
 
-	// Tag drift — whole-set replacement (rename hints excluded from the compare).
+	// Tag drift — whole-set replacement (DRIFT_EXEMPT_TAG_KEYS excluded from the compare).
 	if (tagsDrifted(declared.tags, actual.tags)) {
 		change.tags = desiredTagSet(declared.tags);
 		any = true;

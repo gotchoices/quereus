@@ -692,7 +692,7 @@ A tag edit raises **no schema-change event** on `db.onSchemaChange` — not for 
 
 | Key | Used by | Effect |
 |-----|---------|--------|
-| `"quereus.id"` | `apply schema` / `diff schema` | Stable identifier — when a declared and actual object share the same `quereus.id` but have different names, the differ emits a rename instead of a drop+create. Authoritative; wins over `previous_name`. |
+| `"quereus.id"` | `apply schema` / `diff schema` | Stable identifier — when a declared and actual object share the same `quereus.id` but have different names, the differ emits a rename instead of a drop+create. Authoritative; wins over `previous_name`. **Stored on the object**: declaring it on an object that already exists emits a `SET TAGS` to store it, and it pairs a rename only once stored. Must be unique per kind within one declaration. |
 | `"quereus.previous_name"` | `apply schema` / `diff schema` | One or more comma-separated old names. The differ matches a declared object whose name is missing in the catalog against an actual object whose name appears in this list. |
 
 This is only a subset; other reserved keys include `quereus.expose_implicit_index` and the `quereus.lens.*` family (see the registry for the full set). An **unrecognized or mis-sited** `quereus.*` key is a **hard error** — rejected loudly at plan-build on every authoring path (`CREATE TABLE` / `CREATE INDEX … WITH TAGS`, `ALTER … SET TAGS`, statement-level DML `WITH TAGS` (`INSERT`/`UPDATE`/`DELETE`), and `apply schema` / `diff schema`) rather than silently stored — so a typo (`quereus.idd`) or a view-only key on a physical table fails the statement. Note that **no** reserved key is currently legal at the DML-statement site — the namespace there is purely a typo guard (since the `quereus.update.*` retirement, every `quereus.*` key on a DML statement is rejected, whether the statement targets a base table or a view). Tag keys with dots must use the quoted-identifier form (`"quereus.id"`). Non-reserved (free-form) keys outside the `quereus.*` namespace are accepted untouched.
@@ -711,7 +711,7 @@ declare schema main {
 }
 ```
 
-Against an existing `client(client_id, name)`, this diffs to `ALTER TABLE client RENAME TO customer` plus two `ALTER TABLE customer RENAME COLUMN ...` rather than dropping and recreating.
+Against an existing `client(client_id, name)`, this diffs to `ALTER TABLE client RENAME TO customer` plus two `ALTER TABLE customer RENAME COLUMN ...` rather than dropping and recreating — and then, because the existing `client` stores no `quereus.id`, one `ALTER TABLE customer SET TAGS ("quereus.id" = 'tbl-customer', "quereus.previous_name" = 'client')` to store the declared id. The second apply of the same declaration is a no-op. Note that the id did not drive *this* rename (nothing stored held it): `"quereus.previous_name"` did. An id pairs a rename only once it is stored — see [Rename Detection](schema-rename-detection.md).
 
 ## 2.7 ALTER TABLE Statement
 

@@ -258,10 +258,11 @@ function renderAssertion(a: CatalogAssertion): Frame {
  * An empty set renders as an absent one (`[]`), matching the differ's own tag
  * comparison (`tagsDrifted`, which stable-stringifies both sides).
  *
- * The rename-hint keys (`quereus.id` / `quereus.previous_name`) that the differ
- * excludes from drift comparison ARE rendered here. A hint-only change therefore
- * costs one extra full reconcile — the safe direction, and cheaper than keeping
- * a second copy of the differ's exclusion list in sync.
+ * `quereus.previous_name` — the one key the differ excludes from drift comparison
+ * — IS rendered here. A change to it alone therefore costs one extra full
+ * reconcile: the safe direction, and cheaper than keeping a second copy of the
+ * differ's exclusion list in sync. (`quereus.id` is compared by the differ, so
+ * rendering it here is not an over-render at all.)
  */
 function renderTags(tags: Readonly<Record<string, SqlValue>> | undefined): Frame {
 	if (!tags) return [];

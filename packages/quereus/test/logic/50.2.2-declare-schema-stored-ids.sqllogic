@@ -1,0 +1,233 @@
+-- Declarative schema: a declared quereus.id is STORED state, not a read-only hint
+--
+-- Rename detection reads `quereus.id` from the *stored* catalog, so an id that was
+-- never stored can never pair a rename. Declaring one on an object that already
+-- exists must therefore emit a SET TAGS; before that was fixed the differ reported
+-- no drift, stored nothing, and the next declaration that renamed the object by
+-- that id was planned as drop + create — losing the object's rows.
+-- See docs/schema-rename-detection.md § Tag-drift detection.
+
+-- ===================================
+-- 1. Table: declaring an id on an existing table stores it, so a later rename by
+--    that id keeps the rows
+-- ===================================
+
+declare schema main {
+	table t1 {
+		id integer primary key,
+		v integer null
+	}
+}
+
+apply schema main;
+
+insert into t1 values (1, 10);
+
+-- run
+
+-- Only change: the table now declares a stable id it does not yet store.
+declare schema main {
+	table t1 {
+		id integer primary key,
+		v integer null
+	} with tags ("quereus.id" = 'T1')
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "ALTER TABLE t1 SET TAGS (\"quereus.id\" = 'T1')"}]
+
+apply schema main;
+
+-- run
+
+select json_extract(tags, '$."quereus.id"') as qid from schema() where type = 'table' and name = 't1';
+→ [{"qid": "T1"}]
+
+-- The stored id now pairs the rename, so the rows survive.
+declare schema main {
+	table t5 {
+		id integer primary key,
+		v integer null
+	} with tags ("quereus.id" = 'T1')
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "ALTER TABLE t1 RENAME TO t5"}]
+
+apply schema main;
+
+-- run
+
+select * from t5;
+→ [{"id": 1, "v": 10}]
+
+diff schema main;
+→ []
+
+drop table t5;
+
+-- ===================================
+-- 2. Column: same shape one level down
+-- ===================================
+
+declare schema main {
+	table t {
+		id integer primary key,
+		v integer null
+	}
+}
+
+apply schema main;
+
+insert into t values (1, 10);
+
+-- run
+
+declare schema main {
+	table t {
+		id integer primary key,
+		v integer null with tags ("quereus.id" = 'C-V')
+	}
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "ALTER TABLE t ALTER COLUMN v SET TAGS (\"quereus.id\" = 'C-V')"}]
+
+apply schema main;
+
+-- run
+
+declare schema main {
+	table t {
+		id integer primary key,
+		w integer null with tags ("quereus.id" = 'C-V')
+	}
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "ALTER TABLE t RENAME COLUMN v TO w"}]
+
+apply schema main;
+
+-- run
+
+select * from t;
+→ [{"id": 1, "w": 10}]
+
+diff schema main;
+→ []
+
+drop table t;
+
+-- ===================================
+-- 3. A constraint renamed by previous_name while newly carrying an id gets both
+--    ops in ONE diff
+-- ===================================
+
+-- The tag change is paired to the constraint this diff RENAMES, not to the declared
+-- name, so the id lands in the same apply. The plan runs RENAME CONSTRAINT before
+-- every SET TAGS, so the SET TAGS addresses the new name.
+declare schema main {
+	table tc {
+		id integer primary key,
+		v integer null,
+		constraint ck check (v > 0)
+	}
+}
+
+apply schema main;
+
+-- run
+
+declare schema main {
+	table tc {
+		id integer primary key,
+		v integer null,
+		constraint ck2 check (v > 0) with tags ("quereus.id" = 'K', "quereus.previous_name" = 'ck')
+	}
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "ALTER TABLE tc RENAME CONSTRAINT ck TO ck2"}, {"ddl": "ALTER TABLE tc ALTER CONSTRAINT ck2 SET TAGS (\"quereus.id\" = 'K', \"quereus.previous_name\" = 'ck')"}]
+
+apply schema main;
+
+-- run
+
+diff schema main;
+→ []
+
+drop table tc;
+
+-- ===================================
+-- 4. A declaration may not carry one id on two objects of a kind
+-- ===================================
+
+-- Refused up front, before anything is paired or planned: applying it would store
+-- the duplicate on both objects, after which EVERY later diff throws on the stored
+-- side and the state cannot be left by fixing the declaration.
+declare schema main {
+	table d1 { id integer primary key }
+	table d2 { id integer primary key }
+}
+
+apply schema main;
+
+-- run
+
+declare schema main {
+	table d1 { id integer primary key } with tags ("quereus.id" = 'X')
+	table d2 { id integer primary key } with tags ("quereus.id" = 'X')
+}
+
+-- run
+
+diff schema main;
+-- error: Duplicate quereus.id 'X' on declared tables
+
+drop table d1;
+drop table d2;
+
+-- The per-table kinds are checked for a table the diff CREATES too — that is the
+-- case rename resolution never reaches (it is only called for matched objects).
+declare schema main {
+	table dcol {
+		id integer primary key,
+		a integer null with tags ("quereus.id" = 'X'),
+		b integer null with tags ("quereus.id" = 'X')
+	}
+}
+
+-- run
+
+diff schema main;
+-- error: Duplicate quereus.id 'X' on declared columns
+
+-- Kinds are separate namespaces: a table and one of its own columns may share an id.
+declare schema main {
+	table dshare {
+		id integer primary key,
+		a integer null with tags ("quereus.id" = 'X')
+	} with tags ("quereus.id" = 'X')
+}
+
+-- run
+
+apply schema main;
+
+-- run
+
+diff schema main;
+→ []
+
+drop table dshare;

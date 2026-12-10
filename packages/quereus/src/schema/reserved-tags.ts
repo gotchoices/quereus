@@ -216,7 +216,7 @@ const RESERVED_TAG_SPECS: ReservedTagSpec[] = [
 	// the constraint name (`exportSchemaDeclaration` still omits it as an index, since the
 	// tagged constraint recreates it). Read by `catalog.ts`
 	// (`implicitCoveringIndexExposure`) and treated as real (compared) schema state by the
-	// differ (`schema-differ.ts` § RENAME_HINT_KEYS). It is a constraint-only physical tag,
+	// differ (`schema-differ.ts` § DRIFT_EXEMPT_TAG_KEYS). It is a constraint-only physical tag,
 	// so it is legal solely at the physical-constraint site — the position shared by the
 	// direct CREATE TABLE named constraint, the `ALTER TABLE … ALTER CONSTRAINT … SET TAGS`
 	// target, and the declarative differ's declared constraint. (First-class spec rather

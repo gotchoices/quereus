@@ -957,7 +957,8 @@ describe('declarative-equivalence: decorations (tags)', () => {
 		try {
 			// Apply a table; then re-declare it renamed via a previous_name hint plus a
 			// real tag. After the rename lands, re-declaring with the SAME hint must not
-			// produce a tag drift (hints are excluded from the drift comparison).
+			// produce a tag drift (`quereus.previous_name` is the one key excluded from the
+			// drift comparison — it is spent once its rename has run).
 			await db.exec(`declare schema main {
 				table orders { id INTEGER PRIMARY KEY } with tags (owner = 'team-a')
 			}`);
@@ -973,7 +974,7 @@ describe('declarative-equivalence: decorations (tags)', () => {
 			const renamed = db.schemaManager.getTable('main', 'sales_orders')!;
 			expect(renamed.tags?.owner).to.equal('team-a');
 
-			// Re-diff with the same declaration: the previous_name hint must not register
+			// Re-diff with the same declaration: `quereus.previous_name` must not register
 			// as a tag drift now that the rename has completed.
 			const diff = computeSchemaDiff(
 				db.declaredSchemaManager.getDeclaredSchema('main')!,
