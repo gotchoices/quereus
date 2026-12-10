@@ -944,10 +944,15 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * applies to the merged stream instead. A read with no staged rows for the table keeps
 	 * the underlying's early stop.
 	 */
-	// NOTE: always defined, with a fabricated full-scan plan when the underlying has none. The
-	// engine's own fallback returns the same rows, so parity of results holds; if a site ever
-	// reads presence of getBestAccessPlan as a capability, mirror it and reclassify it in
-	// hook-policy.ts.
+	// NOTE: always defined, with a fabricated full-scan plan when the underlying has none, and
+	// that IS answered on the underlying's behalf: several planner rules gate on presence
+	// (`rule-select-access-path.ts`, `rule-grow-retrieve.ts`, `rule-lateral-top1-asof.ts`,
+	// `rule-key-set-seek.ts`, `index-nested-loop.ts`). It stays `'own'` because presence here
+	// buys a planning ROUTE, not a capability: every such rule must still accept the plan it
+	// gets back, and a fabricated full scan is what the engine's own fallback would read
+	// anyway, so the rows are identical and only the chosen shape can differ. Mirror it and
+	// reclassify in hook-policy.ts if a site ever takes presence as permission to SKIP the
+	// plan it would otherwise have to honour.
 	getBestAccessPlan(
 		db: Database,
 		tableInfo: TableSchema,

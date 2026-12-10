@@ -16,6 +16,14 @@ export type OptionalModuleMember = { [K in keyof Module]-?: undefined extends Mo
  * - `'mirrors'` — present on the wrapper exactly when the wrapped module has it.
  * - `'own'` — always present, because the wrapper does work of its own there.
  * - `'hidden'` — never present.
+ *
+ * NOTE: "present" here means *has a defined value* — the test every engine site uses. It does
+ * NOT mean `'hook' in module`: a mirrored hook is declared as a field with no initializer, which
+ * `tsc` emits under this package's ES2022 target as an own property valued `undefined`, so the
+ * built output answers `true` to `in` and lists the key in `Object.keys` whatever the wrapped
+ * module has. No engine site reads presence that way today, and the test runner's type stripping
+ * drops the declaration entirely — so a site that did read it with `in` would behave differently
+ * under `yarn test` than in `dist`, and no test here would catch it. Read presence by value.
  */
 export type WrapperHookPolicy = 'mirrors' | 'own' | 'hidden';
 
@@ -47,6 +55,16 @@ export type WrapperHookPolicy = 'mirrors' | 'own' | 'hidden';
  * must be absent over a bare backend and present over one that has it, and every `'hidden'`
  * key absent over both.
  */
+// NOTE: the key type covers only the members DECLARED on `VirtualTableModule`, so the
+// compile-time guard above cannot see a presence-negotiated module capability that the engine
+// duck-types instead of declaring. There is one today: `getEventEmitter`, read structurally by
+// `hasNativeEventSupport` / `tryGetEventEmitter` (`util/event-support.ts`, `vtab/events.ts`) to
+// decide whether the engine auto-emits data and schema events or leaves emission to the module.
+// `IsolationModule` deliberately does not expose it, and must not: only the WRAPPER is
+// registered, so `Database.registerModule` never hooks the wrapped module's own emitter, and
+// claiming native support would silence the engine's emission with nothing left emitting. If a
+// second duck-typed capability appears, it needs the same deliberate answer — and this record
+// will not prompt anyone for it.
 export const WRAPPER_HOOK_POLICY: Readonly<Record<OptionalModuleMember, WrapperHookPolicy>> = {
 	// ---- Mirrored: presence follows the wrapped module ----
 

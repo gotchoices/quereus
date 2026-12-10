@@ -252,12 +252,15 @@ describe('WRAPPER_HOOK_POLICY', () => {
 		};
 	};
 
-	/** The minimal backend plus a no-op member under every `'mirrors'` and `'hidden'` key. */
+	/** The minimal backend plus a member under every `'mirrors'` and `'hidden'` key. */
 	const fullBackend = (): BackendModule => {
 		const backend = minimalBackend();
 		const members = backend as unknown as Record<string, unknown>;
 		for (const [hook, policy] of Object.entries(WRAPPER_HOOK_POLICY)) {
-			if (policy === 'mirrors' || policy === 'hidden') members[hook] = () => undefined;
+			if (policy !== 'mirrors' && policy !== 'hidden') continue;
+			// `scanSnapshotIsolation` is the one mirrored-or-hidden member declared as a VALUE
+			// rather than a hook; the rest get a no-op function of the right shape.
+			members[hook] = hook === 'scanSnapshotIsolation' ? true : () => undefined;
 		}
 		return backend;
 	};
