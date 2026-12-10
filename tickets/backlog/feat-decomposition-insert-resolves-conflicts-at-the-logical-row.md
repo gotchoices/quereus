@@ -11,12 +11,14 @@ files:
   - docs/lens-default-mapper.md                                      # § INSERT, § Current limitations
   - docs/lens-constraints.md                                         # § Conflict actions on a logical key
 difficulty: hard
-tradeoffs: Refusing these statements is safe and is all Quereus's own tests need; the only known caller that needs them resolved is Lamina, for its one-row (empty-key) tables, where every insert into an occupied table conflicts. Resolving them costs a per-row outcome channel through the insert executor and a restructured fan-out, on a path with several other open tickets.
+tradeoffs: Refusing these statements is safe and is all Quereus's own tests need, and the one known caller (Lamina, for its one-row tables) no longer reaches the fan-out once it names its whole-row relation, where all eight oracle statements already give the required result; resolving them costs a per-row outcome channel through the insert executor and a restructured fan-out, on a path with several other open tickets.
 ----
 
 # Resolve an insert's conflict for the whole logical row of a decomposition
 
 Filed from the lamina board (lamina tickets `lens-anchor-member-declares-its-key-unique` and `bug-lens-upsert-into-occupied-singleton-is-refused`). `bug-decomposition-conflict-clause-orphans-member-rows` closed the corruption by refusing `or ignore` / `or replace` / `or fail` and every upsert clause on an insert into a logical table whose rows are stored across several member tables, and by running every member write under explicit ABORT. This ticket is the other half of that ticket's "Expected": make the clauses work, per logical row, in statement order.
+
+Update 2026-12-09: `bug-decomposition-write-skips-whole-row-table-checks` makes a lens write to a table whose module names its whole-row relation ordinary DML on that relation. Such a table never reaches the fan-out, and the eight singleton statements of the oracle below, run through a name-matched lens over a `primary key ()` table, all gave the required result. This ticket therefore concerns only decompositions that name no whole-row relation (every tag-declared one).
 
 ## Specification
 

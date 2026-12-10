@@ -18,14 +18,16 @@ options:
   - B: Enforce at the logical row for every multi-table parent: capture the affected logical rows once before the basis writes, check and cascade from them. → plan
   - C: Refuse at deploy every logical foreign key whose referenced table reads more than one basis table. → implement
 recommend: B — only a logical-row capture covers Lamina's composite keys (one basis table per column) and one-sided join deletes; A refuses those.
-if-nothing: A delete or update through such a lens keeps orphaning referencing rows without an error; over Lamina that is every logical foreign key.
+if-nothing: A delete or update through such a lens keeps orphaning referencing rows without an error. A module that names a whole-row relation for the table is not affected (its default lens reads one table); Lamina will not be once it sets the field.
 reversible: yes — enforcement can be narrowed or swapped for a deploy refusal later; no stored data or format depends on it.
 confidence: low — turns on whether composite-key and join-parent foreign keys matter enough now to pay for B over the smaller A.
-checked: 2026-12-01
+checked: 2026-12-09
 ----
 Blocked category: the architecture contradicts itself. docs/lens-constraints.md § *Which member op a constraint rides* says parent-side foreign-key obligations are enforced "single-source-spine only — a multi-source or decomposition parent … routes nothing", and two tests pin that as a documented no-op; § *Foreign key* of the same document (and docs/sql-constraints.md § 7.6, *When a foreign key cannot be enforced*) says "a logical FK that cannot be checked is never skipped". Unblocked by choosing one of the options above; each option's section below is written so the stage it routes to can start from it.
 
 Found from Lamina's board during its move to Quereus 5.8.0 (Lamina ticket `quereus-lens-restrict-skips-a-decomposition-parent`, observed in corpus file `41.16-fk-unenforceable.sqllogic` § C2 with lens writes enabled; the memory module passes the file because there every default lens reads one basis table).
+
+Update 2026-12-09: `bug-decomposition-write-skips-whole-row-table-checks` (implement) lets a module name the table that presents a decomposition's rows whole (`StorageShape.rowRelation`). The default lens of such a table then reads and writes that one table, so it is a single-table parent and its logical foreign keys act on both sides (checked by emulation: cascade, restrict and set null behave as for a table stored whole). Once that lands and Lamina sets the field, Lamina is no longer affected by this ticket: the "over Lamina" statements below (the last sentence of *History*, the composite-key edge case under option A, and option C's cost) then describe only a module that advertises a decomposition without naming a whole-row relation. What stays open is a join parent and a decomposition with no whole-row relation (every tag-declared one). The argument for B in `recommend` rested partly on Lamina's composite keys; weigh it again for the two remaining shapes.
 
 ## Terms
 

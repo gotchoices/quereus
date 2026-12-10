@@ -6,9 +6,11 @@ files:
   - packages/quereus/src/planner/mutation/decomposition.ts  # ~line 117: "UPDATE of a shared-key column ... stays rejected"
   - packages/quereus/src/planner/building/view-mutation-builder.ts  # buildDecompositionInsert: the per-row surrogate envelope this would reuse
   - docs/lens.md  # § The `put` fan-out (UPDATE bullet ends "A shared-key (identity) write stays rejected")
-tradeoffs: Only a module whose anchor surrogate default reads another column of the row (Lamina's extension tables) needs this, and the update can be refused today with a clear message instead, so a maintainer may prefer a better error to a new fan-out shape.
+tradeoffs: Only a decomposition whose anchor surrogate default reads another column of the row needs this; the one known module (Lamina) stops reaching the fan-out once it names its whole-row relation (bug-decomposition-write-skips-whole-row-table-checks), which leaves no known caller, and the update can be refused with a clear message instead.
 ----
 Filed from Lamina's board (`debt-lens-reparent-of-extension-row-must-re-key`). Measured on the published `@quereus/quereus` 5.9.0.
+
+Update 2026-12-09: `bug-decomposition-write-skips-whole-row-table-checks` (implement) lets a module name the table that presents a decomposition's rows whole; a lens write to such a table is then ordinary DML on that table and never reaches the fan-out. Once Lamina sets the field, `update app.user_profile set user_id = 2 where user_id = 1` is a key update of `user_profile` itself, and re-keying the hidden id is Lamina's own business inside that update. The requested behaviour below then applies only to a decomposition that names no whole-row relation and whose anchor surrogate default reads another column of the row; no such module is known. The eager `buildNotNullDefaults` failure on a direct UPDATE of a table whose NOT NULL default reads `new.<col>` (§ What happens) is independent of this and stays reproducible.
 
 ## Setting
 
