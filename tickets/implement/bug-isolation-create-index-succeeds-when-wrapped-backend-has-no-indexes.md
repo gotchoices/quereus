@@ -17,7 +17,7 @@ repro: verified
 ----
 <!-- resume-note -->
 RESUME: A prior agent run on this ticket did not complete.
-  Prior run: 2026-12-10T07:00:11.347Z (agent: claude)
+  Prior run: 2026-12-10T07:00:11.350Z (agent: claude)
   Log file: C:\Projects\quereus\tickets\.logs\bug-isolation-create-index-succeeds-when-wrapped-backend-has-no-indexes.implement.2026-12-10T07-00-11-347Z.log
 Read the log to see what was done. Resume where it left off.
 If the prior run hit a timeout or repeated error, be cautious not to rush into the same situation.
