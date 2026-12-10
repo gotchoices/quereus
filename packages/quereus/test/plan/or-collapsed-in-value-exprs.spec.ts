@@ -129,6 +129,14 @@ describe('OR-collapsed IN: mixed literal/dynamic seek keys', () => {
 			expect(await col('select id from p where i in (10, :p)', { p: 30 }))
 				.to.deep.equal([1, 3]);
 		});
+
+		// Pins the limit of the own-row rule: a list member is refused only when it reads
+		// the *constrained* table's row. `a.i` is another instance of p, with its own
+		// attribute ids, so the inner IN still plans a seek.
+		it("IN member read from an enclosing query's row still seeks", async () => {
+			expect(await col('select (select count(*) from p b where b.i in (a.i, 30)) as n from p a'))
+				.to.deep.equal([1, 2, 2]);
+		});
 	});
 
 	describe('seek-key row-context invariant', () => {

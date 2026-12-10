@@ -81,3 +81,20 @@ select id from di where t < 'garbage' order by id;
 
 select id from di where t > 'garbage';
 → []
+
+-- ============================================================
+-- 4. The other comparison sites
+-- ============================================================
+
+-- The indexed twin of 15.1.4's `sm`. A list member that is another column of the same
+-- table cannot be an index lookup key (the key is computed before any row is read), so
+-- the IN is checked per row and answers as the unindexed table does, NULL member included.
+create table smi (k integer primary key, x text null, t datetime null);
+-- run
+create index smi_x on smi (x);
+-- run
+insert into smi values (1, 'junk', '2020-01-01T00:00:00Z'), (2, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'), (3, 'junk', null), (4, 'other', null);
+-- run
+
+select k from smi where x in (t, 'junk') order by k;
+→ [{"k":1},{"k":3}]

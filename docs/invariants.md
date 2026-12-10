@@ -587,18 +587,18 @@ NULL-excluding pushed filter. Every claim site truncates its prefix through
 
 - code: `packages/quereus/src/planner/nodes/table-access-nodes.ts` — `assertSeekKeysRowIndependent`, called from `IndexSeekNode`'s constructor
 - code: `packages/quereus/src/planner/analysis/constraint-extractor.ts` — `collapseBranchesToIn`
+- code: `packages/quereus/src/planner/analysis/constraint-extractor.ts` — `valueReadsConstrainedRow`
 - guard: `packages/quereus/test/plan/or-collapsed-in-value-exprs.spec.ts` — `rejects a seek key referencing a column of the sought table`
 - doc: [Rule Families § Predicate Analysis and Pushdown](optimizer-rule-families.md#predicate-analysis-and-pushdown)
 
-An `IndexSeekNode` key for table T is evaluated before any row of T is read. It may
-reference columns of *other* relations — an ordinary correlated / index-nested-loop seek —
-but never a column of T itself. The feeding contract is `PredicateConstraint.valueExpr`:
-every entry evaluates to that member's **value**, never the branch's source comparison.
-The check lives in `IndexSeekNode`'s constructor, so every producer — the access-path rule,
-the monotonic-range clone, and `withChildren` key substitution by a later rewrite — is
-covered by construction rather than by remembering to call it. Violating it fails at runtime
-as "No row context found for column …"; see the rule-families link for the OR-collapse case
-that motivated it.
+A seek key for table T is evaluated before any row of T is read. It may reference columns
+of *other* relations — an ordinary correlated seek — but never a column of T itself.
+Constraint extraction upholds this: every `PredicateConstraint.valueExpr` entry evaluates to
+that member's **value**, never the branch's source comparison, and a comparison, `BETWEEN`
+or `IN` whose value reads T's own row yields no constraint and stays a residual filter
+(`valueReadsConstrainedRow`). `IndexSeekNode`'s constructor re-checks every key, so the
+access-path rule, the monotonic-range clone and `withChildren` key substitution are covered
+by construction; a violation fails planning with a named internal error.
 
 ### OPT-062 — One base-table row count per plan
 

@@ -74,7 +74,8 @@ export interface PredicateConstraint extends VtabPredicateConstraint {
 	 * constrained *value*, never the branch's source comparison. Consumers
 	 * materialize these as index seek keys, which are evaluated before any row of
 	 * the constrained table is read, so an entry that mentions that table's own
-	 * columns cannot be evaluated at all.
+	 * columns cannot be evaluated at all. `valueReadsConstrainedRow` upholds that:
+	 * extraction yields no constraint for such a value.
 	 */
 	valueExpr?: ScalarPlanNode | ScalarPlanNode[];
 	/** Binding kind describing how value is supplied */
@@ -291,7 +292,7 @@ function extractFromExpression(
     }
   }
 
-  // IN list → IN constraint (literals only)
+  // IN list → IN constraint (literals, parameters and other tables' columns)
   if (expr.nodeType === PlanNodeType.In) {
     const c = extractInConstraint(expr as InNode, attributeToTableMap);
     if (c) {
@@ -360,6 +361,16 @@ function findTargetRelationKey(expr: ScalarPlanNode, attributeToTableMap: Map<nu
  */
 function bindingReferencesOuterTable(valueExpr: ScalarPlanNode, tableInfo: TableInfo): boolean {
   return collectColumnRefAttributeIds(valueExpr).some(id => !tableInfo.columnIndexMap.has(id));
+}
+
+/**
+ * True when a value expression reads the constrained table's own row: some column
+ * reference in it, at any depth, is one of `tableInfo`'s attributes. Such a value is
+ * unknown until that row is read, so it can never be a seek key and the predicate
+ * that carries it must stay a residual filter.
+ */
+function valueReadsConstrainedRow(valueExpr: ScalarPlanNode, tableInfo: TableInfo): boolean {
+  return collectColumnRefAttributeIds(valueExpr).some(id => tableInfo.columnIndexMap.has(id));
 }
 
 function combineParts(parts: ScalarPlanNode[]): ScalarPlanNode | undefined {
@@ -464,12 +475,15 @@ type ValueBinding = Pick<PredicateConstraint, 'value' | 'valueExpr' | 'bindingKi
  *
  * Returns null when the value reads the constrained table's own row: it is
  * unknown until that row is scanned, so it can never be a seek key and the
- * predicate stays residual.
+ * predicate stays residual. `extractInConstraint` applies the same test
+ * (`valueReadsConstrainedRow`) to its list members, so all three spellings
+ * share one rule.
  */
 function classifyValueBinding(valueSide: ScalarPlanNode, tableInfo: TableInfo): ValueBinding | null {
 	if (isLiteralConstant(valueSide)) {
 		return { value: getLiteralValue(valueSide), bindingKind: 'literal' };
 	}
+	if (valueReadsConstrainedRow(valueSide, tableInfo)) return null;
 	// Classification only — `valueExpr` below retains the cast, so a converting
 	// cast may be looked through here (see `unwrapCastForBindingKind`).
 	const inner = unwrapCastForBindingKind(valueSide);
@@ -477,7 +491,7 @@ function classifyValueBinding(valueSide: ScalarPlanNode, tableInfo: TableInfo): 
 	if (inner.nodeType === PlanNodeType.ParameterReference) {
 		bindingKind = 'parameter';
 	} else if (inner.nodeType === PlanNodeType.ColumnReference) {
-		if (tableInfo.columnIndexMap.has((inner as unknown as ColumnReferenceNode).attributeId)) return null;
+		// Necessarily another table's column: own-row references were refused above.
 		bindingKind = 'correlated';
 	} else {
 		bindingKind = 'expression';
@@ -570,6 +584,12 @@ function extractInConstraint(
   const allLiteral = expr.values.every(v => isLiteralConstant(v));
   const allUsable = expr.values.every(v => isLiteralConstant(v) || isDynamicValue(v));
   if (!allUsable) return null;
+
+  // An IN is a disjunction, so a member that reads the constrained table's own row
+  // cannot be split off as a filter without losing rows that match only it: decline
+  // the whole list and let it stay residual. All-literal lists have no column
+  // references, so skip the walk for them.
+  if (!allLiteral && expr.values.some(v => valueReadsConstrainedRow(v, tableInfo))) return null;
 
   const values = allLiteral
     ? expr.values.map(v => getLiteralValue(v))
@@ -1199,8 +1219,10 @@ function isLiteralConstant(node: ScalarPlanNode): node is LiteralNode {
 
 /**
  * True when the value side is a parameter or a column reference from any table
- * (correlation handled later). Classification only — the caller keeps the cast
- * in `valueExpr` and evaluates it at runtime, so a converting cast is fine here.
+ * (correlation handled later; a reference to the constrained table's own row is
+ * refused by the caller via `valueReadsConstrainedRow`). Classification only —
+ * the caller keeps the cast in `valueExpr` and evaluates it at runtime, so a
+ * converting cast is fine here.
  *
  * NOTE: a promise-valued LiteralNode (a folded but not-yet-resolved async
  * scalar subquery constant, e.g. `col = (select 1)`) is neither a literal
