@@ -11,6 +11,7 @@ import { compareSqlValuesFast, createTypedComparator, hasSemanticOrdering } from
 import type { SqlValue } from '../../common/types.js';
 import { effectiveCollationOfTypes } from '../../planner/analysis/comparison-collation.js';
 import { joinOutputRow } from './join-output.js';
+import { closeIterator } from '../async-util.js';
 
 const log = createLogger('runtime:emit:merge-join');
 
@@ -46,19 +47,6 @@ function hasNullKey(row: Row, indices: number[]): boolean {
 
 /** Shared empty result for a left key the right cursor has no rows for. */
 const NO_MATCHES: readonly Row[] = [];
-
-/**
- * Release one merge-join input. Called from the generator's `finally`, where a
- * throw would both mask the error already unwinding and leave the other input
- * open — so a failure is logged rather than propagated.
- */
-async function closeInput(iter: AsyncIterator<Row>, side: 'left' | 'right'): Promise<void> {
-	try {
-		await iter.return?.(undefined);
-	} catch (e) {
-		log('Failed to close %s input of merge join: %s', side, e);
-	}
-}
 
 /**
  * Reads the right input of a merge join on demand, buffering only the run of
@@ -135,9 +123,9 @@ class RightRunCursor {
 		return this.run;
 	}
 
-	/** Release the right input. See {@link closeInput}. */
+	/** Release the right input. See {@link closeIterator}. */
 	async close(): Promise<void> {
-		await closeInput(this.iter, 'right');
+		await closeIterator(this.iter, 'merge join right input');
 	}
 
 	/** The next right row, from the lookahead slot if one is held, else from the input. */
@@ -266,6 +254,10 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 				const next = await leftIter.next();
 				if (next.done) break;
 				const leftRow = next.value;
+				// No `reactivate()` needed on this side, unlike the right: the left input
+				// is never read ahead, so while this row is being emitted the left scan's
+				// own context — which wins the shared attribute IDs — is parked on this
+				// very row. Only the right cursor's lookahead creates a disagreement.
 				leftSlot.set(leftRow);
 				let matched = false;
 
@@ -274,21 +266,19 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 				if (!hasNullKey(leftRow, leftIndices)) {
 					for (const rightRow of await rightCursor.rowsFor(leftRow)) {
 						rightSlot.set(rightRow);
-						// The right input's scan is still open, and its row context —
-						// parked on the lookahead row that ended this run — wins the
-						// attribute IDs it shares with this slot. Re-claim them so the
-						// residual below, and whoever consumes the yielded row, read the
-						// matched row and not the scan's cursor position: the
-						// child-shadows-operator direction of docs/runtime.md
-						// § "Invariant: source-attr contexts and child pulls". Per row,
-						// not per run: a consumer that reads a right-side column in an
-						// `ORDER BY` installs and drops its own context around each row,
-						// and the drop rebuilds the index in insertion order, handing
-						// these IDs back to the scan.
-						// NOTE: one index re-claim per emitted row. If merge join shows
-						// up in a profile, re-inserting the descriptor once per advance
-						// (delete + set, as `promote()` does in emit/window.ts) wins
-						// those rebuilds for a whole run instead.
+						// The right input's scan is still open and its row context — parked
+						// on the lookahead row that ended this run — wins the attribute IDs
+						// it shares with this slot, so re-claim them before the residual and
+						// the yield read them. Per emitted row, not once per run: see
+						// docs/runtime.md § "Invariant: source-attr contexts and child pulls"
+						// for why a consumer's own per-row context cycle undoes a run-level
+						// re-claim.
+						// NOTE: one index re-claim per emitted row. If merge join shows up in
+						// a profile, re-inserting the descriptor once per advance (delete +
+						// set, as `promote()` does in emit/window.ts) covers a whole run. It
+						// must be delete + set — a bare `set` does not move this descriptor
+						// behind the scan's in the map's order, and fails
+						// `07.5-window.sqllogic:1959`.
 						rightSlot.reactivate();
 
 						// Evaluate residual condition if present. Resolve without a
@@ -310,8 +300,10 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 
 				const postRow = joinOutputRow(plan.joinType, matched, isSemiOrAnti, leftRow, rightColCount, rightSlot);
 				if (postRow) {
-					// Same re-claim, for the NULL padding `joinOutputRow` just set.
-					rightSlot.reactivate();
+					// Same re-claim, for the NULL padding `joinOutputRow` just set. LEFT's
+					// padding is the only case that sets the slot: semi/anti emit the left
+					// row alone, and the join exposes no right-side attribute to read.
+					if (!isSemiOrAnti) rightSlot.reactivate();
 					yield postRow;
 				}
 
@@ -320,7 +312,7 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 		} finally {
 			leftSlot.close();
 			rightSlot.close();
-			if (leftIter) await closeInput(leftIter, 'left');
+			if (leftIter) await closeIterator(leftIter, 'merge join left input');
 			if (rightCursor) await rightCursor.close();
 		}
 	}

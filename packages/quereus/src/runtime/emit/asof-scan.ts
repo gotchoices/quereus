@@ -12,6 +12,7 @@ import type { CollationFunction } from '../../util/comparison.js';
 import { serializeRowKey } from '../../util/key-serializer.js';
 import { effectiveCollationOfTypes, hashKeyCollationName } from '../../planner/analysis/comparison-collation.js';
 import { joinOutputRow } from './join-output.js';
+import { closeIterator } from '../async-util.js';
 
 const log = createLogger('runtime:emit:asof-scan');
 
@@ -528,8 +529,8 @@ function emitAsofScanMerge(plan: AsofScanNode, ctx: EmissionContext): Instructio
 
 /**
  * Peek-1 wrapper over an `AsyncIterable<Row>`. `peek()` lazily fetches and
- * caches the head row; `consume()` discards it; `close()` returns the
- * iterator if it has a `return` method.
+ * caches the head row; `consume()` discards it; `close()` releases the
+ * iterator (see {@link closeIterator}).
  */
 interface PeekableAsyncIter {
 	peek(): Promise<Row | undefined>;
@@ -561,9 +562,7 @@ function peekableAsyncIterator(source: AsyncIterable<Row>): PeekableAsyncIter {
 			hasHead = false;
 		},
 		async close(): Promise<void> {
-			if (it.return) {
-				try { await it.return(); } catch { /* ignore */ }
-			}
+			await closeIterator(it, 'asof scan input');
 		},
 	};
 }

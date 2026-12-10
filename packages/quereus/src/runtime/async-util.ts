@@ -8,6 +8,25 @@ import { createLogger } from '../common/logger.js';
 import { getAsyncIterator } from './utils.js';
 
 const log = createLogger('runtime:async-util');
+const errorLog = log.extend('error');
+
+/**
+ * Release one async iterator from a cleanup path — a `finally`, an abort handler,
+ * a teardown closure. A throw from `return()` there would both mask the error
+ * already unwinding and leave sibling resources open, so it is logged rather than
+ * propagated (swallow-but-log, per AGENTS.md). The returned promise never rejects,
+ * so callers may `await` it or collect it into a `Promise.allSettled` fan-out.
+ *
+ * `label` names the stream in the log line: the message is emitted from this
+ * module rather than the call site's own logger, so it has to carry the site.
+ */
+export async function closeIterator<T>(iter: AsyncIterator<T>, label: string): Promise<void> {
+	try {
+		await iter.return?.(undefined);
+	} catch (e) {
+		errorLog('Failed to close %s: %s', label, e);
+	}
+}
 
 /**
  * Resolve a possibly-pending value and apply `fn`, WITHOUT a microtask hop on
@@ -327,18 +346,8 @@ export async function* merge<T>(...sources: AsyncIterable<T>[]): AsyncIterable<T
 		// early break (generator return() unwinds through here) and a source
 		// next() throwing (error propagates through here, leaving siblings live).
 		// Fully-drained sources have already been removed from `live`.
-		await Promise.all(Array.from(live).map(async index => {
-			const iterator = iterators[index];
-			if (iterator.return) {
-				try {
-					await iterator.return(undefined);
-				} catch (e) {
-					// Swallow-but-log per AGENTS.md: one failing close must not
-					// mask the others or the original error.
-					log('merge: error closing source %d: %s', index, e);
-				}
-			}
-		}));
+		// One failing close must not mask the others or the original error.
+		await Promise.all(Array.from(live).map(index => closeIterator(iterators[index], `merge source ${index}`)));
 	}
 }
 

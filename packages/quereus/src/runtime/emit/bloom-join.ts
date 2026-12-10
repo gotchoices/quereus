@@ -9,6 +9,7 @@ import { buildRowDescriptor } from '../../util/row-descriptor.js';
 import { createRowSlot } from '../context-helpers.js';
 import { buildJoinKeyExtractor } from './join-key-extractor.js';
 import { joinOutputRow } from './join-output.js';
+import { closeIterator } from '../async-util.js';
 
 const log = createLogger('runtime:emit:bloom-join');
 
@@ -141,11 +142,7 @@ export function emitBloomJoin(plan: BloomJoinNode, ctx: EmissionContext): Instru
 			// Close the probe iterator on every exit path (normal completion,
 			// consumer break, throw, or build-phase error) so an eager prefetch
 			// pump is always torn down.
-			try {
-				await leftIter.return?.(undefined);
-			} catch {
-				// Swallow — already in cleanup.
-			}
+			await closeIterator(leftIter, 'bloom join probe input');
 		}
 	}
 

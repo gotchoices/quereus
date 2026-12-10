@@ -428,9 +428,17 @@ There are two tools, picked by which side must win at the moment of the next pul
   yields. `emit/asof-scan.ts` (merge variant) calls `rightSlot.reactivate()`
   before yielding the matched / null-padded row, so downstream reads the matched
   row rather than the right scan's look-ahead cursor. `emit/merge-join.ts` calls
-  it once per left row, after advancing the right input and before emitting that
-  key's run or its LEFT null padding — one call covers the whole run because
-  nothing between it and those yields pulls the right input again.
+  it before **every** emitted row of a right-key run, and again for its LEFT null
+  padding. Once per run is not enough: a consumer that reads a right-side column
+  in an `ORDER BY` (`emit/sort.ts` wraps each source row's key extraction in
+  `withAsyncRowContext`) installs and drops its own context around each row it
+  takes, and `RowContextMap.delete` rebuilds the affected attribute IDs in the
+  map's insertion order — handing them back to the right scan, which was
+  inserted after the join's slot. So the re-claim has to sit between the
+  consumer's drop and the next yield, which means per row. A run-level re-claim
+  is available only as `delete` + `set` (what `promote()` does above), which
+  re-inserts the descriptor behind the scan's; a bare `set` once per advance does
+  not, and fails `07.5-window.sqllogic:1959`.
 
 The **operator-shadows-child** direction (tear-down-before-pull) is checked at
 runtime by the off-by-default `QUEREUS_CONTEXT_STRICT` harness — see § Strict

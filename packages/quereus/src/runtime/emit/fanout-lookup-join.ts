@@ -15,6 +15,7 @@ import type { VirtualTableConnection } from '../../vtab/connection.js';
 import { buildRowDescriptor } from '../../util/row-descriptor.js';
 import { createRowSlot } from '../context-helpers.js';
 import { QuereusError } from '../../common/errors.js';
+import { closeIterator } from '../async-util.js';
 import { StatusCode } from '../../common/types.js';
 
 /** Per-branch factory: receives a forked RuntimeContext, returns the lookup-row stream. */
@@ -488,11 +489,7 @@ export async function* runFanOutLookupJoinBatched(
 		} finally {
 			outerDone = true;
 			signalEmit();
-			try {
-				await outerIter.return?.(undefined);
-			} catch {
-				// Swallow — already shutting down.
-			}
+			await closeIterator(outerIter, 'fanout lookup join outer input');
 		}
 	})();
 	void pump;

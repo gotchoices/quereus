@@ -5,6 +5,7 @@ import type { Row } from '../../common/types.js';
 import type { EmissionContext } from '../emission-context.js';
 import { emitCallFromPlan } from '../emitters.js';
 import { ParallelDriver, bumpParentForkCounter, dropParentForkCounter } from '../parallel-driver.js';
+import { closeIterator } from '../async-util.js';
 
 /**
  * Bounded promise-based prefetch buffer used by {@link emitEagerPrefetch}.
@@ -169,11 +170,7 @@ export function prefetchAsyncIterable(
 		cleanedUp = true;
 		abort.abort();
 		buf.close();
-		try {
-			await childIter.return?.(undefined);
-		} catch {
-			// Swallow — already in cleanup.
-		}
+		await closeIterator(childIter, 'eager prefetch source');
 		await pump.catch(() => undefined);
 		dropParentForkCounter(parentTableState);
 		dropParentForkCounter(parentRowState);
