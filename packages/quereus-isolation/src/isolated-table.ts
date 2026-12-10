@@ -145,7 +145,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * of the transaction and clears the set at commit/rollback, so the key must not move
 	 * out from under it. A statement after the rename connects a fresh IsolatedTable under
 	 * the new name, which builds its own set from `Database.registerConnection`'s savepoint
-	 * replay. See `IsolationModule.renameTable`.
+	 * replay. See `IsolationModule.adoptRename`.
 	 */
 	private get savepointsBeforeOverlay(): Set<number> {
 		return this.isolationModule.getPreOverlaySavepoints(this.db, this.schemaName, this.tableName);

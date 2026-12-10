@@ -170,13 +170,19 @@ what keep that true, and each has to do explicit work:
   overlay and its savepoint set for the lifetime of the `Database`); a surviving poisoned overlay
   keeps its set, which its owner's rollback reaps. See
   [*ALTER / DROP overlay poison*](design-isolation-challenges.md#alter--drop-overlay-poison).
-- **`renameTable()` (ALTER TABLE … RENAME TO)** evicts the cached underlying handle for the old
-  name (the underlying module may have closed it — `StoreModule` closes and re-opens stores during
-  a rename) and re-keys any staged overlay onto the new name. It must therefore **re-connect** a
-  fresh underlying under the new name whenever it carried an overlay across, using the vtab module
-  name and args from the pre-rename catalog entry (the hook's signature carries neither, and the
-  engine updates the catalog only *after* the hook returns). With no overlay carried across there
-  is nothing to flush, so the eviction alone suffices and the next `connect()` re-resolves lazily.
+- **ALTER TABLE … RENAME TO** evicts the cached underlying handle for the old name (the underlying
+  module may have closed it — `StoreModule` closes and re-opens stores during a rename) and
+  re-keys any staged overlay onto the new name. That one step (`adoptRename`) runs from
+  **`renameTable()` when the underlying has that hook** and from **`finalizeRename()` when it does
+  not** — exactly one route per rename. `renameTable`'s presence mirrors the underlying's, because
+  the engine reads it as "this module can rename" and refuses an `alter primary key` rebuild
+  without it; absence is still a working rename — a backend filing storage by a module argument
+  needs no work — so the bookkeeping cannot travel with the hook. It must **re-connect** a fresh
+  underlying under the new name whenever it carried an overlay across, using
+  the vtab module name and args from the renamed table's catalog entry — found under the **old**
+  name on the `renameTable` route (the engine swaps the catalog only *after* that hook returns) and
+  under the **new** name on the `finalizeRename` route. With no overlay carried across there is
+  nothing to flush, so the eviction alone suffices and the next `connect()` re-resolves lazily.
   It deliberately does **not** re-key `preOverlaySavepoints`: that set is maintained and cleared by
   the callbacks of the `IsolatedTable` the registered `IsolatedConnection` was built from, and that
   instance keeps the pre-rename name for the rest of the transaction. Moving the set would leave the

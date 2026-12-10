@@ -668,7 +668,10 @@ export interface VirtualTableModule<
 	 * The engine updates the `SchemaManager` after this call returns.
 	 *
 	 * If not implemented, RENAME TO is treated as a schema-only rename; modules
-	 * that persist data keyed by the table name must implement this hook.
+	 * that persist data keyed by the table name must implement this hook. The engine also
+	 * refuses `ALTER TABLE … ALTER PRIMARY KEY` for a module without it: the fallback rebuild
+	 * ends by renaming a shadow table over the original, so the rows would stay under the
+	 * shadow name (`assertModuleCanRebuild`).
 	 *
 	 * `ddl` carries the statement's canonical, fully-qualified SQL under the same
 	 * rule as {@link SchemaChangeInfo}'s `ddl`: set only when this call IS the
@@ -696,6 +699,11 @@ export interface VirtualTableModule<
 	 * the durable catalog from ever holding a dependent that names a table already deleted:
 	 * a crash in that gap would otherwise strand an un-rehydratable set. Modules that keep no
 	 * per-name persistent catalog can omit this hook.
+	 *
+	 * Called for EVERY rename, whether or not {@link renameTable} exists — so it is also where a
+	 * WRAPPER module moves its own name-keyed state when the module it wraps has no
+	 * `renameTable`: the engine then performs a catalog-only rename and calls no other rename
+	 * hook. Unlike `renameTable`, presence here is never read as a capability.
 	 */
 	finalizeRename?(
 		db: Database,

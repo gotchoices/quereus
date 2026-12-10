@@ -96,6 +96,15 @@ export const WRAPPER_HOOK_POLICY: Readonly<Record<OptionalModuleMember, WrapperH
 	onRegister: 'mirrors',
 	assertCatalogObjectPersistable: 'mirrors',
 
+	/**
+	 * Read by presence to allow an `alter primary key` rebuild (`assertModuleCanRebuild`),
+	 * which ends by renaming a shadow table over the original. Absence is also a working
+	 * engine route — a catalog-only rename, correct for a backend that does not file storage
+	 * by table name — so the wrapper's own name-keyed bookkeeping runs from `finalizeRename`
+	 * whenever this is hidden; see both hooks' doc comments in `isolation-module.ts`.
+	 */
+	renameTable: 'mirrors',
+
 	/** Mirrored since before this record; see each one's doc comment in `isolation-module.ts`. */
 	getBackingHost: 'mirrors',
 	normalizeCreateSchema: 'mirrors',
@@ -109,14 +118,11 @@ export const WRAPPER_HOOK_POLICY: Readonly<Record<OptionalModuleMember, WrapperH
 	// ---- The wrapper's own ----
 
 	/**
-	 * Always present: it re-keys the wrapper's name-keyed overlay and underlying maps, and
-	 * hiding it without replacement loses staged rows from view until commit. The engine does
-	 * read its presence (a PK rebuild is refused without it), so this is a known parity gap —
-	 * `debt-alter-pk-guard-blind-to-wrapper-modules` moves the bookkeeping to `finalizeRename`
-	 * and flips this entry to `'mirrors'`.
+	 * Called unconditionally for every rename, never read as a capability. A plain forward when
+	 * the underlying has `renameTable`; the site of the wrapper's name-keyed bookkeeping when
+	 * it does not, since the engine then calls no other rename hook. Hiding `renameTable`
+	 * alone would have lost a transaction's own staged rows from view until commit.
 	 */
-	renameTable: 'own',
-	/** Called unconditionally, never read as a capability; a plain forward either way. */
 	finalizeRename: 'own',
 	/** Augments the wrapped module's answer with `isolation` / `savepoints`. */
 	getCapabilities: 'own',

@@ -308,6 +308,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 
 		this.wireIndexHooks();
 		this.wireAlterHook();
+		this.wireRenameHook();
 		this.wireSchemaLifecycleForwards();
 	}
 
@@ -344,6 +345,18 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 			this.alterTable = (db, schemaName, tableName, change, rows) =>
 				this.invalidatingOverlayKeyIndexes(schemaName, tableName,
 					() => this.alterTableAndOverlays(underlyingAlterTable, db, schemaName, tableName, change, rows));
+		}
+	}
+
+	/**
+	 * Mirrors the underlying's `renameTable` (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`).
+	 * The bookkeeping the hidden route still owes is run by {@link finalizeRename}.
+	 */
+	private wireRenameHook(): void {
+		const underlyingRenameTable = this.underlying.renameTable;
+		if (underlyingRenameTable) {
+			this.renameTable = (db, schemaName, oldName, newName, ddl) =>
+				this.renameTableAndAdopt(underlyingRenameTable, db, schemaName, oldName, newName, ddl);
 		}
 	}
 
@@ -656,7 +669,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * **Invariant: every staged overlay resolves to an underlying table here, or is
 	 * poisoned.** The table-lifecycle hooks are what keep that true — {@link destroy}
 	 * discards or poisons the overlays of a dropped table across every connection, and
-	 * {@link renameTable} re-connects the underlying under the new name whenever it re-keys
+	 * {@link adoptRename} re-connects the underlying under the new name whenever it re-keys
 	 * an overlay onto it. The poison check above is the enforcement point: it runs BEFORE
 	 * the `underlyingTables` lookup, so a dropped table's surviving foreign overlay raises
 	 * its poison message rather than the orphan error below. A miss that is neither resolved
@@ -1127,7 +1140,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * Nothing is discarded or poisoned until the underlying destroy SUCCEEDS. A throwing
 	 * `underlying.destroy` means the table still exists, so every connection's staged
 	 * writes are still flushable and every map entry must survive untouched — the same
-	 * reason {@link renameTable} delegates before mutating its maps.
+	 * reason {@link renameTable} delegates before calling {@link adoptRename}.
 	 *
 	 * NOTE: poison rides on the `ConnectionOverlayState`, not on its rows, so a foreign
 	 * connection that later unwinds every staged row past the drop (rollback to a savepoint
@@ -1998,14 +2011,62 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	/**
 	 * Renames a table through the isolation layer.
 	 *
-	 * Forwards to the underlying module so it can re-key its handles and move
-	 * any physical storage, then re-keys our own tracking maps so subsequent
-	 * connect() calls under the new name find the existing underlying state
-	 * and any in-flight per-connection overlays.
+	 * Forwards to the underlying module so it can re-key its handles and move any physical
+	 * storage, then runs {@link adoptRename} so subsequent connect() calls under the new name
+	 * find the existing underlying state and any in-flight per-connection overlays.
 	 *
-	 * Done in this order so a failure in the underlying rename leaves our
-	 * internal maps untouched (the engine will not update the schema catalog
-	 * if this method throws).
+	 * Done in this order so a failure in the underlying rename leaves our internal maps
+	 * untouched (the engine will not update the schema catalog if this method throws).
+	 *
+	 * Assigned in the constructor only when the underlying module has the hook, because the
+	 * engine reads its presence as "this module can rename a table" and refuses an
+	 * `alter primary key` rebuild without it (`assertModuleCanRebuild`) — the rebuild ends by
+	 * renaming a shadow table over the original. It used to be an unconditional method, so a
+	 * wrapped backend that cannot rename passed that check, the rebuild reported success, and
+	 * the next read of the table failed to connect. Hiding it is only half the conversion: the
+	 * engine performs a catalog-only rename when the hook is absent, which for a backend that
+	 * does not file storage by table name is a real, working rename, so the bookkeeping moves
+	 * to {@link finalizeRename} in that case. See `WRAPPER_HOOK_POLICY` in `hook-policy.ts`.
+	 */
+	renameTable?: (
+		db: Database,
+		schemaName: string,
+		oldName: string,
+		newName: string,
+		ddl?: string,
+	) => Promise<void>;
+
+	/** The body of {@link renameTable}. */
+	private async renameTableAndAdopt(
+		underlyingRenameTable: NonNullable<VirtualTableModule<VirtualTable>['renameTable']>,
+		db: Database,
+		schemaName: string,
+		oldName: string,
+		newName: string,
+		ddl?: string,
+	): Promise<void> {
+		// Read the catalog entry BEFORE anything mutates: `runtime/emit/alter-table.ts`
+		// calls this hook ahead of the catalog swap, so the table is still registered
+		// under `oldName` here. It carries the vtab module name / args that
+		// `reconnectUnderlyingAfterRename` needs — the hook's own signature has neither.
+		const preRenameSchema = db.schemaManager.getTable(schemaName, oldName);
+
+		// `ddl` forwarded verbatim (like alterTable's `change`): the underlying module's
+		// emit-iff-`ddl` rule must see the engine's marking, not this overlay's.
+		await underlyingRenameTable.call(this.underlying, db, schemaName, oldName, newName, ddl);
+
+		await this.adoptRename(db, schemaName, oldName, newName, preRenameSchema);
+	}
+
+	/**
+	 * Moves this wrapper's own name-keyed state from `oldName` to `newName`: the cached
+	 * underlying handle and every connection's staged overlay. `templateSchema` is the catalog
+	 * entry {@link reconnectUnderlyingAfterRename} rebuilds the underlying from — the
+	 * PRE-rename entry on the {@link renameTable} route (the catalog has not swapped yet) and
+	 * the POST-rename one on the {@link finalizeRename} route (it has).
+	 *
+	 * Exactly one of those two hooks calls this for any given rename: `renameTable` when the
+	 * underlying has that hook, `finalizeRename` when it does not.
 	 *
 	 * **Why the underlying is re-connected, not re-keyed.** A rename mid-transaction
 	 * moves any staged overlay onto the new name, and `commitConnectionOverlays`
@@ -2019,25 +2080,13 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * invariant). With no overlay carried over there is nothing to flush, so the
 	 * eviction alone is enough and the next `connect()` re-resolves lazily.
 	 */
-	async renameTable(
+	private async adoptRename(
 		db: Database,
 		schemaName: string,
 		oldName: string,
 		newName: string,
-		ddl?: string,
+		templateSchema: TableSchema | undefined,
 	): Promise<void> {
-		// Read the catalog entry BEFORE anything mutates: `runtime/emit/alter-table.ts`
-		// calls this hook ahead of the catalog swap, so the table is still registered
-		// under `oldName` here. It carries the vtab module name / args that
-		// `reconnectUnderlyingAfterRename` needs — the hook's own signature has neither.
-		const preRenameSchema = db.schemaManager.getTable(schemaName, oldName);
-
-		if (this.underlying.renameTable) {
-			// `ddl` forwarded verbatim (like alterTable's `change`): the underlying module's
-			// emit-iff-`ddl` rule must see the engine's marking, not this overlay's.
-			await this.underlying.renameTable(db, schemaName, oldName, newName, ddl);
-		}
-
 		// Drop our cached underlying VirtualTable for the old name. It may have
 		// been disconnected by the underlying module (e.g. StoreModule closes
 		// and re-opens stores during rename), so reusing it would yield "store
@@ -2066,7 +2115,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		// `ensureOverlay` pre-registered it.
 
 		if (movedOverlays > 0) {
-			await this.reconnectUnderlyingAfterRename(db, schemaName, newName, preRenameSchema);
+			await this.reconnectUnderlyingAfterRename(db, schemaName, newName, templateSchema);
 		}
 	}
 
@@ -2075,8 +2124,14 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * {@link renameTable} for the two-phase split). The underlying (e.g. `StoreModule`)
 	 * uses it to drop the old name's catalog entry only after the cross-table rewrites
 	 * `propagateTableRename` enqueued are durable. `IsolationModule` owns no persistent
-	 * catalog of its own and already evicted every old-name state in `renameTable`, so
-	 * it simply delegates.
+	 * catalog of its own, so for an underlying WITH `renameTable` it simply delegates — that
+	 * route already evicted every old-name state.
+	 *
+	 * For an underlying WITHOUT `renameTable` this is instead where the wrapper's own
+	 * bookkeeping runs: the wrapper hides the hook too, the engine performs a catalog-only
+	 * rename, and this is the only rename hook it calls. Always present, since the engine calls
+	 * it for every rename and no site reads its presence as a capability — so being defined
+	 * here says nothing about the underlying either way.
 	 */
 	async finalizeRename(
 		db: Database,
@@ -2084,17 +2139,30 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		oldName: string,
 		newName: string,
 	): Promise<void> {
+		if (!this.underlying.renameTable) {
+			// The engine has already swapped the catalog, so the entry carrying the vtab module
+			// name and args a reconnect needs is the one under `newName`.
+			//
+			// NOTE: when the underlying has no renameTable, the wrapper's name-keyed state follows
+			// the rename only here, after the engine's dependent propagation. That is safe while
+			// propagation reads no rows of the renamed table. If propagation ever does (for example
+			// by re-validating a constraint against it), staged rows are invisible in that window;
+			// move this bookkeeping earlier or have the engine call a hook right after the catalog
+			// swap.
+			await this.adoptRename(db, schemaName, oldName, newName, db.schemaManager.getTable(schemaName, newName));
+		}
 		await this.underlying.finalizeRename?.(db, schemaName, oldName, newName);
 	}
 
 	/**
 	 * Connects a fresh underlying table under the post-rename name and records it in
 	 * `underlyingTables`, restoring the "every staged overlay resolves to an underlying"
-	 * invariant that {@link renameTable}'s eviction would otherwise break.
+	 * invariant that {@link adoptRename}'s eviction would otherwise break.
 	 *
-	 * `preRenameSchema` is the catalog's pre-rename `TableSchema`; it is cloned under the
-	 * new name so the underlying module sees the same column layout, PK, and vtab args it
-	 * was created with.
+	 * `templateSchema` is the renamed table's catalog `TableSchema` — pre-rename or
+	 * post-rename depending on the route (see {@link adoptRename}); it is cloned under the new
+	 * name so the underlying module sees the same column layout, PK, and vtab args it was
+	 * created with.
 	 *
 	 * NOTE: `pAux` is passed as `undefined`: the aux data the engine hands
 	 * `IsolationModule.connect()` belongs to *this* wrapper's registration, not the
@@ -2108,23 +2176,23 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		db: Database,
 		schemaName: string,
 		newName: string,
-		preRenameSchema: TableSchema | undefined,
+		templateSchema: TableSchema | undefined,
 	): Promise<void> {
-		if (!preRenameSchema) {
+		if (!templateSchema) {
 			throw new QuereusError(
 				`Isolation layer: cannot re-resolve underlying table for renamed '${schemaName}.${newName}' — `
-				+ `no catalog entry for the pre-rename name, and a staged overlay depends on it.`,
+				+ `the rename left no catalog entry to rebuild it from, and a staged overlay depends on it.`,
 				StatusCode.INTERNAL,
 			);
 		}
-		const renamedSchema: TableSchema = { ...preRenameSchema, name: newName };
+		const renamedSchema: TableSchema = { ...templateSchema, name: newName };
 		const underlyingTable = await this.underlying.connect(
 			db,
 			undefined,
-			preRenameSchema.vtabModuleName,
+			templateSchema.vtabModuleName,
 			schemaName,
 			newName,
-			preRenameSchema.vtabArgs ?? {},
+			templateSchema.vtabArgs ?? {},
 			renamedSchema,
 		);
 		this.setUnderlyingState(schemaName, newName, { underlyingTable });

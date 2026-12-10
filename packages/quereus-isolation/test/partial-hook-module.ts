@@ -20,14 +20,14 @@
  */
 
 import { MemoryTableModule } from '@quereus/quereus';
-import type { Database, TableSchema, VirtualTable } from '@quereus/quereus';
+import type { Database, SqlValue, TableSchema, VirtualTable } from '@quereus/quereus';
 import type { IsolationModuleConfig } from '../src/index.js';
 
 /** What `Database.registerModule` and `IsolationModule`'s `underlying` both accept. */
 export type BackendModule = IsolationModuleConfig['underlying'];
 
 /** Optional module members `makePartialHookModule` can omit. */
-export type OmittableHook = 'createIndex' | 'dropIndex' | 'alterTable';
+export type OmittableHook = 'createIndex' | 'dropIndex' | 'alterTable' | 'renameTable';
 
 export interface PartialHookModuleOptions {
 	/** Module-level hooks to leave out. */
@@ -68,9 +68,60 @@ export function makePartialHookModule(opts: PartialHookModuleOptions = {}): Back
 		destroy: inner.destroy.bind(inner),
 		getCapabilities: inner.getCapabilities.bind(inner),
 		getBestAccessPlan: inner.getBestAccessPlan.bind(inner),
-		renameTable: inner.renameTable.bind(inner),
+		...(has('renameTable') ? { renameTable: inner.renameTable.bind(inner) } : {}),
 		...(has('createIndex') ? { createIndex: inner.createIndex.bind(inner) } : {}),
 		...(has('dropIndex') ? { dropIndex: inner.dropIndex.bind(inner) } : {}),
 		...(has('alterTable') ? { alterTable: inner.alterTable.bind(inner) } : {}),
+	};
+}
+
+/**
+ * A backend whose storage does NOT depend on the table name: every table is filed under the
+ * value of its `store` module argument (`create table t (…) using m(store = 's1')`), so a
+ * rename needs no work from the module and omitting `renameTable` is correct, not a defect.
+ *
+ * It is the fixture for the half of the wrapper's rename bookkeeping that must still run when
+ * the backend has no `renameTable` — the engine then performs a catalog-only rename and never
+ * calls that hook, so `IsolationModule.finalizeRename` is the only place left to re-key the
+ * wrapper's own name-keyed maps.
+ *
+ * Storage delegates to an inner `MemoryTableModule` addressed under the store name instead of
+ * the table name; as in {@link makePartialHookModule} the returned object is not a
+ * `MemoryTableModule`, so the engine's memory-specific fast paths are not taken. `alterTable`
+ * forwards under the same translation and restores the caller's table name on the schema it
+ * returns — the engine registers that schema, and handing back the store name would rename the
+ * table to it.
+ */
+export function makeNameIndependentModule(): BackendModule {
+	const inner = new MemoryTableModule();
+
+	const storeOf = (args: Record<string, SqlValue> | undefined, where: string): string => {
+		const store = args?.store;
+		if (typeof store !== 'string') {
+			throw new Error(`name-independent test backend: ${where} has no 'store' module argument`);
+		}
+		return store;
+	};
+	/** The store name for a table the catalog already holds (`destroy` / `alterTable`). */
+	const storeOfTable = (db: Database, schemaName: string, tableName: string): string =>
+		storeOf(db.schemaManager.getTable(schemaName, tableName)?.vtabArgs, `'${schemaName}.${tableName}'`);
+
+	return {
+		concurrencyMode: inner.concurrencyMode,
+		create: (db: Database, tableSchema: TableSchema) =>
+			inner.create(db, { ...tableSchema, name: storeOf(tableSchema.vtabArgs, `'${tableSchema.name}'`) }),
+		connect: (db, pAux, moduleName, schemaName, tableName, options, tableSchema) => {
+			const store = storeOf(options as Record<string, SqlValue>, `connect of '${schemaName}.${tableName}'`);
+			return inner.connect(db, pAux, moduleName, schemaName, store, options,
+				tableSchema && { ...tableSchema, name: store });
+		},
+		destroy: (db, pAux, moduleName, schemaName, tableName) =>
+			inner.destroy(db, pAux, moduleName, schemaName, storeOfTable(db, schemaName, tableName)),
+		getCapabilities: inner.getCapabilities.bind(inner),
+		getBestAccessPlan: inner.getBestAccessPlan.bind(inner),
+		alterTable: async (db, schemaName, tableName, change, rows) => {
+			const updated = await inner.alterTable(db, schemaName, storeOfTable(db, schemaName, tableName), change, rows);
+			return { ...updated, name: tableName };
+		},
 	};
 }
