@@ -142,6 +142,17 @@ export function ruleMonotonicMergeJoin(node: PlanNode, context: OptContext): Pla
 	const hashC = hashJoinCost(Math.min(leftRows, rightRows), Math.max(leftRows, rightRows));
 	const nlC = nestedLoopJoinCost(leftRows, rightRows);
 
+	// Hash and plain nested loop price from row counts alone, so they are
+	// settled before the index-nested-loop rivals, each of which costs the
+	// inner module an access-plan probe (see the tripwire in
+	// `index-nested-loop.ts`'s module header). Same verdict either way — this
+	// is a short-circuit, not a separate gate.
+	if (Math.min(hashC, nlC) < mergeC) {
+		log('Skipping monotonic-merge: cheaper alternative exists (merge=%d, hash=%d, nl=%d; index-nl not priced)',
+			mergeC, hashC, nlC);
+		return null;
+	}
+
 	// Index-nested-loop rivals, in both orientations — built with exactly the
 	// arguments `rule-join-physical-selection` passes (all extracted pairs, not
 	// the single driving one), so each candidate priced here is the one that
@@ -170,8 +181,21 @@ export function ruleMonotonicMergeJoin(node: PlanNode, context: OptContext): Pla
 	// ever makes merge dearer. Declining on the bare comparison therefore
 	// declines a strict subset of what the full comparison would, and needs no
 	// latency helper exported from that rule.
-	if (Math.min(hashC, nlC, indexNLC, mirroredNLC) < mergeC) {
-		log('Skipping monotonic-merge: cheaper alternative exists (merge=%d, hash=%d, nl=%d, index-nl=%d, index-nl-mirrored=%d)',
+	//
+	// NOTE: that derivation covers the hash and index-NL arms only, and two
+	// coarsenesses remain — each a missed optimization, never a wrong row.
+	// (a) The plain-nested-loop arm, which pre-dates these rivals, is charged
+	// `nestedLoopInnerLatency` over there — up to one inner drain per OUTER row
+	// — where `nlC` here is charged nothing, so on a latency-declaring module
+	// this gate can decline a streaming merge the full comparison would have
+	// kept. (b) The two BATCHED index-NL variants are not priced here at all;
+	// being never dearer than their serial counterparts they err the other way
+	// (merge kept where that rule would batch), and no shipped module yields one
+	// today — `tryBatchedIndexNestedLoop` skips a zero per-seek latency and
+	// `toBatchedOuter` declines below 25 ms. Revisit either if a store-backed
+	// join shows up here as a plan regression.
+	if (Math.min(indexNLC, mirroredNLC) < mergeC) {
+		log('Skipping monotonic-merge: cheaper per-outer-row seek exists (merge=%d, hash=%d, nl=%d, index-nl=%d, index-nl-mirrored=%d)',
 			mergeC, hashC, nlC, indexNLC, mirroredNLC);
 		return null;
 	}

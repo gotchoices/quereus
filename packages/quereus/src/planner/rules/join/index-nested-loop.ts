@@ -41,9 +41,11 @@
  * NOTE: one extra pair of `getBestAccessPlan` probes runs per qualifying
  * equi-join on the walk arm, uncached (see `probeModule`); the seek arm runs
  * ONE probe — its baseline is the displaced seek's recorded cost, a field read
- * rather than a second probe. Two rules now ask, so a join `ruleMonotonicMergeJoin`
- * declines to is probed twice (once there, once in `ruleJoinPhysicalSelection`)
- * and one it accepts is probed where nothing probed before. Cheap for both
+ * rather than a second probe. Two rules now ask: a join `ruleMonotonicMergeJoin`
+ * declines on an index-NL rival is probed twice (once there, once in
+ * `ruleJoinPhysicalSelection`) and one it accepts is probed where nothing probed
+ * before — but a join its cheaper hash/nested-loop rivals already settle never
+ * reaches a probe in that rule at all. Cheap for both
  * shipped modules; memoize by (table, offered constraints) only if a
  * third-party module with an expensive planner shows up in optimization
  * profiles — mirrors the rule-key-set-seek tripwire.
