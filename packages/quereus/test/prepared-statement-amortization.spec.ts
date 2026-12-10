@@ -30,6 +30,13 @@ describe('Prepared statement setup amortization', () => {
 
 	beforeEach(() => {
 		db = new Database();
+		// Cardinality feedback would legitimately rebuild the scheduler here: these tables
+		// hold a handful of rows, a complete scan records the exact count whatever its size
+		// (docs/progressive-optimizer.md §3.4), and 3 against the 1000-row default is a
+		// shift, which re-plans the statement at its next execution. What this suite pins is
+		// that one statement emits and schedules ONCE absent such a trigger, so the plan is
+		// held fixed — the documented way for a test needing a reproducible plan (§3.7).
+		db.setOption('cardinality_feedback', false);
 	});
 
 	afterEach(async () => {

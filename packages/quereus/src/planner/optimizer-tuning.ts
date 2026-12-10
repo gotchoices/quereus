@@ -250,9 +250,12 @@ export interface OptimizerTuning {
 	 */
 	readonly cardinalityFeedback: {
 		/**
-		 * An observation is recorded only when the observed count or the count
-		 * planning would use without it exceeds this. Below it every plan finishes
-		 * fast, so small tables keep the numbers they plan with today.
+		 * The size below which a table is not worth learning *approximate* things
+		 * about: a floor (`recordAtLeast`) at or below this is dropped, so a partial
+		 * read never makes an unknown table look smaller than the default it plans
+		 * at, and rows per key are learned only for a table planning above this.
+		 * Exact counts from a complete read are recorded whatever their size — a
+		 * small table's size multiplies every estimate above it.
 		 */
 		readonly minRows: number;
 		/**

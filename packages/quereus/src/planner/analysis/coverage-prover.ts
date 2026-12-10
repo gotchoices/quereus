@@ -190,6 +190,7 @@ import { SeqScanNode, IndexScanNode } from '../nodes/table-access-nodes.js';
 import { AliasNode } from '../nodes/alias-node.js';
 import { SortNode } from '../nodes/sort.js';
 import { RetrieveNode } from '../nodes/retrieve-node.js';
+import { CacheNode } from '../nodes/cache-node.js';
 import { BinaryOpNode } from '../nodes/scalar.js';
 import { BINARY_JOIN_TYPES, type EquiJoinPair } from '../nodes/join-utils.js';
 import { CapabilityDetectors } from '../framework/characteristics.js';
@@ -654,6 +655,14 @@ function findConstrainedTableRef(node: RelationalPlanNode, baseTable: TableSchem
  * (row-reducing seeks), `Filter`, `LimitOffset`, `Distinct`, joins, aggregates, …
  * all disqualify by falling through to `undefined`.
  *
+ * A `Cache` is admitted too: it buffers its source on first iteration and replays
+ * exactly those rows (`CacheNode`, whose `threshold` only warns, never truncates),
+ * so it is transparent to a row-set question. It appears here because the MV
+ * join-subsumption matcher reads the view body's *fully optimized* plan, and
+ * `nested-loop-right-cache` wraps a surviving nested loop's lookup side — the shape
+ * the body takes once the base tables' real sizes are known and a seek per outer row
+ * beats hashing them.
+ *
  * NOTE: `Project` is the one shape where the two now differ — the logical
  * predicate peels it (a projection drops no rows; see `ind-utils.ts`), this walk
  * stops at it. Under-claim-safe: a `Project` surviving above the parent scan
@@ -675,7 +684,7 @@ function resolveFullScanTableRef(node: RelationalPlanNode): TableReferenceNode |
 			n = n.source;
 			continue;
 		}
-		if (n instanceof AliasNode || n instanceof SortNode || n instanceof RetrieveNode) {
+		if (n instanceof AliasNode || n instanceof SortNode || n instanceof RetrieveNode || n instanceof CacheNode) {
 			const rels = n.getRelations();
 			if (rels.length !== 1) return undefined;
 			n = rels[0];

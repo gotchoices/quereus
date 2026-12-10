@@ -5,6 +5,7 @@ files:
   - packages/quereus/src/core/database-materialized-views-analysis.ts        # bodyWhereReferencesLookup (~line 351)
   - packages/quereus/src/planner/analysis/coverage-prover.ts                 # resolveFullScanTableRef (~652), walkToConstrainedBase (~413), proveOneToOneJoin (~473)
   - packages/quereus/test/incremental/maintenance-equivalence.spec.ts        # "join-residual partial-WHERE plan selection" guards the outcome
+  - packages/quereus/test/query-rewrite-join.spec.ts                         # the select*-reshape test holds the body's plan fixed to dodge the second arm below
   - docs/mv-maintenance.md                                                   # § 'join-residual' — documents the suppression
 difficulty: hard
 tradeoffs: The suppression works - maintenance strategies are chosen correctly today - so this only buys the removal of a rule-disable list, at the cost of teaching the coverage prover to see through pushed-down predicates.
@@ -86,3 +87,16 @@ Two halves, and they are not equally easy:
 Review of `feat-filter-pushdown-through-join`. The implementer flagged the workaround and
 asked for a second opinion; the reviewer agreed the workaround was the right call for that
 ticket's scope and filed the real fix here.
+
+## Second arm: the same strictness refuses a *seek* lookup side (found 2026-12-09)
+
+`resolveFullScanTableRef` refuses the lookup side of a 1:1 join whenever that side is not a plain full scan. A filter is one way to fail it (above); an `IndexSeek` is another, and it is the shape the optimizer picks as soon as it knows the driving table is small — a seek per outer row then beats hashing the lookup table whole. The read-side **query rewrite** arm hits this, not just maintenance: `matchJoinFragmentToMv` reads the view body's *fully optimized* plan, so the body's physical join choice decides whether the rewrite is recognised at all.
+
+Measured on this tree. A 2-row `orders` joined to `customers` on a NOT-NULL foreign key, with `jstar` materializing `select *` over the join:
+
+- Before anything scans the tables, the body plans as `HashJoin(IndexScan(orders), IndexScan(customers))`, `proveOneToOneJoin` succeeds, and the rewrite fires.
+- After one query scans `orders` in full — which records its exact size of 2 (`2-exact-row-counts-of-small-tables-are-recorded`) — the body plans as `Join(IndexScan(orders), IndexSeek(customers))`, `proveOneToOneJoin` fails `shape`, and the rewrite silently forgoes. Rows stay correct; the query recomputes from the base tables.
+
+So the class is "the prover's lookup-side rule is stated over a physical shape the cost model is free to change", and it has at least three members: a pushed-down filter, a cache, and a seek. The cache member is fixed — `resolveFullScanTableRef` now walks through a `CacheNode`, which replays its source's rows exactly and so is transparent to a row-set question (landed with the exact-row-counts ticket; see the function's doc comment). The seek member is the same soundness question this ticket already poses, in a slightly easier form: a seek on the lookup table's primary key, keyed by exactly the join's equi-pair columns, returns each driving row's matching parent row, so the FK argument goes through — but proving that means relating the seek's bound columns to the join's equi-pairs, which nothing in the prover does today.
+
+Evidence for whoever picks this up: `test/query-rewrite-join.spec.ts`'s select*-reshape test now sets `cardinality_feedback = false` purely to keep the body planning as a hash join. Removing that line should be part of this ticket's done condition.

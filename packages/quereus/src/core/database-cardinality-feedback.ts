@@ -331,23 +331,34 @@ export class CardinalityFeedbackManager implements ObservedRowCounts, ObservedKe
 	/**
 	 * Offer one exact row count of `table`, observed by a complete enumeration of
 	 * committed state. Applies the record policy (docs/progressive-optimizer.md §3.4):
-	 * ignored when the schema object is superseded or when both the observation and the
-	 * current estimate are small; otherwise recorded — clearing any floor, which the newer
-	 * complete count supersedes — and reported through `onShift` when it has moved
-	 * `shiftFactor` from the entry's baseline.
+	 * ignored under a superseded schema object, otherwise recorded whatever its size —
+	 * clearing any floor, which the newer complete count supersedes — and reported through
+	 * `onShift` when it has moved `shiftFactor` from the entry's baseline. A small count is
+	 * worth keeping because it multiplies every estimate above it: a join to a table the
+	 * default sizes at 1,000 and is really empty prices the other side for a full read.
+	 * An entry means "this was the table's exact size when it was last read in full", so
+	 * it goes stale under later writes the way a larger table's does (§3.2); nothing here
+	 * watches writes.
 	 */
 	record(table: TableSchema, rows: number): void {
 		if (this.isSuperseded(table)) return;
-		const policy = this.ctx.getTuning().cardinalityFeedback;
 		const key = tableKey(table);
 		const existing = this.validEntry(key, table);
-		// NOTE: an exactly module-sized table still records an entry, which `plannedRowCount`
-		// never reads while the module answers — one LRU slot each; if `maxTables` pressure
-		// ever matters, skip recording when the module's count is exact.
+		// NOTE: every table a query scans in full takes one LRU slot, an exactly module-sized
+		// one (whose entry `plannedRowCount` never reads while the module answers) and a tiny
+		// one included; a schema of many small tables could evict a large table's entry, the
+		// more valuable one. If `maxTables` pressure is ever measured, prefer keeping large
+		// tables' entries — and skip recording when the module's count is exact.
 		const before = this.plannedBefore(table, existing);
-		if (Math.max(before, rows) <= policy.minRows) return;
-
 		const entry = this.upsert(key, existing ?? newEntry(table, before));
+		// NOTE: a table read when empty, then written to without another complete read, keeps
+		// planning at 0 — one measured instance: a materialized view created over empty base
+		// tables records them at 0, and a later load does not refresh that, so the view's
+		// rewrite stays declined on cost (`test/query-rewrite-equivalence.spec.ts`). Bounded
+		// at fewer than `auto_analyze_min_mutations` (500) writes, since auto-analyze then
+		// swaps the schema object and silences the entry, and in a row range where costing
+		// already floors a measured 0 at one row. If a workload is ever measured losing a
+		// plan inside that window, invalidate the entry on write instead of waiting for it.
 		entry.rows = rows;
 		entry.atLeast = undefined;
 		debugLog('Recorded %d rows for %s (was %d, baseline %d)', rows, key, before, entry.baselineRows);
@@ -379,14 +390,16 @@ export class CardinalityFeedbackManager implements ObservedRowCounts, ObservedKe
 	 * Offer `count` samples of rows per key for `spec`'s column set on `table`, summing to
 	 * `sum` rows — one sample per exhausted equality seek with non-NULL keys
 	 * (docs/progressive-optimizer.md §3.4). Ignored under a superseded schema, and unless
-	 * the table's planned size exceeds `minRows`: below that every plan finishes fast, and
-	 * the gate keeps small-table plans unchanged exactly as the count gate does. So a table
-	 * of unknown size learns rows per key only once its size is learned (a complete scan,
-	 * a floor, or a module count above the gate); publication applies per-key batches
-	 * after the same execution's counts and floors, so one execution can open the gate for
-	 * itself. A new column-set entry's baseline is the rows per key the plan was priced
-	 * with; the table remembers at most `maxKeySetsPerTable` sets, least recently recorded
-	 * evicted. Accepted bias: frequently probed keys weigh more than a uniform sample would.
+	 * the table's planned size exceeds `minRows`: below that every plan finishes fast, so a
+	 * mean per key is not worth one of the entry's few key-set slots. So a table of unknown
+	 * size learns rows per key only once its size is learned to be above the gate (a
+	 * complete scan, a floor, or a module count); publication applies per-key batches after
+	 * the same execution's counts and floors, so one execution can open the gate for
+	 * itself — or shut it, since an exact count below `minRows` is recorded and outranks
+	 * the catalog or approximate module count that had opened it. A new column-set entry's
+	 * baseline is the rows per key the plan was priced with; the table remembers at most
+	 * `maxKeySetsPerTable` sets, least recently recorded evicted. Accepted bias: frequently
+	 * probed keys weigh more than a uniform sample would.
 	 * Reported through `onShift` under the table's key when the folded mean has moved
 	 * `shiftFactor` from the set's baseline — the count rule, applied to the mean.
 	 */

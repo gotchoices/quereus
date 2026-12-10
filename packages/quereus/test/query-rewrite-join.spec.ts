@@ -329,6 +329,14 @@ describe('join-subsumption — end-to-end rows + plan shape', () => {
 			"insert into customers values (1,'ann'),(2,'bob')",
 			'insert into orders values (101,1),(102,2)',
 		]);
+		// The first query below scans `orders` in full, which records its exact size of 2
+		// (docs/progressive-optimizer.md §3.4). Knowing that, the view body's cheapest plan
+		// becomes a nested loop seeking `customers` per outer row, and the 1:1-join prover
+		// refuses a lookup side that is a seek rather than a full scan — so the rewrite
+		// forgoes for a reason that has nothing to do with the reshape under test. That
+		// strictness is `debt-mv-shape-analysis-blind-to-pushed-predicates`; until it is
+		// settled, this test holds the body's plan fixed (§3.7).
+		db.setOption('cardinality_feedback', false);
 		try {
 			const q = 'select o.id, c.name from orders o join customers c on o.customer_id = c.id order by o.id';
 			const expected = '[101,"ann"]|[102,"bob"]';

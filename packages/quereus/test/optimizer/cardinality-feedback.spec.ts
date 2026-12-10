@@ -80,14 +80,16 @@ describe('Cardinality feedback overlay', () => {
 			overlay.dispose();
 		});
 
-		it('records past the floor and shifts only on a 10x move from the baseline', () => {
+		it('records an exact count at any size, and shifts only on a 10x move from the baseline', () => {
 			const t = table('t');
 
-			// Both the 1000-row default and the observation are at the floor.
+			// An exact count is kept whatever its size — no `minRows` gate, unlike floors and
+			// rows per key. This one agrees with the 1000-row default, so it shifts nothing.
 			overlay.record(t, 1000);
-			expect(overlay.observedRows(t)?.rows).to.equal(undefined);
+			expect(overlay.observedRows(t)?.rows).to.equal(1000);
+			expect(shifts).to.deep.equal([]);
 
-			// Baseline is the default (1000): 20x.
+			// Baseline is still the default (1000): 20x.
 			overlay.record(t, 20_000);
 			expect(overlay.observedRows(t)?.rows).to.equal(20_000);
 			expect(shifts).to.deep.equal(['main.t']);
@@ -107,7 +109,7 @@ describe('Cardinality feedback overlay', () => {
 
 			expect(overlay.snapshot()).to.deep.equal([{
 				schemaName: 'main', tableName: 't', rows: 0, atLeast: undefined, catalogRows: undefined,
-				baselineRows: 0, observations: 4, shifts: 3, perKey: [],
+				baselineRows: 0, observations: 5, shifts: 3, perKey: [],
 			}]);
 		});
 
@@ -284,6 +286,29 @@ describe('Cardinality feedback overlay', () => {
 			const observed = planNodeTypes();
 			expect(observed).to.include.keys('Join', 'IndexSeek');
 			expect(observed).to.not.have.property('HashJoin');
+		});
+
+		it('an empty table scanned in full reaches the plan: the large side stops being read whole', async () => {
+			await createJoinTables();
+			await db.exec('insert into big select value, value, value from generate_series(1, 2000)');
+
+			// `mid` is empty, but unobserved it plans at the 1000-row default — as `big` does,
+			// since the memory module reports no size and nothing has analyzed it. At 1000
+			// outer rows, hashing `big` whole beats a primary-key seek per outer row.
+			const unobserved = planNodeTypes();
+			expect(unobserved).to.include.keys('IndexScan');
+			expect(unobserved).to.not.have.property('IndexSeek');
+
+			// One complete scan of `mid` records its real size. A measured 0 is kept (no
+			// `minRows` gate on counts), and the join's estimate collapses with it.
+			for await (const _row of db.eval('select * from mid')) expect.fail('mid is empty');
+			expect(db._cardinalityFeedback.snapshot().map(e => [e.tableName, e.rows])).to.deep.include(['mid', 0]);
+			expect(db.optimizer.getStats().tableRows(table('mid'))).to.equal(0);
+
+			// Assert the plan, not the rows read: streaming the right input of a merge join
+			// already makes the row count 0 either way, so a rows-read assertion would stop
+			// discriminating.
+			expect(planNodeTypes()).to.include.keys('IndexSeek');
 		});
 
 		it('an observed rows per key reaches the seek and the join candidate unless the catalog covers the column set', async () => {
