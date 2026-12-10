@@ -269,6 +269,11 @@ describe('FD-derived key bag over-claim: producer-side gating', () => {
 		expect(await rowCount(db, sql), 'two distinct (a,b) pairs').to.equal(2);
 	});
 
+	// Also the only in-tree guard for the own-row half of OPT-061 on the *comparison*
+	// spelling: `a = b` over tpk2 would plan a seek keyed on `b`, a column of the table
+	// being sought, if `classifyValueBinding` stopped refusing own-row values. Removing
+	// that refusal fails this test with the named internal planner error, so keep a plan
+	// assertion here even if the FD claim it was written for changes.
 	it('site 4 control — DISTINCT over `a = b` where a is the PK is ELIMINATED', () => {
 		const sql = 'select distinct a, b from tpk2 where a = b';
 		expect(findNodes(db.getPlan(sql), DistinctNode), 'a unique ⇒ b unique under a=b ⇒ set')
