@@ -39,3 +39,30 @@ A conflict clause applies to the **logical row**: `or ignore` skips every table'
 - The fan-out is `buildMultiSourceInsert` in `view-mutation-builder.ts` (each side built through the ordinary base-table insert builder with the statement's `onConflict`), driven side by side by the view-mutation emitter.
 - Envelope row checks (`MutationEnvelope.rowChecks`, evaluated in `runtime/emit/view-mutation.ts` before any side insert) already skip a whole logical row under `or ignore`; they cover only checks the envelope can evaluate, not a side's unique / primary-key / foreign-key conflicts, so they are not the general answer.
 - Not checked: whether the decomposition insert fan-out (`buildDecompositionInsert`) has the same gap for a basis-level conflict on a member. It also fans out one insert per member under the statement's clause, so it likely does; check it with the same scenario against a decomposition-backed table.
+
+## Second arm: a conflict action declared on a side table does the same with no clause on the statement
+
+Appended 2026-12-09 from the research for `bug-decomposition-conflict-clause-orphans-member-rows`, which closes this arm for decomposition-backed logical tables only (every member write there is issued with an explicit abort). Join views are not covered by that ticket.
+
+A constraint can declare its own conflict action (`unique on conflict ignore`, `unique on conflict replace`). Each side's insert of the fan-out is planned with the statement's clause, and a plain `insert` has none, so each side table falls back to its own declared action and applies it to its own row. The other side's part of the same view row is written regardless. No `or` clause is spelled and no error is raised.
+
+Observed (memory module, `main` at 18e23e4c9), plain view, no lens. For each case the tables are created fresh and these two statements run:
+
+```sql
+create view V as select c.id, c.name, k.mail as email from Core c join Contact k on c.id = k.id;
+insert into V values (1, 'a', 'a@b');
+insert into V values (2, 'a', 'a@b');
+```
+
+| side declarations | `Core` after | `Contact` after | `select * from V` |
+| --- | --- | --- | --- |
+| `Core (id integer primary key, name text null)`, `Contact (id integer primary key, mail text null unique on conflict ignore)` | `(1,'a')`, `(2,'a')` | `(1,'a@b')` | `(1,'a','a@b')` — Core row 2 is orphaned |
+| same `Core`, `Contact (… mail text null unique on conflict replace)` | `(1,'a')`, `(2,'a')` | `(2,'a@b')` | `(2,'a','a@b')` — view row 1 has disappeared, its Core half is orphaned |
+| `Core (… name text null unique on conflict ignore)`, `Contact (id integer primary key, mail text null)` | `(1,'a')` | `(1,'a@b')`, `(2,'a@b')` | `(1,'a','a@b')` — Contact row 2 is orphaned |
+| `Core (… name text null unique on conflict replace)`, same `Contact` | `(2,'a')` | `(1,'a@b')`, `(2,'a@b')` | `(2,'a','a@b')` — view row 1 has disappeared, its Contact half is orphaned |
+
+Both inserts report success in all four cases.
+
+Expected: as for the statement clause. Either the declared action is resolved for the whole view row, or a side insert of a multi-side fan-out is issued so that a declared action cannot act on one side alone (an explicit abort, as the decomposition fan-out does), and the conflict raises and undoes the statement.
+
+Correction to "Expected" above: `insert` / `or abort` through a join view is undone as a whole only in autocommit. Inside `begin … commit` a side that raises leaves the sides already written in the transaction. That is tracked as `bug-view-write-fan-out-is-not-atomic-inside-a-transaction`.
