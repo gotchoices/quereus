@@ -3170,7 +3170,7 @@ describe('IsolationModule', () => {
 		describe('foreign overlays under a cross-connection PK re-key', () => {
 			// White-box, following the poison-semantics suite: two Databases share one
 			// IsolationModule, overlays are injected directly, and the ALTER is driven through
-			// iso.alterTable(dbA, …). Here injected rows carry an explicit tombstone flag so a
+			// iso.alterTable!(dbA, …). Here injected rows carry an explicit tombstone flag so a
 			// staged deletion marker can be planted.
 			let isoShared: IsolationModule;
 			let dbA: Database; // the ALTER issuer
@@ -3228,7 +3228,7 @@ describe('IsolationModule', () => {
 			it('poisons a foreign overlay whose two staged live rows collide under the new collation', async () => {
 				await injectOverlayRows(dbB, [['b', 'y', 0], ['B', 'z', 0]]);
 
-				const updated = await isoShared.alterTable(dbA, 'main', 'ct', setCollateNocase);
+				const updated = await isoShared.alterTable!(dbA, 'main', 'ct', setCollateNocase);
 				expect(updated.columns.find(c => c.name === 'k')!.collation, 'the ALTER applied for the issuer').to.equal('NOCASE');
 
 				const bState = isoShared.getConnectionOverlay(dbB, 'main', 'ct')!;
@@ -3250,7 +3250,7 @@ describe('IsolationModule', () => {
 				await injectOverlayRows(dbB, [['A', null, 1], ['a', 'y', 0]]);
 				const before = isoShared.getConnectionOverlay(dbB, 'main', 'ct')!.overlayTable;
 
-				await isoShared.alterTable(dbA, 'main', 'ct', setCollateNocase);
+				await isoShared.alterTable!(dbA, 'main', 'ct', setCollateNocase);
 
 				const bState = isoShared.getConnectionOverlay(dbB, 'main', 'ct')!;
 				expect(bState.poison, 'a collapsible pair must adopt the change, not poison').to.be.undefined;
@@ -3282,7 +3282,7 @@ describe('IsolationModule', () => {
 				const before = isoShared.getConnectionOverlay(dbB, 'main', 'ct')!.overlayTable;
 				const underlying = isoShared.getUnderlyingState('main', 'ct')!.underlyingTable;
 
-				const updated = await isoShared.alterTable(dbA, 'main', 'ct', setCollateNocase);
+				const updated = await isoShared.alterTable!(dbA, 'main', 'ct', setCollateNocase);
 
 				// Not rethrown: the issuer's ALTER completed and the shared table is re-keyed.
 				expect(updated.columns.find(c => c.name === 'k')!.collation, "the issuer's ALTER still applies").to.equal('NOCASE');
@@ -3428,7 +3428,7 @@ describe('IsolationModule', () => {
 		describe('foreign overlays under a cross-connection key-column backfill', () => {
 			// Same white-box shape as the SET COLLATE foreign-overlay suite: two Databases share
 			// one IsolationModule, overlays are injected directly, the ALTER is driven through
-			// iso.alterTable(dbA, …). Rows are FULL overlay rows `[x, y, tombstoneFlag]`.
+			// iso.alterTable!(dbA, …). Rows are FULL overlay rows `[x, y, tombstoneFlag]`.
 			let isoShared: IsolationModule;
 			let dbA: Database; // the ALTER issuer
 			let dbB: Database; // the foreign connection
@@ -3465,7 +3465,7 @@ describe('IsolationModule', () => {
 				await dbA.exec(`insert into cn (x, y) values (null, 9)`); // the issuer's visible NULL triggers the backfill
 				await injectOverlayRows(dbB, [[null, 1, 0], [0, 1, 0]]);
 
-				const updated = await isoShared.alterTable(dbA, 'main', 'cn', setNotNull);
+				const updated = await isoShared.alterTable!(dbA, 'main', 'cn', setNotNull);
 				expect(updated.columns.find(c => c.name === 'x')!.notNull, 'the ALTER applied for the issuer').to.equal(true);
 				expect((await committedRows()).map(r => [r[0], r[1]]), 'the committed NULL row was backfilled').to.deep.equal([[0, 9]]);
 
@@ -3489,7 +3489,7 @@ describe('IsolationModule', () => {
 				await injectOverlayRows(dbB, [[null, 1, 1]]); // B deleted the committed (NULL, 1)
 				const before = isoShared.getConnectionOverlay(dbB, 'main', 'cn')!.overlayTable;
 
-				await isoShared.alterTable(dbA, 'main', 'cn', setNotNull);
+				await isoShared.alterTable!(dbA, 'main', 'cn', setNotNull);
 				expect((await committedRows()).map(r => [r[0], r[1]]).sort(), 'both committed rows backfilled').to.deep.equal([[0, 1], [0, 2]]);
 
 				const bState = isoShared.getConnectionOverlay(dbB, 'main', 'cn')!;
@@ -3506,7 +3506,7 @@ describe('IsolationModule', () => {
 				await dbA.exec(`insert into cn (x, y) values (0, 1), (null, 2)`);
 				await injectOverlayRows(dbB, [[0, 1, 1], [null, 1, 0]]); // B deleted (0, 1) and staged (NULL, 1)
 
-				await isoShared.alterTable(dbA, 'main', 'cn', setNotNull);
+				await isoShared.alterTable!(dbA, 'main', 'cn', setNotNull);
 
 				const bState = isoShared.getConnectionOverlay(dbB, 'main', 'cn')!;
 				expect(bState.poison, 'a collapsible pair adopts the change').to.be.undefined;
@@ -3598,20 +3598,23 @@ describe('IsolationModule', () => {
 		// `packages/quereus/test/alter-column-open-transaction-layer.spec.ts`. The sibling
 		// block above ('in-transaction column-shape ALTER keeps the overlay tombstone flag
 		// last') only drives the no-position arm; these pin the caller-named one.
+		// `alterTable` is an instance PROPERTY on the base (present only when the wrapped module
+		// has the hook), so this wraps it in the constructor rather than overriding a method: a
+		// prototype method would be shadowed by the base's own assignment.
 		class PositionedIsolationModule extends IsolationModule {
 			public insertAt: number | undefined;
 
-			override async alterTable(
-				db: Database,
-				schemaName: string,
-				tableName: string,
-				change: SchemaChangeInfo,
-				rows?: IssuerRowSources,
-			): Promise<TableSchema> {
-				const positioned: SchemaChangeInfo = change.type === 'addColumn' && this.insertAt !== undefined
-					? { ...change, insertAtIndex: this.insertAt }
-					: change;
-				return super.alterTable(db, schemaName, tableName, positioned, rows);
+			constructor(config: ConstructorParameters<typeof IsolationModule>[0]) {
+				super(config);
+				const inherited = this.alterTable;
+				if (inherited) {
+					this.alterTable = (db, schemaName, tableName, change, rows) => {
+						const positioned: SchemaChangeInfo = change.type === 'addColumn' && this.insertAt !== undefined
+							? { ...change, insertAtIndex: this.insertAt }
+							: change;
+						return inherited.call(this, db, schemaName, tableName, positioned, rows);
+					};
+				}
 			}
 		}
 
@@ -3875,7 +3878,7 @@ describe('IsolationModule', () => {
 				},
 				insertAtIndex: 0,
 			};
-			const updated = await iso.alterTable(dbA, 'main', 'pos_cross', change);
+			const updated = await iso.alterTable!(dbA, 'main', 'pos_cross', change);
 
 			expect(updated.columns.map(col => col.name), 'base gains c ahead of the existing columns').to.deep.equal(['c', 'id', 'x']);
 
@@ -4016,7 +4019,7 @@ describe('IsolationModule', () => {
 		// each connection gets a distinct dbId (the module keys overlays by getDbId(db)).
 		// Overlays are injected directly via setConnectionOverlay (deterministic connection
 		// counts, following setupStagedOverlay) and the ALTER is driven straight through
-		// iso.alterTable(dbA, ...) with a manually-built addColumn change.
+		// iso.alterTable!(dbA, ...) with a manually-built addColumn change.
 		let iso: IsolationModule;
 		let dbA: Database; // the ALTER issuer
 		let dbB: Database; // a foreign connection (poison target)
@@ -4142,7 +4145,7 @@ describe('IsolationModule', () => {
 			await injectOverlay(dbB, [[10, null]]); // B stages an un-backfillable row (x = NULL)
 			const before = underlyingColumnCount();  // id, x = 2
 
-			const updated = await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			const updated = await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 
 			// The ALTER applied: returned schema AND the live underlying both gained 'c'.
 			expect(updated.columns.some(col => col.name === 'c'), 'returned schema has new column').to.equal(true);
@@ -4179,7 +4182,7 @@ describe('IsolationModule', () => {
 				type: 'addColumn',
 				columnDef: { name: 'c', dataType: 'INTEGER', constraints: [{ type: 'notNull' }] },
 			};
-			const updated = await iso.alterTable(dbA, 'main', 'te', noDefaultCol);
+			const updated = await iso.alterTable!(dbA, 'main', 'te', noDefaultCol);
 			expect(updated.columns.some(col => col.name === 'c'), 'the ALTER applies for the issuer').to.equal(true);
 
 			const bState = iso.getConnectionOverlay(dbB, 'main', 'te')!;
@@ -4214,7 +4217,7 @@ describe('IsolationModule', () => {
 				type: 'addColumn',
 				columnDef: { name: 'c', dataType: 'INTEGER', constraints: [{ type: 'notNull' }] },
 			};
-			await iso.alterTable(dbA, 'main', 'td', noDefaultCol);
+			await iso.alterTable!(dbA, 'main', 'td', noDefaultCol);
 
 			const bState = iso.getConnectionOverlay(dbB, 'main', 'td')!;
 			expect(bState.poison, 'a marker carries no value to reject — B stays healthy').to.be.undefined;
@@ -4227,7 +4230,7 @@ describe('IsolationModule', () => {
 
 		it('errors a poisoned connection at read, write, and commit; committed reads still succeed', async () => {
 			await injectOverlay(dbB, [[10, null]]);
-			await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 			expect(overlayState(dbB)!.poison).to.not.be.undefined;
 
 			const tableB = await reader(dbB);
@@ -4263,7 +4266,7 @@ describe('IsolationModule', () => {
 			await injectOverlay(dbB, [[10, 7]]);
 			const before = overlayState(dbB)!.overlayTable;
 
-			await iso.alterTable(dbA, 'main', 't', addBackfillableCol('c'));
+			await iso.alterTable!(dbA, 'main', 't', addBackfillableCol('c'));
 
 			const bState = overlayState(dbB)!;
 			expect(bState.poison, 'B stays healthy').to.be.undefined;
@@ -4281,7 +4284,7 @@ describe('IsolationModule', () => {
 			await injectOverlay(dbB, [[10, 7]]);
 			const before = overlayState(dbB)!.overlayTable;
 
-			await iso.alterTable(dbA, 'main', 't', { type: 'dropColumn', columnName: 'x' });
+			await iso.alterTable!(dbA, 'main', 't', { type: 'dropColumn', columnName: 'x' });
 
 			const bState = overlayState(dbB)!;
 			expect(bState.poison).to.be.undefined;
@@ -4307,7 +4310,7 @@ describe('IsolationModule', () => {
 		it('poisons a foreign overlay whose staged rows violate a newly created UNIQUE index', async () => {
 			await injectOverlay(dbB, [[10, 7], [11, 7]]); // B stages two rows that collide on x
 
-			await iso.createIndex(dbA, 'main', 't', {
+			await iso.createIndex!(dbA, 'main', 't', {
 				name: 't_x_ux',
 				columns: [{ index: 1 }],
 				unique: true,
@@ -4340,7 +4343,7 @@ describe('IsolationModule', () => {
 			const before = underlyingColumnCount();
 
 			let err: unknown;
-			try { await iso.alterTable(dbA, 'main', 't', addNotNullCol('c')); } catch (e) { err = e; }
+			try { await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c')); } catch (e) { err = e; }
 			expect(err, 'issuer-own un-backfillable overlay must abort the ALTER').to.be.instanceOf(QuereusError);
 			expect((err as QuereusError).code).to.equal(StatusCode.CONSTRAINT);
 			expect((err as QuereusError).message.toLowerCase()).to.include('not null');
@@ -4363,7 +4366,7 @@ describe('IsolationModule', () => {
 			const before = underlyingColumnCount();
 
 			let err: unknown;
-			try { await iso.alterTable(dbA, 'main', 't', addNotNullCol('c')); } catch (e) { err = e; }
+			try { await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c')); } catch (e) { err = e; }
 			expect(err).to.be.instanceOf(QuereusError);
 			expect(underlyingColumnCount(), 'nothing mutated').to.equal(before);
 			expect(overlayState(dbB)!.poison, 'no foreign overlay poisoned on atomic abort').to.be.undefined;
@@ -4373,7 +4376,7 @@ describe('IsolationModule', () => {
 			await injectOverlay(dbB, [[10, null]]); // un-backfillable (x = NULL)
 			await injectOverlay(dbC, [[20, 99]]);   // backfillable (x = 99)
 
-			const updated = await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			const updated = await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 			expect(updated.columns.some(col => col.name === 'c')).to.equal(true);
 
 			// B poisoned; C carried forward in place (addColumn no longer rebuilds), no poison.
@@ -4390,20 +4393,20 @@ describe('IsolationModule', () => {
 
 		it('skips an already-poisoned foreign overlay on a second ALTER, preserving its message', async () => {
 			await injectOverlay(dbB, [[10, null]]);
-			await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 			const firstMsg = overlayState(dbB)!.poison!.message;
 			expect(firstMsg).to.match(/'c'/); // names the FIRST added column
 
 			// Second ALTER: B's overlay is already poisoned → skipped (not re-read / re-validated /
 			// re-migrated). The ALTER still succeeds and B's poison message is unchanged.
-			const updated2 = await iso.alterTable(dbA, 'main', 't', addNotNullCol('d'));
+			const updated2 = await iso.alterTable!(dbA, 'main', 't', addNotNullCol('d'));
 			expect(updated2.columns.some(col => col.name === 'd')).to.equal(true);
 			expect(overlayState(dbB)!.poison!.message, 'poison message stays the original').to.equal(firstMsg);
 		});
 
 		it('full rollback on a poisoned connection clears the poison', async () => {
 			await injectOverlay(dbB, [[10, null]]);
-			await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 			expect(overlayState(dbB)!.poison).to.not.be.undefined;
 
 			// Full rollback discards the overlay (and its poison) entirely.
@@ -4417,7 +4420,7 @@ describe('IsolationModule', () => {
 
 		it('rollback to a post-overlay savepoint leaves the poison set', async () => {
 			await injectOverlay(dbB, [[10, null]]);
-			await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 			expect(overlayState(dbB)!.poison).to.not.be.undefined;
 
 			// Index 1 is NOT in savepointsBeforeOverlay (the overlay pre-exists this savepoint),
@@ -4430,7 +4433,7 @@ describe('IsolationModule', () => {
 
 		it("a poisoned connection's own later ALTER neither clears its poison nor migrates its stale overlay", async () => {
 			await injectOverlay(dbB, [[10, null]]);
-			await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 			const poisonMsg = overlayState(dbB)!.poison!.message;
 			const staleOverlay = overlayState(dbB)!.overlayTable;
 
@@ -4439,7 +4442,7 @@ describe('IsolationModule', () => {
 			// poison skip B's stale overlay would pass validation and migrate — rebuilding a
 			// layout-mismatched overlay (its rows are a column short of the now-altered base)
 			// AND dropping the poison, silently un-poisoning a connection that must still roll back.
-			const updated = await iso.alterTable(dbB, 'main', 't', addBackfillableCol('d'));
+			const updated = await iso.alterTable!(dbB, 'main', 't', addBackfillableCol('d'));
 			expect(updated.columns.some(col => col.name === 'd'), "B's ALTER still applies to the shared base").to.equal(true);
 
 			const bState = overlayState(dbB)!;
@@ -4451,14 +4454,14 @@ describe('IsolationModule', () => {
 		it('DROP INDEX on the table neither migrates nor un-poisons a poisoned overlay', async () => {
 			await dbA.exec('create index t_idx on t(x)');
 			await injectOverlay(dbB, [[10, null]]);
-			await iso.alterTable(dbA, 'main', 't', addNotNullCol('c'));
+			await iso.alterTable!(dbA, 'main', 't', addNotNullCol('c'));
 			const poisonMsg = overlayState(dbB)!.poison!.message;
 			const staleOverlay = overlayState(dbB)!.overlayTable;
 
 			// dropIndex adopts the change into every non-poisoned overlay. A poisoned overlay holds
 			// rows in the narrower pre-alter layout and its owner must roll back regardless, so it
 			// is skipped entirely rather than mutated — and its poison message stays the original.
-			await iso.dropIndex(dbA, 'main', 't', 't_idx');
+			await iso.dropIndex!(dbA, 'main', 't', 't_idx');
 
 			const bState = overlayState(dbB)!;
 			expect(bState.poison, 'poison survives an unrelated DROP INDEX').to.not.be.undefined;
@@ -4489,7 +4492,7 @@ describe('IsolationModule', () => {
 		it('SET NOT NULL applies and poisons a foreign overlay whose staged NULL cannot backfill', async () => {
 			await injectOverlay(dbB, [[10, null]]); // B stages a NULL at x; no usable DEFAULT
 
-			const updated = await iso.alterTable(dbA, 'main', 't', setNotNullX());
+			const updated = await iso.alterTable!(dbA, 'main', 't', setNotNullX());
 
 			// The ALTER applied: x is NOT NULL in the returned schema and on the live underlying.
 			expect(updated.columns.find(c => c.name === 'x')?.notNull, 'returned schema tightened x').to.equal(true);
@@ -4506,7 +4509,7 @@ describe('IsolationModule', () => {
 			await injectOverlay(dbA, [[1, null]]); // A itself stages the un-backfillable NULL
 
 			let err: unknown;
-			try { await iso.alterTable(dbA, 'main', 't', setNotNullX()); } catch (e) { err = e; }
+			try { await iso.alterTable!(dbA, 'main', 't', setNotNullX()); } catch (e) { err = e; }
 			expect(err, 'issuer-own un-backfillable overlay must abort the ALTER').to.be.instanceOf(QuereusError);
 			expect((err as QuereusError).code).to.equal(StatusCode.CONSTRAINT);
 
@@ -4521,11 +4524,11 @@ describe('IsolationModule', () => {
 		it('SET NOT NULL backfills a foreign overlay\'s staged NULL when a literal DEFAULT exists', async () => {
 			// Give x a literal DEFAULT first, so the tightening backfills the staged NULL instead
 			// of rejecting it. The overlay is injected AFTER, so its schema carries the DEFAULT.
-			await iso.alterTable(dbA, 'main', 't', { type: 'alterColumn', columnName: 'x', setDefault: { type: 'literal', value: 0 } });
+			await iso.alterTable!(dbA, 'main', 't', { type: 'alterColumn', columnName: 'x', setDefault: { type: 'literal', value: 0 } });
 			await injectOverlay(dbB, [[10, null]]); // B stages a NULL at x
 
 			const before = overlayState(dbB)!.overlayTable;
-			const updated = await iso.alterTable(dbA, 'main', 't', setNotNullX());
+			const updated = await iso.alterTable!(dbA, 'main', 't', setNotNullX());
 			expect(updated.columns.find(c => c.name === 'x')?.notNull, 'x tightened').to.equal(true);
 
 			// B's overlay is backfilled IN PLACE (NOT poisoned, not rebuilt).
@@ -4541,14 +4544,14 @@ describe('IsolationModule', () => {
 			// placeholders, not values. Backfilling one from the DEFAULT (or rejecting it when
 			// no DEFAULT exists) would corrupt a row that is not a row; only LIVE staged NULLs
 			// are filled.
-			await iso.alterTable(dbA, 'main', 't', { type: 'alterColumn', columnName: 'x', setDefault: { type: 'literal', value: 0 } });
+			await iso.alterTable!(dbA, 'main', 't', { type: 'alterColumn', columnName: 'x', setDefault: { type: 'literal', value: 0 } });
 			const underlying = iso.getUnderlyingState('main', 't')!.underlyingTable;
 			const overlay = await iso.overlayModule.create(dbB, iso.createOverlaySchema(underlying.tableSchema!));
 			await overlay.update({ operation: 'insert', values: [10, null, 0] }); // live staged NULL
 			await overlay.update({ operation: 'insert', values: [11, null, 1] }); // tombstone of committed row 11
 			iso.setConnectionOverlay(dbB, 'main', 't', { overlayTable: overlay, hasChanges: true, db: dbB });
 
-			await iso.alterTable(dbA, 'main', 't', setNotNullX());
+			await iso.alterTable!(dbA, 'main', 't', setNotNullX());
 
 			const bState = overlayState(dbB)!;
 			expect(bState.poison, 'tombstone NULL must not reject the tightening').to.be.undefined;
@@ -4573,7 +4576,7 @@ describe('IsolationModule', () => {
 			await injectOverlay(dbB, [[10, 7], [11, 8]]); // distinct on x — healthy
 			const before = overlayState(dbB)!.overlayTable;
 
-			const updated = await iso.alterTable(dbA, 'main', 't', addUniqueX());
+			const updated = await iso.alterTable!(dbA, 'main', 't', addUniqueX());
 			expect(updated.uniqueConstraints?.some(uc => uc.name === 'u_x'), 'underlying gained the constraint').to.equal(true);
 
 			const bState = overlayState(dbB)!;
@@ -4598,7 +4601,7 @@ describe('IsolationModule', () => {
 		it('ADD CONSTRAINT UNIQUE poisons a foreign overlay whose staged rows violate it', async () => {
 			await injectOverlay(dbB, [[10, 7], [11, 7]]); // B stages two rows colliding on x
 
-			const updated = await iso.alterTable(dbA, 'main', 't', addUniqueX());
+			const updated = await iso.alterTable!(dbA, 'main', 't', addUniqueX());
 
 			// The issuer's ALTER applied — a foreign connection's uncommitted rows must not abort it.
 			expect(updated.uniqueConstraints?.some(uc => uc.name === 'u_x'), 'underlying gained the constraint').to.equal(true);
@@ -4623,7 +4626,7 @@ describe('IsolationModule', () => {
 			iso.setConnectionOverlay(dbB, 'main', 'tc', { overlayTable: overlayC, hasChanges: true, db: dbB });
 			const before = iso.getConnectionOverlay(dbB, 'main', 'tc')!.overlayTable;
 
-			const updated = await iso.alterTable(dbA, 'main', 'tc', {
+			const updated = await iso.alterTable!(dbA, 'main', 'tc', {
 				type: 'addConstraint',
 				constraint: { type: 'unique', name: 'u_a', columns: [{ name: 'a' }] },
 			});
@@ -4655,20 +4658,11 @@ describe('IsolationModule', () => {
 			const isolatedModule = new IsolationModule({ underlying });
 
 			const basis = { name: 'main' } as any;
-			const result = isolatedModule.getMappingAdvertisements(db, basis);
+			const result = isolatedModule.getMappingAdvertisements!(db, basis);
 
 			expect(result).to.equal(sentinel);
 			expect(received?.db).to.equal(db);
 			expect(received?.basis).to.equal(basis);
-		});
-
-		it('returns [] when the underlying module does not implement the hook', () => {
-			// The optional-call fallback (`?. ... ?? []`) must yield an empty list
-			// rather than undefined when the underlying module omits the hook.
-			const underlying = { ...new MemoryTableModule(), getMappingAdvertisements: undefined } as any;
-			const isolatedModule = new IsolationModule({ underlying });
-			const result = isolatedModule.getMappingAdvertisements(db, { name: 'main' } as any);
-			expect(result).to.deep.equal([]);
 		});
 
 		it('forwards beginSchemaBatch/endSchemaBatch to the underlying module', async () => {
@@ -4689,8 +4683,8 @@ describe('IsolationModule', () => {
 			} as any;
 			const isolatedModule = new IsolationModule({ underlying });
 
-			await isolatedModule.beginSchemaBatch(db, 'main');
-			await isolatedModule.endSchemaBatch(db, 'main', undefined);
+			await isolatedModule.beginSchemaBatch!(db, 'main');
+			await isolatedModule.endSchemaBatch!(db, 'main', undefined);
 
 			expect(beginCalls).to.deep.equal([{ schemaName: 'main' }]);
 			expect(endCalls).to.deep.equal([{ schemaName: 'main', error: undefined }]);
@@ -4707,24 +4701,8 @@ describe('IsolationModule', () => {
 			} as any;
 			const isolatedModule = new IsolationModule({ underlying });
 
-			await isolatedModule.endSchemaBatch(db, 'main', sentinelError);
+			await isolatedModule.endSchemaBatch!(db, 'main', sentinelError);
 			expect(endCalls).to.deep.equal([{ error: sentinelError }]);
-		});
-
-		it('no-ops when the underlying module does not implement the batch hooks', async () => {
-			// The optional-call (`?.`) must not throw when the underlying omits the
-			// hooks — APPLY SCHEMA's loop guard would otherwise never reach here, but
-			// the wrapper must remain safe to invoke directly.
-			const underlying = {
-				...new MemoryTableModule(),
-				beginSchemaBatch: undefined,
-				endSchemaBatch: undefined,
-			} as any;
-			const isolatedModule = new IsolationModule({ underlying });
-
-			await isolatedModule.beginSchemaBatch(db, 'main');
-			await isolatedModule.endSchemaBatch(db, 'main');
-			// reaching here without throwing is the assertion
 		});
 
 		it('forwards notifyLensDeployment to the underlying module', async () => {
@@ -4742,19 +4720,11 @@ describe('IsolationModule', () => {
 			const isolatedModule = new IsolationModule({ underlying });
 
 			const sentinel = { basisSchemaName: 'y', basisHash: 'h', tables: new Map() } as any;
-			await isolatedModule.notifyLensDeployment(db, 'x', sentinel);
+			await isolatedModule.notifyLensDeployment!(db, 'x', sentinel);
 
 			expect(calls).to.have.lengthOf(1);
 			expect(calls[0].schemaName).to.equal('x');
 			expect(calls[0].snapshot).to.equal(sentinel);
-		});
-
-		it('notifyLensDeployment no-ops when the underlying omits the hook', async () => {
-			const underlying = { ...new MemoryTableModule(), notifyLensDeployment: undefined } as any;
-			const isolatedModule = new IsolationModule({ underlying });
-			const sentinel = { basisSchemaName: 'y', basisHash: 'h', tables: new Map() } as any;
-			await isolatedModule.notifyLensDeployment(db, 'x', sentinel);
-			// reaching here without throwing is the assertion
 		});
 
 		it('reaches the underlying through a real APPLY SCHEMA under isolation', async () => {
@@ -7882,7 +7852,7 @@ describe('IsolationModule — cross-connection SET DATA TYPE over staged overlay
 	it('converts a foreign connection\'s staged convertible row and flushes it with the new type', async () => {
 		await injectOverlay(dbB, [[10, '20']]); // convertible text
 
-		await iso.alterTable(dbA, 'main', 't', retypeVToInteger);
+		await iso.alterTable!(dbA, 'main', 't', retypeVToInteger);
 
 		// B's overlay migrated forward (not poisoned) with its staged value CONVERTED.
 		const bState = overlayState(dbB)!;
@@ -7899,7 +7869,7 @@ describe('IsolationModule — cross-connection SET DATA TYPE over staged overlay
 	it('poisons a foreign overlay whose staged value cannot be converted, while the issuer ALTER applies', async () => {
 		await injectOverlay(dbB, [[10, 'abc']]); // unconvertible
 
-		const updated = await iso.alterTable(dbA, 'main', 't', retypeVToInteger);
+		const updated = await iso.alterTable!(dbA, 'main', 't', retypeVToInteger);
 
 		// The issuer's ALTER applied — a foreign connection's uncommitted row must not abort it.
 		expect(updated.columns.find(c => c.name === 'v')?.logicalType.name.toLowerCase(), 'v retyped')
@@ -7934,7 +7904,7 @@ describe('IsolationModule — cross-connection SET DATA TYPE over staged overlay
 		await overlayU.update({ operation: 'insert', values: [11, '01', 0] }); // …identical as integers
 		iso.setConnectionOverlay(dbB, 'main', 'u', { overlayTable: overlayU, hasChanges: true, db: dbB });
 
-		const updated = await iso.alterTable(dbA, 'main', 'u', { type: 'alterColumn', columnName: 'v', setDataType: 'integer' });
+		const updated = await iso.alterTable!(dbA, 'main', 'u', { type: 'alterColumn', columnName: 'v', setDataType: 'integer' });
 
 		expect(updated.columns.find(c => c.name === 'v')?.logicalType.name.toLowerCase(), 'A\'s ALTER still applies')
 			.to.contain('int');
@@ -7948,7 +7918,7 @@ describe('IsolationModule — cross-connection SET DATA TYPE over staged overlay
 		await injectOverlay(dbB, [[10, '20']]);
 		const before = overlayState(dbB)!.overlayTable;
 
-		await iso.alterTable(dbA, 'main', 't', retypeVToInteger);
+		await iso.alterTable!(dbA, 'main', 't', retypeVToInteger);
 
 		const bState = overlayState(dbB)!;
 		expect(bState.poison).to.be.undefined;
@@ -8019,7 +7989,7 @@ describe('IsolationModule — ALTER PRIMARY KEY over per-connection overlays', (
 		const callsBefore = underlyingModule.alterTableCalls;
 
 		let err: unknown;
-		try { await iso.alterTable(dbA, 'main', 't', alterPkToX); } catch (e) { err = e; }
+		try { await iso.alterTable!(dbA, 'main', 't', alterPkToX); } catch (e) { err = e; }
 		expect(err, 'issuer with staged rows must be rejected').to.be.instanceOf(QuereusError);
 		expect((err as QuereusError).code).to.equal(StatusCode.BUSY);
 		expect((err as QuereusError).message).to.match(/primary key/i);
@@ -8034,7 +8004,7 @@ describe('IsolationModule — ALTER PRIMARY KEY over per-connection overlays', (
 	it('poisons a foreign overlay with staged rows while the issuer\'s ALTER applies', async () => {
 		await injectOverlay(dbB, [[10, 7]]);
 
-		const updated = await iso.alterTable(dbA, 'main', 't', alterPkToX);
+		const updated = await iso.alterTable!(dbA, 'main', 't', alterPkToX);
 		expect(updated.primaryKeyDefinition.map(d => d.index), 'PK moved to x').to.deep.equal([1]);
 
 		const bState = iso.getConnectionOverlay(dbB, 'main', 't')!;
@@ -8049,7 +8019,7 @@ describe('IsolationModule — ALTER PRIMARY KEY over per-connection overlays', (
 		const before = iso.getConnectionOverlay(dbB, 'main', 't')!.overlayTable;
 		expect(overlayTables.size, 'baseline: one staging table').to.equal(1);
 
-		await iso.alterTable(dbA, 'main', 't', alterPkToX);
+		await iso.alterTable!(dbA, 'main', 't', alterPkToX);
 
 		const bState = iso.getConnectionOverlay(dbB, 'main', 't')!;
 		expect(bState.poison, 'clean overlay is carried, not poisoned').to.be.undefined;
@@ -8077,7 +8047,7 @@ describe('IsolationModule — ALTER PRIMARY KEY over per-connection overlays', (
 		await dbM.exec('create table m (id integer primary key, x integer) using isolated');
 
 		let err: unknown;
-		try { await memIso.alterTable(dbM, 'main', 'm', alterPkToX); } catch (e) { err = e; }
+		try { await memIso.alterTable!(dbM, 'main', 'm', alterPkToX); } catch (e) { err = e; }
 		expect(err, 'the wrapper must not swallow the underlying rejection').to.be.instanceOf(QuereusError);
 		expect((err as QuereusError).code).to.equal(StatusCode.UNSUPPORTED);
 		await dbM.close();
@@ -8092,7 +8062,7 @@ describe('IsolationModule — ALTER PRIMARY KEY over per-connection overlays', (
 		await dbM.exec('create table m (id integer primary key, x integer not null) using isolated');
 		await dbM.exec('insert into m values (1, 10), (2, 20)');
 
-		const updated = await memIso.alterTable(dbM, 'main', 'm', alterPkToX);
+		const updated = await memIso.alterTable!(dbM, 'main', 'm', alterPkToX);
 		expect(updated.primaryKeyDefinition.map(d => d.index), 'PK moved to x').to.deep.equal([1]);
 		// Register the module's answer as the engine's ALTER would; a catalog still keyed by `id`
 		// fails the read's connect with SCHEMA (docs/schema.md § "Catalogs are per connection").

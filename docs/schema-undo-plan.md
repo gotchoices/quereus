@@ -111,14 +111,14 @@ So within an apply, a rebuild may run only when it is the apply's only effect, w
 
 - the plan has exactly one step;
 - no seed rows will be applied (`with seed` and at least one table has rows), because a malformed row would fail the apply with the rebuild already committed;
-- no registered module defines `endSchemaBatch`, because any of them could refuse the commit afterwards, and the undo for that would be another rebuild. Every module counts, whichever one owns the table, so a rebuild is refused in any database with the isolation module registered.
+- no registered module defines `endSchemaBatch`, because any of them could refuse the commit afterwards, and the undo for that would be another rebuild. Every module counts, whichever one owns the table. The isolation wrapper has the batch hooks only when the module it wraps does, so registering it over a backend without them — both bundled backends, the store included — leaves the rebuild available.
 
 Otherwise the rebuild is refused with `ERROR`. The message names the table and module and gives the way forward: run `alter table … alter primary key (…)` on its own in autocommit, then re-apply, which has no key change left to plan. Two checks raise the same error (`rebuildNotOnlyEffectError` in `ddl-transaction-policy.ts`):
 
 | check | catches | outcome |
 |---|---|---|
 | Before any step (`refuseCertainRebuild` in `schema-declarative.ts`) | a module with no `alterTable` hook, where a rebuild is certain | Nothing has run. It has to come first because `DROP TABLE` steps precede the key change, so a later refusal would already have destroyed that table's rows. |
-| At the rebuild (`runAlterPrimaryKey`, through `Database._setPrimaryKeyRebuildRefused`) | a hook that raises `UNSUPPORTED`, which only running it reveals. The isolation wrapper always defines the hook, so it takes this route. | The step fails like any other: earlier steps are unwound, and an earlier irreversible step reports the partially-migrated residual. |
+| At the rebuild (`runAlterPrimaryKey`, through `Database._setPrimaryKeyRebuildRefused`) | a hook that raises `UNSUPPORTED`, which only running it reveals. The isolation wrapper defines `alterTable` only when the module it wraps does, so a wrapped backend takes whichever of these two routes that backend would take bare. | The step fails like any other: earlier steps are unwound, and an earlier irreversible step reports the partially-migrated residual. |
 
 A module that fails the rebuild's capability preconditions (`renameTable`, `createIndex`) gets that refusal from both checks instead: the module can never do this, so the workaround could not succeed.
 

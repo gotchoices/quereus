@@ -190,6 +190,21 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		if (reportStats) this.getStatistics = () => this.hasChanges ? undefined : reportStats.call(underlyingTable);
 		const persistStats = underlyingTable.saveStatistics;
 		if (persistStats) this.saveStatistics = stats => persistStats.call(underlyingTable, stats);
+		// Index DDL delegation — present iff the module hook is (see the fields).
+		const moduleCreateIndex = module.createIndex;
+		if (moduleCreateIndex) {
+			this.createIndex = async (indexInfo, rows) => {
+				await moduleCreateIndex.call(module, this.db, this.schemaName, this.tableName, indexInfo, rows);
+				this.tableSchema = this.underlyingTable.tableSchema;
+			};
+		}
+		const moduleDropIndex = module.dropIndex;
+		if (moduleDropIndex) {
+			this.dropIndex = async (indexName) => {
+				await moduleDropIndex.call(module, this.db, this.schemaName, this.tableName, indexName);
+				this.tableSchema = this.underlyingTable.tableSchema;
+			};
+		}
 	}
 
 	/**
@@ -2395,19 +2410,18 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	 * overlay (narrowed to live rows, and with a foreign overlay's rejection poisoning it
 	 * rather than losing its staged rows) — and a bare `underlying.createIndex()` +
 	 * `overlay.createIndex()` pair silently skips both halves. The engine only ever reaches the
-	 * module-level hook, so these instance methods exist for a module that wraps
+	 * module-level hook, so these instance fields exist for a module that wraps
 	 * `IsolationModule` in turn; routing them through the module keeps that path on the same
 	 * protocol.
+	 *
+	 * Declared as optional FIELDS, wired in the constructor only when the module hook exists
+	 * (as the statistics pair above is), because an outer wrapper must see the same presence
+	 * the engine does — and the module hook itself is present only when the WRAPPED module has
+	 * it (see `WRAPPER_HOOK_POLICY`). A plain method would answer "this table can build an
+	 * index" for a backend that cannot.
 	 */
-	async createIndex(indexInfo: IndexSchema, rows?: IssuerRowSources): Promise<void> {
-		await this.isolationModule.createIndex(this.db, this.schemaName, this.tableName, indexInfo, rows);
-		this.tableSchema = this.underlyingTable.tableSchema;
-	}
-
-	async dropIndex(indexName: string): Promise<void> {
-		await this.isolationModule.dropIndex(this.db, this.schemaName, this.tableName, indexName);
-		this.tableSchema = this.underlyingTable.tableSchema;
-	}
+	readonly createIndex?: (indexInfo: IndexSchema, rows?: IssuerRowSources) => Promise<void>;
+	readonly dropIndex?: (indexName: string) => Promise<void>;
 
 	// ==================== Internal Helpers ====================
 

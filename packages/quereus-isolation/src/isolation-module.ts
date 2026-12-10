@@ -305,6 +305,86 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 				this.removeUnderlyingState(schemaName, tableName);
 			};
 		}
+
+		this.wireIndexHooks();
+		this.wireAlterHook();
+		this.wireSchemaLifecycleForwards();
+	}
+
+	/**
+	 * Mirrors the underlying's index DDL hooks (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`).
+	 *
+	 * Presence follows the MODULE-level hook, because that is what the engine tests
+	 * (`SchemaManager.createIndex` / `.dropIndex`). The forward itself still prefers the
+	 * connected table INSTANCE's own hook when there is one — that is what keeps a
+	 * `MemoryTable`'s local `tableSchema` fresh — which is why the captured module-level
+	 * function is threaded through rather than read back off `this.underlying` at call time.
+	 * No bundled backend carries an instance-level index hook without the module-level one.
+	 */
+	private wireIndexHooks(): void {
+		const underlyingCreateIndex = this.underlying.createIndex;
+		if (underlyingCreateIndex) {
+			this.createIndex = (db, schemaName, tableName, indexSchema, rows) =>
+				this.invalidatingOverlayKeyIndexes(schemaName, tableName,
+					() => this.createIndexAndForward(underlyingCreateIndex, db, schemaName, tableName, indexSchema, rows));
+		}
+
+		const underlyingDropIndex = this.underlying.dropIndex;
+		if (underlyingDropIndex) {
+			this.dropIndex = (db, schemaName, tableName, indexName) =>
+				this.invalidatingOverlayKeyIndexes(schemaName, tableName,
+					() => this.dropIndexAndForward(underlyingDropIndex, db, schemaName, tableName, indexName));
+		}
+	}
+
+	/** Mirrors the underlying's `alterTable` (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`). */
+	private wireAlterHook(): void {
+		const underlyingAlterTable = this.underlying.alterTable;
+		if (underlyingAlterTable) {
+			this.alterTable = (db, schemaName, tableName, change, rows) =>
+				this.invalidatingOverlayKeyIndexes(schemaName, tableName,
+					() => this.alterTableAndOverlays(underlyingAlterTable, db, schemaName, tableName, change, rows));
+		}
+	}
+
+	/**
+	 * Mirrors the schema/registration lifecycle forwards — each a straight delegate whose
+	 * own doc comment says why the forward is needed and why it is overlay-free. Mirroring
+	 * presence keeps the always-present set equal to the hooks the wrapper does work in.
+	 */
+	private wireSchemaLifecycleForwards(): void {
+		const underlyingAdvertisements = this.underlying.getMappingAdvertisements;
+		if (underlyingAdvertisements) {
+			this.getMappingAdvertisements = (db, basisSchema) =>
+				underlyingAdvertisements.call(this.underlying, db, basisSchema);
+		}
+
+		const underlyingBeginBatch = this.underlying.beginSchemaBatch;
+		if (underlyingBeginBatch) {
+			this.beginSchemaBatch = (db, schemaName) => underlyingBeginBatch.call(this.underlying, db, schemaName);
+		}
+
+		const underlyingEndBatch = this.underlying.endSchemaBatch;
+		if (underlyingEndBatch) {
+			this.endSchemaBatch = (db, schemaName, error) => underlyingEndBatch.call(this.underlying, db, schemaName, error);
+		}
+
+		const underlyingNotifyLens = this.underlying.notifyLensDeployment;
+		if (underlyingNotifyLens) {
+			this.notifyLensDeployment = (db, logicalSchemaName, snapshot) =>
+				underlyingNotifyLens.call(this.underlying, db, logicalSchemaName, snapshot);
+		}
+
+		const underlyingOnRegister = this.underlying.onRegister;
+		if (underlyingOnRegister) {
+			this.onRegister = (db, moduleName) => underlyingOnRegister.call(this.underlying, db, moduleName);
+		}
+
+		const underlyingAssertPersistable = this.underlying.assertCatalogObjectPersistable;
+		if (underlyingAssertPersistable) {
+			this.assertCatalogObjectPersistable = (db, kind, object) =>
+				underlyingAssertPersistable.call(this.underlying, db, kind, object);
+		}
 	}
 
 	/**
@@ -757,10 +837,11 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * so a straight delegate is correct. Without this forward, `quereus.lens.decomp.*`
 	 * tags on isolation-wrapped basis tables are silently dropped and a logical
 	 * table over the decomposition fails body compilation with "no basis backing".
+	 *
+	 * Assigned in the constructor only when the underlying implements it, so the wrapper's
+	 * presence mirrors the underlying's (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`).
 	 */
-	getMappingAdvertisements(db: Database, basisSchema: Schema): readonly MappingAdvertisement[] {
-		return this.underlying.getMappingAdvertisements?.(db, basisSchema) ?? [];
-	}
+	getMappingAdvertisements?: (db: Database, basisSchema: Schema) => readonly MappingAdvertisement[];
 
 	/**
 	 * Forwards APPLY SCHEMA's batch-begin signal to the underlying module.
@@ -779,18 +860,24 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * *data* writes inside a user transaction; schema DDL does not route through
 	 * them, so there is nothing for the overlay/commit lifecycle to flush as
 	 * part of the batch.
+	 *
+	 * Assigned in the constructor only when the underlying implements it. Presence is not
+	 * cosmetic here: `apply schema` refuses a one-step primary-key rebuild when ANY
+	 * registered module defines `endSchemaBatch`, because such a module could refuse the
+	 * commit after the rebuild has already committed its row copy, and the undo for that
+	 * would be a second rebuild (`rebuildWouldBeOnlyEffect` in
+	 * `runtime/emit/schema-declarative.ts`). It reads presence WITHOUT calling the hook, so
+	 * an unconditional definition disabled that rebuild in every database with the wrapper
+	 * registered — including store-backed ones, since the store defines neither hook.
 	 */
-	async beginSchemaBatch(db: Database, schemaName: string): Promise<void> {
-		await this.underlying.beginSchemaBatch?.(db, schemaName);
-	}
+	beginSchemaBatch?: (db: Database, schemaName: string) => Promise<void>;
 
 	/**
 	 * Forwards APPLY SCHEMA's batch-end signal to the underlying module.
-	 * See `beginSchemaBatch` for why a straight delegate is correct.
+	 * See `beginSchemaBatch` for why a straight delegate is correct, and why presence
+	 * mirrors the underlying rather than being unconditional.
 	 */
-	async endSchemaBatch(db: Database, schemaName: string, error?: unknown): Promise<void> {
-		await this.underlying.endSchemaBatch?.(db, schemaName, error);
-	}
+	endSchemaBatch?: (db: Database, schemaName: string, error?: unknown) => Promise<void>;
 
 	/**
 	 * Forwards APPLY SCHEMA's lens deployment notification to the underlying module.
@@ -803,10 +890,11 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * not change it), so a straight delegate is correct — mirroring the
 	 * `getMappingAdvertisements` forward. Without this forward an isolation-wrapped
 	 * basis module would silently never hear the deployment.
+	 *
+	 * Assigned in the constructor only when the underlying implements it, so the wrapper's
+	 * presence mirrors the underlying's (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`).
 	 */
-	async notifyLensDeployment(db: Database, logicalSchemaName: string, snapshot: LensDeploymentSnapshot): Promise<void> {
-		await this.underlying.notifyLensDeployment?.(db, logicalSchemaName, snapshot);
-	}
+	notifyLensDeployment?: (db: Database, logicalSchemaName: string, snapshot: LensDeploymentSnapshot) => void | Promise<void>;
 
 	/**
 	 * Forwards module registration to the underlying module.
@@ -819,10 +907,11 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 *
 	 * Which `Database` the module serves is isolation-transparent, so a straight delegate
 	 * is correct; a throw must propagate (it fails the registration by contract).
+	 *
+	 * Assigned in the constructor only when the underlying implements it, so the wrapper's
+	 * presence mirrors the underlying's (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`).
 	 */
-	onRegister(db: Database, moduleName: string): void {
-		this.underlying.onRegister?.(db, moduleName);
-	}
+	onRegister?: (db: Database, moduleName: string) => void;
 
 	/**
 	 * Forwards the view / materialized-view catalog-persistability veto to the underlying
@@ -834,10 +923,13 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * "successfully" and vanishes on reopen). Whether a catalog entry is encodable is a
 	 * property of the definition text, not of the overlay, so a straight delegate is
 	 * correct; the throw must propagate (that is the entire point of the hook).
+	 *
+	 * Assigned in the constructor only when the underlying implements it, so the wrapper's
+	 * presence mirrors the underlying's (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`). `anyModuleCanVeto`
+	 * in `schema/catalog-persistability.ts` reads presence to skip the veto pass entirely;
+	 * mirroring only lets it skip more often.
 	 */
-	assertCatalogObjectPersistable(db: Database, kind: CatalogObjectKind, object: ViewSchema | TableSchema): void {
-		this.underlying.assertCatalogObjectPersistable?.(db, kind, object);
-	}
+	assertCatalogObjectPersistable?: (db: Database, kind: CatalogObjectKind, object: ViewSchema | TableSchema) => void;
 
 	/**
 	 * Delegates access plan selection to the underlying module.
@@ -852,6 +944,10 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * applies to the merged stream instead. A read with no staged rows for the table keeps
 	 * the underlying's early stop.
 	 */
+	// NOTE: always defined, with a fabricated full-scan plan when the underlying has none. The
+	// engine's own fallback returns the same rows, so parity of results holds; if a site ever
+	// reads presence of getBestAccessPlan as a capability, mirror it and reclassify it in
+	// hook-policy.ts.
 	getBestAccessPlan(
 		db: Database,
 		tableInfo: TableSchema,
@@ -1350,20 +1446,26 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * We use the stored table instance's createIndex() rather than the module-level method so
 	 * that the MemoryTable's local tableSchema property stays in sync. That property is what
 	 * ensureOverlay() reads when building the overlay schema.
+	 *
+	 * Assigned in the constructor only when the underlying module has the hook, so an
+	 * underlying with no index support keeps the engine's own refusal ("Virtual table module
+	 * 'm' for table 't' does not support CREATE INDEX", `SchemaManager.createIndex`). It used
+	 * to be an unconditional method that returned silently in that case: the engine read the
+	 * wrapper's presence as index support, dispatched, and the catalog gained a UNIQUE index
+	 * nothing enforced — duplicates accepted, and a `distinct` later removed on the strength
+	 * of it. See `WRAPPER_HOOK_POLICY` in `hook-policy.ts`.
 	 */
-	async createIndex(
+	createIndex?: (
 		db: Database,
 		schemaName: string,
 		tableName: string,
 		indexSchema: IndexSchema,
 		rows?: IssuerRowSources,
-	): Promise<void> {
-		await this.invalidatingOverlayKeyIndexes(schemaName, tableName,
-			() => this.createIndexAndForward(db, schemaName, tableName, indexSchema, rows));
-	}
+	) => Promise<void>;
 
 	/** The body of {@link createIndex}. */
 	private async createIndexAndForward(
+		underlyingCreateIndex: NonNullable<VirtualTableModule<VirtualTable>['createIndex']>,
 		db: Database,
 		schemaName: string,
 		tableName: string,
@@ -1379,10 +1481,8 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		if (state?.underlyingTable.createIndex) {
 			// Instance-level createIndex keeps MemoryTable.tableSchema fresh
 			await state.underlyingTable.createIndex(indexSchema, rowSource);
-		} else if (this.underlying.createIndex) {
-			await this.underlying.createIndex(db, schemaName, tableName, indexSchema, rowSource);
 		} else {
-			return; // underlying does not support indexes; nothing was created, nothing to forward
+			await underlyingCreateIndex.call(this.underlying, db, schemaName, tableName, indexSchema, rowSource);
 		}
 		if (!state) return;
 
@@ -1473,23 +1573,23 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * to the module-level dropIndex (e.g. StoreModule, which refreshes the
 	 * StoreTable's cached tableSchema and tears down the index store).
 	 *
-	 * Mirrors createIndex's early return when neither hook exists too: an underlying that
-	 * declares indexes at CREATE TABLE time but cannot drop one still has them, and dropping
-	 * from the overlays alone would leave each overlay enforcing LESS than the base it flushes
-	 * into — a silent divergence surfacing only as a commit-time rejection.
+	 * Mirrors createIndex's presence too, assigned in the constructor only when the underlying
+	 * module has the hook. The outcome was already equal to bare — the engine drops the index
+	 * from the catalog itself and the old unconditional method returned silently rather than
+	 * dropping from the overlays alone (which would leave each overlay enforcing LESS than the
+	 * base it flushes into) — so this conversion is for uniformity, not a behavior fix. See
+	 * `WRAPPER_HOOK_POLICY` in `hook-policy.ts`.
 	 */
-	async dropIndex(
+	dropIndex?: (
 		db: Database,
 		schemaName: string,
 		tableName: string,
 		indexName: string
-	): Promise<void> {
-		await this.invalidatingOverlayKeyIndexes(schemaName, tableName,
-			() => this.dropIndexAndForward(db, schemaName, tableName, indexName));
-	}
+	) => Promise<void>;
 
 	/** The body of {@link dropIndex}. */
 	private async dropIndexAndForward(
+		underlyingDropIndex: NonNullable<VirtualTableModule<VirtualTable>['dropIndex']>,
 		db: Database,
 		schemaName: string,
 		tableName: string,
@@ -1498,10 +1598,8 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		const state = this.getUnderlyingState(schemaName, tableName);
 		if (state?.underlyingTable.dropIndex) {
 			await state.underlyingTable.dropIndex(indexName);
-		} else if (this.underlying.dropIndex) {
-			await this.underlying.dropIndex(db, schemaName, tableName, indexName);
 		} else {
-			return; // underlying cannot drop indexes; nothing was dropped, nothing to forward
+			await underlyingDropIndex.call(this.underlying, db, schemaName, tableName, indexName);
 		}
 
 		await this.applyIndexChangeToOverlays(
@@ -1654,33 +1752,35 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * connection's effective rows, not the underlying's committed ones — see
 	 * {@link issuerEffectiveRows}. The underlying runs that check before it mutates anything,
 	 * so the atomic-abort guarantee above still holds.
+	 *
+	 * Assigned in the constructor only when the underlying module has the hook. Absence of
+	 * `alterTable` is a rich engine-side contract, not one blanket refusal: a catalog-only
+	 * `rename column`, an engine-validated `add constraint … check`, a primary-key change by
+	 * shadow-table rebuild, and a sited `UNSUPPORTED` for every other arm. This method used
+	 * to be unconditional and raised its own `UNSUPPORTED` for EVERY arm, so a wrapped
+	 * backend without the hook refused two statements that succeed bare and worded the rest
+	 * differently. Several engine sites also read presence without ever calling the hook
+	 * (`assertModuleCanRebuild`, `refuseCertainRebuild`, the `add constraint` pre-flight,
+	 * `stale-catalog-guard.ts`, materialized-view maintenance), which no throw can reach.
+	 * See `WRAPPER_HOOK_POLICY` in `hook-policy.ts`.
 	 */
-	async alterTable(
+	alterTable?: (
 		db: Database,
 		schemaName: string,
 		tableName: string,
 		change: SchemaChangeInfo,
 		rows?: IssuerRowSources,
-	): Promise<TableSchema> {
-		return this.invalidatingOverlayKeyIndexes(schemaName, tableName,
-			() => this.alterTableAndOverlays(db, schemaName, tableName, change, rows));
-	}
+	) => Promise<TableSchema>;
 
 	/** The body of {@link alterTable}. */
 	private async alterTableAndOverlays(
+		underlyingAlterTable: NonNullable<VirtualTableModule<VirtualTable>['alterTable']>,
 		db: Database,
 		schemaName: string,
 		tableName: string,
 		change: SchemaChangeInfo,
 		rows?: IssuerRowSources,
 	): Promise<TableSchema> {
-		if (!this.underlying.alterTable) {
-			throw new QuereusError(
-				`Underlying module does not support ALTER TABLE for '${schemaName}.${tableName}'`,
-				StatusCode.UNSUPPORTED,
-			);
-		}
-
 		// Partition affected overlays into the ISSUER's own (the connection that issued
 		// the ALTER) and FOREIGN ones (other open connections). The issuer staged both
 		// the data and the DDL, so its own un-backfillable overlay aborts the ALTER up
@@ -1821,7 +1921,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 
 		let updated: TableSchema;
 		try {
-			updated = await this.underlying.alterTable(db, schemaName, tableName, change, rowSource);
+			updated = await underlyingAlterTable.call(this.underlying, db, schemaName, tableName, change, rowSource);
 		} catch (e) {
 			if (ownEntry) await reinsertPkRekeyMarkers(ownEntry[1], droppedMarkerRows);
 			throw e;

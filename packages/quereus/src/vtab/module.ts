@@ -141,6 +141,22 @@ export interface SupportAssessment {
  * column and type (`runtime/strict-representation.ts`). The same obligation applies to the
  * rows a module reports back from `update()`.
  *
+ * **Wrapper modules.** Many optional members below are negotiated by PRESENCE: the engine
+ * reads a defined hook as "this module supports that operation", and several sites branch on
+ * presence without ever calling the hook (`assertModuleCanRebuild`, `refuseCertainRebuild`,
+ * the `ADD CONSTRAINT` pre-flight, `stale-catalog-guard.ts`, materialized-view maintenance),
+ * so nothing the hook does at call time can correct a wrong answer. A module that WRAPS
+ * another must therefore expose each such hook only when the wrapped module has it — unless
+ * the wrapper does work of its own in that hook, in which case the hook must behave, for a
+ * wrapped module that lacks it, exactly as the engine does when the hook is absent. **A
+ * wrapper must never accept an operation by doing nothing.** The invariant is parity: for
+ * every schema-change statement, a module behind the wrapper gives the same accept-or-refuse
+ * outcome, the same error code and text, and the same resulting catalog as that module
+ * registered directly. `WRAPPER_HOOK_POLICY` in `@quereus/isolation`
+ * (`packages/quereus-isolation/src/hook-policy.ts`) is the worked example — one declared
+ * classification per optional member of this interface, with a test that holds the code to
+ * it. See `docs/module-capabilities.md` § Recommended capability-negotiation pattern.
+ *
  * @template TTable The specific type of VirtualTable managed by this module.
  * @template TConfig The type defining module-specific configuration options.
  */
