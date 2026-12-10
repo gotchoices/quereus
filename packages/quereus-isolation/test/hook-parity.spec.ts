@@ -265,6 +265,25 @@ describe('wrapper hook parity with a bare backend', () => {
 			.to.deep.equal([['committed', 1], ['staged', 2], ['after-rename', 3]]);
 	});
 
+	it('alter primary key still succeeds natively on a backend without renameTable, wrapped as bare', async () => {
+		// The other side of the refusal above: `renameTable` gates only the engine's FALLBACK
+		// rebuild, which is reached solely when the module has no `alterTable` or its hook
+		// declined. A backend that re-keys in place is entitled to the native path even though it
+		// could never take the rebuild, so hiding the wrapper's `renameTable` must not refuse it.
+		const { outcomes, catalog } = await assertParityOf(makeNameIndependentModule, [
+			"create table t (id integer primary key, c text) using m(store = 's1')",
+			"insert into t values (1, 'a')",
+			'alter table t alter primary key (c)',
+			'select * from t order by c',
+		]);
+
+		expect(outcomeOf(outcomes, 'alter primary key').kind, 're-keyed in place, as bare').to.equal('ok');
+		expect(catalog.primaryKey, 'by the new key').to.deep.equal(['c']);
+		expect(outcomeOf(outcomes, 'select * from t'), 'keeping the row, and still named t').to.deep.equal({
+			statement: 'select * from t order by c', kind: 'ok', rows: [[1, 'a']],
+		});
+	});
+
 	it('apply schema may rebuild a primary key while a wrapped module without batch hooks is registered', async () => {
 		// `apply schema` refuses a one-step primary-key rebuild when ANY registered module defines
 		// `endSchemaBatch` — read by presence, never called, because such a module could refuse the

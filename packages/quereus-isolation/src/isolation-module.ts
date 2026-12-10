@@ -2139,16 +2139,28 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		oldName: string,
 		newName: string,
 	): Promise<void> {
-		if (!this.underlying.renameTable) {
+		// Branch on OUR OWN hook, not the underlying's: the engine decided which route it took by
+		// testing exactly this property, so reading it back is what makes "exactly one route runs
+		// the bookkeeping" true by construction rather than by two reads agreeing. (An underlying
+		// that gains or loses `renameTable` after this wrapper's constructor ran would otherwise
+		// make them disagree, and the failure is silent — both routes, or neither.)
+		if (!this.renameTable) {
 			// The engine has already swapped the catalog, so the entry carrying the vtab module
 			// name and args a reconnect needs is the one under `newName`.
 			//
-			// NOTE: when the underlying has no renameTable, the wrapper's name-keyed state follows
-			// the rename only here, after the engine's dependent propagation. That is safe while
-			// propagation reads no rows of the renamed table. If propagation ever does (for example
-			// by re-validating a constraint against it), staged rows are invisible in that window;
-			// move this bookkeeping earlier or have the engine call a hook right after the catalog
-			// swap.
+			// NOTE: on this route the wrapper's name-keyed state follows the rename only here,
+			// after the engine has swapped the catalog and run its dependent propagation — so for
+			// that window the catalog says `newName` while our maps still say `oldName`. Two
+			// things would make the window matter, and the fix for both is the same: move this
+			// bookkeeping earlier, which needs the engine to call a hook right after the catalog
+			// swap. (1) Propagation reads no rows of the renamed table today; if it ever does —
+			// re-validating a constraint against it, say — a transaction's staged rows are
+			// invisible to that read. (2) A throw inside the window (`propagateTableRename`'s
+			// per-schema pass is unguarded, and the maintained-table re-key raises INTERNAL of
+			// its own) skips this call entirely, stranding a staged overlay under a name the
+			// catalog no longer holds — `commitConnectionOverlays` then raises its orphan
+			// INTERNAL at commit instead of flushing those rows. The `renameTable` route has no
+			// such window: it re-keys before the swap, so a later throw leaves both at `newName`.
 			await this.adoptRename(db, schemaName, oldName, newName, db.schemaManager.getTable(schemaName, newName));
 		}
 		await this.underlying.finalizeRename?.(db, schemaName, oldName, newName);

@@ -6,7 +6,7 @@ files:
   - packages/quereus/src/schema/schema-differ.ts             # 4,685 lines (`wc -l`, 2026-12-09, after bug-id-tag-added-to-existing-table-never-stored; 4,481 on 2026-11-16; 3,991 on 2026-11-03; 3,872 on 2026-10-04; 3,663 on 2026-09-24; 3,013 on 2026-08-07, 2,725 when this ticket was filed) (spec: 1,186)
   - packages/quereus/src/runtime/emit/alter-table.ts         # 2,733 lines (`wc -l`, 2026-09-01; 2,650 on 2026-08-23, 2,419 when this ticket was filed) — +83 since, from the ALTER PRIMARY KEY shadow rebuild rendering through the canonical DDL writer (index re-creation, the second capability precondition, the drop-guard suppression scope and their NOTEs)
   - packages/quereus-isolation/src/isolated-table.ts         # 2,564 lines
-  - packages/quereus-isolation/src/isolation-module.ts       # 1,825 lines
+  - packages/quereus-isolation/src/isolation-module.ts       # 2,421 lines (`wc -l`, 2026-12-10, after debt-alter-pk-guard-blind-to-wrapper-modules; 1,825 when this entry was written)
   - scripts/check-docs.mjs                                   # 1,325 lines
   - packages/quoomb-cli/src/commands/dot-commands.ts         # 1,189 lines
   - packages/quereus-store/src/common/store-module-access-plan.ts # 2,076 lines (`wc -l`, 2026-11-10, after feat-store-primary-key-prefix-equality-seek); 1,968 lines (`wc -l`, 2026-11-09, after store-access-plan-reads-predicate-collation); 1,851 lines (`wc -l`, 2026-11-09, after bug-store-pk-range-preempts-cheaper-index); 1,749 lines (`wc -l`, 2026-11-07, after reverse-index-walk-store; was 1,650 before it); 1,568 lines (`wc -l`, 2026-08-21; peaked at 1,591 the same day, 1,340 before that, 1,200 before the secondary-index ordering ticket) — noticed during that review; itself the product of an earlier split of the store module file, and now past the seam again
@@ -124,7 +124,7 @@ per-connection table handle: merged reads, write routing into the overlay, cross
 PK/UNIQUE conflict detection, key ordering and collation resolution, savepoint
 bookkeeping.
 
-### `packages/quereus-isolation/src/isolation-module.ts` — 1,825 lines
+### `packages/quereus-isolation/src/isolation-module.ts` — 2,421 lines (`wc -l`, 2026-12-10; 1,825 when this section was written)
 
 Down from ~2,845: the `ALTER TABLE` overlay-migration machinery already moved out into
 `alter-migration.ts` (1,078 lines) under `debt-isolation-module-alter-migration-extract`.
