@@ -39,6 +39,7 @@ import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { extractEquiPairs, combineResidual, isMergeReadyOnAllPairs } from './equi-pair-extractor.js';
 import { readsColumnsOf } from '../../cache/correlation-detector.js';
 import { relativeRows } from '../../util/relative-rows.js';
+import { tryIndexNestedLoop, mirrorEquiPairs, mayMirrorIndexNestedLoop } from './index-nested-loop.js';
 
 const log = createLogger('optimizer:rule:monotonic-merge-join');
 
@@ -130,29 +131,53 @@ export function ruleMonotonicMergeJoin(node: PlanNode, context: OptContext): Pla
 	}
 	const residual = combineResidual(extracted.residual, extras);
 
-	// Cost gate: even with the precondition met, hash or nested-loop may win
-	// on tiny inputs. Don't regress those. Sides are priced the way
-	// `rule-join-physical-selection` prices them (`relativeRows`), so an
-	// unknown side reads the same default in both rules.
-	// NOTE: index-nested-loop is not among the rivals, so when both sides are
-	// monotonic on the key this rule can pre-empt a cheaper per-row seek into an
-	// indexed inner. Fine while `monotonicOn` is rare (the memory module
-	// advertises it only for a named-index walk); revisit if this rule starts
-	// winning over seekable inners — price index-NL here or defer to that rule.
+	// Cost gate: even with the precondition met, hash, nested-loop or a
+	// per-outer-row seek into an indexed inner may win. Don't regress those.
+	// Sides are priced the way `rule-join-physical-selection` prices them
+	// (`relativeRows`), so an unknown side reads the same default in both rules.
 	const unknownLeafRows = context.tuning.defaultRowEstimate;
 	const leftRows = relativeRows(node.left, unknownLeafRows);
 	const rightRows = relativeRows(node.right, unknownLeafRows);
 	const mergeC = mergeJoinCost(leftRows, rightRows, false, false);
 	const hashC = hashJoinCost(Math.min(leftRows, rightRows), Math.max(leftRows, rightRows));
 	const nlC = nestedLoopJoinCost(leftRows, rightRows);
-	if (Math.min(hashC, nlC) < mergeC) {
-		log('Skipping monotonic-merge: cheaper alternative exists (merge=%d, hash=%d, nl=%d)',
-			mergeC, hashC, nlC);
+
+	// Index-nested-loop rivals, in both orientations — built with exactly the
+	// arguments `rule-join-physical-selection` passes (all extracted pairs, not
+	// the single driving one), so each candidate priced here is the one that
+	// rule will build after we decline to it.
+	const indexNL = tryIndexNestedLoop(
+		joinType, node.left, node.right, extracted.equiPairs, leftRows, context);
+	const mirroredNL = mayMirrorIndexNestedLoop(node)
+		? tryIndexNestedLoop(
+			'inner', node.right, node.left, mirrorEquiPairs(extracted.equiPairs), rightRows, context)
+		: null;
+	const indexNLC = indexNL ? indexNL.cost : Infinity;
+	const mirroredNLC = mirroredNL ? mirroredNL.cost : Infinity;
+
+	// Declining rather than building the seek here is deliberate, and is what
+	// this gate already does for hash and nested loop: `rule-join-physical-selection`
+	// offers four index-NL variants (two orientations x serial/batched), builds
+	// the node, and keeps the price and the plan derived from one construction.
+	// Restating any of that here would be a second cost model for the same decision.
+	//
+	// Comparing BARE candidate costs against `mergeC` is sound even though that
+	// rule compares drain-charged totals. There it is
+	// `indexNLCost = cand.cost + leftReadCost` against
+	// `mergeTotal = mergeC + leftReadCost + rightReadCost` (and the mirror with
+	// the sides exchanged), so our `cand.cost < mergeC` differs from the full
+	// comparison by exactly the other side's drain charge, which is >= 0 and only
+	// ever makes merge dearer. Declining on the bare comparison therefore
+	// declines a strict subset of what the full comparison would, and needs no
+	// latency helper exported from that rule.
+	if (Math.min(hashC, nlC, indexNLC, mirroredNLC) < mergeC) {
+		log('Skipping monotonic-merge: cheaper alternative exists (merge=%d, hash=%d, nl=%d, index-nl=%d, index-nl-mirrored=%d)',
+			mergeC, hashC, nlC, indexNLC, mirroredNLC);
 		return null;
 	}
 
-	log('Selecting monotonic merge-join on equi-pair %d=%d (merge=%d, hash=%d, nl=%d)',
-		driving[0].leftAttrId, driving[0].rightAttrId, mergeC, hashC, nlC);
+	log('Selecting monotonic merge-join on equi-pair %d=%d (merge=%d, hash=%d, nl=%d, index-nl=%d, index-nl-mirrored=%d)',
+		driving[0].leftAttrId, driving[0].rightAttrId, mergeC, hashC, nlC, indexNLC, mirroredNLC);
 
 	return new MergeJoinNode(
 		node.scope,

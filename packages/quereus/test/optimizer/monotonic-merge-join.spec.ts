@@ -199,6 +199,54 @@ describe('Monotonic merge-join rule', () => {
 		});
 	});
 
+	describe('cost gate vs a per-outer-row seek', () => {
+		// Both sides of the join to `Entity` advertise `monotonicOn` through an
+		// ordinary primary-key index scan, so this rule recognises a merge. It must
+		// still decline: three seeks into Entity's primary key answer the query,
+		// where the merge reads all 1,506 of its rows. Sizes have to be exact for
+		// the costs to separate, hence the full scan of each table first (which is
+		// what records them — docs/progressive-optimizer.md §3.4).
+		const LARGE_ROWS = 1506;
+
+		beforeEach(async () => {
+			await db.exec('create table Boundary (entity_id integer primary key) using memory');
+			await db.exec('create table CutLimit (entity_id integer primary key) using memory');
+			await db.exec('create table Entity (id integer primary key, component_id integer) using memory');
+			await db.exec('insert into Boundary values (1),(2),(3),(4),(5)');
+			await db.exec('insert into CutLimit values (1),(2),(3)');
+			const entities: string[] = [];
+			for (let i = 1; i <= LARGE_ROWS; i++) entities.push(`(${i},${i * 2})`);
+			await db.exec(`insert into Entity values ${entities.join(',')}`);
+			for (const t of ['Boundary', 'CutLimit', 'Entity']) {
+				for await (const r of db.eval(`select * from ${t}`)) void r;
+			}
+		});
+
+		const SQL = 'select B.entity_id as b, E.component_id as c from Boundary B '
+			+ 'join CutLimit F on F.entity_id = B.entity_id '
+			+ 'join Entity E on E.id = B.entity_id order by b';
+
+		it('seeks the large side instead of merging it', async () => {
+			const rows = await getPlanRows(db, SQL);
+			const ops = rows.map(r => `${r.op} ${r.detail}`).join(' | ');
+			expect(rows.some(r => r.op === 'INDEXSEEK' && r.detail.includes('Entity')),
+				`expected an INDEXSEEK on Entity, got ${ops}`).to.equal(true);
+			expect(rows.some(r => r.op === 'INDEXSCAN' && r.detail.includes('Entity')),
+				`expected no INDEXSCAN of Entity, got ${ops}`).to.equal(false);
+			// The small-table join still merges — declining the large one must not
+			// cost the recognition this rule exists for.
+			expect(countOp(rows, 'MERGEJOIN'), `expected one merge join, got ${ops}`).to.equal(1);
+
+			const result: Record<string, unknown>[] = [];
+			for await (const r of db.eval(SQL)) result.push(r as Record<string, unknown>);
+			expect(result).to.deep.equal([
+				{ b: 1, c: 2 },
+				{ b: 2, c: 4 },
+				{ b: 3, c: 6 },
+			]);
+		});
+	});
+
 	describe('physical properties', () => {
 		it('MergeJoin preserves monotonicOn on equi-pair attrs in physical JSON', async () => {
 			await db.exec('CREATE TABLE q1 (id INTEGER PRIMARY KEY, x TEXT) USING memory');

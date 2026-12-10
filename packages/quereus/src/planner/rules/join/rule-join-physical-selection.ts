@@ -62,33 +62,15 @@ import {
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { readsColumnsOf } from '../../cache/correlation-detector.js';
 import { relativeRows } from '../../util/relative-rows.js';
-import { tryIndexNestedLoop, type IndexNestedLoopCandidate } from './index-nested-loop.js';
+import {
+	tryIndexNestedLoop,
+	mirrorEquiPairs,
+	mayMirrorIndexNestedLoop,
+	type IndexNestedLoopCandidate,
+} from './index-nested-loop.js';
 import { nestedLoopRightOpensOnce } from '../cache/rule-nested-loop-right-cache.js';
 
 const log = createLogger('optimizer:rule:join-physical-selection');
-
-/** Flip every pair so left=old right / right=old left; spread keeps the collation flags. */
-function mirrorEquiPairs(pairs: readonly EquiJoinPair[]): EquiJoinPair[] {
-	return pairs.map(p => ({ ...p, leftAttrId: p.rightAttrId, rightAttrId: p.leftAttrId }));
-}
-
-/**
- * Whether the index-nested-loop may also be tried with the sides exchanged
- * (seek the LEFT input, drive from the right). Only a plain inner join
- * commutes: `left` / `semi` / `anti` are left-driven by definition (a mirrored
- * `left` join is a `right` join, which the emitter drives from the other
- * side); an `exists … as` join appends its flag columns after both sides with
- * a resolved `side` per flag, so a swap would have to flip and re-derive them
- * — excluded rather than attempted. A write in either subtree forbids the swap
- * because it reorders user-visible execution — the same refusal the hash
- * build/probe swap makes below.
- */
-function mayMirrorIndexNestedLoop(node: JoinNode): boolean {
-	return node.joinType === 'inner'
-		&& !node.hasExistenceColumns
-		&& !PlanNodeCharacteristics.subtreeHasSideEffects(node.left)
-		&& !PlanNodeCharacteristics.subtreeHasSideEffects(node.right);
-}
 
 /**
  * Row count this rule plans a side with — every work and latency term reads it.
