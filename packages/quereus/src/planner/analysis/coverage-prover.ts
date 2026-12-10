@@ -275,6 +275,13 @@ const PASS_THROUGH: ReadonlySet<PlanNodeType> = new Set([
 	PlanNodeType.IndexScan,
 	PlanNodeType.IndexSeek,
 	PlanNodeType.TableSeek,
+	// NOTE: `Cache` is deliberately absent, though `resolveFullScanTableRef` now walks
+	// through one: no failing case needed it here, and this walk is the soundness-bearing
+	// descent to `T`. The asymmetry costs a coverage proof — not correctness, since an
+	// unrecognized node falls through to `{ ok: false, reason: 'shape' }` — whenever a
+	// cache wraps the *driving* side. Add it (`CacheNode` replays its source's rows
+	// exactly, so it is as transparent as `Alias`) if that shape ever shows up as a lost
+	// optimization.
 ]);
 
 /**

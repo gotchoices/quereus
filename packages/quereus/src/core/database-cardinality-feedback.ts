@@ -270,6 +270,14 @@ export class ReportedSizeSnapshot {
 	 */
 	drifted(db: Database): boolean {
 		if (this.sizes.length === 0) return false;
+		// NOTE: this trigger still gates on `minRows`, where the count rule no longer does
+		// (§3.4): a cached plan costed against a small table's module count keeps its shape
+		// however far that count moves, as long as both ends stay at or below the gate. The
+		// bound is why it was left alone — a crossing of the gate does drift, and auto-analyze
+		// swaps the schema after `auto_analyze_min_mutations` (500) writes, which drops the
+		// plan — but it is the record rule's own argument (a small side multiplies every
+		// estimate above it) applied to the pull trigger, and nothing has measured whether a
+		// plan is lost inside that band. If one is ever measured, drop the gate here too.
 		const { shiftFactor, minRows } = db.optimizer.tuning.cardinalityFeedback;
 		for (const { table, rows } of this.sizes) {
 			if (db.schemaManager.findTable(table.name, table.schemaName) !== table) continue;
@@ -344,21 +352,23 @@ export class CardinalityFeedbackManager implements ObservedRowCounts, ObservedKe
 		if (this.isSuperseded(table)) return;
 		const key = tableKey(table);
 		const existing = this.validEntry(key, table);
+		const before = this.plannedBefore(table, existing);
 		// NOTE: every table a query scans in full takes one LRU slot, an exactly module-sized
 		// one (whose entry `plannedRowCount` never reads while the module answers) and a tiny
 		// one included; a schema of many small tables could evict a large table's entry, the
 		// more valuable one. If `maxTables` pressure is ever measured, prefer keeping large
 		// tables' entries — and skip recording when the module's count is exact.
-		const before = this.plannedBefore(table, existing);
 		const entry = this.upsert(key, existing ?? newEntry(table, before));
 		// NOTE: a table read when empty, then written to without another complete read, keeps
-		// planning at 0 — one measured instance: a materialized view created over empty base
-		// tables records them at 0, and a later load does not refresh that, so the view's
-		// rewrite stays declined on cost (`test/query-rewrite-equivalence.spec.ts`). Bounded
-		// at fewer than `auto_analyze_min_mutations` (500) writes, since auto-analyze then
-		// swaps the schema object and silences the entry, and in a row range where costing
-		// already floors a measured 0 at one row. If a workload is ever measured losing a
-		// plan inside that window, invalidate the entry on write instead of waiting for it.
+		// planning at 0 — nothing here watches writes. Reachable, and measured: a
+		// materialized view's initial fill scans its base tables in full, so creating one
+		// over empty bases records both at 0 and a later load leaves the 0 standing. No lost
+		// plan was found in that case — the join-subsumption rewrite still fires on the stale
+		// 0 — and the window is bounded at fewer than `auto_analyze_min_mutations` (500)
+		// writes, since auto-analyze then swaps the schema object and silences the entry
+		// (unbounded while `auto_analyze` is off), in a row range where costing already
+		// floors a measured 0 at one row. If a workload is ever measured losing a plan
+		// inside that window, invalidate the entry on write instead of waiting for it.
 		entry.rows = rows;
 		entry.atLeast = undefined;
 		debugLog('Recorded %d rows for %s (was %d, baseline %d)', rows, key, before, entry.baselineRows);
