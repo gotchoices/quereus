@@ -202,7 +202,15 @@ function pushJsonNode(out: number[], value: SqlValue): void {
 	);
 }
 
-/** Fixed-width sortable-double body; `-0` normalizes to `+0` inside the writer. */
+/**
+ * Fixed-width sortable-double body; `-0` normalizes to `+0` inside the writer.
+ *
+ * NOTE: the writer also has a NaN branch (NaN lowest, one key), which this caller cannot
+ * reach — a non-finite number becomes JSON `null` at the JSON boundary, so no JSON node
+ * ever holds one. That is why `deepCompareJson`'s number arm needs no NaN rule even though
+ * these bytes must match it: there is nothing to disagree about. If a JSON representation
+ * ever carries non-finites, the two have to be settled together.
+ */
 function pushNumber(out: number[], value: number): void {
 	const body = new Uint8Array(8);
 	writeSortableDouble(body, 0, value);

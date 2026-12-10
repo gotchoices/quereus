@@ -57,10 +57,10 @@ export const BUILTIN_NORMALIZERS: Readonly<Record<string, (s: string) => string>
  * imprecise integer float (e.g. `1e30`) matches whatever the mixed number/bigint
  * comparator sees. Non-integer numbers keep their `String(n)` form.
  *
- * NOTE: NaN/±Infinity fall to `String(n)` ("NaN"/"Infinity"), so two NaN key
- * alike but NaN never keys equal to a finite value — the numeric comparator
- * treats NaN as equal to everything, a degenerate edge not worth splitting keys
- * over. If NaN-valued numeric keys ever matter, revisit here.
+ * NaN and ±Infinity fall to `String(n)` ("NaN", "Infinity", "-Infinity"), which is
+ * what the equal-iff-identical-key contract above requires: `compareNumericTotal`
+ * (`util/comparison.ts`) ranks a NaN equal to itself and unequal to every number, so two
+ * NaNs key alike and a NaN never keys equal to a finite value.
  */
 function canonicalNumeric(val: number | bigint | boolean): string {
 	if (typeof val === 'boolean') return val ? '1' : '0';

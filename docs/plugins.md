@@ -1363,6 +1363,8 @@ import {
 
 **Note on `bigint` comparisons**: `compareSqlValues` may compare `bigint` and `number` using JavaScript relational operators. This can produce surprising results for magnitudes beyond IEEE-754 safe integer range. For deterministic ordering in plugin code, prefer keeping numeric domains consistent (all `bigint` or all `number`) and avoid mixing when values may exceed `Number.MAX_SAFE_INTEGER`.
 
+**Note on NaN**: a NaN is a conforming REAL value in Quereus with a defined total order — it sorts below every number and equals itself (`docs/types.md` REAL). `compareSqlValues` implements that, so `compareSqlValues(NaN, 1)` is `-1` and `compareSqlValues(NaN, NaN)` is `0`, unlike a bare `a < b ? -1 : a > b ? 1 : 0`, which reports `0` against every number because both relational tests are false for a NaN operand. A module that orders rows itself must use this function (or `compareSqlValuesFast`) rather than hand-rolling the comparison, or its ordering will disagree with the engine's wherever a non-finite value reaches a key.
+
 **Example: Using compareSqlValues in a virtual table**
 
 ```typescript

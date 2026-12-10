@@ -289,7 +289,7 @@ export function writeSortableDouble(buffer: Uint8Array, offset: number, value: n
     // Negative: flip all bits so more-negative sorts first.
     for (let i = offset; i < offset + 8; i++) buffer[i] ^= 0xff;
   } else {
-    // Non-negative (incl. +0, +Inf, NaN): flip only the sign bit.
+    // Non-negative (incl. +0 and +Inf; NaN took the branch above): flip only the sign bit.
     buffer[offset] ^= 0x80;
   }
 }
