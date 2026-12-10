@@ -1,39 +1,23 @@
 import { PhysicalType, type LogicalType, compareNulls } from './logical-type.js';
-import { compareSqlValuesFast, BINARY_COLLATION } from '../util/comparison.js';
+import { compareSqlValuesFast, BINARY_COLLATION, compareNumericTotal } from '../util/comparison.js';
 import { valueToText } from '../util/value-text.js';
 import { canonicalizeInteger, integerFromDigits } from '../util/numeric-canonical.js';
 import type { DeepReadonly, SqlValue } from '../common/types.js';
 
 /**
- * Orders a non-null `number | bigint` pair. JS relational operators compare the two
- * representations by exact mathematical value, so no precision is lost past 2^53
- * (unlike converting the bigint side through `Number()`).
- *
- * Callers must handle NULL and NaN first: both `<` and `>` are false for a NaN operand,
- * which would report "equal" here.
- */
-function compareNumericValues(a: number | bigint, b: number | bigint): number {
-	return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/**
- * `compare` shared by REAL and NUMERIC: NULL first, then NaN (lowest), then value order.
+ * `compare` shared by INTEGER, REAL and NUMERIC: NULL first, then the engine's total
+ * numeric order (NaN lowest, NaN = NaN) from {@link compareNumericTotal}.
  *
  * Operands are typed `number | bigint` even for REAL, whose value space is number-only
  * per its `validate`: the shared index/PK comparators pass through raw storage-class
  * values, so a REAL column compared against an INTEGER literal past 2^53 arrives here
- * as a bigint. `isNaN()` throws on a bigint operand, hence the `typeof` guard.
+ * as a bigint.
  */
-function compareNumericWithNaN(a: SqlValue, b: SqlValue): number {
+function compareNumericWithNulls(a: SqlValue, b: SqlValue): number {
 	const nullCmp = compareNulls(a, b);
 	if (nullCmp !== undefined) return nullCmp;
 
-	const aIsNaN = typeof a === 'number' && isNaN(a);
-	const bIsNaN = typeof b === 'number' && isNaN(b);
-	if (aIsNaN) return bIsNaN ? 0 : -1;
-	if (bIsNaN) return 1;
-
-	return compareNumericValues(a as number | bigint, b as number | bigint);
+	return compareNumericTotal(a as number | bigint, b as number | bigint);
 }
 
 /**
@@ -89,12 +73,7 @@ export const INTEGER_TYPE: LogicalType = {
 		throw new TypeError(`Cannot convert ${typeof v} to INTEGER`);
 	},
 
-	compare: (a, b) => {
-		const nullCmp = compareNulls(a, b);
-		if (nullCmp !== undefined) return nullCmp;
-
-		return compareNumericValues(a as number | bigint, b as number | bigint);
-	},
+	compare: compareNumericWithNulls,
 };
 
 /**
@@ -127,7 +106,7 @@ export const REAL_TYPE: LogicalType = {
 		throw new TypeError(`Cannot convert ${typeof v} to REAL`);
 	},
 
-	compare: compareNumericWithNaN,
+	compare: compareNumericWithNulls,
 };
 
 /**
@@ -296,7 +275,7 @@ export const NUMERIC_TYPE: LogicalType = {
 		throw new TypeError(`Cannot convert ${typeof v} to NUMERIC`);
 	},
 
-	compare: compareNumericWithNaN,
+	compare: compareNumericWithNulls,
 };
 
 /**
@@ -478,7 +457,7 @@ function isSeekKeySpaceNumeric(type: DeepReadonly<LogicalType>): boolean {
  *    numbers through `BigInt(n)`, so `5`, `5.0` and `5n` all serialize to `n:5`;
  *  - the in-memory index/PK BTrees are ordered by the column type's own `compare`, and
  *    INTEGER / REAL / NUMERIC all rank a mixed `number`/`bigint` pair by true magnitude
- *    (`compareNumericValues`, above);
+ *    (`compareNumericTotal`, `util/comparison.ts`);
  *  - the persistent store's key bytes use a single numeric tag (`encodeNumeric`,
  *    `@quereus/store`'s `common/encoding.ts`) so integers and reals interleave by
  *    magnitude: `5n` and `5.0` encode identically, `9007199254740993n` and

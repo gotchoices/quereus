@@ -205,7 +205,7 @@ export function encodeCompositeKey(
 
 /**
  * Encode any numeric value — bigint (INTEGER) OR number (REAL) — into ONE
- * order-preserving key whose memcmp order matches `compareNumbers` (the
+ * order-preserving key whose memcmp order matches `compareNumericTotal` (the
  * in-memory NUMERIC comparator): every value orders by true magnitude across the
  * int/real boundary, with full int64 precision preserved even where a large
  * integer shares its nearest double with a neighbour.
@@ -218,7 +218,7 @@ export function encodeCompositeKey(
  * Primary 8 bytes: the sortable-double transform (IEEE-754 big-endian, all bits
  * flipped for negatives / sign bit only for non-negatives) of the nearest double
  * `p = Number(value)`. This alone orders every value correctly EXCEPT ties, and
- * preserves `-Inf < … < +Inf < NaN`. Two distinct finite doubles never share a
+ * preserves `NaN < -Inf < … < +Inf`. Two distinct finite doubles never share a
  * bit pattern, so the ONLY prefix collisions are among integers that round to the
  * same double (a contiguous run of int64s past 2^53).
  *
@@ -230,7 +230,8 @@ export function encodeCompositeKey(
  * ties with anything.
  *
  * `-0` is normalized to `+0` so `-0`, `+0`, and `0n` collide to one key
- * (`compareNumbers` treats them equal).
+ * (`compareNumericTotal` treats them equal); every NaN collapses to one key below
+ * `-Infinity` for the same reason (`compareNumericTotal` ranks NaN = NaN, lowest).
  */
 function encodeNumeric(value: number | bigint): Uint8Array {
   const buffer = new Uint8Array(NUMERIC_KEY_LENGTH);
@@ -262,11 +263,25 @@ function encodeNumeric(value: number | bigint): Uint8Array {
 /**
  * Write the 8-byte SORTABLE form of an IEEE-754 double at `offset`: big-endian bits,
  * all flipped when negative, sign bit only otherwise — so memcmp order over the 8
- * bytes is numeric order, with `-Inf < … < +Inf < NaN`. `-0` normalizes to `+0` so
+ * bytes is numeric order, with `NaN < -Inf < … < +Inf`. `-0` normalizes to `+0` so
  * the two zeros collide on one key. The primary body of {@link encodeNumeric}, and
  * the number-leaf body of json-key.ts's structural JSON encoding.
+ *
+ * NaN takes the all-zero pattern, which no non-NaN double reaches through the transform
+ * (its pre-flip form is `ffffffffffffffff`, itself a NaN) and which sorts strictly below
+ * `-Infinity`'s `000fffffffffffff`. Both properties are required: the engine's
+ * `compareNumericTotal` (`@quereus/quereus`'s `util/comparison.ts`) ranks NaN below every
+ * number and equal to itself, and a store-backed REAL primary key or index must sort by
+ * the same order or a range seek walks the wrong window. The branch also collapses
+ * negative-signed NaNs, which the bare transform would otherwise scatter mid-range.
+ * `decodeNumeric` needs no counterpart: the all-zero primary has its top bit clear, so it
+ * takes the `wasNegative` arm, flips back to `ffffffffffffffff`, and reads a NaN.
  */
 export function writeSortableDouble(buffer: Uint8Array, offset: number, value: number): void {
+  if (Number.isNaN(value)) {
+    buffer.fill(0, offset, offset + 8);
+    return;
+  }
   const normalized = Object.is(value, -0) ? 0 : value;
   const view = new DataView(buffer.buffer, buffer.byteOffset);
   view.setFloat64(offset, normalized, false); // big-endian

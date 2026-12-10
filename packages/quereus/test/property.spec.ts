@@ -790,7 +790,14 @@ describe('Property-Based Tests', () => {
 		const mixedValueArb = fc.oneof(
 			fc.constant(null as SqlValue),
 			fc.integer({ min: -1000, max: 1000 }) as fc.Arbitrary<SqlValue>,
-			fc.float({ min: -1000, max: 1000, noNaN: true, noDefaultInfinity: true }) as fc.Arbitrary<SqlValue>,
+			fc.float({ min: -1000, max: 1000 }) as fc.Arbitrary<SqlValue>,
+			// NaN and ±Infinity are deliberately in this domain: they are conforming REAL
+			// values with a defined total order (docs/types.md REAL — NaN lowest, NaN = NaN),
+			// and a comparator that reports NaN equal to every number violates transitivity
+			// outright. They are drawn as explicit constants rather than left to `fc.float`'s
+			// own NaN rate (~1 in 400 draws, which this 6-way `oneof` would thin to ~1 in
+			// 2400 — too rare to pin the property).
+			fc.constantFrom(NaN, Infinity, -Infinity) as fc.Arbitrary<SqlValue>,
 			fc.string({ minLength: 0, maxLength: 10 }) as fc.Arbitrary<SqlValue>,
 			fc.boolean() as fc.Arbitrary<SqlValue>
 		);
@@ -848,12 +855,19 @@ describe('Property-Based Tests', () => {
 		it('should roundtrip REAL values', async () => {
 			await db.exec('CREATE TABLE rt_real (id INTEGER PRIMARY KEY, v REAL) USING memory');
 
-			await fc.assert(fc.asyncProperty(fc.float({ noNaN: true, noDefaultInfinity: true }), async (val) => {
+			// Non-finites included: docs/types.md REAL admits NaN and ±Infinity as REAL
+			// values, so a REAL column must hand them back unchanged.
+			await fc.assert(fc.asyncProperty(fc.float(), async (val) => {
 				await db.exec('DELETE FROM rt_real');
 				const stmt = db.prepare('INSERT INTO rt_real (id, v) VALUES (1, ?)');
 				try { await stmt.run([val]); } finally { await stmt.finalize(); }
 
 				for await (const row of db.eval('SELECT v FROM rt_real')) {
+					// `equal` is `===`, which is false for NaN — assert NaN-ness directly.
+					if (Number.isNaN(val)) {
+						expect(row.v).to.satisfy(Number.isNaN, 'a NaN written to a REAL column must read back as NaN');
+						return;
+					}
 					// Account for -0 vs +0
 					if (val === 0 && row.v === 0) return;
 					expect(row.v).to.equal(val);

@@ -28,6 +28,12 @@ untyped expressions have no semantic-ordering type and keep storage-class +
 collation ordering (their declared `compare` reproduces exactly that ordering, which
 is why the flag — not mere presence of `compare` — gates routing).
 
+"Reproduces exactly" is a live constraint, not a formality: the NUMERIC arm therefore
+carries REAL's NaN rule (NaN lowest, NaN = NaN), so INTEGER/REAL/NUMERIC's `compare` and
+the untyped storage-class comparison both run the one `compareNumericTotal`
+(`util/comparison.ts`). Two copies of that ordering is how a NaN once compared one way
+through an index or primary-key comparator and another way through an operator or a scan.
+
 A sibling flag, `collationAware: true`, marks the types whose `compare` **applies the
 collation function it is handed** — TEXT and ANY. It drives the opposite decision
 from `semanticOrdering`: not "route comparisons through `compare`" but "key declared

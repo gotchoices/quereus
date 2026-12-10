@@ -220,20 +220,37 @@ export function getSqlDataTypeName(v: SqlValue): 'null' | 'integer' | 'real' | '
 }
 
 /**
- * Fast path comparison for two numbers (most common case).
- * @param a First number
- * @param b Second number
- * @returns -1 if a < b, 0 if a === b, 1 if a > b
+ * The engine's one numeric order, TOTAL over NaN: NaN sorts below every number and
+ * equals itself (`docs/types.md` REAL / NUMERIC). Mixed `number`/`bigint` pairs are
+ * ordered by exact mathematical value — JS relational operators compare the two
+ * representations directly, so no precision is lost past 2^53 (unlike routing the
+ * bigint side through `Number()`).
  *
- * NOTE: a NaN operand makes both relational tests false, so this reports 0 —
- * NaN compares "equal" to everything. Unreachable today: arithmetic maps
- * non-finite results to NULL (`runtime/emit/binary.ts`) and the affinity /
- * coercion paths reject NaN. If NaN ever becomes a storable value (e.g. a bound
- * parameter that skips affinity), sort order and `sqlValueIdentical` both break
- * here, not at the call sites.
+ * This is the NUMERIC storage-class arm of {@link compareSqlValuesFast} AND the body of
+ * `REAL_TYPE` / `NUMERIC_TYPE` / `INTEGER_TYPE`'s `compare` (`types/builtin-types.ts`).
+ * One function deliberately: REAL and NUMERIC declare no `semanticOrdering`, so
+ * `docs/types-ordering.md` requires their `compare` to reproduce the storage-class
+ * ordering exactly — two copies of this logic let a NaN order one way through an index
+ * or PK comparator and another through an operator or scan.
+ *
+ * Null handling is the caller's: `compareNulls` runs above this in the type layer, and
+ * {@link compareSqlValuesFast} ranks storage classes before it reaches this arm.
+ *
+ * NOTE: accepted tradeoff — a NaN bound to a parameter is NOT mapped to NULL (SQLite
+ * binds a NaN double as NULL). `docs/types.md` REAL makes NaN a REAL value with a
+ * defined order, `sum()` over plus/minus Infinity mints one from pure SQL anyway, and
+ * NULL-ing the bind would change what such a statement returns without fixing either.
+ * Revisit only if that section itself changes.
  */
-function compareNumbers(a: number | bigint, b: number | bigint): number {
-	return a < b ? -1 : a > b ? 1 : 0;
+export function compareNumericTotal(a: number | bigint, b: number | bigint): number {
+	if (a < b) return -1;
+	if (a > b) return 1;
+	// Neither test held: the values are equal, or an operand is NaN (both `<` and `>`
+	// are false for NaN). `isNaN` throws on a bigint, hence the `typeof` guard.
+	const aIsNaN = typeof a === 'number' && Number.isNaN(a);
+	const bIsNaN = typeof b === 'number' && Number.isNaN(b);
+	if (aIsNaN) return bIsNaN ? 0 : -1;
+	return bIsNaN ? 1 : 0;
 }
 
 /**
@@ -292,7 +309,7 @@ function compareSameType(a: SqlValue, b: SqlValue, storageClass: StorageClass, c
 			// Convert booleans to numbers inline for efficiency
 			const valA = typeof a === 'boolean' ? (a ? 1 : 0) : a as number | bigint;
 			const valB = typeof b === 'boolean' ? (b ? 1 : 0) : b as number | bigint;
-			return compareNumbers(valA, valB);
+			return compareNumericTotal(valA, valB);
 		}
 		case StorageClass.TEXT: {
 			return collationFunc(a as string, b as string);

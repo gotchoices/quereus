@@ -50,6 +50,59 @@ select cast(0.0 as real) = cast(-0.0 as real) as r;
 
 drop table b_real;
 
+-- NaN is a REAL value with a defined total order — lowest, and equal to itself
+-- (docs/types.md REAL). It is reachable from pure SQL: 1e309 is +Infinity, and sum()
+-- deliberately keeps non-finite contributions where binary + maps them to NULL
+-- (docs/functions.md), so summing +Infinity and -Infinity mints one. Regression for
+-- bug-bound-nan-parameter-reaches-comparisons-and-storage, where the untyped value
+-- comparator reported NaN equal to every number: DISTINCT lost rows, `=` matched
+-- unrelated values, and ORDER BY was non-transitive. Expectations carry ids, counts and
+-- typeof() only — expected rows are parsed as JSON, which has no NaN literal.
+
+-- `using memory` is deliberate, and the only non-default module choice in this file: a
+-- store-backed row loses every non-finite REAL on write (its JSON serialization has no
+-- marker for one, so NaN and ±Infinity both land as literal null — see
+-- bug-store-nonfinite-real-stored-as-null), which would make this block assert a value
+-- the store cannot yet hold. Drop the clause once that ticket lands. The store's own
+-- agreement with this ordering is covered at the byte level by @quereus/store's
+-- encoding tests ("mixed int/real sort order", and the NaN key test beside it).
+create table b_nan (id integer primary key, val real null, grp integer, unique (val, grp)) using memory;
+insert into b_nan select 1, sum(val), 10 from (select 1e309 as val union all select -1e309);
+insert into b_nan values (2, 1.5, 20), (3, 3.5, 30);
+
+-- The minted value is a non-null REAL, not NULL
+select typeof(val) as t, val is null as n from b_nan where id = 1;
+→ [{"t":"real","n":false}]
+
+-- NaN = NaN and NaN != every number, so it is one distinct value of three
+select count(distinct val) as c from b_nan;
+→ [{"c":3}]
+
+-- GROUP BY agrees with DISTINCT (they disagreed before: 1 group vs 3)
+select count(*) as c from (select val from b_nan group by val);
+→ [{"c":3}]
+
+-- NaN sorts below every number
+select id from b_nan order by val;
+→ [{"id":1},{"id":2},{"id":3}]
+
+-- Equality against a finite value matches only that row — scan ...
+select id from b_nan where val = 1.5 order by id;
+→ [{"id":2}]
+
+-- ... and the same predicate answered through the unique (val, grp) index
+select id from b_nan where val = 1.5 and grp = 20;
+→ [{"id":2}]
+
+-- Range predicates place NaN below every number, not alongside all of them
+select id from b_nan where val < 1.5 order by id;
+→ [{"id":1}]
+
+select id from b_nan where val >= 1.5 order by id;
+→ [{"id":2},{"id":3}]
+
+drop table b_nan;
+
 -- =============================================================================
 -- TEXT boundaries
 -- =============================================================================

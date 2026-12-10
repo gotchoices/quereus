@@ -1,6 +1,6 @@
 import type { SqlValue } from '../common/types.js';
 import { PhysicalType, type LogicalType, compareNulls } from './logical-type.js';
-import { BINARY_COLLATION } from '../util/comparison.js';
+import { BINARY_COLLATION, compareNumericTotal } from '../util/comparison.js';
 import { canonicalizeInteger } from '../util/numeric-canonical.js';
 import { Temporal } from 'temporal-polyfill';
 
@@ -306,15 +306,14 @@ export const TIMESTAMP_TYPE: LogicalType = {
 	// number/bigint by exact value, which is the predicate's requirement) rather
 	// than flipping `isNumeric`.
 	//
-	// Integer storage order IS the semantic order (no semanticOrdering flag).
-	// Mixed number/bigint compares by exact mathematical value under JS
-	// relational operators; validate admits only integers, so NaN never arrives.
+	// Integer storage order IS the semantic order (no semanticOrdering flag), so this
+	// runs the engine's shared numeric order: mixed number/bigint by exact mathematical
+	// value. Its NaN arm is inert here — validate admits only integers — but sharing one
+	// comparator is what keeps the typed and storage-class orderings from drifting apart.
 	compare: (a, b) => {
 		const nullCmp = compareNulls(a, b);
 		if (nullCmp !== undefined) return nullCmp;
-		const av = a as number | bigint;
-		const bv = b as number | bigint;
-		return av < bv ? -1 : av > bv ? 1 : 0;
+		return compareNumericTotal(a as number | bigint, b as number | bigint);
 	},
 
 	supportedCollations: [],

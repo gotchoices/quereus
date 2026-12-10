@@ -374,7 +374,11 @@ Planner conclusions read `nullable` alone; `declaredNotNull` keeps a declaration
   `bigint` operand is tolerated even though it is outside REAL's value space — the
   shared index/PK comparators hand through raw storage-class values, so a `real` column
   compared against an integer literal past 2^53 arrives as one — and is ordered by exact
-  mathematical value, not rounded through `Number()`
+  mathematical value, not rounded through `Number()`. The NaN rule is NOT exclusive to
+  the declared type: the engine's untyped / storage-class NUMERIC ordering
+  (`compareSqlValuesFast`) applies the same one, because both run the single
+  `compareNumericTotal` (`util/comparison.ts`) — see
+  [Semantic ordering](./types-ordering.md#semantic-ordering) for why they must agree
 - Collations: None
 
 **NUMERIC** (SQLite's NUMERIC affinity — integer if it fits, else real)
@@ -388,8 +392,10 @@ Planner conclusions read `nullable` alone; `declaredNotNull` keeps a declaration
   fractional spelling (`'9007199254740993.0'`) falls through to REAL and rounds, as in
   SQLite
 - Comparison: numeric ordering with REAL's NaN handling (NaN sorts smallest, NaN = NaN).
-  Mixed `number`/`bigint` pairs are ordered by exact mathematical value — REAL and NUMERIC
-  share one comparator (`compareNumericWithNaN`, `types/builtin-types.ts`)
+  Mixed `number`/`bigint` pairs are ordered by exact mathematical value — INTEGER, REAL and
+  NUMERIC share one comparator (`compareNumericWithNulls`, `types/builtin-types.ts`), whose
+  body is the same `compareNumericTotal` (`util/comparison.ts`) the untyped storage-class
+  ordering uses
 - Collations: None
 
 **BOOLEAN**
@@ -409,7 +415,7 @@ identity and must never disagree:
   numbers through `BigInt(n)`, so `5`, `5.0` and `5n` all serialize to `n:5`;
 - **the in-memory index and primary-key BTrees** — ordered by the column's declared
   logical type `compare`; `INTEGER`, `REAL` and `NUMERIC` all rank a mixed
-  `number`/`bigint` pair by exact magnitude (`compareNumericValues`);
+  `number`/`bigint` pair by exact magnitude (`compareNumericTotal`);
 - **the persistent store's key bytes** — `encodeNumeric` in
   `@quereus/store`'s `common/encoding.ts` uses a single numeric tag with an exact
   residual tie-break, so integers and reals interleave by magnitude: `5n` and `5.0`

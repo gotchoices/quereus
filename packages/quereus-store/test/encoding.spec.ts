@@ -82,10 +82,15 @@ describe('Key Encoding', () => {
     it('should preserve mixed int/real sort order across the type boundary', () => {
       // Regression for store-numeric-key-mixed-int-real-sort-order: whole numbers
       // (bigint-shaped) must NOT all sort before fractional ones. The encoded bytes
-      // must memcmp in the exact order compareNumbers gives. The old per-shape
+      // must memcmp in the exact order compareNumericTotal gives. The old per-shape
       // TYPE_INTEGER(0x01) < TYPE_REAL(0x02) tag put every integer below every real,
       // so 3n would have sorted below 2.5 — the silent-under-fetch bug.
-      const values: SqlValue[] = [-3.5, -3n, -2.5, 0n, 2.5, 3n, 3.5];
+      //
+      // The non-finites are at the ends the engine comparator puts them: NaN lowest
+      // (docs/types.md REAL), then -Infinity, then value order, then +Infinity. The
+      // bare sortable-double transform would place NaN ABOVE +Infinity, which is why
+      // writeSortableDouble branches it to a canonical all-zero key.
+      const values: SqlValue[] = [NaN, -Infinity, -3.5, -3n, -2.5, 0n, 2.5, 3n, 3.5, Infinity];
       const encoded = values.map(v => encodeValue(v));
       for (let i = 0; i < encoded.length - 1; i++) {
         expect(compareBytes(encoded[i], encoded[i + 1])).to.be.lessThan(
@@ -112,8 +117,23 @@ describe('Key Encoding', () => {
       }
     });
 
+    it('collapses every NaN to one key and roundtrips it as NaN', () => {
+      // "NaN = NaN" (docs/types.md REAL) requires ONE key per NaN, so a negative-signed
+      // NaN — which the bare transform would scatter mid-range — must collide with the
+      // canonical one. Mint the sign-flipped NaN through bytes; `-NaN` is not a literal.
+      const negNaN = new DataView(new ArrayBuffer(8));
+      negNaN.setBigUint64(0, 0xfff8000000000000n, false);
+      const nanValues = [NaN, Number.NaN, negNaN.getFloat64(0, false)];
+      const encoded = nanValues.map(v => encodeValue(v));
+      for (const e of encoded) {
+        expect(compareBytes(e, encoded[0])).to.equal(0, 'every NaN must share one key');
+      }
+      // `equal` is `===`, false for NaN — check NaN-ness.
+      expect(decodeValue(encoded[0]).value).to.satisfy(Number.isNaN);
+    });
+
     it('normalizes -0 so -0, +0 and 0n encode to the same key', () => {
-      // compareNumbers(-0, 0) === 0, so all three must collide to one byte key.
+      // compareNumericTotal(-0, 0) === 0, so all three must collide to one byte key.
       const negZero = encodeValue(-0);
       const posZero = encodeValue(0);
       const bigZero = encodeValue(0n);

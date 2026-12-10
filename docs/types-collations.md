@@ -20,7 +20,7 @@ const TEXT_TYPE: LogicalType = {
 const INTEGER_TYPE: LogicalType = {
   name: 'INTEGER',
   supportedCollations: undefined,  // No collations for numeric types
-  compare: (a, b) => compareNumbers(a, b),
+  compare: (a, b) => compareNumericTotal(a, b),
 };
 ```
 
