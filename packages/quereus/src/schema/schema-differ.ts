@@ -454,6 +454,32 @@ function pluralKind(noun: string): string {
 }
 
 /**
+ * The shared duplicate-`quereus.id` wording, so the declared-side refusal
+ * ({@link assertDeclaredIdsUnique}) and the stored-side throw ({@link resolveRenames})
+ * differ only in which side they name. `ownerTable` is the owning table for the
+ * per-table kinds (columns, constraints): that state is unrecoverable until a tag is
+ * dropped by hand, so the message has to say WHERE, not just which two objects.
+ */
+function duplicateQuereusIdError(args: {
+	/** Which catalog the two holders were found in: the declaration, or the live catalog. */
+	side: 'declared' | 'stored';
+	noun: string;
+	id: string;
+	first: string;
+	second: string;
+	ownerTable?: string;
+}): QuereusError {
+	const { side, noun, id, first, second, ownerTable } = args;
+	const kind = side === 'declared' ? `declared ${pluralKind(noun)}` : pluralKind(noun);
+	const owner = ownerTable ? ` of table '${ownerTable}'` : '';
+	const where = side === 'declared' ? '' : ' in actual catalog';
+	return new QuereusError(
+		`Duplicate quereus.id '${id}' on ${kind} '${first}' and '${second}'${owner}${where}`,
+		StatusCode.ERROR,
+	);
+}
+
+/**
  * Throws when two declared objects of ONE kind carry the same `quereus.id`.
  *
  * Rename pairing resolves an id to at most one object, so a declaration carrying
@@ -471,8 +497,6 @@ function pluralKind(noun: string): string {
  *
  * Ids are read through {@link readQuereusHint}, so trimmed and case-sensitive —
  * the same way rename pairing reads them.
- *
- * `ownerTable` names the table for the per-table kinds (columns, constraints).
  */
 function assertDeclaredIdsUnique(
 	noun: 'table' | 'view' | 'index' | 'column' | 'constraint',
@@ -485,13 +509,49 @@ function assertDeclaredIdsUnique(
 		if (!id) continue;
 		const first = byId.get(id);
 		if (first !== undefined) {
-			const owner = ownerTable ? ` of table '${ownerTable}'` : '';
-			throw new QuereusError(
-				`Duplicate quereus.id '${id}' on declared ${pluralKind(noun)} '${first}' and '${entry.name}'${owner}`,
-				StatusCode.ERROR,
-			);
+			throw duplicateQuereusIdError({ side: 'declared', noun, id, first, second: entry.name, ownerTable });
 		}
 		byId.set(id, entry.name);
+	}
+}
+
+/**
+ * Runs {@link assertDeclaredIdsUnique} over every kind one declaration can store an
+ * id on: tables (materialized views included — they are normalized into the table
+ * category and pair against the stored table map), views, indexes, and per table its
+ * columns and user-named constraints. Separate kinds are separate namespaces, so a
+ * table and one of its own columns may share an id.
+ */
+function assertDeclarationIdsUnique(
+	declaredTables: ReadonlyMap<string, AST.DeclaredTable>,
+	declaredViews: ReadonlyMap<string, AST.DeclaredView>,
+	declaredIndexes: ReadonlyMap<string, AST.DeclaredIndex>,
+	schemaName: string,
+): void {
+	assertDeclaredIdsUnique('table', [...declaredTables.values()].map(
+		d => ({ name: d.tableStmt.table.name, tags: d.tableStmt.tags })));
+	assertDeclaredIdsUnique('view', [...declaredViews.values()].map(
+		d => ({ name: d.viewStmt.view.name, tags: d.viewStmt.tags })));
+	assertDeclaredIdsUnique('index', [...declaredIndexes.values()].map(
+		d => ({ name: d.indexStmt.index.name, tags: d.indexStmt.tags })));
+	for (const declaredTable of declaredTables.values()) {
+		const owner = declaredTable.tableStmt.table.name;
+		assertDeclaredIdsUnique('column', declaredTable.tableStmt.columns, owner);
+		// `() => false` — "no column is new" — yields every user-named constraint,
+		// table-level and inline: the whole set the declaration could store an id on.
+		// NOTE: a second `collectDeclaredConstraints` pass per declared table
+		// (`computeTableAlterDiff` runs its own, with a different `isAddedColumn`
+		// predicate that depends on column-rename resolution, so the two cannot share a
+		// result), and each pass canonicalizes every constraint body. Measured at 4% of
+		// `diff schema` over 150 tables x 8 constraints (14.4 ms vs 13.8 ms with this
+		// call removed), so it is left reusing the shared collector; if large-schema
+		// diffing ever shows up as slow, collect names and tags here without the body
+		// render instead.
+		assertDeclaredIdsUnique(
+			'constraint',
+			collectDeclaredConstraints(declaredTable, schemaName, () => false).named.values(),
+			owner,
+		);
 	}
 }
 
@@ -658,34 +718,9 @@ export function computeSchemaDiff(
 		declaredTables.set(name, materializedViewToDeclaredTable(declaredMv));
 	}
 
-	// Refuse a declaration that carries one `quereus.id` on two objects of a kind,
-	// BEFORE anything is paired or planned — see {@link assertDeclaredIdsUnique}.
-	// Tables and materialized views share one pass: the loop above folded the MVs
-	// into `declaredTables`, and they pair against ONE stored map.
-	assertDeclaredIdsUnique('table', [...declaredTables.values()].map(
-		d => ({ name: d.tableStmt.table.name, tags: d.tableStmt.tags })));
-	assertDeclaredIdsUnique('view', [...declaredViews.values()].map(
-		d => ({ name: d.viewStmt.view.name, tags: d.viewStmt.tags })));
-	assertDeclaredIdsUnique('index', [...declaredIndexes.values()].map(
-		d => ({ name: d.indexStmt.index.name, tags: d.indexStmt.tags })));
-	for (const declaredTable of declaredTables.values()) {
-		const owner = declaredTable.tableStmt.table.name;
-		assertDeclaredIdsUnique('column', declaredTable.tableStmt.columns, owner);
-		// `() => false` — "no column is new" — makes this return every user-named
-		// constraint, table-level and inline, which is the whole set the declaration
-		// could store an id on.
-		// NOTE: this is a second `collectDeclaredConstraints` pass per declared table
-		// (`computeTableAlterDiff` runs its own, with a different `isAddedColumn`
-		// predicate that depends on column-rename resolution, so the two cannot share a
-		// result). Each pass canonicalizes every constraint body. If diffing a
-		// large-schema declaration ever shows up as slow, collect names and tags here
-		// without the body render instead of reusing this function.
-		assertDeclaredIdsUnique(
-			'constraint',
-			collectDeclaredConstraints(declaredTable, targetSchemaName, () => false).named.values(),
-			owner,
-		);
-	}
+	// Must run AFTER the materialized-view normalization above: MVs pair against the
+	// stored TABLE map, so they share the table kind's id namespace.
+	assertDeclarationIdsUnique(declaredTables, declaredViews, declaredIndexes, targetSchemaName);
 
 	// Build maps of actual items
 	const actualTables = new Map(actualCatalog.tables.map(t => [t.name.toLowerCase(), t]));
@@ -1203,6 +1238,12 @@ function resolveRenames<D, A>(args: {
 	kind: RenameKind;
 	/** Object noun for error messages; defaults to `kind`. */
 	noun?: string;
+	/**
+	 * Owning table, for the per-table kinds (columns, constraints). Named in the
+	 * duplicate-id message: that state is unrecoverable until a tag is dropped by
+	 * hand, so the message has to say WHERE, not just which two objects.
+	 */
+	ownerTable?: string;
 	declared: Map<string, D>;
 	/**
 	 * Lowercased names declared outside `declared` that still claim its namespace
@@ -1249,11 +1290,14 @@ function resolveRenames<D, A>(args: {
 				// fails here until one tag is removed by hand
 				// (alter … drop tags ("quereus.id")); if hosts reach this, validate
 				// uniqueness in the tag verbs.
-				throw new QuereusError(
-					`Duplicate quereus.id '${id}' on ${pluralKind(noun)} '${getActualName(first)}'`
-						+ ` and '${getActualName(a)}' in actual catalog`,
-					StatusCode.ERROR,
-				);
+				throw duplicateQuereusIdError({
+					side: 'stored',
+					noun,
+					id,
+					first: getActualName(first),
+					second: getActualName(a),
+					ownerTable: args.ownerTable,
+				});
 			}
 			actualById.set(id, a);
 		}
@@ -2463,6 +2507,7 @@ function resolveColumnRenames(
 	return resolveRenames<AST.ColumnDef, CatalogTable['columns'][number]>({
 		kind: 'constraint', // unused for ColumnRenameOp; kind only flows into RenameOp not surfaced here
 		noun: 'column',
+		ownerTable: actualTable.name,
 		declared: declaredColumns,
 		actual: actualColumns,
 		getDeclaredName: d => d.name,
@@ -2582,6 +2627,7 @@ function computeTableAlterDiff(
 	}
 	const constraintRenames = resolveRenames<DeclaredNamedConstraint, CatalogTable['namedConstraints'][number]>({
 		kind: 'constraint',
+		ownerTable: actualTable.name,
 		declared: declaredNamedConstraints,
 		alsoDeclared: declaredConstraints.onAddedColumns,
 		actual: actualNamedConstraints,

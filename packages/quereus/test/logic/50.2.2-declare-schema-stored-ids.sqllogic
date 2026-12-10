@@ -231,3 +231,72 @@ diff schema main;
 → []
 
 drop table dshare;
+
+-- ===================================
+-- 5. Every tagged kind stores a declared id
+-- ===================================
+
+-- The sites that can carry tags share ONE drift comparison, so this pins the class
+-- rather than one site at a time: declaring an id on an existing object of any kind
+-- emits exactly one statement for it, and the re-diff is empty. (The index site is the
+-- one kind left out — covering it would need `standalone-index-ddl`, whose directive is
+-- whole-file and would skip sections 1-4 on a backend without standalone index DDL.)
+
+declare schema main {
+	table k {
+		id integer primary key,
+		v integer null,
+		constraint ck check (v > 0)
+	}
+	view kv as select id from k
+	materialized view km as select id from k
+}
+
+apply schema main;
+
+-- run
+
+declare schema main {
+	table k {
+		id integer primary key,
+		v integer null with tags ("quereus.id" = 'C'),
+		constraint ck check (v > 0) with tags ("quereus.id" = 'K')
+	} with tags ("quereus.id" = 'T')
+	view kv as select id from k with tags ("quereus.id" = 'V')
+	materialized view km as select id from k with tags ("quereus.id" = 'M')
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "ALTER TABLE k SET TAGS (\"quereus.id\" = 'T')"}, {"ddl": "ALTER TABLE k ALTER COLUMN v SET TAGS (\"quereus.id\" = 'C')"}, {"ddl": "ALTER TABLE k ALTER CONSTRAINT ck SET TAGS (\"quereus.id\" = 'K')"}, {"ddl": "ALTER MATERIALIZED VIEW km SET TAGS (\"quereus.id\" = 'M')"}, {"ddl": "ALTER VIEW kv SET TAGS (\"quereus.id\" = 'V')"}]
+
+apply schema main;
+
+-- run
+
+diff schema main;
+→ []
+
+-- A materialized view renames by its stored id like a table does.
+declare schema main {
+	table k {
+		id integer primary key,
+		v integer null with tags ("quereus.id" = 'C'),
+		constraint ck check (v > 0) with tags ("quereus.id" = 'K')
+	} with tags ("quereus.id" = 'T')
+	view kv as select id from k with tags ("quereus.id" = 'V')
+	materialized view km2 as select id from k with tags ("quereus.id" = 'M')
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "ALTER TABLE km RENAME TO km2"}]
+
+apply schema main;
+
+-- run
+
+diff schema main;
+→ []
