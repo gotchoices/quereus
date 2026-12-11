@@ -87,18 +87,25 @@ export const LENS_BOUNDARY_ATTACHED_TAG = 'quereus.lens.boundary.attached';
 
 /**
  * Resolves, per logical column of a slot, the **basis relation that owns it** — the
- * member relation under a decomposition advertisement, or the slot's single basis
- * source for a non-decomposition lens. The per-op decomposition gate
+ * member relation when the body is the synthesized member join, else the relation
+ * the slot's own body reads the column from. The per-op decomposition gate
  * (`constraintsForOp` in `view-mutation-builder`) needs this to route a
  * lens-synthesized constraint onto the exact member op that owns each referenced
  * write-row column, instead of any sibling member op that merely shares the basis
  * column NAME (the bug this metadata fixes: two members both spelling their value
  * column `val`).
  *
- * Sourced from `slot.advertisement.storage.members` (each member's `relation` +
- * the `logicalColumn`s it backs) when a decomposition backs the table; else from
- * {@link resolveSlotBasisSource} (the single basis relation answers for every
- * column); else, for a user-written join body, from {@link joinBodyColumnOwners}.
+ * Sourced from `slot.decomposition.members` (each member's `relation` + the
+ * `logicalColumn`s it backs) only when the body IS the synthesized member join;
+ * else from {@link resolveSlotBasisSource} (the single basis relation answers for
+ * every column); else, for a user-written join body, from
+ * {@link joinBodyColumnOwners}. Member attribution is deliberately NOT taken from
+ * `slot.advertisement`, which a hand-authored override's slot also carries: that
+ * describes how the table is stored, not what the override's body reads, so
+ * attributing an override's columns to members would name relations no basis write
+ * of the statement targets — and the per-op gate would then drop every rule
+ * (docs/lens-constraints.md § Which member op a constraint rides).
+ *
  * Returns `undefined` for a column it cannot attribute (an EAV-pivot logical column,
  * a computed join-body column, an opaque slot) — the caller then omits the relation
  * metadata for that constraint, so the gate falls back to its bare-name path.
@@ -107,7 +114,7 @@ function makeOwningRelationResolver(
 	slot: LensSlot,
 	schemaManager: SchemaManager | undefined,
 ): (logicalColumn: string) => BasisRelationRef | undefined {
-	const members = slot.advertisement?.storage?.members;
+	const members = slot.decomposition?.members;
 	if (members && members.length > 0) {
 		const byLogical = new Map<string, BasisRelationRef>();
 		for (const m of members) {
@@ -446,11 +453,14 @@ export function collectLensRowLocalConstraints(ctx: PlanningContext, slot: LensS
 	const map = logicalToBasisColumnMap(slot);
 	const forwards = authoredForwardMap(slot);
 	const owningRelation = makeOwningRelationResolver(slot, ctx.schemaManager);
-	// Relation-qualify the rewrite ONLY on a multi-member decomposition, where the same
+	// Relation-qualify the rewrite ONLY on a multi-member decomposition *body*, where
+	// the member fan-out gives each member op its own write row and the same
 	// basis-column NAME can denote different physical columns on different members. A
-	// single-source lens (or a degenerate single-member decomposition) has no such ambiguity,
-	// so it keeps the `NEW` write-row correlation — no rewrite/behavior change there.
-	const members = slot.advertisement?.storage?.members;
+	// single-source lens, a degenerate single-member decomposition, and any
+	// hand-authored override — including one that joins the advertised members, which
+	// is written through the generic join path and has one write row per side — have no
+	// such ambiguity, so they keep the `NEW` write-row correlation.
+	const members = slot.decomposition?.members;
 	const relationQualify = !!members && members.length > 1;
 	const logicalTableName = slot.logicalTable.name;
 	const constraints: RowConstraintSchema[] = [];
@@ -683,7 +693,7 @@ export type LensLogicalRowAddress =
  * verdict.
  */
 function memberSharedKeyColumnResolver(slot: LensSlot): (rel: BasisRelationRef) => string | undefined {
-	const storage = slot.advertisement?.storage;
+	const storage = slot.decomposition;
 	if (!storage) return () => undefined;
 	// NOTE: keyed by `schema.table` because the caller only has a BasisRelationRef,
 	// not the member's relationId. Two members over the SAME basis relation would

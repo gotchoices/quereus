@@ -1,0 +1,146 @@
+-- A hand-authored lens override on a table that ALSO has a storage advertisement
+-- (docs/lens-constraints.md § Which member op a constraint rides).
+-- The advertisement says how the table is stored; the override says what the body
+-- reads. They need not agree, and the logical constraints are enforced on the body
+-- the override wrote — exactly as they are for a table nothing advertised.
+
+-- ===================================
+-- A. A full override over a table outside the advertised decomposition enforces
+--    the logical rules on its own body
+-- ===================================
+
+pragma foreign_keys = true;
+create table P (id integer primary key);
+-- The override's FROM: one ordinary table holding whole logical rows. It is NOT a
+-- member of the advertised decomposition below.
+create table Whole (id integer primary key, a integer null, b integer null);
+create table T_core (id integer primary key, a integer null) with tags (
+	"quereus.lens.decomp.logical.d1" = 'T',
+	"quereus.lens.decomp.role.d1" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d1" = 'T_core',
+	"quereus.lens.decomp.presence.d1" = 'mandatory',
+	"quereus.lens.decomp.keykind.d1" = 'logical-tuple',
+	"quereus.lens.decomp.key.d1" = 'id',
+	"quereus.lens.decomp.col.d1.id" = 'id',
+	"quereus.lens.decomp.col.d1.a" = 'a'
+);
+create table T_ext (id integer primary key, b integer) with tags (
+	"quereus.lens.decomp.logical.d1" = 'T',
+	"quereus.lens.decomp.role.d1" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d1" = 'T_core',
+	"quereus.lens.decomp.presence.d1" = 'optional',
+	"quereus.lens.decomp.keykind.d1" = 'logical-tuple',
+	"quereus.lens.decomp.key.d1" = 'id',
+	"quereus.lens.decomp.col.d1.b" = 'b'
+);
+
+-- run
+
+declare logical schema x {
+	table P { id integer primary key }
+	table T {
+		id integer primary key,
+		a integer null,
+		b integer null,
+		constraint la check (a < 1000),
+		constraint uq unique (b),
+		constraint fk foreign key (a) references P(id)
+	}
+}
+
+-- run
+
+declare lens for x over main { view T as select id, a, b from main.Whole }
+
+-- run
+
+apply schema x;
+
+-- run
+
+insert into x.P values (1);
+
+-- run
+
+insert into x.T (id, a, b) values (1, 5000, 1);
+-- error: CHECK constraint failed: lens:la
+
+insert into x.T (id, a, b) values (2, 99, 2);
+-- error: CHECK constraint failed: lens:fk:fk
+
+insert into x.T (id, a, b) values (3, 1, 3);
+
+-- run
+
+insert into x.T (id, a, b) values (4, 1, 3);
+-- error: CHECK constraint failed: lens:unique:uq
+
+update x.T set a = 7000 where id = 3;
+-- error: CHECK constraint failed: lens:la
+
+update x.T set a = 99 where id = 3;
+-- error: CHECK constraint failed: lens:fk:fk
+
+-- Only the one legal row reached the override's basis table.
+select id, a, b from main.Whole order by id;
+→ [{"id": 3, "a": 1, "b": 3}]
+
+-- ===================================
+-- B. An override joining the advertised members, with a logical check over the
+--    OPTIONAL member's column
+-- ===================================
+
+-- Its own decomposition id: one tag id names one decomposition across the whole
+-- basis schema, so reusing 'd1' here would conflict on the logical-table name.
+create table U_core (id integer primary key, a integer null) with tags (
+	"quereus.lens.decomp.logical.d2" = 'U',
+	"quereus.lens.decomp.role.d2" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d2" = 'U_core',
+	"quereus.lens.decomp.presence.d2" = 'mandatory',
+	"quereus.lens.decomp.keykind.d2" = 'logical-tuple',
+	"quereus.lens.decomp.key.d2" = 'id',
+	"quereus.lens.decomp.col.d2.id" = 'id',
+	"quereus.lens.decomp.col.d2.a" = 'a'
+);
+create table U_ext (id integer primary key, b integer) with tags (
+	"quereus.lens.decomp.logical.d2" = 'U',
+	"quereus.lens.decomp.role.d2" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d2" = 'U_core',
+	"quereus.lens.decomp.presence.d2" = 'optional',
+	"quereus.lens.decomp.keykind.d2" = 'logical-tuple',
+	"quereus.lens.decomp.key.d2" = 'id',
+	"quereus.lens.decomp.col.d2.b" = 'b'
+);
+
+-- run
+
+declare logical schema y {
+	table U {
+		id integer primary key,
+		a integer null,
+		b integer null,
+		constraint lb check (coalesce(b, -1) > 0)
+	}
+}
+
+-- run
+
+declare lens for y over main { view U as select c.id, c.a, e.b from main.U_core c left join main.U_ext e on e.id = c.id }
+
+-- run
+
+apply schema y;
+
+-- run
+
+insert into y.U (id, a, b) values (4, 1, 5);
+
+-- run
+
+select id, a, b from y.U order by id;
+→ [{"id": 4, "a": 1, "b": 5}]
+
+-- `b` NULL means the insert skips the outer-joined U_ext side entirely, so this is
+-- the row the absent-side envelope check guards — it must still see the rule.
+insert into y.U (id, a, b) values (1, 1, null);
+-- error: CHECK constraint failed: lens:lb

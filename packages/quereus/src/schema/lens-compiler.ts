@@ -112,10 +112,11 @@ export function deployLogicalSchema(
 		const override = overridesByTable.get(logicalTable.name.toLowerCase());
 
 		// Resolve (collect → select primary → validate) the advertisement BEFORE body
-		// compilation, so a malformed advertisement aborts the deploy atomically. The
-		// resolved advertisement is **stored** on the slot, not yet synthesized — the
-		// v1 name-match / override body producer below is unchanged by this ticket;
-		// `lens-multi-source-decomposition` reads the slot to build the n-way body.
+		// compilation, so a malformed advertisement aborts the deploy atomically. It
+		// describes how the table is STORED, which is not the same as the body this
+		// loop ends up compiling — only the `else if (advertisement)` branch below
+		// synthesizes the member join the advertisement describes, and only that branch
+		// records `decomposition` on the slot.
 		const { advertisement, auxiliaryAccess } = resolveAdvertisement(
 			allAdvertisements, logicalTable, basis, db, logicalSchemaName, override !== undefined,
 		);
@@ -123,13 +124,13 @@ export function deployLogicalSchema(
 		let compiledBody: AST.SelectStmt;
 		let provenance: LensColumnProvenance[];
 		let effectiveColumns: string[];
-		// Whether the body came from `compileDecompositionBody` (the synthesized
-		// n-way decomposition). Only that body actually carries the advertised
-		// `anchor ⋈ member` joins the existence-anchor IND describes, so it is the
-		// only body the IND injection may attach to (R2 gate below).
-		let fromDecomposition = false;
+		// The storage shape the compiled body actually IS — set only by the synthesized
+		// member-join branch below (`LensSlot.decomposition`). Every write-side and
+		// prover reader keys on it, and the existence-anchor IND injection (R2 gate
+		// below) attaches only where it is set.
+		let decomposition: StorageShape | undefined;
 		// The advertisement as stored on the slot. Cleared by the whole-row-relation
-		// branch below, which compiles a body the advertisement does not describe.
+		// branch below, which addresses the relation rather than the members.
 		let slotAdvertisement = advertisement;
 		const rowRelation = override ? undefined : advertisement?.storage?.rowRelation;
 		if (override) {
@@ -152,24 +153,22 @@ export function deployLogicalSchema(
 			compiledBody = compileWholeRowBody(logicalTable, logicalSchemaName, basis, rowRelation, db);
 			provenance = logicalTable.columns.map(c => ({ logicalColumn: c.name, source: 'default' as const }));
 			effectiveColumns = logicalTable.columns.map(c => c.name);
-			// Dropped from the slot deliberately: every reader of `slot.advertisement`
-			// takes it to mean "this slot's body IS the member join" — the write router
-			// (`decompositionStorage`), the lens-constraint member attribution and its
-			// deferred re-read hop (`planner/mutation/lens-enforcement.ts`), the surrogate
-			// member record in the deployment snapshot, the prover's optional-member
-			// nullability demotion, and `quereus_effective_lens`. A slot whose body is the
-			// relation but which still carried the advertisement would have its logical
-			// rules attributed to members and then dropped by the per-op gate.
+			// Dropped from the slot deliberately: introspection describes what the lens
+			// *addresses*, and this one addresses the relation, not the members — so
+			// `quereus_effective_lens` reports `advertised_member` / `advertisement_anchor`
+			// NULL for it (docs/lens-default-mapper.md § The whole-row relation). The
+			// write-side and prover readers need no help here: they key on
+			// `slot.decomposition`, which this branch also leaves unset.
 			slotAdvertisement = undefined;
 		} else if (advertisement) {
 			// A resolved primary-storage advertisement → synthesize the n-way `get`
 			// join body from the decomposition (docs/lens-default-mapper.md). Its
 			// provenance records the member each column is read from, as resolved there.
-			const decomposition = compileDecompositionBody(logicalTable, logicalSchemaName, basis, advertisement, db);
-			compiledBody = decomposition.body;
-			provenance = decomposition.provenance;
+			const synthesized = compileDecompositionBody(logicalTable, logicalSchemaName, basis, advertisement, db);
+			compiledBody = synthesized.body;
+			provenance = synthesized.provenance;
 			effectiveColumns = logicalTable.columns.map(c => c.name);
-			fromDecomposition = true;
+			decomposition = advertisement.storage;
 		} else {
 			compiledBody = compileDefaultBody(logicalTable, logicalSchemaName, basis.schema, basis.schemaName);
 			provenance = logicalTable.columns.map(c => ({ logicalColumn: c.name, source: 'default' as const }));
@@ -186,14 +185,14 @@ export function deployLogicalSchema(
 		// sound against a derived existence fact. See docs/lens-default-mapper.md § The module
 		// mapping advertisement and docs/optimizer-fd.md § Inclusion Dependency Tracking.
 		//
-		// Gated (R2) to the synthesized-decomposition body: only
-		// `compileDecompositionBody` emits the advertised `anchor ⋈ member` joins the
-		// IND describes. A full hand-authored override and the single-source default
-		// body carry no such join, so injecting there would describe joins absent from
-		// `compiledBody` — leave `injectedInds` undefined. (The future sparse-override
-		// gap-fill body — `lens-multi-source-decomposition` — will carry the joins too;
-		// extend the gate to it then.)
-		const injectedInds = fromDecomposition
+		// Gated (R2) to the synthesized-decomposition body — the one that records a
+		// `decomposition`: only `compileDecompositionBody` emits the advertised
+		// `anchor ⋈ member` joins the IND describes. A hand-authored override and the
+		// single-source default body carry no such join, so injecting there would
+		// describe joins absent from `compiledBody` — leave `injectedInds` undefined.
+		// (The future sparse-override gap-fill body — `lens-multi-source-decomposition`
+		// — will carry the joins too; extend the gate to it then.)
+		const injectedInds = decomposition
 			? computeExistenceAnchorInds(advertisement!, basis, db)
 			: [];
 
@@ -205,6 +204,7 @@ export function deployLogicalSchema(
 			columnProvenance: provenance,
 			attachedConstraints: buildLogicalConstraints(logicalTable),
 			advertisement: slotAdvertisement,
+			decomposition,
 			auxiliaryAccess,
 			injectedInds: injectedInds.length > 0 ? injectedInds : undefined,
 		};
@@ -571,10 +571,26 @@ function collectEqualityPairs(expr: AST.Expression): Array<[AST.ColumnExpr, AST.
 }
 
 /**
- * The basis-relation keys (`schema.table`, lowercased) of a slot's surrogate-keyed
- * decomposition members, or undefined when there is no advertisement / the shared
- * key is a logical-tuple. Lets the differ defer an unsound multi-member surrogate
- * split (see `docs/lens-default-mapper.md` — evaluate-once-and-thread).
+ * The basis-relation keys (`schema.table`, lowercased) of the surrogate-keyed
+ * decomposition members **this slot's body actually reads**, or undefined when
+ * nothing advertised the table, the shared key is a logical tuple, or the body reads
+ * no such member. Lets the differ defer an unsound multi-member surrogate split
+ * (see `docs/lens-default-mapper.md` — evaluate-once-and-thread).
+ *
+ * The synthesized member join reads every member by construction, so a slot with a
+ * {@link LensSlot.decomposition} records them all. Any other body is whatever its
+ * author wrote: a member counts only when the body names its relation as a table
+ * source somewhere ({@link forEachAstNode}, so a nested select counts too). The
+ * distinction matters outside this package — `@quereus/sync`'s
+ * `recordLensDeployment` folds these keys into the logical schema's directly-mapped
+ * set, which is what exempts a relation from retirement; recording a member an
+ * override never touches would exempt a relation the lens does not map.
+ *
+ * Deliberately NOT filtered through the snapshot's `relationBacking`: that keys a
+ * relation only when a projected column reads it directly, or a join-key equivalence
+ * ties it to a projected logical column — and a surrogate key is not a logical
+ * column. A body reading a member through a scalar subquery, or inner-joining one
+ * without projecting its columns, would be dropped although it reads it.
  */
 function deriveSurrogateMemberKeys(
 	slot: LensSlot,
@@ -582,11 +598,30 @@ function deriveSurrogateMemberKeys(
 ): ReadonlySet<string> | undefined {
 	const storage = slot.advertisement?.storage;
 	if (!storage || storage.sharedKey.kind !== 'surrogate') return undefined;
+	const bodyReads = slot.decomposition ? undefined : bodyTableSourceKeys(slot.compiledBody, basis.schemaName);
 	const keys = new Set<string>();
 	for (const m of storage.members) {
 		const schemaName = (m.relation.schema || basis.schemaName).toLowerCase();
-		keys.add(`${schemaName}.${m.relation.table.toLowerCase()}`);
+		const key = `${schemaName}.${m.relation.table.toLowerCase()}`;
+		if (bodyReads && !bodyReads.has(key)) continue;
+		keys.add(key);
 	}
+	return keys.size > 0 ? keys : undefined;
+}
+
+/**
+ * Every relation a body names as a `table` source, anywhere in it, keyed
+ * `schema.table` lowercased with an unqualified name resolved to the basis schema.
+ * A CTE name lands here too (it cannot be told from a basis table by shape alone);
+ * harmless for the one caller, which intersects the set with advertised members.
+ */
+function bodyTableSourceKeys(body: AST.SelectStmt, basisSchemaName: string): ReadonlySet<string> {
+	const keys = new Set<string>();
+	forEachAstNode(body, node => {
+		if (node.type !== 'table') return;
+		const { table } = node as unknown as AST.TableSource;
+		keys.add(`${(table.schema || basisSchemaName).toLowerCase()}.${table.name.toLowerCase()}`);
+	});
 	return keys;
 }
 
@@ -1797,12 +1832,14 @@ function gapFillError(
 //
 // The protocol seam: a virtual-table module advertises how a set of its basis
 // relations decomposes a logical table (columnar split / EAV / column-family /
-// nd-tree). This compiler **resolves** (collects + selects the single primary +
-// validates) and **stores** the advertisement on the lens slot; it does NOT
-// synthesize the n-way body — that is `lens-multi-source-decomposition`, which
-// reads `slot.advertisement`. Validation aborts the deploy atomically (before
-// any catalog mutation), aggregating every problem with a named site, matching
-// the contract `validateLensTags` already follows.
+// nd-tree). This code **resolves** (collects + selects the single primary +
+// validates) the advertisement and the compile loop stores it on the lens slot.
+// Storing it says only how the table is stored; whether the slot's BODY is the
+// synthesized member join is `LensSlot.decomposition`, which the compile loop sets
+// in that one branch and every write-side and prover reader keys on. Validation
+// aborts the deploy atomically (before any catalog mutation), aggregating every
+// problem with a named site, matching the contract `validateLensTags` already
+// follows.
 
 /**
  * Collects the mapping advertisements every module owning ≥1 table in `basis`

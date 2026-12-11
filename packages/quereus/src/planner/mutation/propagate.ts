@@ -181,24 +181,19 @@ export type MutationRequest =
  * The decomposition storage shape to fan a mutation out across, or `undefined`
  * when the target is not a decomposition-backed logical table.
  *
- * Gated to the **synthesized** get body: a `primary-storage` advertisement with
- * no `declare lens` override means the registered body is exactly the
- * `compileDecompositionBody` join (`schema/lens-compiler.ts`), so the
- * advertisement faithfully describes its members. A plain view / MV / name-match
- * lens has no slot or no storage advertisement ⇒ `undefined` (unchanged path); an
- * overridden lens carries a hand-authored body the advertisement does not
- * describe, so it stays on the generic path too.
- *
- * A logical table addressed through its advertisement's whole-row relation
- * (`StorageShape.rowRelation`) never reaches the fan-out either: the lens compiler
- * stores no advertisement on such a slot precisely because its body is a
- * single-table projection, not the member join. Its writes are ordinary DML on that
- * relation — see `docs/lens-default-mapper.md` § The whole-row relation.
+ * This is `LensSlot.decomposition` — set by the lens compiler exactly when the
+ * registered body IS the `compileDecompositionBody` member join, so the shape
+ * faithfully describes what the fan-out will write. Every other body stays on the
+ * generic path: a plain view / MV / name-match lens has no slot or no storage
+ * advertisement; a hand-authored override (full or sparse) carries whatever its
+ * author wrote, which the advertisement does not describe; and a logical table
+ * addressed through its advertisement's whole-row relation
+ * (`StorageShape.rowRelation`) is a single-table projection whose writes are
+ * ordinary DML on that relation — see `docs/lens-default-mapper.md` § The whole-row
+ * relation.
  */
 export function decompositionStorage(ctx: PlanningContext, view: MutableViewLike): StorageShape | undefined {
-	const slot = ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name);
-	if (!slot || slot.override || slot.advertisement?.role !== 'primary-storage') return undefined;
-	return slot.advertisement.storage;
+	return ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name)?.decomposition;
 }
 
 /** Resolve the base table named by a rewritten base-table DML statement. */

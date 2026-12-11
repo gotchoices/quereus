@@ -639,13 +639,14 @@ function buildNullabilityDemotion(ctx: ProveContext): (outputIndex: number) => b
  * `presence: 'optional'`. The outer join that member rides is then the only source
  * of a NULL there — the absence the advertisement declares. The member and column
  * come from the slot's provenance (`advertisedBy` / `memberColumn`, recorded by the
- * compiler's resolution of the body, never set for an override); the basis
- * column's declaration is read now, so a re-prove after `drop not null` stops
- * demoting.
+ * compiler's resolution of the body, never set for an override) and the shape from
+ * `slot.decomposition`, set only for that body — so an override gets no demotion
+ * from either half; the basis column's declaration is read now, so a re-prove after
+ * `drop not null` stops demoting.
  */
 function readsNotNullColumnOfOptionalMember(ctx: ProveContext, outputIndex: number): boolean {
 	const read = ctx.slot.columnProvenance[outputIndex];
-	const storage = ctx.slot.advertisement?.storage;
+	const storage = ctx.slot.decomposition;
 	if (read?.memberColumn === undefined || !storage) return false;
 	const member = storage.members.find(m => m.relationId === read.advertisedBy);
 	if (!member || member.relationId === storage.anchorRelationId || member.attributePivot || member.presence !== 'optional') {

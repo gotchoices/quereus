@@ -6,7 +6,7 @@ import type {
 	ForeignKeyConstraintSchema,
 	PrimaryKeyColumnDefinition,
 } from './table.js';
-import type { MappingAdvertisement } from '../vtab/mapping-advertisement.js';
+import type { MappingAdvertisement, StorageShape } from '../vtab/mapping-advertisement.js';
 import type { ConstraintObligation, LensBasisSnapshot } from './lens-prover.js';
 import type { InclusionDependency } from '../planner/nodes/plan-node.js';
 
@@ -143,15 +143,32 @@ export interface LensSlot {
 	 */
 	provedAgainst?: LensBasisSnapshot;
 	/**
-	 * The resolved primary-storage advertisement, when a module advertised a
-	 * decomposition for this logical table (see {@link MappingAdvertisement}).
-	 * Resolved + validated by the lens compiler's `resolveAdvertisement` and stored
-	 * here; consumed by `lens-multi-source-decomposition` to synthesize the n-way
-	 * `get` join + `put` fan-out. `undefined` ⇒ name-match / single-source (the v1
-	 * path). NOTE: this ticket **stores** the advertisement; the v1 body producer
-	 * (name-match / override) is unchanged — synthesis lands in the follow-up.
+	 * The primary-storage advertisement resolved for this logical table — what the
+	 * storage module (or the `quereus.lens.decomp.*` basis tags) says about how the
+	 * table is stored, *whatever body the lens ended up with*. Resolved + validated
+	 * by the lens compiler's `resolveAdvertisement`. `undefined` ⇒ nothing advertised
+	 * this table, or the body addresses the advertisement's whole-row relation (see
+	 * `docs/lens-default-mapper.md` § The whole-row relation).
+	 *
+	 * Read at compile time (a sparse override's gap-fill and its conflict check,
+	 * {@link ./lens-compiler.ts}), to classify the advertised members in the
+	 * deployment snapshot (`deriveSurrogateMemberKeys`), and for introspection
+	 * (`quereus_effective_lens`'s `advertised_member` / `advertisement_anchor`).
+	 * Nothing that plans a write or proves the slot may read it for the **shape of
+	 * the body**: an override's body is whatever the author wrote, and the
+	 * advertisement does not describe it. That is {@link decomposition}.
 	 */
 	advertisement?: MappingAdvertisement;
+	/**
+	 * The storage shape of the synthesized member join, set exactly when
+	 * {@link compiledBody} is the body `compileDecompositionBody` built from the
+	 * primary-storage advertisement (so: an advertisement, and no override).
+	 * Undefined for every other body — full and sparse overrides, the name-matched
+	 * default, and a table addressed through its whole-row relation. Everything that
+	 * plans a write or proves the slot reads the body's shape from here, never from
+	 * {@link advertisement}.
+	 */
+	readonly decomposition?: StorageShape;
 	/**
 	 * Auxiliary access-path advertisements for this logical table (nd-tree, vector,
 	 * covering structures). Stored here; consumed by the read-path planner consumer
@@ -174,12 +191,13 @@ export interface LensSlot {
 	 * guarantees member→anchor referential integrity). Threads the mandatory-existence
 	 * fact to the prover via the slot rather than seeding it at the member scan (which
 	 * would not reach the prover — the body is planned before the slot is committed).
-	 * Only computed for the synthesized-decomposition body (not a full hand-authored
-	 * override or the single-source default body). See docs/lens-default-mapper.md § The module
+	 * Only computed for the synthesized-decomposition body — the slots that carry a
+	 * {@link decomposition} — never for a hand-authored override or the single-source
+	 * default body. See docs/lens-default-mapper.md § The module
 	 * mapping advertisement and docs/optimizer-fd.md § Inclusion Dependency Tracking
-	 * (Wave 3). Absent when no advertisement backs the table, the body is not the
-	 * synthesized decomposition, or the decomposition has only optional members / an
-	 * empty (singleton) key.
+	 * (Wave 3). Absent when the slot carries no {@link decomposition} (nothing
+	 * advertised the table, or the body is not the synthesized member join), or the
+	 * decomposition has only optional members / an empty (singleton) key.
 	 */
 	readonly injectedInds?: ReadonlyArray<InclusionDependency>;
 }

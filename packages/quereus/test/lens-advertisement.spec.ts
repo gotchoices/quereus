@@ -6,11 +6,14 @@
  * exposes via `getMappingAdvertisements`, the `quereus.lens.decomp.*` reserved-tag
  * vocabulary + `buildAdvertisementsFromTags` builder the generic memory module
  * returns, and the lens-compiler **resolution + validation + slot storage +
- * introspection** seam (`resolveAdvertisement`). This ticket STORES the resolved
- * advertisement; the n-way join synthesis + put fan-out that consume it land in
- * `lens-multi-source-decomposition`, so the v1 name-match / override body
- * producer is unchanged — these tests provide name-match backing (or an override)
- * for the body and assert the advertisement is resolved + stored alongside it.
+ * introspection** seam (`resolveAdvertisement`), then the n-way get synthesis and
+ * put fan-out the stored advertisement drives.
+ *
+ * Storing an advertisement says how the table is STORED, which is not the same as
+ * what the slot's body reads: an override's slot carries the advertisement too, and
+ * its body is whatever the author wrote. `LensSlot.decomposition` is the field that
+ * says the body IS the synthesized member join, and the assertions here distinguish
+ * the two.
  */
 
 import { expect } from 'chai';
@@ -123,6 +126,7 @@ describe('lens advertisement: resolution + storage', () => {
 			expect(slot.advertisement!.id).to.equal('T_core');
 			expect(slot.advertisement!.role).to.equal('primary-storage');
 			expect(slot.advertisement!.storage!.members.length).to.equal(3);
+			expect(slot.decomposition, 'the synthesized member join records its shape').to.equal(slot.advertisement!.storage);
 
 			expect(slot.auxiliaryAccess, 'auxiliary advertisement stored').to.not.be.undefined;
 			expect(slot.auxiliaryAccess!.length).to.equal(1);
@@ -308,6 +312,7 @@ describe('lens advertisement: override composition', () => {
 			const slot = db.schemaManager.getSchema('x')!.getLensSlot('T')!;
 			expect(slot.advertisement, 'advertisement still stored under an override').to.not.be.undefined;
 			expect(slot.advertisement!.id).to.equal('T_core');
+			expect(slot.decomposition, 'an override body is not the member join').to.be.undefined;
 
 			const prov = await rows(db, "select logical_column, source, advertised_member from quereus_effective_lens('x', 'T') order by logical_column");
 			expect(prov).to.deep.equal([
@@ -352,7 +357,77 @@ describe('lens advertisement: override composition', () => {
 			await db.close();
 		}
 	});
+
+	// The deployment snapshot's `surrogateMemberKeys` is read outside this package:
+	// `@quereus/sync`'s `recordLensDeployment` folds it into the logical schema's
+	// directly-mapped set, which exempts a relation from retirement. For an override
+	// the set is derived from the relations the authored BODY names, so these two
+	// cases pin the derivation's edges — the one that must record nothing, and the one
+	// that would be wrongly dropped if it were ever filtered through the snapshot's
+	// `relationBacking` (which keys only projected columns and join-key equivalences).
+	for (const probe of [
+		{
+			name: 'a full override over an unrelated table records no surrogate member',
+			body: 'select id, a, b from main.Whole',
+			expected: undefined as ReadonlyArray<string> | undefined,
+		},
+		{
+			name: 'an override reading a member only through a scalar subquery still records it',
+			body: 'select c.id, c.a, (select e.b from main.T_ext e where e.rowId = c.rowId) as b from main.T_core c',
+			expected: ['main.t_core', 'main.t_ext'],
+		},
+	]) {
+		it(probe.name, async () => {
+			const db = new Database();
+			try {
+				await db.exec('pragma nondeterministic_schema = true');
+				await db.exec('create table Whole (id integer primary key, a integer null, b integer null)');
+				await db.exec(SURROGATE_SPLIT_ANCHOR_SQL);
+				await db.exec(SURROGATE_SPLIT_MEMBER_SQL);
+				await db.exec('declare logical schema x { table T { id integer primary key, a integer null, b integer null } }');
+				await db.exec(`declare lens for x over main { view T as ${probe.body} }`);
+				await db.exec('apply schema x');
+
+				const snapshot = db.declaredSchemaManager.getDeployedLensSnapshots('x')?.current?.tables.get('t');
+				const keys = snapshot?.surrogateMemberKeys;
+				expect(keys === undefined ? undefined : [...keys].sort()).to.deep.equal(probe.expected);
+			} finally {
+				await db.close();
+			}
+		});
+	}
 });
+
+/**
+ * A surrogate-keyed two-member split declared with `quereus.lens.decomp.*` tags on
+ * ordinary memory tables: the anchor mints its own `rowId`, the optional member
+ * shares it. Surrogate (not logical-tuple) because `surrogateMemberKeys` is only
+ * derived for that shared-key kind.
+ */
+const SURROGATE_SPLIT_ANCHOR_SQL = `create table T_core (
+	rowId integer primary key default ((select coalesce(max(rowId), 0) from T_core) + mutation_ordinal()),
+	id integer unique,
+	a integer null
+) with tags (
+	"quereus.lens.decomp.logical.d1" = 'T',
+	"quereus.lens.decomp.role.d1" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d1" = 'T_core',
+	"quereus.lens.decomp.presence.d1" = 'mandatory',
+	"quereus.lens.decomp.keykind.d1" = 'surrogate',
+	"quereus.lens.decomp.key.d1" = 'rowId',
+	"quereus.lens.decomp.col.d1.id" = 'id',
+	"quereus.lens.decomp.col.d1.a" = 'a'
+)`;
+
+const SURROGATE_SPLIT_MEMBER_SQL = `create table T_ext (rowId integer primary key, b integer null) with tags (
+	"quereus.lens.decomp.logical.d1" = 'T',
+	"quereus.lens.decomp.role.d1" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d1" = 'T_core',
+	"quereus.lens.decomp.presence.d1" = 'optional',
+	"quereus.lens.decomp.keykind.d1" = 'surrogate',
+	"quereus.lens.decomp.key.d1" = 'rowId',
+	"quereus.lens.decomp.col.d1.b" = 'b'
+)`;
 
 describe('lens advertisement: tag builder (buildAdvertisementsFromTags via memory module)', () => {
 	it('assembles an advertisement from quereus.lens.decomp.* tags on basis tables', async () => {
