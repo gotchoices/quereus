@@ -803,11 +803,16 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 				flatRow,
 				validation.metadata,
 				checkEvaluators,
-				// NOTE: `plan.onConflict` is undefined on every path reachable today —
-				// the parser rejects `insert or ... on conflict ...` outright and no
-				// synthesized statement sets both — so this is behaviorally identical to
-				// passing undefined. Threaded anyway so the arm stays honest if that
-				// guard is ever relaxed; do not read it as live behavior.
+				// The parser rejects `insert or ... on conflict ...` outright, so an AUTHORED
+				// upsert always arrives with this undefined (per-constraint declared actions
+				// then apply to the composed row). One synthesized statement sets both: a
+				// decomposition UPDATE fan-out's materializing member insert carries its
+				// `on conflict (<memberKey>) do update` clause AND an explicit ABORT, so no
+				// member constraint's declared action can resolve for one basis row of a
+				// logical row spread over several (`forcedMemberOnConflict` in
+				// planner/building/view-mutation-builder.ts). ABORT here means a violation on
+				// the composed row raises instead of being skipped by a declared IGNORE or
+				// patched by a declared NOT NULL REPLACE default.
 				plan.onConflict,
 				notNullDefaults,
 				contextRow,

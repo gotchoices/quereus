@@ -236,6 +236,70 @@ insert into sb_id (value) values (1);
 select value from sb_id order by value;
 → [{"value": 1}, {"value": 2}, {"value": 4}]
 
+-- The forced ABORT overrides EVERY member constraint class, including the one declared action
+-- that orphans nothing: `not null on conflict replace` substituting the column's own DEFAULT.
+-- That substitution is row-local and yields a complete logical row, so refusing it is
+-- collateral — kept because the write path has no per-constraint override channel (the
+-- accepted-tradeoff NOTE at `memberOnConflict` in view-mutation-builder.ts). Pinned here so the
+-- behaviour is a decision rather than a surprise.
+
+create table sn_core (
+	id integer primary key,
+	v integer not null on conflict replace default 99
+) with tags (
+	"quereus.lens.decomp.logical.dn" = 'tn',
+	"quereus.lens.decomp.role.dn" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dn" = 'sn_core',
+	"quereus.lens.decomp.presence.dn" = 'mandatory',
+	"quereus.lens.decomp.keykind.dn" = 'logical-tuple',
+	"quereus.lens.decomp.key.dn" = 'id',
+	"quereus.lens.decomp.col.dn.id" = 'id',
+	"quereus.lens.decomp.col.dn.v" = 'v'
+);
+
+create table sn_opt (id integer primary key, w text null) with tags (
+	"quereus.lens.decomp.logical.dn" = 'tn',
+	"quereus.lens.decomp.role.dn" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dn" = 'sn_core',
+	"quereus.lens.decomp.presence.dn" = 'optional',
+	"quereus.lens.decomp.keykind.dn" = 'logical-tuple',
+	"quereus.lens.decomp.key.dn" = 'id',
+	"quereus.lens.decomp.col.dn.w" = 'w'
+);
+
+-- run
+
+declare logical schema appn {
+	table tn {
+		id integer primary key,
+		v integer null,
+		w text null
+	}
+}
+
+-- run
+
+apply schema appn;
+
+-- run
+
+-- A write through the logical table raises instead of storing the DEFAULT.
+insert into appn.tn values (1, null, 'x');
+-- error: not null constraint failed
+
+select id, v from sn_core order by id;
+→ []
+select id, w from sn_opt order by id;
+→ []
+
+-- The declaration still substitutes for a write made DIRECTLY to the member table.
+insert into sn_core (id, v) values (1, null);
+
+-- run
+
+select id, v from sn_core order by id;
+→ [{"id": 1, "v": 99}]
+
 -- ===================================
 -- C. The UPDATE fan-out's materializing member insert carries a synthesized
 --    `on conflict (<key>) do nothing` / `do update` clause. A conflict action declared on

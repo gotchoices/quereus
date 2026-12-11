@@ -1,0 +1,64 @@
+description: A write through an application-schema table stored as several underlying tables used to apply "insert or ignore", "insert or replace", "insert or fail", an upsert clause, or a conflict rule declared on one of those underlying tables to one underlying table at a time, leaving orphaned or half-written rows; those statements are now refused when planned, and every underlying write runs so that any conflict raises and undoes the whole statement.
+files:
+  - packages/quereus/src/planner/building/view-mutation-builder.ts   # `fansOutAcrossMembers`, `rejectConflictResolutionOnMemberFanOut`, the insert-dispatch reorder in `buildViewMutation`, `forcedMemberOnConflict`, `memberOnConflict`, `buildBaseOp`'s `forcedOnConflict`
+  - packages/quereus/src/planner/building/update.ts                  # `buildUpdateStmt`'s 5th param `onConflict`, threaded to the FK batchability gate, `displacesRows`, both `ConstraintCheckNode`s, both `DmlExecutorNode`s and `updateWriteSite`
+  - packages/quereus/src/planner/mutation/mutation-diagnostic.ts     # reason `'decomposition-conflict-resolution'`
+  - packages/quereus/src/parser/ast.ts                               # `InsertStmt.onConflict` / `upsertClauses`: mutually exclusive in SQL text only
+  - packages/quereus/src/runtime/emit/dml-executor.ts                # the do-update arm's `plan.onConflict` comment (review)
+  - packages/quereus/test/logic/51.1-lens-decomposition-conflict-clauses.sqllogic   # sections A–G; § B extended in review
+  - packages/quereus/test/lens-put-fanout.spec.ts, packages/quereus/test/lens-row-local-null-write.spec.ts  # five tests flipped
+  - docs/lens-default-mapper.md, docs/lens-constraints.md, docs/view-updateability.md, docs/sql-dml.md, docs/runtime-dml.md
+----
+
+# What shipped
+
+A logical (lens) table can be stored as a **decomposition**: several basis tables (members) sharing a key, one of them the existence anchor. A write through it fans out one member basis table at a time, each over every row of the statement before the next member starts, so no member can see another member's per-row conflict verdict. Conflict resolution therefore landed on one member's part of a logical row and left the rest written or orphaned.
+
+Two planner mechanisms close it (`ticket(implement): bug-decomposition-conflict-clause-orphans-member-rows`):
+
+1. **A plan-time gate.** `rejectConflictResolutionOnMemberFanOut` — the first statement of `buildDecompositionInsert` — refuses any `upsertClauses` on *every* decomposition (the clause is never carried onto the member insert, so it was silently dropped and the conflict raised a raw basis UNIQUE error), and refuses `or ignore` / `or replace` / `or fail` whenever `fansOutAcrossMembers(storage)` holds (more than one member, or an EAV pivot member). `or abort`, `or rollback` and no clause pass — each undoes the whole statement, which *is* the logical row's verdict. Decided on the storage shape, not on the ops a statement happens to plan. The decomposition-insert dispatch moved above `rejectUpsertOnCommitTimeSetLevelKey` so a decomposition insert has exactly one upsert refusal, with the accurate message.
+2. **Every member write of a fan-out is issued with an explicit ABORT**, which is what overrides a member table's own declared action (`pickAction` is `stmtOR ?? constraintDefault ?? ABORT`). On INSERT via `memberOnConflict`; on UPDATE via `buildBaseOp`'s new `forcedOnConflict`, which joins rather than replaces the fan-out's synthesized `on conflict (<memberKey>) do …` clause, and threads into `buildUpdateStmt`'s new `onConflict` parameter for update ops.
+
+A conflict action declared on the **logical** table needed no code change: a `replace` / `ignore` on a non-empty logical key over a decomposition is already refused at `apply schema`, and every form that survives deploy acts as ABORT.
+
+# Review findings
+
+Reviewed the implement diff first, then the handoff. Checked: the dispatch reorder's effect on every other insert path; the full set of consumers of a statement conflict action (`pickAction`, `selectSavepointMode`, `conflictAdmitsStatementEndFkWork`, `getBatchableRestrictFks` / `getBatchableFkActions`, `insertBreakableForeignKeys` / `displacesRows`, `UpdateArgs.onConflict` into the module, the envelope row-check seam); whether a decomposition DELETE or a set-op write can reach a member write without the forced action; whether the gate can be bypassed by another route into a decomposition-backed insert; and every doc the change touches or should have touched.
+
+**Verified sound, no change needed.** The forced ABORT reaches the storage module (`UpdateArgs.onConflict` is `plan.onConflict` on both the insert and update paths), so a member's declared UNIQUE/PK action genuinely cannot resolve — confirmed by probing a two-member decomposition whose anchor declares `unique on conflict replace`: a plain insert of a duplicate now raises `UNIQUE constraint failed` where it used to evict the anchor row and orphan the sibling. `conflictAdmitsStatementEndFkWork` treats ABORT and `undefined` identically, so the FK batchability gate is unchanged and plan and runtime still agree. `selectSavepointMode` drops from `statementAndRow` to `statement` for a member declaring `on conflict fail` — correct, since the forced ABORT means FAIL can no longer apply, so the row savepoint has nothing to keep. A decomposition DELETE lowers to delete ops only (`decomposeDelete`), so the update path's `req.op === 'update'` scoping leaves no gap. `displacesRows` going false for a member declaring REPLACE follows from `pickAction` rather than from judgement, so the handoff's "reasoned, not pinned" note needs no test — nothing can displace under ABORT, and a test would assert an unreachable path.
+
+**The handoff's open question on the logical-key path: claim holds, but by a different route than it says.** `rejectBasisGovernedConflictAction` fires only when the logical and basis actions *differ* ("declare the matching action on the basis key and it is honored for free" is its documented remedy), which over a decomposition would now be false — the forced ABORT overrides the basis key too. Probed all four combinations: a separate, stronger deploy rejecter fires first for any multi-source or decomposition body ("its body has no single-source basis-column mapping"), so a logical `replace` / `ignore` is refused whatever the basis key declares. No gap, and no ticket.
+
+**One real behavior change the diff did not intend, and nothing recorded — fixed by recording it.** A statement-level action is the only override channel the write path has, so the forced ABORT overrides *every* member constraint class. For the classes that resolve across member boundaries that is exactly the point. One class carried no such hazard: a member column's `not null on conflict replace` substituting its own DEFAULT for a NULL — the only REPLACE that recovers rather than evicts, and entirely row-local, producing a complete logical row. Confirmed by probe (a mandatory member with `v integer not null on conflict replace default 99` under a nullable logical column, built both with and without the mechanism): the write stored `v = 99` before and now raises `NOT NULL constraint failed`. Disposition — an accepted-tradeoff `NOTE:` at `memberOnConflict` in `view-mutation-builder.ts` (cross-referenced from `forcedMemberOnConflict`) stating what was swept up, why it is kept (narrowing needs the per-statement, per-*constraint* override channel `docs/lens-constraints.md` § Current limitations already names as missing) and the revisit condition; a sentence in `docs/lens-default-mapper.md` § Current limitations on the bullet that already covers member-declared actions; and one case in § B of the sqllogic file pinning both halves (refused through the logical table, still substituting for a direct write to the member table). Not a ticket: the fix is a capability already tracked, and the same statement spelled `insert or abort` always behaved this way.
+
+**Two stale comments the diff falsified — fixed inline.**
+- `dml-executor.ts`, the do-update arm's row validation: the `NOTE:` asserted `plan.onConflict` is undefined on every reachable path because "no synthesized statement sets both", and told the reader not to treat it as live behavior. The diff's `buildBaseOp` is exactly such a statement — the decomposition UPDATE fan-out's materializing member insert carries both its `do update` clause and ABORT. Rewritten to say which path sets it and what ABORT means there.
+- `docs/runtime-dml.md` § batched FK actions: "UPDATE and DELETE have no `or` clause today, so this guards lowered or future shapes". An authored one still has none, but the lowered fan-out now supplies ABORT. Rewritten, noting that it admits batching exactly as the default does.
+
+**Tests.** The implementer's seven sqllogic sections were read as code under review, not as a floor. None restates the implementation or verifies a mock; each pins SQL-surface behaviour on a distinct storage shape whose reachability through the gate differs (surrogate split, member-declared actions, UPDATE materialization against a member key that declares one, singleton empty key, single-member, no-basis-UNIQUE key, EAV pivot), so none was cut. Sections A and D do repeat the same upsert-form refusals on different shapes, which is mild redundancy rather than a cost worth the churn of trimming. One case added, for the contract above — the only thing the diff changed that nothing verified. Re-confirmed the file is load-bearing by neutralizing `memberOnConflict` in the working tree and re-running (fails at § B line 195), then restoring.
+
+**Tripwires.** None new. The handoff's own two conditional notes are already parked at their sites: the `NOTE:` at `buildDecompositionInsert` saying the gate guards only that route, and the `fansOutAcrossMembers` docstring explaining why the `attributePivot` arm is kept though `members.length > 1` fires first on every pivot shape expressible today — confirmed deliberate, not dead code, and left alone.
+
+**Considered and declined, no action.** `buildUpdateStmt`'s fifth positional parameter (three of five optional, ~15 call sites, one non-default caller): `buildInsertStmt` has the same arity and shape, so an options object on one of the pair would cost consistency across the whole builder family for no present benefit. The handoff's product question — whether the gate should be narrowed to spare the conflict classes the envelope row-check *could* resolve whole-row (a row-local logical CHECK, the synthesized not-null skip) — is answered by keeping the coarse gate: the same clause reaches each member's own constraints in the same statement, and no plan-time message can tell a user a clause covers one constraint class on a table and not another. The scope is now stated at the site rather than only in the handoff. `const clause = \`or ${ConflictResolution[onConflict].toLowerCase()}\`` is now a fifth copy of a one-line idiom; extracting it is a repo-wide change with no bearing on this ticket.
+
+**Source hygiene.** `view-mutation-builder.ts` is 1,987 lines (`wc -l`, 2026-12-10), up from 1,860 at its last measurement; the dated entry in `tickets/backlog/debt-oversized-source-files.md` was updated rather than a new ticket filed, per that ticket already owning the theme. The new comments state constraints and consequences rather than narrating statements, and match the density of the surrounding file.
+
+# Validation
+
+Run after the review edits, from `C:\Projects\quereus`:
+
+- `yarn build` — clean.
+- `yarn lint` (eslint + the test-file `tsc` pass) — clean.
+- `yarn docs:check` — `Docs OK: links resolve, invariants well-formed, sizes within ratchet, doc and package tiers declared.`
+- `yarn workspace @quereus/quereus run test` — **11320 passing, 23 pending, 0 failing**.
+- `yarn test:store` — **11313 passing, 30 pending, 0 failing**, so the forced action's path through the store module's own conflict resolution is exercised too.
+- `node packages/quereus/test-runner.mjs --grep "51.1"` — the new file passes on its own, and fails as expected with the mechanism neutralized.
+- Root `yarn test` (all workspaces) — exit 0, in 11m02s.
+
+No pre-existing failures surfaced, so `tickets/.pre-existing-error.md` was not written.
+
+# Follow-on work already tracked
+
+- `feat-decomposition-insert-resolves-conflicts-at-the-logical-row` (backlog) — honor the refused clauses per logical row; names this gate as the thing it relaxes.
+- `bug-join-view-insert-or-ignore-keeps-half-a-row` (backlog) — the join-view and set-op analogue, still resolving per side. `docs/lens-constraints.md` § Current limitations carries both bullets side by side so the asymmetry is visible.
+- No `docs/invariants.md` entry, per the fix ticket: blocked on `invariant-register-outgrows-word-cap` (that file is 14 words from its cap).

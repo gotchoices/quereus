@@ -243,6 +243,7 @@ export function buildViewMutation(ctxIn: PlanningContext, viewIn: MutableViewLik
 	// one member's part of a logical row. Force ABORT on every member write of the fan-out so
 	// any conflict raises and the statement's savepoint undoes the whole fan-out. A member's
 	// declared action still governs writes made directly to the member table.
+	// Overrides every constraint class, with the one accepted tradeoff the INSERT site records.
 	const forcedMemberOnConflict = decompStorageShape !== undefined && fansOutAcrossMembers(decompStorageShape)
 		? ConflictResolution.ABORT
 		: undefined;
@@ -1344,6 +1345,25 @@ function buildDecompositionInsert(ctx: PlanningContext, view: MutableViewLike, s
 	// ABORT or ROLLBACK, each of which undoes the whole fan-out; `?? ABORT` is what overrides a
 	// member's declaration. A single-member decomposition keeps the statement's clause verbatim
 	// (its one module resolution *is* the logical row's), declared member action included.
+	//
+	// A statement action is the only override channel the write path has, so this overrides
+	// EVERY member constraint class — which is what the hazard needs for the classes that
+	// resolve across member boundaries (a declared REPLACE on a member key evicts that member's
+	// row and orphans its siblings; a declared IGNORE on a member key, NOT NULL or CHECK skips
+	// that member's row and writes the siblings anyway).
+	//
+	// NOTE: accepted tradeoff — it also overrides the one declared action with no such hazard: a
+	// member column's `not null on conflict replace` substituting its own DEFAULT for a NULL,
+	// the only REPLACE that recovers rather than evicts (`runtime/row-constraints.ts`; REPLACE
+	// on a CHECK already raises as ABORT there). That substitution is row-local and yields a
+	// complete logical row, so a write through the logical table that used to store the member's
+	// DEFAULT now raises `NOT NULL constraint failed` — what `insert or abort` always did. Kept
+	// because narrowing it needs a per-statement, per-CONSTRAINT override channel threaded
+	// planner→memory/isolation/store, which does not exist (docs/lens-constraints.md § Current
+	// limitations names it missing for the logical-key case too); pinned in § B of
+	// `test/logic/51.1-lens-decomposition-conflict-clauses.sqllogic`. Revisit if that channel
+	// lands, or if such a basis column under a nullable logical column proves to be a real
+	// shape. The UPDATE fan-out's `forcedMemberOnConflict` has the same scope.
 	const memberOnConflict = fansOutAcrossMembers(storage)
 		? (stmt.onConflict ?? ConflictResolution.ABORT)
 		: stmt.onConflict;

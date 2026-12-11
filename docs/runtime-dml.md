@@ -403,8 +403,10 @@ when:
   (a tripwire `NOTE:` at the gate covers batching the lens walker if bulk lens deletes show up
   as slow);
 - the statement's conflict resolution is not default/ABORT/ROLLBACK (shared with the RESTRICT
-  gate, `conflictAdmitsStatementEndFkWork`; UPDATE and DELETE have no `or` clause today, so
-  this guards lowered or future shapes);
+  gate, `conflictAdmitsStatementEndFkWork`; an authored UPDATE or DELETE has no `or` clause, and
+  the one lowered shape that supplies one — a decomposition UPDATE fan-out's forced ABORT, see
+  [lens-default-mapper.md § UPDATE](lens-default-mapper.md#update) — admits batching exactly as
+  the default does, so this guards future shapes);
 - **UPDATE only**, the table declares `on conflict replace` on its primary key, a column or a
   UNIQUE constraint (`tableDeclaresReplaceConflict`): a REPLACE eviction runs its delete cascade
   per row immediately (`processEvictions`, the `replacedRow` arm), and two rows of one
