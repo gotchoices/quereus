@@ -276,8 +276,10 @@ select * from Contact2 order by id;
 -- ===================================
 -- 7. `or fail` through a fan-out keeps NOTHING, in autocommit. This is the deliberate
 --    behaviour change: on a single table `or fail` keeps the rows before the violating
---    one, but a logical row spread across base tables has no such boundary — a kept
---    half row is worse than no row. Row 4 is accepted by both sides, row 5 is not.
+--    one, but the fan-out runs op-major — the `Core` insert writes rows 4 AND 5 before
+--    the `Contact` insert starts — so when `Contact` rejects row 5 there is no complete
+--    prefix of logical rows to keep (before this change `Core` held 4 and 5 while
+--    `Contact` held only 4). Row 4 is accepted by both sides, row 5 is not.
 -- ===================================
 
 insert or fail into V values (4, 'd', 'd@e'), (5, 'e', 'nope');

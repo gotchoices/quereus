@@ -46,7 +46,7 @@ When inserting a row that would violate a `UNIQUE`, `PRIMARY KEY`, `NOT NULL`, `
 
 - **`OR ROLLBACK`**: Abort the current statement *and* automatically roll back the enclosing transaction (implicit or explicit). Any prior writes inside the transaction are discarded.
 - **`OR ABORT`**: Abort the current statement (default behavior). In autocommit mode the implicit transaction rolls back; inside an explicit transaction the prior writes are preserved (you must `ROLLBACK` manually if you want them undone).
-- **`OR FAIL`**: Abort the current statement but commit prior rows of the same statement that succeeded before the violation. Inside an explicit transaction those rows simply remain in the pending transaction.
+- **`OR FAIL`**: Abort the current statement but commit prior rows of the same statement that succeeded before the violation. Inside an explicit transaction those rows simply remain in the pending transaction. The one exception is a write through a view or logical table that fans out over **several** base tables: there is no row-at-a-time boundary for a logical row split across base tables, so such a statement keeps nothing (see [Runtime DML § Statement-Level Atomicity](runtime-dml.md#statement-level-atomicity)).
 - **`OR IGNORE`**: Silently skip the row that would cause a conflict and continue with the next row.
 - **`OR REPLACE`**: For `UNIQUE`/`PRIMARY KEY` conflicts, delete the existing row and insert the new one (destructive—loses unspecified column values). For `NOT NULL` conflicts, substitute the column's `DEFAULT` value if one is declared (otherwise behaves like `ABORT`). `CHECK` and foreign-key constraints are *not* relaxed by `REPLACE` — those still abort.
 
@@ -63,7 +63,7 @@ create table products (
 
 The action precedence is: **statement-level OR clause > per-constraint default > ABORT**. So `INSERT OR ABORT INTO products ...` overrides every column-level directive above.
 
-A declared `ON CONFLICT FAIL` behaves like `OR FAIL`, on `INSERT`, `UPDATE` and `DELETE`: the rows written before the violation remain. The action is the one the failing row resolves to, so if another constraint on the same table resolves to `ABORT` and is the one violated, the statement's earlier rows are undone.
+A declared `ON CONFLICT FAIL` behaves like `OR FAIL`, on `INSERT`, `UPDATE` and `DELETE`: the rows written before the violation remain — including the multi-base-table exception above. The action is the one the failing row resolves to, so if another constraint on the same table resolves to `ABORT` and is the one violated, the statement's earlier rows are undone.
 
 **A row that conflicts on several constraints.** Each UNIQUE / PRIMARY KEY constraint is checked under its own action, so resolving the primary key by `REPLACE` does not exempt the row from the table's other UNIQUE constraints: with `id integer primary key on conflict replace, v text unique`, inserting a row whose `v` belongs to a *different* row fails, while `insert or replace` (REPLACE for every constraint) displaces both rows. The row displaced at the primary key counts as already removed, so the new row may reuse that row's own UNIQUE values (re-inserting `id = 1` with the `v` row 1 already had succeeds). *Differs from SQLite*, which defers the primary-key `REPLACE` until after the other constraints are checked and so reports a UNIQUE error against the row it was about to displace whenever that constraint's action is not `REPLACE`.
 

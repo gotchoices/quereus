@@ -15,9 +15,13 @@ import { isTruthy } from '../../util/comparison.js';
 
 /**
  * Module-scope counter producing unique fan-out savepoint names. Shares the
- * uniqueness requirement of the executor's `__stmt_atomic_N` names: a fan-out can be
- * reached from inside another statement (a referenced data-modifying CTE, an FK
- * cascade), so a per-emission counter would collide with the enclosing one.
+ * uniqueness requirement of the executor's `__stmt_atomic_N` names: a per-emission
+ * counter would collide with an enclosing fan-out's name when one nests inside another
+ * statement. The reachable nesting route is a logical-FK referential action, which
+ * `issueLensFkAction` (runtime/foreign-key-actions.ts) issues against the logical child
+ * *view*, re-entering this emitter under the parent write's savepoint. A referenced
+ * data-modifying CTE cannot reach a fan-out: driving one requires `returning`, which a
+ * fan-out still rejects outright.
  */
 let fanOutSavepointCounter = 0;
 
@@ -31,10 +35,19 @@ let fanOutSavepointCounter = 0;
  * `begin … commit` — or a user savepoint — the commit would store half of the
  * statement.
  *
- * Rolls back on EVERY error, `FailConflictError` included: a logical row spread
- * across several base tables has no row-at-a-time boundary a caller could reason
- * about, so `or fail` through a fan-out keeps nothing rather than a half row. The
- * error is rethrown unchanged, so what the statement runner does with it is
+ * Rolls back on EVERY error, `FailConflictError` included. The fan-out runs op-major,
+ * not row-major — `drainBaseOps` lets base op 1 write every row before op 2 starts — so
+ * when op 2 rejects row N, op 1 has already written rows 1..N and no prefix of logical
+ * rows is complete. `or fail`'s "keep the rows before the violating one" has no referent
+ * here, so a fan-out keeps nothing rather than a set of half rows.
+ *
+ * NOTE: accepted tradeoff — `or fail` through a MULTI-base-op view write therefore
+ * diverges from `or fail` on a single table (and from a single-source view, left
+ * unwrapped below); whole-logical-row atomicity was weighed over clause fidelity and
+ * kept. Revisit only if the fan-out ever becomes row-major, which would give `or fail` a
+ * real row boundary to keep.
+ *
+ * The error is rethrown unchanged, so what the statement runner does with it is
  * unaffected (for `or fail` the implicit transaction still commits — now holding
  * nothing from the statement; for `or rollback` the whole transaction still rolls
  * back, after this inner rollback-and-release).
@@ -294,6 +307,12 @@ export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): 
 	 * result because every branch of `runBody` returns either `null` or an iterable
 	 * over an already-collected array, so no row is produced — and no base table
 	 * touched — after the release.
+	 *
+	 * NOTE: that is an invariant of `runBody`, not something the types enforce. A branch
+	 * added here that returned a LAZY iterable over base-table reads would run them after
+	 * the savepoint released — relevant to the backlog `returning`-through-fan-out work
+	 * (`0-returning-mutation-effect` … `4-view-returning-set-op-writes`), which edits this
+	 * function. Collect before returning, as every branch does today.
 	 */
 	async function run(rctx: RuntimeContext, ...args: RuntimeValue[]): Promise<RuntimeValue> {
 		if (baseOpCount <= 1) return runCaptures(rctx, args);

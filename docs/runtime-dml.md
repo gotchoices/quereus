@@ -116,10 +116,12 @@ back and is rethrown unchanged, so what the statement runner then does with the 
 unaffected.
 
 That includes a `FailConflictError`: **`or fail` through a multi-operation view write
-keeps no rows**, unlike `or fail` on a single table. A logical row spread across several
-base tables has no row-at-a-time boundary a caller could reason about, and a kept half
-row is worse than no row. `or rollback` still rolls the whole transaction back, after
-this inner rollback-and-release.
+keeps no rows**, unlike `or fail` on a single table. The fan-out runs **op-major**, not
+row-major: base operation 1 writes every row before operation 2 starts, so when operation
+2 rejects row N, operation 1 has already written rows 1..N and no prefix of logical rows
+is complete. `or fail`'s "keep the rows before the violating one" has no referent here, so
+the statement keeps nothing rather than a set of half rows. `or rollback` still rolls the
+whole transaction back, after this inner rollback-and-release.
 
 A view write with exactly **one** base operation is deliberately left unwrapped: that
 operation's own statement savepoint already makes the statement atomic, and wrapping it
