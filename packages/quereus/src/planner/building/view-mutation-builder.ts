@@ -987,10 +987,12 @@ function fansOutAcrossMembers(storage: StorageShape): boolean {
  * `feat-decomposition-insert-resolves-conflicts-at-the-logical-row`.
  *
  * NOTE: the gate is reached only by a statement planned as a member fan-out, i.e. one that
- * reaches {@link buildDecompositionInsert} through `decompositionStorage`. If a future change
- * routes some decomposition-backed insert elsewhere (a whole-row `rowRelation` on the storage
- * shape, say), that route needs its own answer for conflict resolution — it will not inherit
- * this one.
+ * reaches {@link buildDecompositionInsert} through `decompositionStorage`. A decomposition-backed
+ * insert routed elsewhere needs its own answer for conflict resolution and does not inherit this
+ * one — the first such route has landed: a storage shape naming a whole-row `rowRelation` is
+ * written as ordinary DML on that one table, so the executor's own conflict resolution answers
+ * for it and `decompositionStorage` returns undefined (docs/lens-default-mapper.md § The
+ * whole-row relation). Any further route needs the same question asked again.
  */
 function rejectConflictResolutionOnMemberFanOut(
 	view: MutableViewLike,

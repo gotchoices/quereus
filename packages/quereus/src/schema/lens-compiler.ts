@@ -2124,6 +2124,15 @@ function resolveColumnIndices(table: TableSchema, names: readonly string[]): num
  * column checks then run against a resolved, writable, non-member table. Column names
  * compare case-insensitively via `columnIndexMap`, and a column is reported once.
  *
+ * NOTE: a relation column the lens never writes is not checked for being writable
+ * without a value. The body projects only the logical columns, so every other column of
+ * the relation — an extra column, or the id column of a `surrogate` shared key, which is
+ * not a logical column and whose member-side default this validation does check — must be
+ * nullable or declare a default, else every write through the lens fails at runtime on
+ * that column's NOT NULL rather than at deploy. Reachable only by a module that
+ * advertises such a relation; if one hits it, check requiredness here (the shape
+ * `basis-backfill.ts` already computes as `requiredBasisColumns`).
+ *
  * Deliberately NOT checked: any relation between the relation's primary key and the
  * logical key. The prover classifies each logical key against the relation's declared
  * keys as it does for any name-matched lens (`classifyKeyConstraint`), so a logical key

@@ -23,6 +23,7 @@ files:
   - packages/quereus/src/planner/mutation/decomposition.ts   # 2,262 lines (`wc -l`, 2026-08-17) — the sibling half of the same folder
   - packages/quereus/src/planner/mutation/set-op.ts          # 2,058 lines (`wc -l`, 2026-08-17)
   - packages/quereus/src/planner/building/view-mutation-builder.ts # 1,987 lines (`wc -l`, 2026-12-10, after bug-decomposition-conflict-clause-orphans-member-rows added the member fan-out conflict gate; 1,860 on 2026-11-16, after bug-join-backed-logical-table-enforces-no-rules-on-insert) — noticed during that review; the dispatch, the decomposition and join insert envelopes, the set-op wiring and the per-op constraint gate are separable concerns in one file
+  - packages/quereus/src/schema/lens-compiler.ts             # 2,278 lines (`wc -l`, 2026-12-11, after bug-decomposition-write-skips-whole-row-table-checks added the whole-row branch and its validation; 2,125 before it) — noticed during that review
   - packages/quereus/src/planner/mutation/lens-enforcement.ts # 1,476 lines (`wc -l`, 2026-11-16, same review) — row-local, FK and set-level constraint synthesis plus owning-relation attribution in one file
   - packages/quereus/src/schema/rename/table-rename.ts       # 1,063 lines (`wc -l`, 2026-08-07) — the other half of the same split; crossed 1,000 when the qualifier-collision predicate landed
   - packages/quereus/src/schema/rename/column-rename.ts      # 1,370 lines (`wc -l`, 2026-08-06; 1,057 when this ticket was filed) — residue of the 1,759-line rename-rewriter.ts split (table/column/strip); the column walk alone is still over, and still growing
@@ -258,6 +259,21 @@ are now two, not one: the multi-seek group, and the row-resolution group
 (`produceIndexEntries` / `resolveIndexEntries` / `resolveRowBatch` — these need only
 `iterateEffective`, `readEffectiveRowsByKeys` and `matchesFilters`, so a collaborator
 taking a narrow interface would lift out cleanly).
+
+### `packages/quereus/src/schema/lens-compiler.ts` — 2,278 lines
+
+Measured with `wc -l` on 2026-12-11 while reviewing `bug-decomposition-write-skips-whole-row-table-checks`,
+which added the whole-row-relation branch and its validation (2,125 → 2,278). One entry point
+(`deployLogicalSchema`) over four separable concerns, two of them already fenced off by the
+file's own banner comments: the **body producers** (`compileDefaultBody` /
+`compileNameMatchedBody` / `compileWholeRowBody` / `compileOverrideBody`); the **n-way
+decomposition synthesis** (`compileDecompositionBody` and its join / pivot / projection
+helpers); the **advertisement resolution and validation** (`collectAdvertisements`,
+`resolveAdvertisement`, `validatePrimaryAdvertisement`, `validateAuxiliaryAdvertisement`,
+`validateRowRelation` and the small resolvers around them); and the **deployment and snapshot
+bookkeeping** after the compile loop. The synthesis half is the cleanest first cut — the
+largest, already bannered, and reaching the rest only through `resolveBasisRelation` and the
+advertisement types.
 
 ### `packages/quereus-store/src/common/store-table.ts` — `update()` is ~315 lines
 

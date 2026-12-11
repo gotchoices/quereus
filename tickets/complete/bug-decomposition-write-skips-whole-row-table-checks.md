@@ -1,0 +1,74 @@
+description: A storage module can now tell the engine which plain table holds a decomposed table's rows whole, and writes through the logical schema go to that table — so the rules declared on it (checks, required columns, cascades, materialized views) finally apply instead of being silently skipped.
+architecture: docs/lens-default-mapper.md#the-whole-row-relation
+files:
+  - packages/quereus/src/vtab/mapping-advertisement.ts  # StorageShape.rowRelation — the optional field and the contract a module states by setting it
+  - packages/quereus/src/schema/lens-compiler.ts  # the whole-row branch of deployLogicalSchema's compile loop (l.151); compileWholeRowBody (l.801); compileNameMatchedBody (l.749); validateRowRelation (l.2141); resolveBasisRelation takes a BasisRelationRef
+  - packages/quereus/src/planner/mutation/propagate.ts  # doc comment only: why such a slot never reaches the fan-out
+  - packages/quereus/src/planner/building/view-mutation-builder.ts  # comment only: the member fan-out conflict gate's NOTE, which had predicted this route as hypothetical
+  - packages/quereus/src/schema/basis-backfill.ts  # comment only: the NOTE tripwire below
+  - packages/quereus/test/util/whole-row-module.ts  # the test double
+  - packages/quereus/test/lens-whole-row-relation.spec.ts  # 21 cases
+  - packages/quereus-isolation/test/lens-whole-row-relation.spec.ts  # the wrapped composition
+  - docs/lens-default-mapper.md  # § The whole-row relation; validation sentence; put fan-out scope sentence
+  - docs/lens-constraints.md  # § Double-enforcement: on which path the basis write's own check fires
+  - docs/lens.md  # § quereus_effective_lens: when both advertisement columns are NULL
+----
+
+# What landed
+
+`StorageShape` gained an optional `rowRelation?: BasisRelationRef`. A module whose storage keeps the same rows both whole (`store.t`) and decomposed into per-column members (`t__col_id`, `t__col_v`, …) names the whole table there. When a logical table's resolved `primary-storage` advertisement sets it **and** the table has no `view T as …` override, its default lens is compiled as the name-matched projection over that relation — `select <logical columns> from <relation>` — for reads and for writes, and the slot carries **no** advertisement. It is then an ordinary single-source slot, the same thing a logical table over a memory table gets.
+
+That one change is the whole fix. The defect was that a default lens over a decomposition writes the *members*, so the DML executor ran its checks and its post-write pipeline for the members only: the whole table's CHECK and NOT NULL rules, its defaults, and the materialized views, global assertions, change capture and foreign-key actions that depend on it were all skipped, because nothing wrote it. A write through the relation is ordinary DML on one table, so every one of those is the executor's own behaviour — no second copy of its per-row pipeline, and nothing that depends on a write to one table being visible through another inside an open transaction (which is what rules the arrangement sound behind `@quereus/isolation`).
+
+This ticket also resolved `bug-decomposition-write-skips-whole-row-table-maintenance`, which the fix stage had merged into it.
+
+Validation runs at advertisement resolution (`validateRowRelation` inside `validatePrimaryAdvertisement`), so each failure joins the aggregated `lens: advertisement for logical table '<s>.<t>' is invalid: …` error thrown before body compilation and before any catalog change: the reference resolves; the table is an ordinary writable table; it is not itself a member; it carries every logical column the advertisement maps; and, absent an override, every column the logical table declares.
+
+Two things are given up for a table addressed this way, both intended and documented in `docs/lens-default-mapper.md § The whole-row relation`: per-column reads through the default lens (the members stay advertised for overrides, auxiliary access and the saved split-read design, `backlog/feat-lens-reads-members-while-writing-the-whole-row-relation`), and the looser proving the member join allowed (a logical NOT NULL column over a nullable column of the relation is now a `lens.nullability-mismatch` error, not an advisory). The slot deliberately drops the advertisement rather than teaching each of its seven readers about the field, so introspection describes a plain single-table lens: `advertised_member` and `advertisement_anchor` are NULL, `effective_sql` is the projection, `effective_targets` is the relation.
+
+# Review findings
+
+Read the implement-stage diff (`ticket(implement): bug-decomposition-write-skips-whole-row-table-checks`, plus the partial `(partial — salvaged from interrupted run)` commit that carried the engine change and the test double) before the handoff summary. A first review pass was interrupted by a usage limit after applying its fixes; those fixes are in the tree (committed by the runner's resume-note commit) and are listed below alongside this pass's.
+
+## Checked
+
+- **The branch and its gate** — `override ? undefined : advertisement?.storage?.rowRelation`, so an override never takes it; `slotAdvertisement = undefined` only on this branch; `fromDecomposition` stays false so no existence-anchor IND is injected over a body that carries no member join.
+- **Every reader of `slot.advertisement`** (`explain.ts` / `quereus_effective_lens`, `lens-enforcement.ts` ×3, `propagate.ts`, `lens-prover.ts`) against a slot that now has none: each degrades to its single-source path, which is what the tests observe. `slot.auxiliaryAccess` is *kept*, and the auxiliary-access rule semi-joins on the logical primary key without consulting the primary advertisement, so an auxiliary structure still routes over a whole-row body.
+- **The deployment snapshot and basis backfill** — `relationBacking` is derived from `slot.compiledBody`, not from the logical table's name or the advertisement, so such a slot records the relation the advertisement names (`main.tw`, not the namesake `main.t`) and `notifyLensDeployment` hands the module the right backing. Confirmed by reading `deriveRelationBacking`'s call site rather than inferring it.
+- **Validation** — the resolve/writable/non-member chain stops at the first failure; a member that failed to resolve is absent from `memberTables`, but its own error has already aborted the deploy; table identity compares resolved `schema.table` lowercased, so a differently-spelled reference to a member is still caught. Running it under an override is deliberate and consistent with the field's statement 2 (the mapped columns exist on the relation whether or not this lens reads it).
+- **Docs** — read every file the change touched and the ones it should have: `docs/lens-default-mapper.md` (new section, the resolver's validation sentence, and the `put` fan-out's new scope sentence), `docs/lens-constraints.md`, `docs/lens.md`. `docs/module-authoring.md` and `docs/module-capabilities.md` mention `getMappingAdvertisements` only as a hook-presence example and never enumerate the advertisement's fields, so neither needed a change; the field's contract has one home, `docs/lens-default-mapper.md`.
+- **Tests** — read and ran the 21 engine cases, the isolation case and the double. Weighed the set against the bar rather than accepting it: the catalogue (CHECK, NOT NULL, defaults, materialized view, global assertion, basis FK cascade, prepared-statement invalidation, conflict clauses, logical CHECK, logical FK ×3) is one behaviour — "this slot is an ordinary single-source lens" — asserted many ways, which is normally over-testing. Kept whole here because *that list is the defect*: each entry is a user-visible rule the fan-out skipped, two of them (materialized views, assertions) are the merged maintenance ticket's own arms, and each runs a distinct engine subsystem rather than restating the branch. Cut nothing and added nothing beyond the one case below. No test mocks a module the repository owns: the double is a real module implementing the public `VirtualTableModule` surface over one real memory table, which is why it reproduces the defect with the field off.
+
+## Fixed in this pass
+
+- **The `StorageShape.rowRelation` field comment duplicated the whole `docs/lens-default-mapper.md` section** — 60 lines restating the three statements, the consequences, the introspection list and the no-tag-form rationale, two copies of one contract to drift apart. Trimmed to the normative contract (what the field names, the three statements, the one-line consequence) plus the pointer; the narrative keeps its one home in the doc. The `auxiliary-access` line now says *why* it is ignored rather than only that it is (see *Weighed and left alone*).
+- **A stale NOTE in `view-mutation-builder.ts`** — the member fan-out's conflict-resolution gate warned that "if a future change routes some decomposition-backed insert elsewhere (a whole-row `rowRelation`, say), that route needs its own answer". That route has landed and does have its own answer; the NOTE now records it, and keeps the warning for any further route.
+
+## Fixed by the interrupted first pass (in the tree)
+
+- The whole-row branch was 20 lines of inline body-compilation and commentary in the middle of the compile loop → extracted to `compileWholeRowBody`, with `compileNameMatchedBody` un-exported again (nothing outside the file calls it).
+- The `basis-backfill.ts` tripwire named only one direction of a module flipping its advertisement; reworded to cover both.
+- **One test added for a contract nothing pinned**: that the body addresses the relation the *advertisement* names, not the logical table's namesake, and that an empty `schema` on the reference means the basis schema. A same-shaped `main.t` exists in that case, so a body found by the logical name would have passed every other test in the file. Verified it is load-bearing by reverting the branch to name-match and watching only that case fail.
+
+## Tripwires parked
+
+- `packages/quereus/src/schema/lens-compiler.ts`, `NOTE:` on `validateRowRelation`: a column of the relation the lens never writes — an extra column, or the id column of a `surrogate` shared key, which is not a logical column — must be nullable or declare a default, else every write through the lens fails at runtime on that column's NOT NULL instead of at deploy. The validation already checks the member-side default for a surrogate key, so this is the one requiredness gap left. Reachable only by a module that advertises such a relation, and `basis-backfill.ts` already computes the shape a check would need (`requiredBasisColumns`).
+- `packages/quereus/src/schema/basis-backfill.ts`, `NOTE:` at the new-relation loop (from the implement stage, reworded in review): a module that flipped its advertisement between members-only and naming a whole-row relation across two applies in one process would have the newly-addressed side listed as needing backfill though its rows are already there. Unreachable today — a module sets the field from the start.
+
+## Tickets and arms
+
+- **`tickets/backlog/debt-oversized-source-files.md`** — appended `packages/quereus/src/schema/lens-compiler.ts` at **2,278 lines** (`wc -l`, 2026-12-11; 2,125 before this ticket) as an arm, with a named first cut (the n-way decomposition synthesis, which the file's own banner comments already fence off and which reaches the rest only through `resolveBasisRelation` and the advertisement types). The theme ticket owns the class and already carries the ratchet that would retire it, so this is evidence on it, not a new ticket.
+- **`tickets/blocked/bug-lens-parent-fk-actions-skip-multi-table-parent.md`** — its 2026-12-09 update described this work as pending; added one sentence recording that it landed and where the three parent-side actions are now pinned for a whole-row parent. Nothing else about that decision changed: a join parent and a decomposition that names no whole-row relation are still open, so the card's question, options and recommendation stand.
+- **No new ticket filed.** Nothing found rose to the filing bar: the two real gaps already have tickets (`implement/bug-override-on-advertised-table-drops-logical-rules` for a full override on an advertised table, `backlog/feat-lens-reads-members-while-writing-the-whole-row-relation` for per-column reads), the size finding belongs to an existing theme, and the requiredness gap is conditional on a module hitting it, which is a tripwire by the stage's own rule.
+
+## Weighed and left alone
+
+- **A `rowRelation` on an `auxiliary-access` advertisement is silently ignored.** The implementer flagged this as a reviewer's call. Left ignored: `validateAuxiliaryAdvertisement` is deliberately permissive — its own comment records that an advertised form the planner cannot serve degrades to a scan rather than erroring — so rejecting one field there would be the only strict check in a permissive validator. The field comment now carries the reason, so the next reviewer need not re-derive it.
+- **The defensive throw in `compileWholeRowBody`** for a reference that does not resolve is dead under the current call order (`validateRowRelation` has already thrown). Kept: removing it means either compiling a body over `undefined` or threading the resolved table out through `resolveAdvertisement` → `validatePrimaryAdvertisement` → `validateRowRelation`, which is three signature changes to save one catalog lookup per deploy. Its doc comment says it is defensive and why.
+- **No rule relates the relation's primary key to the logical key.** By design and documented on `validateRowRelation`: the prover classifies logical keys against the relation's declared keys exactly as for any name-matched lens, so an unbacked logical key is enforced at commit with the usual advisory.
+- **An auxiliary structure over the members can read stale rows inside an open transaction** relative to a lens write that went to the relation. The field's statement 3 is explicit that keeping the two sides coherent is the module's business and that only the default lens is exempt (it never reads the members). Nothing in the engine depends on it.
+- **The test double registers a connection to the whole table and never disconnects it.** One connection per database at most (it reuses the host-owned connection when one exists), in a test helper whose databases are closed in a `finally`.
+
+# Validation run
+
+From `C:\Projects\quereus`, after the review edits: `yarn build`, `yarn lint`, `yarn typecheck`, `yarn docs:check` all clean; `yarn workspace @quereus/quereus test` — **11341 passing, 23 pending, 0 failing**; `yarn workspace @quereus/isolation test` — **483 passing, 0 failing**. No pre-existing failures surfaced, so no `tickets/.pre-existing-error.md` was written. (Build before the isolation suite: that package imports the engine through its built `dist`.)
