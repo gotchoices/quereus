@@ -149,23 +149,7 @@ export function deployLogicalSchema(
 				);
 			}
 		} else if (rowRelation) {
-			// The module names a basis table presenting the decomposition's rows whole,
-			// and nothing overrides this table: address THAT relation directly, as the
-			// ordinary single-source lens a logical table over a memory table gets
-			// (docs/lens-default-mapper.md § The whole-row relation). The members back no
-			// part of this body — per-column reads are given up for this table in exchange
-			// for the write being ordinary DML on a table, so the relation's own CHECK /
-			// NOT NULL rules, defaults, MV maintenance, change capture, FK checks and
-			// actions, conflict clauses and RETURNING all apply without a second copy of
-			// the executor's per-row pipeline.
-			const rowTable = resolveBasisRelation(db, rowRelation, basis);
-			if (!rowTable) {
-				throw new QuereusError(
-					`lens: whole-row relation '${rowRelation.schema || basis.schemaName}.${rowRelation.table}' for logical table '${logicalSchemaName}.${logicalTable.name}' does not exist`,
-					StatusCode.ERROR,
-				);
-			}
-			compiledBody = compileNameMatchedBody(logicalTable, logicalSchemaName, rowTable, rowTable.schemaName);
+			compiledBody = compileWholeRowBody(logicalTable, logicalSchemaName, basis, rowRelation, db);
 			provenance = logicalTable.columns.map(c => ({ logicalColumn: c.name, source: 'default' as const }));
 			effectiveColumns = logicalTable.columns.map(c => c.name);
 			// Dropped from the slot deliberately: every reader of `slot.advertisement`
@@ -758,11 +742,11 @@ export function compileDefaultBody(
  * `select <logical columns> from <basisTable>` — each logical column matched to the
  * same-named column of `basisTable` (case-insensitive), in declaration order.
  *
- * Split out of {@link compileDefaultBody} so the whole-row-relation branch of
- * `deployLogicalSchema` can project over a table the advertisement names rather than
- * one found by the logical table's own name.
+ * Split out of {@link compileDefaultBody} so {@link compileWholeRowBody} can project
+ * over a table the advertisement names rather than one found by the logical table's
+ * own name.
  */
-export function compileNameMatchedBody(
+function compileNameMatchedBody(
 	logicalTable: TableSchema,
 	logicalSchemaName: string,
 	basisTable: TableSchema,
@@ -797,6 +781,38 @@ export function compileNameMatchedBody(
 			table: { type: 'identifier', name: basisTable.name, schema: basisSchemaName },
 		}],
 	};
+}
+
+/**
+ * The body of a logical table whose advertisement names a basis table presenting
+ * the decomposition's rows whole (`StorageShape.rowRelation`) and which nothing
+ * overrides: the name-matched projection over THAT relation, found by the name the
+ * advertisement gives rather than by the logical table's own name. The members back
+ * no part of it — per-column reads are given up for this table in exchange for the
+ * write being ordinary DML on a table, so the relation's own CHECK / NOT NULL rules,
+ * defaults, MV maintenance, change capture, FK checks and actions, conflict clauses
+ * and RETURNING all apply without a second copy of the executor's per-row pipeline.
+ * See docs/lens-default-mapper.md § The whole-row relation.
+ *
+ * `validateRowRelation` resolved the reference already at advertisement resolution,
+ * so the throw here is defensive; the alternative is compiling a body over
+ * `undefined`.
+ */
+function compileWholeRowBody(
+	logicalTable: TableSchema,
+	logicalSchemaName: string,
+	basis: { schema: Schema; schemaName: string },
+	rowRelation: BasisRelationRef,
+	db: Database,
+): AST.SelectStmt {
+	const rowTable = resolveBasisRelation(db, rowRelation, basis);
+	if (!rowTable) {
+		throw new QuereusError(
+			`lens: whole-row relation '${rowRelation.schema || basis.schemaName}.${rowRelation.table}' for logical table '${logicalSchemaName}.${logicalTable.name}' does not exist`,
+			StatusCode.ERROR,
+		);
+	}
+	return compileNameMatchedBody(logicalTable, logicalSchemaName, rowTable, rowTable.schemaName);
 }
 
 // ===========================================================================

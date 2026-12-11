@@ -100,6 +100,15 @@ class RebasedModule extends WholeRowMemberModule {
 	}
 }
 
+/** The double advertising whole table `tw` as the rows of logical table `t`, by an empty-schema reference. */
+class RenamedWholeModule extends WholeRowMemberModule {
+	override getMappingAdvertisements(db: DatabaseType, basis: Schema): readonly MappingAdvertisement[] {
+		return super.getMappingAdvertisements(db, basis).map(ad => ad.storage
+			? { ...ad, logicalTable: 't', storage: { ...ad.storage, rowRelation: { schema: '', table: 'tw' } } }
+			: ad);
+	}
+}
+
 describe('lens whole-row relation: the unchanged fan-out', () => {
 	it('without the field the lens still reads and writes the members', async () => {
 		// Guards the test double AND keeps the defect visible: the member writes land in
@@ -191,6 +200,37 @@ describe('lens whole-row relation: the lens addresses the whole table', () => {
 			expect(lens.map(r => r.advertisement_anchor)).to.deep.equal([null, null, null]);
 			expect(lens.map(r => r.advertised_member)).to.deep.equal([null, null, null]);
 			expect(lens.map(r => r.source)).to.deep.equal(['default', 'default', 'default']);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('addresses the relation the advertisement names, not the logical namesake', async () => {
+		// Two shapes nothing else pins: the relation need not be the logical table's
+		// namesake, and an empty `schema` on the reference means the basis schema. A
+		// same-shaped `main.t` exists, so a body found by the logical table's own name
+		// would read and write THAT and every other test here would still pass.
+		const db = new Database();
+		try {
+			await deploy(db, new RenamedWholeModule(), {
+				whole: 'create table tw (id integer primary key, v integer, w integer null, constraint v_pos check (v > 0))',
+				pre: ['create table t (id integer primary key, v integer, w integer null)'],
+				members: [
+					'create table tw__col_id (id integer primary key) using wrm',
+					'create table tw__col_v (id integer primary key, value integer) using wrm',
+					'create table tw__col_w (id integer primary key, value integer) using wrm',
+				],
+			});
+			const lens = await rows(db, "select * from quereus_effective_lens('app', 't')");
+			expect(lens.map(r => r.effective_sql)).to.deep.equal(Array(3).fill('select id, v, w from main.tw'));
+
+			await db.exec('insert into app.t (id, v) values (1, 10)');
+			expect(await tRows(db, 'main.tw')).to.deep.equal([{ id: 1, v: 10, w: null }]);
+			expect(await tRows(db, 'main.t'), 'the namesake is untouched').to.deep.equal([]);
+			await expectThrows(
+				() => db.exec('insert into app.t (id, v) values (2, -1)'),
+				/CHECK constraint failed: v_pos/,
+			);
 		} finally {
 			await db.close();
 		}
@@ -348,7 +388,7 @@ describe('lens whole-row relation: conflict clauses, upsert and RETURNING', () =
 		}
 	});
 
-	it('resolves a singleton conflict clauses as the direct write does', async () => {
+	it('resolves singleton conflict clauses as the direct write does', async () => {
 		// The `primary key ()` oracle of `bug-decomposition-conflict-clause-orphans-member-rows`
 		// § Second arm: through this lens every case gives the direct-basis result, because
 		// the lens write IS the direct basis write.

@@ -12,6 +12,13 @@ files:
   - docs/lens-constraints.md  # § Double-enforcement: on which path the basis write's own check fires
   - docs/lens.md  # § quereus_effective_lens: when both advertisement columns are NULL
 ----
+<!-- resume-note -->
+RESUME: A prior agent run on this ticket did not complete.
+  Prior run: 2026-12-11T16:24:19.848Z (agent: claude)
+  Log file: C:\Projects\quereus\tickets\.logs\bug-decomposition-write-skips-whole-row-table-checks.review.2026-12-11T16-24-19-848Z.log
+Read the log to see what was done. Resume where it left off.
+If the prior run hit a timeout or repeated error, be cautious not to rush into the same situation.
+<!-- /resume-note -->
 
 # What landed
 

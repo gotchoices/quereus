@@ -115,11 +115,12 @@ function classifyTable(
 
 	// Each *new* basis relation (one the prior lens did not back) is a backfill site.
 	// NOTE: "new to the lens" is not always "new rows needed". A module that changed its
-	// advertisement between two applies in one process from members-only to naming a
-	// whole-row relation (docs/lens-default-mapper.md § The whole-row relation) would have
-	// that relation listed here, though its rows are already present. A module sets that
-	// field from the start, so this is not reached today; if one ever flips it at runtime,
-	// the snapshot needs to record *why* a relation is new, not just that it is.
+	// advertisement between two applies in one process — either way between members-only
+	// and naming a whole-row relation (docs/lens-default-mapper.md § The whole-row
+	// relation) — would have the newly-addressed side listed here, though a store that
+	// keeps both already holds its rows. A module sets that field from the start, so this
+	// is not reached today; if one ever flips it at runtime, the snapshot needs to record
+	// *why* a relation is new, not just that it is.
 	const groups = new Map<string, NewRelationGroup>();
 	for (const [key, backing] of curTable.relationBacking) {
 		if (prevRelations.has(key)) continue; // relation already existed under the prior lens
