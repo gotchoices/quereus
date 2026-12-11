@@ -70,6 +70,47 @@ export interface StorageShape {
 	/** Every basis relation in the decomposition, including the anchor. */
 	readonly members: readonly DecompositionMember[];
 	readonly sharedKey: SharedKey;
+	/**
+	 * The basis table that presents the SAME rows whole — one row per logical row,
+	 * one column per logical column — beside the per-column / per-family members.
+	 * A columnar store that keeps `store.t` beside `t__col_id`, `t__col_v`, ... names
+	 * `store.t` here. An empty `schema` means the basis schema, as for a member's
+	 * {@link DecompositionMember.relation}.
+	 *
+	 * Setting it states three things (docs/lens-default-mapper.md § The whole-row relation):
+	 *
+	 * 1. The relation is an ordinary table that accepts `insert`, `update` and
+	 *    `delete`. The engine checks the catalog side of this at deploy and relies
+	 *    on it: every write through the default lens is DML on this table.
+	 * 2. Every logical column the advertisement maps is a column of the relation, by
+	 *    name (case-insensitive). The relation may have more columns. Validated; the
+	 *    engine relies on it to compile the body.
+	 * 3. The relation presents the decomposition's rows: once a transaction has
+	 *    committed, the relation and the member join return the same rows, and a
+	 *    write to the relation is reflected in the members. Keeping this is the
+	 *    module's own business — the default lens never reads the members of such a
+	 *    table, so it does not depend on the two sides agreeing *inside* an open
+	 *    transaction. It matters to whatever else reads the members: a hand-written
+	 *    override naming them, an auxiliary structure over the same rows, a direct
+	 *    query.
+	 *
+	 * **Consequence for the default lens.** A logical table whose advertisement names
+	 * one and which has no `view T as ...` override is compiled as the name-matched
+	 * projection over this relation — `select <logical columns> from <relation>` — for
+	 * reads AND for writes, and its slot carries no advertisement. The members are not
+	 * used by its default lens, so per-column reads are given up for that table and
+	 * the table is proved exactly as a name-matched lens over a table is (a logical
+	 * NOT NULL over a nullable column of the relation is an error, not an advisory).
+	 * In exchange, the write is ordinary DML: the relation's own CHECK / NOT NULL
+	 * rules, defaults, materialized-view maintenance, change capture, foreign-key
+	 * checks and actions, conflict clauses and RETURNING all apply.
+	 *
+	 * Only a module's own `getMappingAdvertisements` can set this; there is no
+	 * `quereus.lens.decomp.*` tag form. A tag-declared decomposition's members are
+	 * separately stored tables of a generic module with no second table presenting
+	 * their rows, so statement 3 would be false.
+	 */
+	readonly rowRelation?: BasisRelationRef;
 }
 
 /** A reference to a concrete basis relation (schema + table). */

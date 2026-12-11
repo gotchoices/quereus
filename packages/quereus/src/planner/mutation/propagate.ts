@@ -188,6 +188,12 @@ export type MutationRequest =
  * lens has no slot or no storage advertisement ⇒ `undefined` (unchanged path); an
  * overridden lens carries a hand-authored body the advertisement does not
  * describe, so it stays on the generic path too.
+ *
+ * A logical table addressed through its advertisement's whole-row relation
+ * (`StorageShape.rowRelation`) never reaches the fan-out either: the lens compiler
+ * stores no advertisement on such a slot precisely because its body is a
+ * single-table projection, not the member join. Its writes are ordinary DML on that
+ * relation — see `docs/lens-default-mapper.md` § The whole-row relation.
  */
 export function decompositionStorage(ctx: PlanningContext, view: MutableViewLike): StorageShape | undefined {
 	const slot = ctx.schemaManager.getSchema(view.schemaName)?.getLensSlot(view.name);

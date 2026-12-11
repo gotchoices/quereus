@@ -16,7 +16,7 @@ import { proveLens, recordLensVerdict, collectColumnRefNames, type LensDeployRep
 import { applyAckGovernance, resolveEscalationPolicy, type AcknowledgedAdvisory } from './lens-ack.js';
 import { unenforceableLogicalFkDiagnostics } from './lens-fk-discovery.js';
 import { createLogger } from '../common/logger.js';
-import type { MappingAdvertisement, DecompositionMember, StorageShape } from '../vtab/mapping-advertisement.js';
+import type { MappingAdvertisement, DecompositionMember, StorageShape, BasisRelationRef } from '../vtab/mapping-advertisement.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import type { InclusionDependency } from '../planner/nodes/plan-node.js';
 import { addInd, MAX_INDS_PER_NODE } from '../planner/util/fd-utils.js';
@@ -128,6 +128,10 @@ export function deployLogicalSchema(
 		// `anchor ⋈ member` joins the existence-anchor IND describes, so it is the
 		// only body the IND injection may attach to (R2 gate below).
 		let fromDecomposition = false;
+		// The advertisement as stored on the slot. Cleared by the whole-row-relation
+		// branch below, which compiles a body the advertisement does not describe.
+		let slotAdvertisement = advertisement;
+		const rowRelation = override ? undefined : advertisement?.storage?.rowRelation;
 		if (override) {
 			const merged = compileOverrideBody(logicalTable, logicalSchemaName, basis.schemaName, schemaManager, override, advertisement);
 			compiledBody = merged.body;
@@ -144,6 +148,35 @@ export function deployLogicalSchema(
 					advertisement, override, basis.schemaName, schemaManager, logicalSchemaName, logicalTable.name,
 				);
 			}
+		} else if (rowRelation) {
+			// The module names a basis table presenting the decomposition's rows whole,
+			// and nothing overrides this table: address THAT relation directly, as the
+			// ordinary single-source lens a logical table over a memory table gets
+			// (docs/lens-default-mapper.md § The whole-row relation). The members back no
+			// part of this body — per-column reads are given up for this table in exchange
+			// for the write being ordinary DML on a table, so the relation's own CHECK /
+			// NOT NULL rules, defaults, MV maintenance, change capture, FK checks and
+			// actions, conflict clauses and RETURNING all apply without a second copy of
+			// the executor's per-row pipeline.
+			const rowTable = resolveBasisRelation(db, rowRelation, basis);
+			if (!rowTable) {
+				throw new QuereusError(
+					`lens: whole-row relation '${rowRelation.schema || basis.schemaName}.${rowRelation.table}' for logical table '${logicalSchemaName}.${logicalTable.name}' does not exist`,
+					StatusCode.ERROR,
+				);
+			}
+			compiledBody = compileNameMatchedBody(logicalTable, logicalSchemaName, rowTable, rowTable.schemaName);
+			provenance = logicalTable.columns.map(c => ({ logicalColumn: c.name, source: 'default' as const }));
+			effectiveColumns = logicalTable.columns.map(c => c.name);
+			// Dropped from the slot deliberately: every reader of `slot.advertisement`
+			// takes it to mean "this slot's body IS the member join" — the write router
+			// (`decompositionStorage`), the lens-constraint member attribution and its
+			// deferred re-read hop (`planner/mutation/lens-enforcement.ts`), the surrogate
+			// member record in the deployment snapshot, the prover's optional-member
+			// nullability demotion, and `quereus_effective_lens`. A slot whose body is the
+			// relation but which still carried the advertisement would have its logical
+			// rules attributed to members and then dropped by the per-op gate.
+			slotAdvertisement = undefined;
 		} else if (advertisement) {
 			// A resolved primary-storage advertisement → synthesize the n-way `get`
 			// join body from the decomposition (docs/lens-default-mapper.md). Its
@@ -187,7 +220,7 @@ export function deployLogicalSchema(
 			compiledBody,
 			columnProvenance: provenance,
 			attachedConstraints: buildLogicalConstraints(logicalTable),
-			advertisement,
+			advertisement: slotAdvertisement,
 			auxiliaryAccess,
 			injectedInds: injectedInds.length > 0 ? injectedInds : undefined,
 		};
@@ -711,21 +744,36 @@ export function compileDefaultBody(
 	basisSchema: Schema,
 	basisSchemaName: string,
 ): AST.SelectStmt {
-	const logicalName = logicalTable.name;
-	const basisTable = basisSchema.getTable(logicalName);
+	const basisTable = basisSchema.getTable(logicalTable.name);
 	if (!basisTable) {
 		throw new QuereusError(
-			`lens: logical table '${logicalSchemaName}.${logicalName}' has no basis backing`,
+			`lens: logical table '${logicalSchemaName}.${logicalTable.name}' has no basis backing`,
 			StatusCode.ERROR,
 		);
 	}
+	return compileNameMatchedBody(logicalTable, logicalSchemaName, basisTable, basisSchemaName);
+}
 
+/**
+ * `select <logical columns> from <basisTable>` — each logical column matched to the
+ * same-named column of `basisTable` (case-insensitive), in declaration order.
+ *
+ * Split out of {@link compileDefaultBody} so the whole-row-relation branch of
+ * `deployLogicalSchema` can project over a table the advertisement names rather than
+ * one found by the logical table's own name.
+ */
+export function compileNameMatchedBody(
+	logicalTable: TableSchema,
+	logicalSchemaName: string,
+	basisTable: TableSchema,
+	basisSchemaName: string,
+): AST.SelectStmt {
 	const columns: AST.ResultColumn[] = [];
 	for (const col of logicalTable.columns) {
 		const basisColIdx = basisTable.columnIndexMap.get(col.name.toLowerCase());
 		if (basisColIdx === undefined) {
 			throw new QuereusError(
-				`lens: logical column '${logicalSchemaName}.${logicalName}.${col.name}' has no basis backing`,
+				`lens: logical column '${logicalSchemaName}.${logicalTable.name}.${col.name}' has no basis backing`,
 				StatusCode.ERROR,
 			);
 		}
@@ -809,7 +857,7 @@ function compileDecompositionBody(
 	// FROM's actual table name + schema casing; existence is validated already).
 	const memberTables = new Map<string, TableSchema>();
 	for (const member of storage.members) {
-		const table = resolveBasisRelation(db, member, basis);
+		const table = resolveBasisRelation(db, member.relation, basis);
 		if (!table) {
 			throw new QuereusError(
 				`lens: decomposition for logical table '${logicalSchemaName}.${logicalName}' references basis relation '${member.relation.schema}.${member.relation.table}' (member '${member.relationId}'), which does not exist`,
@@ -952,7 +1000,7 @@ function computeExistenceAnchorInds(
 
 	const anchor = storage.members.find(m => m.relationId === storage.anchorRelationId);
 	if (!anchor) return []; // validated at resolution; defensive
-	const anchorTable = resolveBasisRelation(db, anchor, basis);
+	const anchorTable = resolveBasisRelation(db, anchor.relation, basis);
 	if (!anchorTable) return []; // validated at resolution; defensive
 	const anchorKeyIdx = mapKeyColumnsToIndices(
 		storage.sharedKey.keyColumnsByRelation.get(anchor.relationId) ?? [],
@@ -966,7 +1014,7 @@ function computeExistenceAnchorInds(
 		if (member.relationId === anchor.relationId) continue;
 		if (member.presence !== 'mandatory') continue; // optional → outer-joined → no IND (over-claim guard)
 		if (member.attributePivot) continue; // EAV pivot → projected as subquery, never inner-joined
-		const memberTable = resolveBasisRelation(db, member, basis);
+		const memberTable = resolveBasisRelation(db, member.relation, basis);
 		if (!memberTable) continue; // validated at resolution; defensive
 		const memberKeyIdx = mapKeyColumnsToIndices(
 			storage.sharedKey.keyColumnsByRelation.get(member.relationId) ?? [],
@@ -1850,7 +1898,7 @@ function validatePrimaryAdvertisement(
 	// Resolve each member's basis table; validate column / pivot existence.
 	const memberTables = new Map<string, TableSchema>();
 	for (const member of storage.members) {
-		const table = resolveBasisRelation(db, member, basis);
+		const table = resolveBasisRelation(db, member.relation, basis);
 		if (!table) {
 			errors.push(`member '${member.relationId}' references basis relation '${member.relation.schema}.${member.relation.table}', which does not exist`);
 			continue;
@@ -1876,6 +1924,8 @@ function validatePrimaryAdvertisement(
 			}
 		}
 	}
+
+	validateRowRelation(storage, memberTables, logicalTable, basis, db, hasOverride, errors);
 
 	// Shared key: surrogate ⇒ the anchor's shared-key column declares a DEFAULT (the
 	// engine evaluates it once per row and threads it via the EC — it chooses no ID
@@ -2008,7 +2058,7 @@ function validateAuxiliaryAdvertisement(
 ): void {
 	if (!ad.storage) return; // an auxiliary may carry access-only shape
 	for (const member of ad.storage.members) {
-		if (!resolveBasisRelation(db, member, basis)) {
+		if (!resolveBasisRelation(db, member.relation, basis)) {
 			errors.push(`auxiliary advertisement '${ad.id}' member '${member.relationId}' references basis relation '${member.relation.schema}.${member.relation.table}', which does not exist`);
 		}
 	}
@@ -2046,17 +2096,95 @@ function resolveColumnIndices(table: TableSchema, names: readonly string[]): num
 	return out;
 }
 
-/** Resolves a member's {@link BasisRelationRef} to a concrete basis table. */
+/**
+ * Validates {@link StorageShape.rowRelation} — the basis table that presents the
+ * decomposition's rows whole. Returns at once when the field is unset. Each failure
+ * pushes one sited message to `errors`, aggregated by the caller into the
+ * `advertisement for logical table '<schema>.<table>' is invalid: ...` error thrown
+ * before body compilation and before any catalog change.
+ *
+ * The first three checks are a chain (a relation that does not resolve has no
+ * writability or membership to report), so they stop after the first failure; the two
+ * column checks then run against a resolved, writable, non-member table. Column names
+ * compare case-insensitively via `columnIndexMap`, and a column is reported once.
+ *
+ * Deliberately NOT checked: any relation between the relation's primary key and the
+ * logical key. The prover classifies each logical key against the relation's declared
+ * keys as it does for any name-matched lens (`classifyKeyConstraint`), so a logical key
+ * the relation does not declare is enforced at commit with the usual advisory.
+ */
+function validateRowRelation(
+	storage: StorageShape,
+	memberTables: ReadonlyMap<string, TableSchema>,
+	logicalTable: TableSchema,
+	basis: { schema: Schema; schemaName: string },
+	db: Database,
+	hasOverride: boolean,
+	errors: string[],
+): void {
+	const ref = storage.rowRelation;
+	if (!ref) return;
+
+	const sited = `'${ref.schema || basis.schemaName}.${ref.table}'`;
+	const table = resolveBasisRelation(db, ref, basis);
+	if (!table) {
+		errors.push(`storage.rowRelation references basis relation ${sited}, which does not exist`);
+		return;
+	}
+	// A maintained table's rows are derived and a read-only table takes no DML, so
+	// neither can carry the lens's writes. A plain view's name resolves to no table
+	// and is already reported above.
+	if (table.derivation || table.isReadOnly) {
+		errors.push(`storage.rowRelation ${sited} must be an ordinary writable table`);
+		return;
+	}
+	for (const [relationId, memberTable] of memberTables) {
+		if (qualifiedTableName(memberTable) === qualifiedTableName(table)) {
+			errors.push(`storage.rowRelation ${sited} is also member '${relationId}'; the whole-row relation must not be a member`);
+			return;
+		}
+	}
+
+	// One message per missing column, whichever check finds it first: a logical column
+	// is routinely both mapped by a member and declared on the logical table.
+	const reported = new Set<string>();
+	for (const member of storage.members) {
+		for (const mapping of member.columns) {
+			const lc = mapping.logicalColumn.toLowerCase();
+			if (table.columnIndexMap.has(lc) || reported.has(lc)) continue;
+			reported.add(lc);
+			errors.push(`storage.rowRelation ${sited} has no column '${mapping.logicalColumn}' (mapped by member '${member.relationId}')`);
+		}
+	}
+	// Logical columns an EAV pivot member or a name-match backs are not enumerated by
+	// the advertisement, so they are checked here against the declaration. Skipped under
+	// an override, whose logical columns need not exist in the basis at all.
+	if (!hasOverride) {
+		for (const col of logicalTable.columns) {
+			const lc = col.name.toLowerCase();
+			if (table.columnIndexMap.has(lc) || reported.has(lc)) continue;
+			reported.add(lc);
+			errors.push(`storage.rowRelation ${sited} has no column '${col.name}' for logical column '${col.name}'`);
+		}
+	}
+}
+
+/** `schema.table`, lowercased — table identity for comparing two resolved basis relations. */
+function qualifiedTableName(table: TableSchema): string {
+	return `${table.schemaName}.${table.name}`.toLowerCase();
+}
+
+/** Resolves a {@link BasisRelationRef} (empty schema ⇒ the basis schema) to a concrete basis table. */
 function resolveBasisRelation(
 	db: Database,
-	member: DecompositionMember,
+	ref: BasisRelationRef,
 	basis: { schema: Schema; schemaName: string },
 ): TableSchema | undefined {
-	const schemaName = member.relation.schema || basis.schemaName;
+	const schemaName = ref.schema || basis.schemaName;
 	const schema = schemaName.toLowerCase() === basis.schemaName.toLowerCase()
 		? basis.schema
 		: db.schemaManager.getSchema(schemaName);
-	return schema?.getTable(member.relation.table);
+	return schema?.getTable(ref.table);
 }
 
 /**
