@@ -477,7 +477,17 @@ describe('SQL Logic Tests' + (USE_STORE_MODULE ? ' (Store Mode)' : ''), () => {
 	// Setup/teardown for store mode at suite level
 	before(async function() {
 		if (USE_STORE_MODULE) {
-			this.timeout(10000);
+			// This hook is not a per-test budget: it imports two whole dependency
+			// graphs (@quereus/store pulls in the engine's built dist, then the
+			// LevelDB plugin). Those are pre-built JS, but every module in the graph
+			// still crosses the ts-node ESM loader thread, which dominates the cost:
+			// measured cold on Windows at ~12.5s under the loader vs ~3s without it,
+			// nearly all of it @quereus/store (the LevelDB plugin is ~0.1s). The old
+			// 10s here was the per-test convention copied onto a load that cannot fit
+			// in it, so store mode failed in registration and ran zero tests. 60s
+			// covers the measured cost plus headroom for a machine running concurrent
+			// suites, and still catches a genuine hang.
+			this.timeout(60000);
 			// Pre-load the store modules
 			await loadStoreModules();
 			console.log('\n📦 Running logic tests in STORE MODE (LevelDB backend)\n');
