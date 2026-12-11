@@ -49,6 +49,8 @@ frontier: the row stored in the table (and the literal SQL produced by
 `util/mutation-statement.ts`) contains the concrete value the engine
 evaluated for that row.
 
+A CHECK or assertion that calls a non-deterministic function is enforced on every write with the value the call returns then, but the optimizer never treats it as a fact about the stored rows: two rows may have passed it with different values ([optimizer-fd.md § Check-derived contributions](optimizer-fd.md#check-derived-contributions)).
+
 The option relaxes determinism only. It does not admit an `insert`, `update` or
 `delete` nested in a DEFAULT, CHECK or generated-column body: that is refused in
 both modes (see [Nested writes in column bodies](#nested-writes-in-column-bodies)).

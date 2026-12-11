@@ -19,7 +19,7 @@ import { expressionToString } from "../../emit/ast-stringify.js";
 import { createLogger } from "../../common/logger.js";
 import { columnNeverNullOnRead } from "../../vtab/capabilities.js";
 import { foreignKeyTrusted } from "../../planner/util/ind-utils.js";
-import { checkTrusted } from "../../planner/analysis/check-extraction.js";
+import { checkTrusted, deterministicCallProbe } from "../../planner/analysis/check-extraction.js";
 import type * as AST from "../../parser/ast.js";
 import { firstDataModifyingCte } from "../../parser/utils.js";
 import type { RelationalPlanNode, UpdateSite } from "../../planner/nodes/plan-node.js";
@@ -479,6 +479,7 @@ export const checkConstraintInfoFunc = createIntegratedTableValuedFunction(
 		}
 
 		const checks = table.checkConstraints;
+		const isDeterministic = deterministicCallProbe(db.schemaManager);
 		for (let i = 0; i < checks.length; i++) {
 			const cc = checks[i];
 			yield [
@@ -489,7 +490,7 @@ export const checkConstraintInfoFunc = createIntegratedTableValuedFunction(
 				cc.deferrable ? 1 : 0,              // deferrable
 				cc.initiallyDeferred ? 1 : 0,       // initially_deferred
 				tagsToJson(cc.tags),                // tags
-				checkTrusted(cc) ? 1 : 0,           // verified
+				checkTrusted(cc, isDeterministic) ? 1 : 0, // verified
 			];
 		}
 	}

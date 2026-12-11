@@ -13,6 +13,8 @@
 import type { ConstantBinding, DomainConstraint, FunctionalDependency, GuardClause, GuardPredicate } from '../nodes/plan-node.js';
 import type { RowConstraintSchema, TableSchema } from '../../schema/table.js';
 import { RowOpFlag } from '../../schema/table.js';
+import type { SchemaManager } from '../../schema/manager.js';
+import { registeredCallIsDeterministic } from '../../schema/declaration-calls.js';
 import type * as AST from '../../parser/ast.js';
 import type { SqlValue } from '../../common/types.js';
 import { columnIndexFromExpr, literalValue, collectColumnNames, flattenDisjunction, flipComparison, walkAstNodes } from './predicate-shape.js';
@@ -34,48 +36,84 @@ export interface CheckExtraction {
  * function are skipped wholesale.
  */
 /**
- * Cached schema-keyed view: schema validation already rejects non-deterministic
- * functions in CHECK expressions, so we use `() => true` here. Replaced when
- * the schema manager swaps the schema instance (ALTER TABLE), since the cache
- * is keyed by reference.
+ * Cached schema-keyed view, replaced when the schema manager swaps the schema
+ * instance (ALTER TABLE), since the cache is keyed by reference.
+ *
+ * NOTE: a function re-registered with a different determinism flag after an entry
+ * is cached is not seen here — see backlog
+ * bug-function-reregistration-leaves-stale-optimizer-facts.
  */
 const cache = new WeakMap<TableSchema, CheckExtraction>();
 
-const allDeterministic = (): boolean => true;
+/**
+ * The determinism test for drawing a fact from a schema expression: true only for
+ * a call that resolves to a registered function flagged DETERMINISTIC. An unknown
+ * function answers false — nothing vouches for it, and no fact is the safe answer.
+ *
+ * With no schema manager (a test constructing a plan node in isolation) every call
+ * answers false, so such an expression yields no fact at all.
+ */
+export function deterministicCallProbe(schemaManager: SchemaManager | undefined): (fnName: string, argc: number) => boolean {
+	if (!schemaManager) return () => false;
+	const findFunction = (name: string, nArg: number) => schemaManager.findFunction(name, nArg);
+	return (fnName, argc) => registeredCallIsDeterministic(findFunction, fnName, argc) === true;
+}
 
 /**
  * Whether the planner may treat `check` as true of every stored row — the test
  * behind {@link getTrustedCheckExtraction} and the `verified` column of
- * `check_constraint_info`. It holds when the CHECK is verified (`check.unverified`
- * absent, docs/module-capabilities.md § Constraint verification state). Whether
- * the CHECK's shape yields any fact is a separate question
- * ({@link extractCheckConstraints}).
+ * `check_constraint_info`. Two legs:
+ *
+ * 1. The CHECK is verified (`check.unverified` absent, docs/module-capabilities.md
+ *    § Constraint verification state).
+ * 2. It calls no function `isDeterministic` rejects. Each stored row satisfied the
+ *    CHECK with the value such a call returned when that row was written, so two
+ *    stored rows can disagree with any fact drawn from it — it is enforced on every
+ *    write but is no fact about the rows already there. `create table` refuses such
+ *    a call only while `nondeterministic_schema` is off, and ALTER TABLE ADD
+ *    CONSTRAINT, an added column's inline CHECK and CREATE ASSERTION never check
+ *    determinism, so the gate has to live here rather than at admission.
+ *
+ * Subqueries are deliberately not a leg: a CHECK reading one is already never a
+ * source of facts ({@link containsNonDeterministicCall}), and failing it here would
+ * report `verified = 0` for every such CHECK. Whether the CHECK's shape yields any
+ * fact is a separate question again ({@link extractCheckConstraints}).
  */
-export function checkTrusted(check: RowConstraintSchema): boolean {
-	return check.unverified !== true;
+export function checkTrusted(
+	check: RowConstraintSchema,
+	isDeterministic: (fnName: string, argc: number) => boolean,
+): boolean {
+	if (check.unverified === true) return false;
+	return !check.expr || !callsRejectedFunction(check.expr, isDeterministic);
 }
 
 /**
  * The CHECK-derived facts of `tableSchema`, drawn from its trusted CHECKs only
- * ({@link checkTrusted}): a CHECK whose stored rows are not known to satisfy it
- * contributes nothing. Every consumer that treats the extraction as a fact about
- * the stored rows (physical-property lift, lens-prover domain enumeration) reads
- * it here. The cache stays sound across state changes because every change
- * registers a new table record.
+ * ({@link checkTrusted}): a CHECK whose stored rows are not known to satisfy it, or
+ * which calls a function not registered deterministic, contributes nothing. Every
+ * consumer that treats the extraction as a fact about the stored rows
+ * (physical-property lift, lens-prover domain enumeration) reads it here. The cache
+ * stays sound across state changes because every change registers a new table record.
+ *
+ * `schemaManager` supplies the determinism lookup — pass the manager that owns
+ * `tableSchema`. Where none is reachable the answer is the conservative floor (no
+ * facts) and is deliberately NOT cached, so a later caller that does have one is
+ * not handed it.
  */
-export function getTrustedCheckExtraction(tableSchema: TableSchema): CheckExtraction {
-	let cached = cache.get(tableSchema);
-	if (!cached) {
-		cached = extractCheckConstraints(
-			tableSchema.checkConstraints.filter(checkTrusted),
-			tableSchema.columnIndexMap,
-			allDeterministic,
-			tableSchema.columns,
-			new Set((tableSchema.mutationContext ?? []).map(variable => variable.name.toLowerCase())),
-		);
-		cache.set(tableSchema, cached);
-	}
-	return cached;
+export function getTrustedCheckExtraction(tableSchema: TableSchema, schemaManager: SchemaManager | undefined): CheckExtraction {
+	const cached = cache.get(tableSchema);
+	if (cached) return cached;
+
+	const isDeterministic = deterministicCallProbe(schemaManager);
+	const extraction = extractCheckConstraints(
+		tableSchema.checkConstraints.filter(check => checkTrusted(check, isDeterministic)),
+		tableSchema.columnIndexMap,
+		isDeterministic,
+		tableSchema.columns,
+		new Set((tableSchema.mutationContext ?? []).map(variable => variable.name.toLowerCase())),
+	);
+	if (schemaManager) cache.set(tableSchema, extraction);
+	return extraction;
 }
 
 /**
@@ -697,11 +735,35 @@ export function containsNonDeterministicCall(
 ): boolean {
 	for (const node of walkAstNodes(expr)) {
 		if (node.type === 'subquery' || node.type === 'exists') return true;
-		if (node.type === 'function') {
-			const fn = node as AST.FunctionExpr;
-			const argc = fn.args?.length ?? 0;
-			if (!isDeterministic(fn.name, argc)) return true;
+	}
+	return callsRejectedFunction(expr, isDeterministic);
+}
+
+/**
+ * True when `expr` makes a plain function call `isDeterministic` rejects — the
+ * function-only half of {@link containsNonDeterministicCall}, which
+ * {@link checkTrusted} needs without the subquery half.
+ *
+ * A window function's inner call is skipped: window calls resolve against their own
+ * registry (`resolveWindowFunction`), not `findFunction`, so probing one would read
+ * as an unknown function every time. A window call can only sit inside a subquery,
+ * and a CHECK or assertion predicate reading a subquery is never a source of facts,
+ * so skipping it withholds nothing. Mirrors `findUnbuildableCall`'s `windowCalls`
+ * set (schema/declaration-calls.ts).
+ */
+function callsRejectedFunction(
+	expr: AST.Expression,
+	isDeterministic: (fnName: string, argc: number) => boolean,
+): boolean {
+	const windowCalls = new Set<AST.AstNode>();
+	for (const node of walkAstNodes(expr)) {
+		if (node.type === 'windowFunction') {
+			windowCalls.add((node as AST.WindowFunctionExpr).function);
+			continue;
 		}
+		if (node.type !== 'function' || windowCalls.has(node)) continue;
+		const fn = node as AST.FunctionExpr;
+		if (!isDeterministic(fn.name, fn.args?.length ?? 0)) return true;
 	}
 	return false;
 }

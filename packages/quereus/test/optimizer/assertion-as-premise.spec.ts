@@ -157,12 +157,15 @@ describe('classifyAssertionForHoisting (unit)', () => {
 	});
 
 	it('predicate with non-deterministic call is rejected', () => {
-		// random() is non-deterministic in the engine; the classifier rejects any
-		// function call inside the inner predicate via containsNonDeterministicCall
-		// — but our helper allows all functions. The aggregate-name filter catches
-		// random_fn separately. To test true non-determinism rejection we'd need
-		// to plumb through isDeterministic; for now, a subquery inside the
-		// predicate triggers the same rejection.
+		// CREATE ASSERTION never checks determinism, so the classifier is the only
+		// gate: each stored row satisfied the predicate with the value f() returned
+		// when that row was written, so hoisting `qty <> f()` would claim a fact two
+		// stored rows can disagree with.
+		db.createScalarFunction('f', { numArgs: 0, deterministic: false }, () => 0);
+		const nonDet = assertion('nondet', notExistsOnTable('orders', bin('<>', col('qty'), fn('f'))));
+		expect(classifyAssertionForHoisting(nonDet, db.schemaManager)).to.equal(undefined);
+
+		// The same gate's other arm: a subquery inside the inner predicate.
 		const innerSubquery: AST.SubqueryExpr = {
 			type: 'subquery',
 			query: {

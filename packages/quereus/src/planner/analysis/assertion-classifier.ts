@@ -20,7 +20,7 @@
 import type * as AST from '../../parser/ast.js';
 import type { IntegrityAssertionSchema } from '../../schema/assertion.js';
 import type { SchemaManager } from '../../schema/manager.js';
-import { containsNonDeterministicCall } from './check-extraction.js';
+import { containsNonDeterministicCall, deterministicCallProbe } from './check-extraction.js';
 import { collectColumnNames } from './predicate-shape.js';
 
 export interface AssertionHoistCandidate {
@@ -36,8 +36,6 @@ export interface AssertionHoistCandidate {
 	/** Lowercased assertion name, for provenance tagging. */
 	readonly assertionName: string;
 }
-
-const allDeterministic = (): boolean => true;
 
 /**
  * Return a hoist candidate if the assertion matches the canonical
@@ -111,18 +109,22 @@ export function classifyAssertionForHoisting(
 		return undefined;
 	}
 
-	// Non-determinism / subquery / aggregate gate. `containsNonDeterministicCall`
-	// rejects any subquery or exists node, which is exactly the conservative
-	// behaviour we want for the inner predicate (the OUTER `not exists` is
-	// fine — we already structurally matched it; we only check the inner
-	// predicate body here).
-	if (containsNonDeterministicCall(innerPredicate, allDeterministic)) {
+	// Non-determinism / subquery gate. `containsNonDeterministicCall` rejects any
+	// subquery or exists node, which is exactly the conservative behaviour we want
+	// for the inner predicate (the OUTER `not exists` is fine — we already
+	// structurally matched it; we only check the inner predicate body here). It
+	// also rejects any call to a function not registered deterministic: each stored
+	// row satisfied the assertion with the value the call returned when that row
+	// was written, so hoisting it would claim a fact two stored rows can disagree
+	// with. CREATE ASSERTION itself never checks determinism, so this is the only
+	// gate.
+	if (containsNonDeterministicCall(innerPredicate, deterministicCallProbe(schemaManager))) {
 		return undefined;
 	}
 
 	// The whole inner predicate must not contain aggregates (functions like
-	// count/sum/min/max/avg). `allDeterministic` accepts every function, so we
-	// add a separate aggregate-reject pass.
+	// count/sum/min/max/avg). The built-in aggregates ARE registered deterministic,
+	// so the gate above passes them — hence a separate aggregate-reject pass.
 	if (containsAggregateCall(innerPredicate)) return undefined;
 
 	return {

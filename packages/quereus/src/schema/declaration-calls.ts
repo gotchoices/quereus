@@ -1,5 +1,6 @@
 import type * as AST from '../parser/ast.js';
 import { traverseAst } from '../parser/visitor.js';
+import { FunctionFlags } from '../common/constants.js';
 import { isAggregateFunctionSchema, isTableValuedFunctionSchema, type FunctionSchema } from './function.js';
 import { resolveWindowFunction } from './window-function.js';
 
@@ -57,6 +58,24 @@ export function findNestedWrite(expr: AST.AstNode): NestedWriteStmt | undefined 
  */
 export function resolveCallSchema(findFunction: FindFunction, name: string, argCount: number): FunctionSchema | undefined {
 	return findFunction(name, argCount) ?? findFunction(name, -1);
+}
+
+/**
+ * Whether `name/argCount` resolves ({@link resolveCallSchema}: exact argument count,
+ * then a variadic registration) to a function carrying
+ * `FunctionFlags.DETERMINISTIC` — `true` or `false` — or `undefined` when nothing
+ * resolves.
+ *
+ * The one place the flag is read off a resolved call. Callers differ on what an
+ * unresolved name means: a declaration-time gate skips it (the build refuses the
+ * unknown name elsewhere), while a fact drawn for the optimizer treats it as
+ * non-deterministic — nothing vouches for it. Keeping that choice at each call
+ * site rather than here is deliberate.
+ */
+export function registeredCallIsDeterministic(findFunction: FindFunction, name: string, argCount: number): boolean | undefined {
+	const schema = resolveCallSchema(findFunction, name, argCount);
+	if (!schema) return undefined;
+	return (schema.flags & FunctionFlags.DETERMINISTIC) !== 0;
 }
 
 /**

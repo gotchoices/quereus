@@ -276,7 +276,7 @@ The per-check shape table. Every FD it emits is `kind: 'determination'` — a CH
 | `col IN (lit, lit, ...)`         | enum domain                                                                        |
 | `<expr-a> AND <expr-b>`          | recurse into both                                                                  |
 
-Disjunctions (`OR`), `NOT`, subqueries, and any function call the schema marks non-deterministic skip the whole CHECK — with the **exception** of implication-form disjunctions covered in the next subsection. Schema validation already rejects non-deterministic functions in CHECK at CREATE TABLE time, so the in-cache extraction passes a `() => true` callback; the function-level callback exists for tests and future external callers.
+Disjunctions (`OR`), `NOT`, subqueries, and any function call the schema marks non-deterministic skip the whole CHECK — with the **exception** of implication-form disjunctions covered in the next subsection. A CHECK that calls any function not registered deterministic (an unknown function included) contributes nothing, whichever statement admitted it: `create table` refuses such a call only while `nondeterministic_schema` is off, and `alter table … add constraint … check`, an added column's inline CHECK and `create assertion` do not check determinism at all. Each stored row satisfied the CHECK with the value the call returned when the row was written, so the CHECK is enforced but is no fact about the stored rows. The extraction's callers supply the test (`deterministicCallProbe`), and `check_constraint_info.verified` reports 0 for such a CHECK.
 
 ## Guarded (conditional) FDs
 

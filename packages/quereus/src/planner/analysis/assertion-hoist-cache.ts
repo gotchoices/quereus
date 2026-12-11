@@ -27,7 +27,7 @@ import type { TableSchema, RowConstraintSchema } from '../../schema/table.js';
 import { DEFAULT_ROWOP_MASK } from '../../schema/table.js';
 import type { SchemaManager } from '../../schema/manager.js';
 import type { SchemaChangeEvent } from '../../schema/change-events.js';
-import { extractCheckConstraints } from './check-extraction.js';
+import { deterministicCallProbe, extractCheckConstraints } from './check-extraction.js';
 import { classifyAssertionForHoisting, negateAst } from './assertion-classifier.js';
 
 const log = createLogger('planner:analysis:assertion-hoist');
@@ -82,8 +82,6 @@ function getRegistry(schemaManager: SchemaManager): PerManagerRegistry {
 	reg = newReg;
 	return reg;
 }
-
-const allDeterministic = (): boolean => true;
 
 /**
  * Build (or look up) the hoisted constraint contributions for `table` derived
@@ -144,6 +142,7 @@ export function getAssertionHoistedConstraints(
 		// Run each synthetic check separately so we can tag provenance per
 		// assertion. (extractCheckConstraints iterates checks but does not
 		// surface which check produced which fact.)
+		const isDeterministic = deterministicCallProbe(schemaManager);
 		const fds: FunctionalDependency[] = [];
 		const equivPairs: Array<readonly [number, number]> = [];
 		const constantBindings: ConstantBinding[] = [];
@@ -154,7 +153,7 @@ export function getAssertionHoistedConstraints(
 			const ext = extractCheckConstraints(
 				[synthChecks[i]],
 				table.columnIndexMap,
-				allDeterministic,
+				isDeterministic,
 				table.columns,
 			);
 			for (const fd of ext.fds) fds.push({ ...fd, source: prov });

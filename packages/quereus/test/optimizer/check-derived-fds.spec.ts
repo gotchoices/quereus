@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
 import {
 	extractCheckConstraints,
+	getTrustedCheckExtraction,
 } from '../../src/planner/analysis/check-extraction.js';
 import type { ConstantBinding, DomainConstraint } from '../../src/planner/nodes/plan-node.js';
 import type { RowConstraintSchema, RowOpMask } from '../../src/schema/table.js';
@@ -803,5 +804,54 @@ describe('CHECK-derived FDs/domains: end-to-end propagation', () => {
 		// Status was source col 1; after projection only id (col 0) remains, so the
 		// status domain shouldn't surface at the projection output.
 		expect(surviving.every(d => d.column === 0), 'no domain should reference dropped status').to.equal(true);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// The determinism gate on the trusted accessor
+// ---------------------------------------------------------------------------
+
+describe('getTrustedCheckExtraction determinism gate', () => {
+	// `check (a = b + f())` yields `b → a`. That is a fact only while `f` returns
+	// the same value for every row: two stored rows admitted with different f()
+	// values both satisfy the CHECK yet disagree with the FD. Each arm gets its own
+	// Database and its own table because the extraction is cached per table record,
+	// so the registry must be in its final state before the first extraction.
+	const DETERMINATION_B_TO_A = { determinants: [2], dependents: [1], kind: 'determination' };
+
+	async function fdsForCheckCallingF(
+		register: (db: Database) => void,
+		opts: { nondeterministicSchema?: boolean; unregisterAfterCreate?: boolean } = {},
+	): Promise<ReadonlyArray<unknown>> {
+		const db = new Database();
+		try {
+			register(db);
+			if (opts.nondeterministicSchema) await db.exec('pragma nondeterministic_schema = true');
+			await db.exec('create table t (id integer primary key, a real, b real, check (a = b + f())) using memory');
+			if (opts.unregisterAfterCreate) db.schemaManager.getMainSchema().removeFunction('f', 0);
+			const table = db.schemaManager.getTable('main', 't');
+			expect(table, 'table t should be registered').to.not.equal(undefined);
+			return getTrustedCheckExtraction(table!, db.schemaManager).fds;
+		} finally {
+			await db.close();
+		}
+	}
+
+	it('draws "b determines a" from check (a = b + f()) only when f is registered deterministic', async () => {
+		const deterministic = await fdsForCheckCallingF(
+			db => db.createScalarFunction('f', { numArgs: 0, deterministic: true }, () => 0));
+		expect(deterministic).to.deep.include(DETERMINATION_B_TO_A);
+
+		// Admitted only under the option; the fact is withheld regardless.
+		const nonDeterministic = await fdsForCheckCallingF(
+			db => db.createScalarFunction('f', { numArgs: 0, deterministic: false }, () => 0),
+			{ nondeterministicSchema: true });
+		expect(nonDeterministic).to.deep.equal([]);
+
+		// Unknown at extraction time — nothing vouches for it, so no fact.
+		const unregistered = await fdsForCheckCallingF(
+			db => db.createScalarFunction('f', { numArgs: 0, deterministic: true }, () => 0),
+			{ unregisterAfterCreate: true });
+		expect(unregistered).to.deep.equal([]);
 	});
 });

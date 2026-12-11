@@ -23,7 +23,8 @@ import { isUnverifiedNotNull } from '../common/datatype.js';
 import { getReservedTagByTemplate, LENS_WRITABLE_INTENT_TAG } from './reserved-tags.js';
 import type { AcknowledgedAdvisory } from './lens-ack.js';
 import { createLogger } from '../common/logger.js';
-import { ConflictResolution, FunctionFlags } from '../common/constants.js';
+import { ConflictResolution } from '../common/constants.js';
+import { registeredCallIsDeterministic } from './declaration-calls.js';
 import { compareSqlValues } from '../util/comparison.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import type { SqlValue } from '../common/types.js';
@@ -1353,7 +1354,7 @@ function provePutGetByEnumeration(
 	// Trusted accessor: an unverified CHECK yields no enumerable domain (a logical
 	// table's CHECKs carry no state, so every one counts here today — but the
 	// accessor keeps every prover read of CHECK facts behind the same test).
-	const domain = li !== undefined ? enumerableDomain(getTrustedCheckExtraction(ctx.table), li) : undefined;
+	const domain = li !== undefined ? enumerableDomain(getTrustedCheckExtraction(ctx.table, ctx.db.schemaManager), li) : undefined;
 	if (!domain) return { kind: 'indeterminate' };
 
 	const oi = ctx.outputIndex.get(column.toLowerCase());
@@ -1431,7 +1432,7 @@ function proveForwardInjective(
 	// violate it, so its enum domain cannot witness the bijection — the
 	// extraction omits it and the injectivity proof conservatively fails
 	// (matching the gate on `TableReferenceNode.computePhysical`).
-	const basisDomain = enumerableDomain(getTrustedCheckExtraction(basis), bi);
+	const basisDomain = enumerableDomain(getTrustedCheckExtraction(basis, ctx.db.schemaManager), bi);
 	if (!basisDomain) return false;
 
 	for (const image of putImages) {
@@ -1498,10 +1499,8 @@ function withinRange(v: SqlValue, r: Extract<DomainConstraint, { kind: 'range' }
  * evaluation failing falls through {@link evalDeployConstant}'s degrade anyway.
  */
 function constEvaluable(db: Database, expr: AST.Expression): boolean {
-	const isDeterministic = (name: string, argc: number): boolean => {
-		const fn = db.schemaManager.findFunction(name, argc) ?? db.schemaManager.findFunction(name, -1);
-		return fn ? (fn.flags & FunctionFlags.DETERMINISTIC) !== 0 : true;
-	};
+	const isDeterministic = (name: string, argc: number): boolean =>
+		registeredCallIsDeterministic((n, nArg) => db.schemaManager.findFunction(n, nArg), name, argc) !== false;
 	return !containsNonDeterministicCall(expr, isDeterministic);
 }
 

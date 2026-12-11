@@ -67,10 +67,11 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 		 * Optional reference to the schema manager that owns `tableSchema`.
 		 * Threaded through so `computePhysical` can hoist qualifying CREATE
 		 * ASSERTION predicates into FD / EC / binding / domain contributions
-		 * via `assertion-hoist-cache`. When undefined (e.g. tests that
-		 * construct a TableReferenceNode in isolation), assertion-hoisting is
-		 * skipped — declared CHECK / partial-unique contributions are
-		 * unaffected.
+		 * via `assertion-hoist-cache`, and resolve the determinism of calls in
+		 * declared CHECKs (`deterministicCallProbe`). When undefined (e.g. tests
+		 * that construct a TableReferenceNode in isolation), assertion-hoisting is
+		 * skipped and a CHECK that calls any function contributes nothing;
+		 * call-free CHECK and partial-unique contributions are unaffected.
 		 */
 		public readonly schemaManager?: SchemaManager,
 	) {
@@ -133,7 +134,7 @@ export class TableReferenceNode extends PlanNode implements ZeroAryRelationalNod
 		// would let consumers (e.g. the filter-contradiction rule) fold WHERE
 		// predicates that would have matched the violators. Assertion-hoist and
 		// partial-UNIQUE contributions are independent paths.
-		const checkExt: CheckExtraction = getTrustedCheckExtraction(this.tableSchema);
+		const checkExt: CheckExtraction = getTrustedCheckExtraction(this.tableSchema, this.schemaManager);
 		// CHECK-derived FDs fold unconditionally. They are pure value claims
 		// (`kind: 'determination'`, or guarded), and the kind-aware readers
 		// (`isUniqueDeterminant`) never read a determination as a uniqueness

@@ -583,7 +583,7 @@ The implicit covering structure backing a plain `UNIQUE` constraint is not a use
 | `deferrable` | INTEGER | 0/1 |
 | `initially_deferred` | INTEGER | 0/1 |
 | `tags` | TEXT? | Constraint tags as JSON object |
-| `verified` | INTEGER | 1 if the optimizer may rely on the CHECK (every stored row is known to satisfy it), 0 if not. See [constraint verification state](module-capabilities.md#constraint-verification-state) |
+| `verified` | INTEGER | 1 if the optimizer may rely on the CHECK (every stored row is known to satisfy it and the CHECK calls only functions registered deterministic), 0 if not. See [constraint verification state](module-capabilities.md#constraint-verification-state) |
 
 ### `unique_constraint_info(table_name)` columns
 

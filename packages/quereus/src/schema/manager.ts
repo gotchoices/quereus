@@ -28,8 +28,8 @@ import { createLogger } from '../common/logger.js';
 import type * as AST from '../parser/ast.js';
 import { Parser } from '../parser/parser.js';
 import { traverseAst } from '../parser/visitor.js';
-import { findUnbuildableCall, isQueryBoundary, resolveCallSchema } from './declaration-calls.js';
-import { FunctionFlags, type ConflictResolution } from '../common/constants.js';
+import { findUnbuildableCall, isQueryBoundary, registeredCallIsDeterministic } from './declaration-calls.js';
+import { type ConflictResolution } from '../common/constants.js';
 import { assertAnnouncedTableIsRegistered, SchemaChangeNotifier } from './change-events.js';
 import { foreignKeyMarkPending, tableAfterMarkingUnverified, tableAfterVerificationChange, type ConstraintVerificationChange, type UnverifiedConstraintTargets } from './constraint-verification.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
@@ -2757,8 +2757,7 @@ export class SchemaManager {
 				if (offendingExpr) return false;
 				if (node.type !== 'function') return;
 				const fnNode = node as AST.FunctionExpr;
-				const funcSchema = resolveCallSchema(findFunction, fnNode.name, fnNode.args.length);
-				if (funcSchema && (funcSchema.flags & FunctionFlags.DETERMINISTIC) === 0) {
+				if (registeredCallIsDeterministic(findFunction, fnNode.name, fnNode.args.length) === false) {
 					offendingExpr = fnNode;
 					return false;
 				}

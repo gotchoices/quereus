@@ -649,6 +649,25 @@ describe('ALTER TABLE ADD CONSTRAINT … CHECK validates existing rows', () => {
 		expect(await rows('select id from t where n <= 0')).to.deep.equal([{ id: 1 }]);
 	});
 
+	// ADD CONSTRAINT does no determinism check (unlike CREATE TABLE with
+	// `nondeterministic_schema` off), so the existing-row scan can admit a CHECK that
+	// every stored row passed with a different f() value. Enforcement is still honest;
+	// the optimizer must draw nothing — otherwise `b → a` lets the GROUP BY
+	// simplification rule merge two distinct (b, a) rows into one group.
+	it('a CHECK calling a non-deterministic function is enforced but never a fact', async () => {
+		let counter = 0;
+		db.createScalarFunction('f', { numArgs: 0, deterministic: false }, () => counter++);
+		await db.exec('create table t (id integer primary key, a real, b real)');
+		await db.exec('insert into t values (1, 1, 1), (2, 2, 1)');
+		counter = 0; // the scan calls f() once per row: row 1 sees 0, row 2 sees 1 — both pass
+		await db.exec('alter table t add constraint ck check (a = b + f())');
+
+		expect(await rows('select b, a, count(*) as n from t group by b, a order by b, a'))
+			.to.deep.equal([{ b: 1, a: 1, n: 1 }, { b: 1, a: 2, n: 1 }]);
+		expect(await rows(`select name, verified from check_constraint_info('t')`))
+			.to.deep.equal([{ name: 'ck', verified: 0 }]);
+	});
+
 	// ── The ADD COLUMN sibling (same scan) ────────────────────────────────────────
 
 	it('ADD COLUMN … check (new.<col> …) is validated as a constraint, not rejected as an unknown column', async () => {
