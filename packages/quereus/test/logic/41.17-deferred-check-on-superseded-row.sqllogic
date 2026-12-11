@@ -328,3 +328,27 @@ commit;
 
 select count(*) as cnt from sr_ig;
 → [{"cnt":0}]
+
+-- ===================================
+-- Two rows whose primary keys are different non-finite reals are two rows: the
+-- first row's deferred check is not dropped as a superseded version of the
+-- second. `sum()` over 1e309 and -1e309 is NaN; 1e309 is +Infinity. (Memory
+-- module: the persistent store cannot hold a non-finite real — see
+-- test/logic/22-boundary-values.sqllogic.)
+-- ===================================
+
+create table sr_np (pid integer primary key);
+insert into sr_np values (1);
+create table sr_nan (val real primary key,
+	ref integer null references sr_np(pid) deferrable initially deferred) using memory;
+
+begin;
+insert into sr_nan select sum(v), 99 from (select 1e309 as v union all select -1e309);
+insert into sr_nan values (1e309, 1);
+-- run
+
+commit;
+-- error: constraint
+
+select count(*) as cnt from sr_nan;
+→ [{"cnt":0}]

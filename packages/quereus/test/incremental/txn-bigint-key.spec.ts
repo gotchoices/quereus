@@ -88,36 +88,113 @@ describe('TransactionManager: bigint PK does not crash the change log', () => {
 	});
 });
 
+/**
+ * Kinds of `SqlValue` the codec must keep apart. Values of different kinds are
+ * never the same value, however alike they print (`5` / `5n` / `'5'`).
+ */
+type ValueKind = 'null' | 'string' | 'number' | 'bigint' | 'boolean' | 'blob' | 'json';
+
+function kindOf(v: SqlValue): ValueKind {
+	if (v === null) return 'null';
+	if (v instanceof Uint8Array) return 'blob';
+	switch (typeof v) {
+		case 'string': return 'string';
+		case 'number': return 'number';
+		case 'bigint': return 'bigint';
+		case 'boolean': return 'boolean';
+		default: return 'json';
+	}
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+
+/**
+ * Oracle for "the engine treats these two values as one", written independently
+ * of the codec: `-0` and `0` are one value (every identity layer folds them),
+ * `NaN` is the same only as itself, and two JSON values are one when they are
+ * deep-equal — so reordered object keys match but reordered array elements do not.
+ */
+function sameValue(a: SqlValue, b: SqlValue): boolean {
+	const ka = kindOf(a);
+	if (ka !== kindOf(b)) return false;
+	switch (ka) {
+		case 'null': return true;
+		case 'number': {
+			const na = a as number, nb = b as number;
+			return Object.is(na, nb) || (na === 0 && nb === 0);
+		}
+		case 'blob': return sameBytes(a as Uint8Array, b as Uint8Array);
+		case 'json': {
+			try { expect(a).to.deep.equal(b); return true; } catch { return false; }
+		}
+		default: return a === b;
+	}
+}
+
+/** A readable label for a value, for assertion messages. */
+function label(v: SqlValue): string {
+	if (v instanceof Uint8Array) return `blob[${Array.from(v).join(',')}]`;
+	if (typeof v === 'bigint') return `${v.toString()}n`;
+	if (Object.is(v, -0)) return '-0';
+	if (typeof v === 'object' && v !== null) return JSON.stringify(v);
+	return String(v);
+}
+
+/** Assert a decoded element is the value that was encoded. */
+function expectSameDecoded(decoded: SqlValue, original: SqlValue): void {
+	switch (kindOf(original)) {
+		case 'number':
+			// `-0` folds onto `0` on purpose, so that is what comes back.
+			expect(Object.is(decoded as number, Object.is(original, -0) ? 0 : original as number),
+				`number ${label(original)} decoded as ${label(decoded)}`).to.equal(true);
+			break;
+		case 'blob':
+			expect(decoded).to.be.instanceOf(Uint8Array);
+			expect(Array.from(decoded as Uint8Array)).to.deep.equal(Array.from(original as Uint8Array));
+			break;
+		case 'json':
+			expect(decoded).to.deep.equal(original);
+			break;
+		default:
+			expect(decoded).to.equal(original);
+	}
+}
+
 describe('key-tuple-codec: type-faithful reversible round-trip', () => {
-	const BIG = 9007199254740993n;
+	// Boundary values, one per behaviour the codec has to get right: every tag,
+	// strings that mimic another tag's spelling, both zeros, all three
+	// non-finites, bigints outside the safe-integer range, and JSON values that
+	// differ only by key order (same value) or element order (different values).
+	// Non-finite numbers deliberately do NOT appear inside the JSON values:
+	// `canonicalJsonString` folds those onto null and that is out of scope.
+	const VALUES: SqlValue[] = [
+		null,
+		'', 'a', '0', 'nNaN', 'nnull', 'i5', 'b1', 'x00', 'j{}',
+		0, -0, 1, -3.5, 1e21, 5e-324, Number.MAX_SAFE_INTEGER, NaN, Infinity, -Infinity,
+		0n, 5n, -5n, 9007199254740993n, -9007199254740993n,
+		true, false,
+		new Uint8Array([]), new Uint8Array([0]), new Uint8Array([0, 1, 254, 255]),
+		{}, { a: 1, b: 2 }, { b: 2, a: 1 },
+		{ a: { c: 1, d: 2 }, b: [1, 'x', null] }, { b: [1, 'x', null], a: { d: 2, c: 1 } },
+		[], [1, 2], [2, 1], [1, 'x', null],
+	];
 
-	it('round-trips every SqlValue class, including blobs', () => {
-		const tuple: SqlValue[] = [
-			null,
-			'hello',
-			42,
-			-3.5,
-			BIG,
-			true,
-			false,
-			new Uint8Array([0, 1, 254, 255]),
-			{ b: 2, a: 1 },
-			[1, 'x', null],
-		];
-		const decoded = decodeKeyTuple(encodeKeyTuple(tuple));
-		expect(decoded).to.deep.equal([
-			null, 'hello', 42, -3.5, BIG, true, false,
-			new Uint8Array([0, 1, 254, 255]),
-			{ a: 1, b: 2 }, [1, 'x', null],
-		]);
-		// Type identity is preserved across the round-trip.
-		expect(typeof decoded[2]).to.equal('number');
-		expect(typeof decoded[4]).to.equal('bigint');
-		expect(decoded[7]).to.be.instanceOf(Uint8Array);
-	});
+	it('round-trips, and shares a key exactly between values the engine calls equal', () => {
+		for (const v of VALUES) {
+			const decoded = decodeKeyTuple(encodeKeyTuple([v]));
+			expect(decoded, `tuple length for ${label(v)}`).to.have.length(1);
+			expectSameDecoded(decoded[0], v);
+		}
 
-	it('keys bigint distinctly from number, and reorder-equal objects identically', () => {
-		expect(encodeKeyTuple([5n])).to.not.equal(encodeKeyTuple([5]));
-		expect(encodeKeyTuple([{ a: 1, b: 2 }])).to.equal(encodeKeyTuple([{ b: 2, a: 1 }]));
+		for (const a of VALUES) {
+			for (const b of VALUES) {
+				const shared = encodeKeyTuple([a]) === encodeKeyTuple([b]);
+				expect(shared, `encoding of ${label(a)} vs ${label(b)}`).to.equal(sameValue(a, b));
+			}
+		}
 	});
 });

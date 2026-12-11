@@ -974,6 +974,8 @@ table's derived rows from `maintenanceChangeLogKey`, the same key the maintenanc
 recorder uses. A DELETE-time check carries none. Each entry also gets a queue-wide
 `seq`.
 
+`encodeKeyTuple` (`src/util/key-tuple-codec.ts`) is reversible and keeps every value the engine treats as distinct under its own key. It is not part of the numeric seek key space (docs/types.md): it keeps `5` and `5n` apart on purpose, because a table's primary-key storage type is stable per row. On non-finite numbers and signed zero it agrees with the other identity layers: `NaN`, `+Infinity` and `-Infinity` each have their own encoding (`JSON.stringify` would write all three as `null`), and `-0` folds onto `0`. `delta-executor`'s `tupleKey` partitions numbers the same way. The property test in `test/incremental/txn-bigint-key.spec.ts` checks the round trip and that two different values never share a key.
+
 A row whose own values never land withdraws the checks its pull queued
 (`DeferredConstraintQueue.withdrawRowChecks`): the DML executor does it for an upsert
 resolved to `do nothing` or to its `do update` arm and for a module that wrote

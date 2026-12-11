@@ -61,11 +61,15 @@ function encodeElement(value: SqlValue): string {
 	if (value === null || value === undefined) return '0';
 	switch (typeof value) {
 		case 'string': return 's' + value;
-		// NOTE: JSON.stringify(NaN|±Infinity) → "null" and -0 → "0", so those
-		// degenerate number PKs decode lossily (NaN→null, -0→0). Matches the prior
-		// canonical-JSON keying (no regression); a NaN/±Inf PK is nonsensical and
-		// unreachable via real DML. Fix here + in decodeElement together if it ever matters.
-		case 'number': return 'n' + JSON.stringify(value);        // round-trips via JSON.parse
+		// Non-finite numbers are spelled out because `JSON.stringify` writes all
+		// three of NaN, +Infinity and -Infinity as "null", merging them into one
+		// key. `-0` deliberately folds onto `0` (JSON.stringify(-0) === "0"):
+		// `compareNumericTotal` ranks them equal and every other identity layer
+		// treats them as one value. Keep in step with decodeElement.
+		case 'number':
+			return Number.isFinite(value)
+				? 'n' + JSON.stringify(value)                     // round-trips via JSON.parse
+				: 'n' + String(value);                            // nNaN / nInfinity / n-Infinity
 		case 'bigint': return 'i' + value.toString();             // decode: BigInt(rest)
 		case 'boolean': return value ? 'b1' : 'b0';
 		default:
@@ -76,6 +80,20 @@ function encodeElement(value: SqlValue): string {
 	}
 }
 
+/**
+ * Decode the body of an 'n' element. The three non-finite spellings are matched
+ * literally rather than handed to `Number`, which would read a corrupt body
+ * (`Number('')` is 0) as a valid key instead of throwing.
+ */
+function decodeNumber(rest: string): number {
+	switch (rest) {
+		case 'NaN': return NaN;
+		case 'Infinity': return Infinity;
+		case '-Infinity': return -Infinity;
+		default: return JSON.parse(rest) as number;
+	}
+}
+
 /** Decode a single tag-prefixed element string back to its `SqlValue`. */
 function decodeElement(part: string): SqlValue {
 	const tag = part[0];
@@ -83,7 +101,7 @@ function decodeElement(part: string): SqlValue {
 	switch (tag) {
 		case '0': return null;
 		case 's': return rest;
-		case 'n': return JSON.parse(rest) as number;
+		case 'n': return decodeNumber(rest);
 		case 'i': return BigInt(rest);
 		case 'b': return rest === '1';
 		case 'x': return fromHex(rest);

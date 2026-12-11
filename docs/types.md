@@ -436,6 +436,8 @@ gate on it. Two consequences worth stating explicitly:
   share. Plugin-registered numeric types are excluded for the same reason: they supply
   their own `compare`.
 
+Outside this key space, the transaction change log's key codec is a fourth numeric keyer that must still keep `NaN`, `+Infinity` and `-Infinity` apart and fold `-0` onto `0` (docs/runtime.md § deferred constraint checks).
+
 ### Text Types
 
 **TEXT**
