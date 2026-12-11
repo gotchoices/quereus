@@ -2,6 +2,7 @@ import type * as AST from '../../parser/ast.js';
 import type { PlanningContext } from '../planning-context.js';
 import { PlanNode, type RelationalPlanNode, type ScalarPlanNode, type Attribute, type TableDescriptor, type RowDescriptor } from '../nodes/plan-node.js';
 import type { RelationType, ScalarType } from '../../common/datatype.js';
+import { ConflictResolution } from '../../common/constants.js';
 import { RowOpFlag, type RowConstraintSchema, type TableSchema } from '../../schema/table.js';
 import { ViewMutationNode } from '../nodes/view-mutation-node.js';
 import { propagate, decompositionStorage, type BaseOp, type MutableViewLike, type MutationRequest } from '../mutation/propagate.js';
@@ -150,23 +151,31 @@ export function buildViewMutation(ctxIn: PlanningContext, viewIn: MutableViewLik
 			selectAst: mapNestedSelects(viewIn.selectAst, sel => ({ ...sel, storedBodyEnv })),
 		};
 
-	// Upsert gate for a commit-time set-level key (no basis covering structure): an
-	// upsert's conflict target names a key no index backs, so it can never match. Placed
-	// above every insert dispatch. A statement OR clause (`or replace` / `or ignore` /
-	// `or fail` / `or rollback`) against that key is refused by the general seam instead —
-	// the synthesized count CHECK is commit-only, and the INSERT builder refuses any
-	// non-ABORT OR clause meeting a commit-only check
-	// (`rejectConflictClauseForCommitOnlyChecks`). A row-time key (basis UNIQUE + covering
-	// MV) is gated by neither: the basis UC resolves every conflict action per row.
-	rejectUpsertOnCommitTimeSetLevelKey(ctx, view, req);
-
 	// A decomposition INSERT fans out one insert per member off the same shared-
 	// surrogate envelope, materialized once and read back per member through an
 	// `EnvelopeScanNode` — the plan-level form the AST `BaseOp[]` model cannot
 	// express. Build it directly (the dual of the multi-source insert below).
+	//
+	// Dispatched ABOVE `rejectUpsertOnCommitTimeSetLevelKey` so a decomposition insert
+	// has exactly one upsert refusal — `rejectConflictResolutionOnMemberFanOut`, the
+	// first statement of `buildDecompositionInsert` — whether or not its logical key is
+	// proved. The commit-time-key message would be wrong here: the member inserts carry
+	// no upsert clause at all, so the clause is unhonorable regardless of which key the
+	// target names.
 	if (req.op === 'insert' && decompositionStorage(ctx, view)) {
 		return buildDecompositionInsert(ctx, view, req.stmt);
 	}
+
+	// Upsert gate for a commit-time set-level key (no basis covering structure): an
+	// upsert's conflict target names a key no index backs, so it can never match. Placed
+	// above every remaining insert dispatch (the decomposition one above runs its own
+	// gate). A statement OR clause (`or replace` / `or ignore` / `or fail` / `or rollback`)
+	// against that key is refused by the general seam instead — the synthesized count CHECK
+	// is commit-only, and the INSERT builder refuses any non-ABORT OR clause meeting a
+	// commit-only check (`rejectConflictClauseForCommitOnlyChecks`). A row-time key (basis
+	// UNIQUE + covering MV) is gated by neither: the basis UC resolves every conflict action
+	// per row.
+	rejectUpsertOnCommitTimeSetLevelKey(ctx, view, req);
 
 	// Multi-source (join) INSERT needs the plan-level shared-surrogate envelope
 	// (a materialized augmented source the sibling base inserts fan out from), which
@@ -225,6 +234,18 @@ export function buildViewMutation(ctxIn: PlanningContext, viewIn: MutableViewLik
 	// decomposition stay on `propagate` / the insert envelope (unchanged).
 	const decompStorageShape = req.op === 'update' ? decompositionStorage(ctx, view) : undefined;
 	const decompShape: DecompShape | undefined = decompStorageShape ? analyzeDecomposition(ctx, view, decompStorageShape) : undefined;
+
+	// A decomposition UPDATE fan-out writes one logical row as several basis rows, one basis
+	// table at a time, so no member op can see another member's per-row conflict verdict. An
+	// UPDATE carries no statement OR clause in SQL, which would otherwise leave each member
+	// free to fall through to its own *declared* conflict action (`unique on conflict replace`,
+	// `primary key on conflict ignore`) and resolve for its row alone — evicting or skipping
+	// one member's part of a logical row. Force ABORT on every member write of the fan-out so
+	// any conflict raises and the statement's savepoint undoes the whole fan-out. A member's
+	// declared action still governs writes made directly to the member table.
+	const forcedMemberOnConflict = decompStorageShape !== undefined && fansOutAcrossMembers(decompStorageShape)
+		? ConflictResolution.ABORT
+		: undefined;
 
 	// Cross-source SET values (`update v set a.x = b.y`) the multi-source UPDATE lowers
 	// to a correlated read of the captured partner column accumulate here, then thread
@@ -359,7 +380,7 @@ export function buildViewMutation(ctxIn: PlanningContext, viewIn: MutableViewLik
 		// decomposition / set-op); prefer it when present.
 		const opCtx = ctxSelfRead ?? (injectKeyRef ? withKeyCapture(ctx, keyCapture!) : ctx);
 		const opConstraints = constraintsForOp(op.table.tableSchema, extraConstraints, riddenConstraints);
-		return buildBaseOp(opCtx, op, opConstraints, isLensWrite);
+		return buildBaseOp(opCtx, op, opConstraints, isLensWrite, forcedMemberOnConflict);
 	});
 	// A lens-synthesized constraint that resolves on NO base op of the fan-out is silently
 	// non-enforced (a key-unchanged UPDATE drops its uniqueness scan — correct; a CHECK/FK
@@ -911,6 +932,9 @@ function compileEnvelopeRowChecks(
  * basis UC resolves the conflict per row. The statement OR clauses are not handled
  * here — the commit-time count CHECK is commit-only, so the INSERT builder refuses any
  * non-ABORT OR clause that meets it (`rejectConflictClauseForCommitOnlyChecks`).
+ *
+ * Decomposition inserts never reach this: `buildViewMutation` dispatches them above, to
+ * their own {@link rejectConflictResolutionOnMemberFanOut} gate.
  */
 function rejectUpsertOnCommitTimeSetLevelKey(ctx: PlanningContext, view: MutableViewLike, req: MutationRequest): void {
 	if (req.op !== 'insert' || !req.stmt.upsertClauses || req.stmt.upsertClauses.length === 0) return;
@@ -922,6 +946,81 @@ function rejectUpsertOnCommitTimeSetLevelKey(ctx: PlanningContext, view: Mutable
 		message: `cannot upsert (on conflict do …) through lens-backed table '${view.name}': its logical unique/primary key has no basis covering structure, so it enforces via an O(n) commit-time scan that no conflict target can match`,
 		suggestion: 'Add a basis covering materialized view (order by the key columns) to upgrade the key to row-time enforcement — a primary key must also declare its columns not null — or use a plain insert (which ABORTs on a duplicate).',
 	});
+}
+
+/**
+ * Whether one logical row of this decomposition is stored as **more than one basis row**,
+ * so a write through it fans out and no single basis conflict verdict decides the logical
+ * row. True for more than one member, and for an EAV pivot member even when it is the only
+ * one (each supplied attribute is its own triple row).
+ *
+ * Decided on the **storage shape**, not on the ops a given statement happens to plan: an
+ * `insert or replace` supplying only anchor columns plans one member op, yet the replaced
+ * logical row's other members are left behind just the same.
+ */
+function fansOutAcrossMembers(storage: StorageShape): boolean {
+	return storage.members.length > 1 || storage.members.some(m => m.attributePivot !== undefined);
+}
+
+/**
+ * Refuse conflict *resolution* on an INSERT through a decomposition that fans out over
+ * several basis rows per logical row (invariant: a member fan-out never lets a conflict be
+ * resolved for one member row alone).
+ *
+ * The fan-out runs one member insert at a time, each over every row of the statement before
+ * the next member starts, so a per-row verdict reached by one member cannot reach its
+ * siblings: `or ignore` skips one member's part of a row and writes the rest, `or replace`
+ * evicts one member's row and orphans the others, `or fail` stops mid-fan-out. An upsert
+ * clause is worse than wrong — `buildDecompositionMemberInsert` copies `onConflict` but not
+ * `upsertClauses`, so the clause is dropped and the conflict raises a raw basis UNIQUE error
+ * instead of running the clause the user wrote.
+ *
+ * ABORT, ROLLBACK and no clause pass: each undoes the whole statement, which *is* the
+ * logical row's verdict. A single-member decomposition keeps its OR clauses too — there the
+ * module's per-row resolution already is the logical row's — but still loses its upsert,
+ * which is never carried onto the member insert.
+ *
+ * Resolving a conflict for the whole logical row (what an `insert or replace` through a
+ * split table ought to mean) needs per-row outcomes from the anchor executor, envelope
+ * filtering between members, and a logical-row delete for REPLACE — the backlog feature
+ * `feat-decomposition-insert-resolves-conflicts-at-the-logical-row`.
+ *
+ * NOTE: the gate is reached only by a statement planned as a member fan-out, i.e. one that
+ * reaches {@link buildDecompositionInsert} through `decompositionStorage`. If a future change
+ * routes some decomposition-backed insert elsewhere (a whole-row `rowRelation` on the storage
+ * shape, say), that route needs its own answer for conflict resolution — it will not inherit
+ * this one.
+ */
+function rejectConflictResolutionOnMemberFanOut(
+	view: MutableViewLike,
+	storage: StorageShape,
+	stmt: AST.InsertStmt,
+): void {
+	const qualified = `${view.schemaName}.${view.name}`;
+	const members = storage.members.map(m => m.relation.table).join(', ');
+	const line = stmt.loc?.start.line;
+	const column = stmt.loc?.start.column;
+	if (stmt.upsertClauses && stmt.upsertClauses.length > 0) {
+		raiseMutationDiagnostic({
+			reason: 'decomposition-conflict-resolution',
+			table: view.name,
+			message: `cannot upsert (on conflict do …) into logical table '${qualified}': it is stored as a decomposition (${members}) and its member inserts carry no upsert clause, so a conflict would raise instead of running the clause.`,
+			suggestion: 'Use a plain insert, and update the existing row in a separate statement.',
+		}, line, column);
+	}
+	const onConflict = stmt.onConflict;
+	const resolving = onConflict === ConflictResolution.IGNORE
+		|| onConflict === ConflictResolution.REPLACE
+		|| onConflict === ConflictResolution.FAIL;
+	if (resolving && fansOutAcrossMembers(storage)) {
+		const clause = `or ${ConflictResolution[onConflict].toLowerCase()}`;
+		raiseMutationDiagnostic({
+			reason: 'decomposition-conflict-resolution',
+			table: view.name,
+			message: `cannot insert with '${clause}' into logical table '${qualified}': each of its rows is stored as several basis rows (decomposition ${members}) written one basis table at a time, so the clause would skip, replace or keep one basis table's part of a row and leave the rest of that row written or orphaned.`,
+			suggestion: `Use a plain insert or 'insert or abort' (a conflict then undoes the whole statement), or 'insert or rollback'.`,
+		}, line, column);
+	}
 }
 
 /**
@@ -1233,7 +1332,21 @@ function absentSidePresence(plan: MsInsertAnalysis, c: RowConstraintSchema): rea
 function buildDecompositionInsert(ctx: PlanningContext, view: MutableViewLike, stmt: AST.InsertStmt): PlanNode {
 	const storage = decompositionStorage(ctx, view)!; // guaranteed by the caller's gate
 
+	// Before anything is analyzed: a non-ABORT OR clause or an upsert clause cannot be
+	// resolved for the logical row this fan-out writes.
+	rejectConflictResolutionOnMemberFanOut(view, storage, stmt);
+
 	const plan = analyzeDecompositionInsert(ctx, view, storage, stmt);
+
+	// Every member insert of a fan-out is issued with an EXPLICIT action, so no member falls
+	// through to its own declared conflict action (`unique on conflict replace`) and resolves a
+	// conflict for its row alone. Past the gate above the statement's clause is undefined,
+	// ABORT or ROLLBACK, each of which undoes the whole fan-out; `?? ABORT` is what overrides a
+	// member's declaration. A single-member decomposition keeps the statement's clause verbatim
+	// (its one module resolution *is* the logical row's), declared member action included.
+	const memberOnConflict = fansOutAcrossMembers(storage)
+		? (stmt.onConflict ?? ConflictResolution.ABORT)
+		: stmt.onConflict;
 
 	const { envelopeAttrs, envelopeType, descriptor } = buildEnvelopeShape(plan.suppliedColumns, !!plan.keyDefault);
 
@@ -1274,7 +1387,7 @@ function buildDecompositionInsert(ctx: PlanningContext, view: MutableViewLike, s
 
 	const baseOps = plan.ops.map(op =>
 		buildDecompositionMemberInsert(
-			ctx, stmt, descriptor, envelopeAttrs, envelopeType, op, memberNewRowScope,
+			ctx, stmt, memberOnConflict, descriptor, envelopeAttrs, envelopeType, op, memberNewRowScope,
 			constraintsForOp(op.schema, extraConstraints, riddenConstraints)));
 
 	// A lens constraint that resolves on NO member op of the fan-out (a cross-member CHECK /
@@ -1296,6 +1409,11 @@ function buildDecompositionInsert(ctx: PlanningContext, view: MutableViewLike, s
 		keyDefaultRowDescriptor: keyDefault?.rowDescriptor,
 		rowChecks: rowLocal.rowChecks.length > 0 ? rowLocal.rowChecks : undefined,
 		rowCheckRowDescriptor: rowLocal.rowChecks.length > 0 ? rowLocal.rowCheckRowDescriptor : undefined,
+		// The STATEMENT's clause, not `memberOnConflict`: the envelope check decides the whole
+		// logical row before any member op runs, so `or ignore` there skips the row entire —
+		// the one place a non-ABORT clause is sound on this path, and it survives only on a
+		// single-member decomposition (the gate above refuses it on a fan-out, where this can
+		// now be nothing but undefined, ABORT or ROLLBACK).
 		rowCheckOnConflict: rowLocal.rowChecks.length > 0 ? stmt.onConflict : undefined,
 	});
 }
@@ -1413,6 +1531,11 @@ function buildKeyDefault(
 function buildDecompositionMemberInsert(
 	ctx: PlanningContext,
 	stmt: AST.InsertStmt,
+	/** The conflict action THIS member insert is issued with — the statement's clause for a
+	 *  single-member decomposition, else explicit ABORT (see {@link buildDecompositionInsert}).
+	 *  Never the raw `stmt.onConflict` on a fan-out: an undefined action would let the member's
+	 *  own declared action resolve a conflict for its row alone. */
+	memberOnConflict: ConflictResolution | undefined,
 	descriptor: TableDescriptor,
 	envelopeAttrs: Attribute[],
 	envelopeType: RelationType,
@@ -1452,7 +1575,7 @@ function buildDecompositionMemberInsert(
 		table: { type: 'identifier', name: op.schema.name, schema: op.schema.schemaName },
 		columns: op.columns.map(c => c.baseColumn),
 		source: { type: 'values', values: [] }, // placeholder — ignored when preBuiltSource is set
-		onConflict: stmt.onConflict,
+		onConflict: memberOnConflict,
 		contextValues: stmt.contextValues,
 		schemaPath: stmt.schemaPath,
 		loc: stmt.loc,
@@ -1810,18 +1933,34 @@ function collectFromWriteRowColumns(fc: AST.FromClause, cols: Set<string>): void
  * decomposition INSERT fan-out also routes per member, but through
  * {@link buildDecompositionMemberInsert} (which calls `buildInsertStmt` against the shared
  * envelope) rather than this path — so it runs the same gate independently there.
+ *
+ * `forcedOnConflict` overrides the op's own conflict action, set only by the decomposition
+ * UPDATE fan-out (to ABORT) so no member write falls through to its target table's declared
+ * action and resolves a conflict for one member row of a logical row — see
+ * `forcedMemberOnConflict` in {@link buildViewMutation}. A DELETE op needs none (a delete
+ * conflicts with nothing).
  */
 function buildBaseOp(
 	ctx: PlanningContext,
 	op: BaseOp,
 	extraConstraints: ReadonlyArray<RowConstraintSchema>,
 	lensRouted: boolean,
+	forcedOnConflict?: ConflictResolution,
 ): PlanNode {
 	switch (op.op) {
-		case 'insert':
-			return buildInsertStmt(ctx, op.statement as AST.InsertStmt, extraConstraints, undefined, lensRouted);
+		case 'insert': {
+			// The decomposition UPDATE fan-out's materializing member inserts carry a synthesized
+			// `upsertClauses` (`on conflict (<key>) do nothing` / `do update`); the forced action
+			// joins it rather than replacing it — the clause decides the member's own key, ABORT
+			// every other constraint (see AST.InsertStmt.onConflict).
+			const insert = op.statement as AST.InsertStmt;
+			return buildInsertStmt(
+				ctx,
+				forcedOnConflict === undefined ? insert : { ...insert, onConflict: forcedOnConflict },
+				extraConstraints, undefined, lensRouted);
+		}
 		case 'update':
-			return buildUpdateStmt(ctx, op.statement as AST.UpdateStmt, extraConstraints, lensRouted);
+			return buildUpdateStmt(ctx, op.statement as AST.UpdateStmt, extraConstraints, lensRouted, forcedOnConflict);
 		case 'delete':
 			return buildDeleteStmt(ctx, op.statement as AST.DeleteStmt, extraConstraints, lensRouted);
 	}

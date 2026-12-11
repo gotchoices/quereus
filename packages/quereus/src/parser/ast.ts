@@ -287,9 +287,16 @@ export interface InsertStmt extends AstNode {
 	 * `INSERT … VALUES (…), (…)` parses as a `ValuesStmt` here.
 	 */
 	source: QueryExpr;
-	/** Legacy conflict resolution (INSERT OR REPLACE, etc.) - mutually exclusive with upsertClauses */
+	/**
+	 * Legacy conflict resolution (INSERT OR REPLACE, etc.). Mutually exclusive with
+	 * `upsertClauses` in SQL text — the parser never produces both. A SYNTHESIZED insert may
+	 * carry both: a decomposition member write sets `upsertClauses` to decide the member's own
+	 * key and `onConflict` to ABORT so no other constraint's declared action can resolve a
+	 * conflict for one member row of a logical row spread over several
+	 * (`planner/building/view-mutation-builder.ts`, `buildBaseOp`).
+	 */
 	onConflict?: ConflictResolution;
-	/** UPSERT clauses (ON CONFLICT DO ...) - mutually exclusive with onConflict */
+	/** UPSERT clauses (ON CONFLICT DO ...) - see the note on `onConflict` for the one shape carrying both */
 	upsertClauses?: UpsertClause[];
 	returning?: ResultColumn[];
 	contextValues?: ContextAssignment[]; // Optional mutation context assignments

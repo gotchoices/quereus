@@ -1,0 +1,614 @@
+-- Conflict resolution on a write through a DECOMPOSITION — a logical (lens) table whose
+-- rows are stored as several basis rows (ticket
+-- bug-decomposition-conflict-clause-orphans-member-rows).
+--
+-- The fan-out writes one member basis table at a time, each over every row of the
+-- statement before the next member starts, so no member can see another member's per-row
+-- conflict verdict. A non-ABORT `or` clause, an upsert clause, or a conflict action
+-- declared on a member's own constraint therefore used to resolve a conflict for ONE
+-- member's part of a logical row and leave the rest written or orphaned. Two mechanisms,
+-- both pinned below:
+--   1. a plan-time refusal of `or ignore` / `or replace` / `or fail` and of any upsert
+--      clause on a fan-out (docs/lens-default-mapper.md § INSERT);
+--   2. every member write of a fan-out issued with an EXPLICIT ABORT, so a member's own
+--      declared action cannot resolve, and any conflict undoes the whole statement.
+--
+-- `or abort` and `or rollback` stay allowed — each undoes the whole statement, which IS
+-- the logical row's verdict. A SINGLE-member decomposition keeps its `or` clauses (§ E):
+-- there the one module resolution already is the logical row's.
+
+pragma nondeterministic_schema = true;
+
+-- run
+
+-- ===================================
+-- A. Surrogate decomposition, logical key backed by a basis UNIQUE: every resolving
+--    clause and every upsert form refused, members untouched.
+--    Anchor sa_id (hidden surrogate `rowId`, logical `id` from `value`), optional sa_name.
+-- ===================================
+
+create table sa_id (
+	rowId integer primary key default ((select coalesce(max(rowId), 0) from sa_id) + mutation_ordinal()),
+	value integer not null unique
+) with tags (
+	"quereus.lens.decomp.logical.da" = 'ta',
+	"quereus.lens.decomp.role.da" = 'primary-storage',
+	"quereus.lens.decomp.anchor.da" = 'sa_id',
+	"quereus.lens.decomp.presence.da" = 'mandatory',
+	"quereus.lens.decomp.keykind.da" = 'surrogate',
+	"quereus.lens.decomp.key.da" = 'rowId',
+	"quereus.lens.decomp.col.da.id" = 'value'
+);
+
+create table sa_name (rowId integer primary key, value text null) with tags (
+	"quereus.lens.decomp.logical.da" = 'ta',
+	"quereus.lens.decomp.role.da" = 'primary-storage',
+	"quereus.lens.decomp.anchor.da" = 'sa_id',
+	"quereus.lens.decomp.presence.da" = 'optional',
+	"quereus.lens.decomp.keykind.da" = 'surrogate',
+	"quereus.lens.decomp.key.da" = 'rowId',
+	"quereus.lens.decomp.col.da.name" = 'value'
+);
+
+-- run
+
+declare logical schema appa {
+	table ta {
+		id integer primary key,
+		name text null
+	}
+}
+
+-- run
+
+apply schema appa;
+insert into appa.ta values (1, 'a'), (2, 'b');
+
+-- run
+
+select * from appa.ta order by id;
+→ [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+
+-- `or ignore` would skip the duplicate's anchor row and still insert its sa_name row —
+-- an orphan with no anchor.
+insert or ignore into appa.ta values (1, 'ign'), (3, 'c');
+-- error: stored as several basis rows
+
+select rowId, value from sa_id order by rowId;
+→ [{"rowId": 1, "value": 1}, {"rowId": 2, "value": 2}]
+select rowId, value from sa_name order by rowId;
+→ [{"rowId": 1, "value": "a"}, {"rowId": 2, "value": "b"}]
+
+-- `or replace` would evict the anchor row and orphan the replaced row's sa_name row.
+insert or replace into appa.ta values (2, 'rep');
+-- error: stored as several basis rows
+
+-- `or fail` stops mid-fan-out, leaving the anchor rows written before the violation
+-- without their sa_name halves.
+insert or fail into appa.ta values (5, 'five'), (1, 'dup'), (6, 'six');
+-- error: stored as several basis rows
+
+-- Decided on the storage SHAPE, not on the ops the statement plans: supplying only the
+-- anchor column plans one member op, yet a replaced row's sa_name half is still left behind.
+insert or ignore into appa.ta (id) values (3);
+-- error: stored as several basis rows
+
+-- Upsert clauses are never carried onto the member inserts, so the clause would be
+-- dropped and the conflict would raise a raw basis UNIQUE error instead of running it.
+insert into appa.ta values (2, 'ups') on conflict (id) do update set name = excluded.name;
+-- error: member inserts carry no upsert clause
+
+insert into appa.ta values (2, 'ups') on conflict (id) do nothing;
+-- error: member inserts carry no upsert clause
+
+insert into appa.ta values (2, 'ups') on conflict do nothing;
+-- error: member inserts carry no upsert clause
+
+select rowId, value from sa_id order by rowId;
+→ [{"rowId": 1, "value": 1}, {"rowId": 2, "value": 2}]
+select rowId, value from sa_name order by rowId;
+→ [{"rowId": 1, "value": "a"}, {"rowId": 2, "value": "b"}]
+
+-- `or abort` is the allowed form: the conflict raises and the whole statement is undone,
+-- including the non-conflicting rows before it.
+insert or abort into appa.ta values (5, 'five'), (1, 'dup'), (6, 'six');
+-- error: unique constraint failed
+
+select rowId, value from sa_id order by rowId;
+→ [{"rowId": 1, "value": 1}, {"rowId": 2, "value": 2}]
+select rowId, value from sa_name order by rowId;
+→ [{"rowId": 1, "value": "a"}, {"rowId": 2, "value": "b"}]
+
+-- `or rollback` is allowed too, and discards the enclosing transaction's prior writes.
+begin;
+insert into appa.ta values (7, 'seven');
+
+-- run
+
+insert or rollback into appa.ta values (5, 'five'), (1, 'dup');
+-- error: unique constraint failed
+
+commit;
+
+-- run
+
+select rowId, value from sa_id order by rowId;
+→ [{"rowId": 1, "value": 1}, {"rowId": 2, "value": 2}]
+select rowId, value from sa_name order by rowId;
+→ [{"rowId": 1, "value": "a"}, {"rowId": 2, "value": "b"}]
+
+-- ===================================
+-- B. A conflict action declared on a MEMBER's own constraint, with no clause on the
+--    statement. Every member write of the fan-out now carries an explicit ABORT, which
+--    overrides the declaration — so the conflict raises and the statement is undone
+--    instead of the member resolving for its own row.
+--    Anchor sb_id declares `unique on conflict replace`, member sb_name
+--    `unique on conflict ignore`.
+-- ===================================
+
+create table sb_id (
+	rowId integer primary key default ((select coalesce(max(rowId), 0) from sb_id) + mutation_ordinal()),
+	value integer not null unique on conflict replace
+) with tags (
+	"quereus.lens.decomp.logical.db" = 'tb',
+	"quereus.lens.decomp.role.db" = 'primary-storage',
+	"quereus.lens.decomp.anchor.db" = 'sb_id',
+	"quereus.lens.decomp.presence.db" = 'mandatory',
+	"quereus.lens.decomp.keykind.db" = 'surrogate',
+	"quereus.lens.decomp.key.db" = 'rowId',
+	"quereus.lens.decomp.col.db.id" = 'value'
+);
+
+create table sb_name (rowId integer primary key, value text null unique on conflict ignore) with tags (
+	"quereus.lens.decomp.logical.db" = 'tb',
+	"quereus.lens.decomp.role.db" = 'primary-storage',
+	"quereus.lens.decomp.anchor.db" = 'sb_id',
+	"quereus.lens.decomp.presence.db" = 'optional',
+	"quereus.lens.decomp.keykind.db" = 'surrogate',
+	"quereus.lens.decomp.key.db" = 'rowId',
+	"quereus.lens.decomp.col.db.name" = 'value'
+);
+
+-- run
+
+declare logical schema appb {
+	table tb {
+		id integer primary key,
+		name text null
+	}
+}
+
+-- run
+
+apply schema appb;
+insert into appb.tb values (1, 'a'), (2, 'b');
+
+-- run
+
+begin;
+
+-- run
+
+-- The anchor's declared REPLACE would evict the row holding value 1 and orphan its
+-- sb_name half; the forced ABORT raises instead.
+insert into appb.tb values (9, 'nine'), (1, 'dup'), (3, 'c');
+-- error: unique constraint failed
+
+-- The statement's savepoint undid the whole fan-out: both members are as they were.
+select rowId, value from sb_id order by rowId;
+→ [{"rowId": 1, "value": 1}, {"rowId": 2, "value": 2}]
+select rowId, value from sb_name order by rowId;
+→ [{"rowId": 1, "value": "a"}, {"rowId": 2, "value": "b"}]
+
+-- An action declared on a NON-anchor member reaches the same floor: sb_name's declared
+-- IGNORE would have written the anchor row and silently skipped the name.
+insert into appb.tb values (10, 'a');
+-- error: unique constraint failed
+
+select rowId, value from sb_id order by rowId;
+→ [{"rowId": 1, "value": 1}, {"rowId": 2, "value": 2}]
+select rowId, value from sb_name order by rowId;
+→ [{"rowId": 1, "value": "a"}, {"rowId": 2, "value": "b"}]
+
+-- An UPDATE through the logical table is the only way a non-ABORT action reaches an
+-- update fan-out (`update or <action>` does not parse), and it is forced to ABORT too:
+-- the anchor's declared REPLACE would evict row 1 while the name change stuck.
+insert into appb.tb values (4, 'd');
+
+-- run
+
+update appb.tb set id = 1, name = 'moved' where id = 4;
+-- error: unique constraint failed
+
+select * from appb.tb order by id;
+→ [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}, {"id": 4, "name": "d"}]
+
+commit;
+
+-- run
+
+-- A declared member action still governs a write made DIRECTLY to the member table —
+-- only the write through the logical table is forced to ABORT.
+insert into sb_id (value) values (1);
+
+-- run
+
+select value from sb_id order by value;
+→ [{"value": 1}, {"value": 2}, {"value": 4}]
+
+-- ===================================
+-- C. The UPDATE fan-out's materializing member insert carries a synthesized
+--    `on conflict (<key>) do nothing` / `do update` clause. A conflict action declared on
+--    the member's own key used to beat that clause, wiping the member's other columns
+--    (declared REPLACE) or skipping the update (declared IGNORE). The forced ABORT now
+--    sits beside the clause: the clause decides the member's key, ABORT every other
+--    constraint.
+-- ===================================
+
+create table sc_core (id integer primary key, a integer) with tags (
+	"quereus.lens.decomp.logical.dc" = 'tc',
+	"quereus.lens.decomp.role.dc" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dc" = 'sc_core',
+	"quereus.lens.decomp.presence.dc" = 'mandatory',
+	"quereus.lens.decomp.keykind.dc" = 'logical-tuple',
+	"quereus.lens.decomp.key.dc" = 'id',
+	"quereus.lens.decomp.col.dc.id" = 'id',
+	"quereus.lens.decomp.col.dc.a" = 'a'
+);
+
+create table sc_opt (id integer primary key on conflict replace, c1 integer null, c2 integer null) with tags (
+	"quereus.lens.decomp.logical.dc" = 'tc',
+	"quereus.lens.decomp.role.dc" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dc" = 'sc_core',
+	"quereus.lens.decomp.presence.dc" = 'optional',
+	"quereus.lens.decomp.keykind.dc" = 'logical-tuple',
+	"quereus.lens.decomp.key.dc" = 'id',
+	"quereus.lens.decomp.col.dc.c1" = 'c1',
+	"quereus.lens.decomp.col.dc.c2" = 'c2'
+);
+
+-- run
+
+declare logical schema appc {
+	table tc {
+		id integer primary key,
+		a integer,
+		c1 integer null,
+		c2 integer null
+	}
+}
+
+-- run
+
+apply schema appc;
+insert into sc_core values (1, 10), (2, 20);
+insert into sc_opt values (1, 100, 1000);
+
+-- run
+
+-- Row 1's member tuple exists, so it takes the DO UPDATE arm and keeps `c2`; row 2
+-- materializes through the INSERT branch. With the declared REPLACE winning, row 1's
+-- `c2` was wiped to null.
+update appc.tc set c1 = 7;
+select id, c1, c2 from sc_opt order by id;
+→ [{"id": 1, "c1": 7, "c2": 1000}, {"id": 2, "c1": 7, "c2": null}]
+
+create table sd_core (id integer primary key, a integer) with tags (
+	"quereus.lens.decomp.logical.dd" = 'td',
+	"quereus.lens.decomp.role.dd" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dd" = 'sd_core',
+	"quereus.lens.decomp.presence.dd" = 'mandatory',
+	"quereus.lens.decomp.keykind.dd" = 'logical-tuple',
+	"quereus.lens.decomp.key.dd" = 'id',
+	"quereus.lens.decomp.col.dd.id" = 'id',
+	"quereus.lens.decomp.col.dd.a" = 'a'
+);
+
+create table sd_opt (id integer primary key on conflict ignore, c1 integer null, c2 integer null) with tags (
+	"quereus.lens.decomp.logical.dd" = 'td',
+	"quereus.lens.decomp.role.dd" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dd" = 'sd_core',
+	"quereus.lens.decomp.presence.dd" = 'optional',
+	"quereus.lens.decomp.keykind.dd" = 'logical-tuple',
+	"quereus.lens.decomp.key.dd" = 'id',
+	"quereus.lens.decomp.col.dd.c1" = 'c1',
+	"quereus.lens.decomp.col.dd.c2" = 'c2'
+);
+
+-- run
+
+declare logical schema appd {
+	table td {
+		id integer primary key,
+		a integer,
+		c1 integer null,
+		c2 integer null
+	}
+}
+
+-- run
+
+apply schema appd;
+insert into sd_core values (1, 10), (2, 20);
+insert into sd_opt values (1, 100, 1000);
+
+-- run
+
+-- A declared IGNORE on the member key used to make the materializing insert's DO UPDATE
+-- arm a no-op, so the second update was silently lost.
+update appd.td set c1 = 7;
+update appd.td set c1 = a + 1;
+select id, c1, c2 from sd_opt order by id;
+→ [{"id": 1, "c1": 11, "c2": 1000}, {"id": 2, "c1": 21, "c2": null}]
+
+-- ===================================
+-- D. Singleton logical table (`primary key ()`) over a surrogate with a literal anchor
+--    default: still a two-member fan-out, so every resolving clause and both upsert forms
+--    are refused, and a plain insert into the occupied singleton raises.
+-- ===================================
+
+create table sz_a (rowId integer primary key default 0, value integer) with tags (
+	"quereus.lens.decomp.logical.dz" = 'sz',
+	"quereus.lens.decomp.role.dz" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dz" = 'sz_a',
+	"quereus.lens.decomp.presence.dz" = 'mandatory',
+	"quereus.lens.decomp.keykind.dz" = 'surrogate',
+	"quereus.lens.decomp.key.dz" = 'rowId',
+	"quereus.lens.decomp.col.dz.a" = 'value'
+);
+
+create table sz_b (rowId integer primary key, value text null) with tags (
+	"quereus.lens.decomp.logical.dz" = 'sz',
+	"quereus.lens.decomp.role.dz" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dz" = 'sz_a',
+	"quereus.lens.decomp.presence.dz" = 'optional',
+	"quereus.lens.decomp.keykind.dz" = 'surrogate',
+	"quereus.lens.decomp.key.dz" = 'rowId',
+	"quereus.lens.decomp.col.dz.b" = 'value'
+);
+
+-- run
+
+declare logical schema appz {
+	table sz {
+		a integer,
+		b text null,
+		primary key ()
+	}
+}
+
+-- run
+
+apply schema appz;
+insert into appz.sz values (1, 'a');
+
+-- run
+
+select * from appz.sz;
+→ [{"a": 1, "b": "a"}]
+
+-- `or replace` replaced the anchor's single row and kept the old `b` cell.
+insert or replace into appz.sz values (2, null);
+-- error: stored as several basis rows
+
+-- `or ignore` wrote the optional member onto the occupied row.
+insert or ignore into appz.sz values (3, 'c');
+-- error: stored as several basis rows
+
+insert or fail into appz.sz values (4, 'd');
+-- error: stored as several basis rows
+
+insert into appz.sz values (4, 'd') on conflict do nothing;
+-- error: member inserts carry no upsert clause
+
+insert into appz.sz values (4, 'd') on conflict do update set b = excluded.b;
+-- error: member inserts carry no upsert clause
+
+-- A plain insert into the occupied singleton raises on the anchor's key and writes nothing.
+insert into appz.sz values (4, 'd');
+-- error: unique constraint failed
+
+select * from appz.sz;
+→ [{"a": 1, "b": "a"}]
+
+-- ===================================
+-- E. A SINGLE-member decomposition does not fan out: its `or` clauses keep acting exactly
+--    as they do on the bare basis table, and a member's declared action is not forced.
+--    Only the upsert clause is refused — it is never carried onto the member insert.
+-- ===================================
+
+create table sk_core (id integer primary key, a integer null) with tags (
+	"quereus.lens.decomp.logical.dk" = 'sk',
+	"quereus.lens.decomp.role.dk" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dk" = 'sk_core',
+	"quereus.lens.decomp.presence.dk" = 'mandatory',
+	"quereus.lens.decomp.keykind.dk" = 'logical-tuple',
+	"quereus.lens.decomp.key.dk" = 'id',
+	"quereus.lens.decomp.col.dk.id" = 'id',
+	"quereus.lens.decomp.col.dk.a" = 'a'
+);
+
+-- run
+
+declare logical schema appk {
+	table sk {
+		id integer primary key,
+		a integer null
+	}
+}
+
+-- run
+
+apply schema appk;
+insert into appk.sk values (1, 10), (2, 20);
+
+-- run
+
+insert or ignore into appk.sk values (1, 11), (3, 30);
+select id, a from sk_core order by id;
+→ [{"id": 1, "a": 10}, {"id": 2, "a": 20}, {"id": 3, "a": 30}]
+
+insert or replace into appk.sk values (2, 22);
+select id, a from sk_core order by id;
+→ [{"id": 1, "a": 10}, {"id": 2, "a": 22}, {"id": 3, "a": 30}]
+
+-- One base table, so `or fail` keeps the rows written before the violation, exactly as on
+-- a bare table.
+insert or fail into appk.sk values (4, 40), (1, 0), (5, 50);
+-- error: unique constraint failed
+
+select id, a from sk_core order by id;
+→ [{"id": 1, "a": 10}, {"id": 2, "a": 22}, {"id": 3, "a": 30}, {"id": 4, "a": 40}]
+
+insert into appk.sk values (2, 99) on conflict (id) do update set a = excluded.a;
+-- error: member inserts carry no upsert clause
+
+insert into appk.sk values (2, 99) on conflict do nothing;
+-- error: member inserts carry no upsert clause
+
+-- A logical row-local CHECK on a single-member decomposition is still evaluated once per
+-- produced LOGICAL row at the shared envelope, before the member op, so `or ignore` skips
+-- the whole row rather than part of it (the envelope row-check seam).
+create table se_core (id integer primary key, a integer null) with tags (
+	"quereus.lens.decomp.logical.de" = 'se',
+	"quereus.lens.decomp.role.de" = 'primary-storage',
+	"quereus.lens.decomp.anchor.de" = 'se_core',
+	"quereus.lens.decomp.presence.de" = 'mandatory',
+	"quereus.lens.decomp.keykind.de" = 'logical-tuple',
+	"quereus.lens.decomp.key.de" = 'id',
+	"quereus.lens.decomp.col.de.id" = 'id',
+	"quereus.lens.decomp.col.de.a" = 'a'
+);
+
+-- run
+
+declare logical schema appe {
+	table se {
+		id integer primary key,
+		a integer null,
+		constraint big check (a > 5)
+	}
+}
+
+-- run
+
+apply schema appe;
+
+-- run
+
+insert or ignore into appe.se values (6, 1), (7, 60);
+select id, a from se_core order by id;
+→ [{"id": 7, "a": 60}]
+
+-- ===================================
+-- F. The refusal does not depend on the logical key: the same decomposition with no basis
+--    UNIQUE over the key column (a commit-time key) reports the new message for the
+--    resolving clauses, while `or rollback` — which the new gate allows — still meets the
+--    commit-only count CHECK and reports that.
+-- ===================================
+
+create table sf_id (
+	rowId integer primary key default ((select coalesce(max(rowId), 0) from sf_id) + mutation_ordinal()),
+	value integer
+) with tags (
+	"quereus.lens.decomp.logical.df" = 'tf',
+	"quereus.lens.decomp.role.df" = 'primary-storage',
+	"quereus.lens.decomp.anchor.df" = 'sf_id',
+	"quereus.lens.decomp.presence.df" = 'mandatory',
+	"quereus.lens.decomp.keykind.df" = 'surrogate',
+	"quereus.lens.decomp.key.df" = 'rowId',
+	"quereus.lens.decomp.col.df.id" = 'value'
+);
+
+create table sf_name (rowId integer primary key, value text null) with tags (
+	"quereus.lens.decomp.logical.df" = 'tf',
+	"quereus.lens.decomp.role.df" = 'primary-storage',
+	"quereus.lens.decomp.anchor.df" = 'sf_id',
+	"quereus.lens.decomp.presence.df" = 'optional',
+	"quereus.lens.decomp.keykind.df" = 'surrogate',
+	"quereus.lens.decomp.key.df" = 'rowId',
+	"quereus.lens.decomp.col.df.name" = 'value'
+);
+
+-- run
+
+declare logical schema appf {
+	table tf {
+		id integer primary key,
+		name text null
+	}
+}
+
+-- run
+
+apply schema appf;
+
+-- run
+
+insert or ignore into appf.tf values (1, 'a');
+-- error: stored as several basis rows
+
+insert or rollback into appf.tf values (1, 'a');
+-- error: checked only at commit
+
+select rowId from sf_id;
+→ []
+
+-- ===================================
+-- G. EAV pivot member (one logical row's values are rows of the pivot table, keyed by an
+--    attribute literal): the same refusal, and the diagnostic names both member tables.
+-- ===================================
+
+create table eg_core (id integer primary key) with tags (
+	"quereus.lens.decomp.logical.dg" = 'eg',
+	"quereus.lens.decomp.role.dg" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dg" = 'eg_core',
+	"quereus.lens.decomp.presence.dg" = 'mandatory',
+	"quereus.lens.decomp.keykind.dg" = 'logical-tuple',
+	"quereus.lens.decomp.key.dg" = 'id',
+	"quereus.lens.decomp.col.dg.id" = 'id'
+);
+
+create table eg_eav (entity integer, attr text, val integer null, primary key (entity, attr)) with tags (
+	"quereus.lens.decomp.logical.dg" = 'eg',
+	"quereus.lens.decomp.role.dg" = 'primary-storage',
+	"quereus.lens.decomp.anchor.dg" = 'eg_core',
+	"quereus.lens.decomp.presence.dg" = 'optional',
+	"quereus.lens.decomp.keykind.dg" = 'logical-tuple',
+	"quereus.lens.decomp.key.dg" = 'entity',
+	"quereus.lens.decomp.pivot.dg.entity" = 'entity',
+	"quereus.lens.decomp.pivot.dg.attribute" = 'attr',
+	"quereus.lens.decomp.pivot.dg.value" = 'val'
+);
+
+-- run
+
+declare logical schema appg {
+	table eg {
+		id integer primary key,
+		p integer null,
+		q integer null
+	}
+}
+
+-- run
+
+apply schema appg;
+insert into appg.eg values (1, 10, 20);
+
+-- run
+
+select * from appg.eg;
+→ [{"id": 1, "p": 10, "q": 20}]
+
+insert or ignore into appg.eg values (1, 11, 21);
+-- error: decomposition eg_core, eg_eav
+
+insert or replace into appg.eg values (1, 11, 21);
+-- error: stored as several basis rows
+
+insert into appg.eg values (1, 11, 21) on conflict (id) do nothing;
+-- error: member inserts carry no upsert clause
+
+select entity, attr, val from eg_eav order by attr;
+→ [{"entity": 1, "attr": "p", "val": 10}, {"entity": 1, "attr": "q", "val": 20}]

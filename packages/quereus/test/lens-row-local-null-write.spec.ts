@@ -170,16 +170,23 @@ describe('lens row-local CHECK on a NULL write — decomposition', () => {
 		}
 	});
 
-	it('`or ignore` skips the whole logical row, not just the violating member', async () => {
+	it('`or ignore` is refused on a member fan-out (the envelope skip cannot cover a member conflict)', async () => {
 		const db = new Database();
 		try {
 			await setup(db);
-			// The envelope seam evaluates before any member op, so an ignored row leaves
-			// NOTHING behind — the pre-fix member-riding seam could skip only the violating
-			// member's row and still write its siblings (a partial-row hazard).
-			await db.exec("insert or ignore into x.W (id, name, tag) values (4, 'delta', null), (8, 'theta', 'ok')");
-			expect(await rows(db, 'select id from main.W_core order by id')).to.deep.equal([{ id: 1 }, { id: 8 }]);
-			expect(await rows(db, 'select id from main.W_tag order by id')).to.deep.equal([{ id: 1 }, { id: 8 }]);
+			// The envelope row-check seam DOES skip the whole logical row under `or ignore` — but it
+			// is only one of the conflicts the clause reaches. A conflict raised by a MEMBER's own
+			// constraint is still resolved by that member for its row alone, leaving its siblings
+			// written or orphaned, and no plan-time message can tell the user the clause covers one
+			// class and not the other. So the clause is refused for a fan-out
+			// (bug-decomposition-conflict-clause-orphans-member-rows); the envelope skip itself
+			// stays pinned on a single-member decomposition, in
+			// test/logic/51.1-lens-decomposition-conflict-clauses.sqllogic § E.
+			await expectThrows(
+				() => db.exec("insert or ignore into x.W (id, name, tag) values (4, 'delta', null), (8, 'theta', 'ok')"),
+				/stored as several basis rows/i);
+			expect(await rows(db, 'select id from main.W_core order by id')).to.deep.equal([{ id: 1 }]);
+			expect(await rows(db, 'select id from main.W_tag order by id')).to.deep.equal([{ id: 1 }]);
 		} finally {
 			await db.close();
 		}
@@ -313,14 +320,23 @@ describe('lens row-local CHECK seam routing — subquery-bearing checks defer to
 			try {
 				await setupSubquery(db, shape.check);
 				await db.exec("insert into main.Allowed values ('ok')");
-				// A non-ABORT OR clause would need the deferred re-read decided per row, where
-				// the written row is not yet in the logical image and the check cannot see the
-				// violation. Refuse the statement instead of accepting a violating row.
-				for (const clause of ['or ignore', 'or fail', 'or rollback', 'or replace']) {
+				// Two refusals stack on this fixture, each with its own accurate message, so the
+				// clauses split by which gate they meet first:
+				//  - the member fan-out gate (`W` is a two-member decomposition) refuses every
+				//    clause that RESOLVES a conflict, since the resolution would land on one
+				//    member's part of the logical row;
+				//  - `or rollback` resolves nothing (it undoes the whole transaction), so it passes
+				//    that gate and meets the commit-only seam instead: the deferred logical-row
+				//    re-read would have to be decided per row, before the written row is in the
+				//    logical image and the check can see the violation.
+				for (const clause of ['or ignore', 'or fail', 'or replace']) {
 					await expectThrows(
 						() => db.exec(`insert ${clause} into x.W (id, name, tag) values (2, 'beta', 'nope')`),
-						/checked only at commit/i);
+						/stored as several basis rows/i);
 				}
+				await expectThrows(
+					() => db.exec("insert or rollback into x.W (id, name, tag) values (2, 'beta', 'nope')"),
+					/checked only at commit/i);
 				expect(await rows(db, 'select id from x.W')).to.deep.equal([]);
 				// The plain form still works for a satisfying row.
 				await db.exec("insert into x.W (id, name, tag) values (3, 'gamma', 'ok')");
@@ -559,12 +575,19 @@ describe('lens logical NOT NULL on a write — decomposition, value on an option
 		}
 	});
 
-	it('`insert or ignore` skips the NULL row and keeps the satisfying one (physical NOT NULL parity)', async () => {
+	it('`insert or ignore` is refused on a member fan-out (no physical NOT NULL parity here)', async () => {
 		const db = new Database();
 		try {
 			await setupNotNull(db);
-			await db.exec("insert or ignore into x.W (id, name, tag) values (4, 'delta', null), (8, 'theta', 'ok')");
-			expect(await rows(db, 'select id from main.W_core order by id')).to.deep.equal([{ id: 1 }, { id: 2 }, { id: 8 }]);
+			// Physical parity ("skip the NULL row, keep the satisfying one") would hold for the
+			// envelope's synthesized not-null rule alone, but the same clause also reaches each
+			// member's own constraints, where it resolves for that member's row only. Refused for
+			// the fan-out, leaving nothing written
+			// (bug-decomposition-conflict-clause-orphans-member-rows).
+			await expectThrows(
+				() => db.exec("insert or ignore into x.W (id, name, tag) values (4, 'delta', null), (8, 'theta', 'ok')"),
+				/stored as several basis rows/i);
+			expect(await rows(db, 'select id from main.W_core order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
 		} finally {
 			await db.close();
 		}

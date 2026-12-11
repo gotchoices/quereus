@@ -1401,13 +1401,19 @@ describe('lens decomposition put: INSERT fan-out (logical-tuple)', () => {
 		}
 	});
 
-	it('insert or replace composes across every member op', async () => {
+	it('insert or replace is refused — it cannot be resolved for the logical row', async () => {
 		const db = new Database();
 		try {
 			await setup(db);
-			// id=1 exists on all three members; replace fans out to each.
-			await db.exec('insert or replace into x.T (id, a, b, c) values (1, 999, 9990, 99900)');
-			expect(await rows(db, 'select * from x.T where id = 1')).to.deep.equal([{ id: 1, a: 999, b: 9990, c: 99900 }]);
+			// This statement used to be accepted, and looked right only because it supplied EVERY
+			// member's value: the fan-out replaced each member's row independently. The same
+			// statement omitting `c` (or passing null) kept the stale T_c cell, and a replace that
+			// evicted a row on one member orphaned the others' halves — so the clause is refused
+			// rather than honored per member (bug-decomposition-conflict-clause-orphans-member-rows).
+			await expectThrows(
+				() => db.exec('insert or replace into x.T (id, a, b, c) values (1, 999, 9990, 99900)'),
+				/stored as several basis rows/i);
+			expect(await rows(db, 'select * from x.T where id = 1')).to.deep.equal([{ id: 1, a: 10, b: 100, c: 1000 }]);
 		} finally {
 			await db.close();
 		}
@@ -2571,18 +2577,20 @@ describe('lens decomposition put: surrogate-keyed optional-member UPDATE', () =>
 		}
 	});
 
-	it('rejects insert-or-replace on a commit-time set-level decomposition up front (not a silent commit ABORT)', async () => {
+	it('rejects insert-or-replace on a decomposition up front (not a silent commit ABORT)', async () => {
 		const db = new Database();
 		try {
 			await setupSurrogateWithChecks(db);
-			// The decomposition INSERT path threads the commit-time set-level count CHECK onto the
-			// anchor member insert, where the commit-only refusal
-			// (`rejectConflictClauseForCommitOnlyChecks`) fires. `docKey` has no basis covering
-			// structure ⇒ commit-time only ⇒ `or replace` cannot be honored row-time, so it is
-			// rejected at plan time rather than silently ABORTing at commit.
+			// `Doc` is a two-member decomposition, so the member fan-out gate refuses the clause
+			// before anything key-dependent is consulted: a replace resolved by one member evicts
+			// that member's row and orphans the other's half of the same logical row. (The
+			// commit-time set-level count CHECK over `docKey` — which has no basis covering
+			// structure — would also refuse it downstream via
+			// `rejectConflictClauseForCommitOnlyChecks`, but it no longer gets the chance, and its
+			// message would describe the wrong reason.)
 			await expectThrows(
 				() => db.exec("insert or replace into x.Doc (docKey, title, body) values ('k1', 'dup', 'bd')"),
-				/replace|conflict|covering structure|commit-time/i);
+				/stored as several basis rows/i);
 		} finally {
 			await db.close();
 		}

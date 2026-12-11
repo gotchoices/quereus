@@ -9,6 +9,7 @@ import { PlanNode, type RelationalPlanNode, type ScalarPlanNode, type RowDescrip
 import { FilterNode } from '../nodes/filter.js';
 import { QuereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
+import { ConflictResolution } from '../../common/constants.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import { AliasedScope } from '../scopes/aliased.js';
 import { ColumnReferenceNode, type TableReferenceNode } from '../nodes/reference.js';
@@ -53,6 +54,15 @@ export function buildUpdateStmt(
    * `lensRouted` field. Default `false` for ordinary base-table updates.
    */
   lensRouted = false,
+  /**
+   * The conflict action this update is issued with. SQL has no `update or <action>` clause,
+   * so an authored UPDATE always leaves this undefined and every constraint falls through to
+   * its own declared action, else ABORT. The one caller that supplies a value is the
+   * decomposition UPDATE fan-out, which supplies {@link ConflictResolution.ABORT} so a member
+   * write cannot resolve a conflict for one basis row of a logical row spread over several —
+   * see `buildBaseOp` in `view-mutation-builder.ts`.
+   */
+  onConflict?: ConflictResolution,
 ): PlanNode {
   // Statement-level WITH TAGS validates at the dml-stmt site on every authoring
   // path — base table, view/MV-mediated, nested DML (see buildInsertStmt).
@@ -291,10 +301,11 @@ export function buildUpdateStmt(
     // Skipped entirely when the batchability gate admits the statement — the
     // runtime DML executor then enforces every inbound RESTRICT FK with ONE
     // chunked probe per FK at the end-of-statement boundary instead of one
-    // correlated NOT EXISTS per row (see getBatchableRestrictFks). UPDATE has
-    // no statement-level OR clause, so the effective conflict resolution is the
-    // ABORT default (matching the `undefined` onConflict on the DmlExecutorNode).
-    if (getBatchableRestrictFks(ctx.db, tableReference.tableSchema, 'update', undefined, lensRouted) === undefined) {
+    // correlated NOT EXISTS per row (see getBatchableRestrictFks). `onConflict` is
+    // undefined for an authored UPDATE (SQL has no `update or <action>`) and ABORT for a
+    // decomposition fan-out member write; both resolve to ABORT, so this matches the
+    // action threaded onto the DmlExecutorNode below either way.
+    if (getBatchableRestrictFks(ctx.db, tableReference.tableSchema, 'update', onConflict, lensRouted) === undefined) {
       const parentFKChecks = buildParentSideFKChecks(
         schemaAuthoredCtx, tableReference.tableSchema, RowOpFlag.UPDATE,
         oldAttributes, newAttributes, contextAttributes
@@ -302,11 +313,14 @@ export function buildUpdateStmt(
       constraintChecks.push(...parentFKChecks);
     }
   }
-  // UPDATE has no statement-level OR clause, so only a declared REPLACE can evict a row.
+  // An authored UPDATE carries no statement OR clause, so only a declared REPLACE can evict a
+  // row; the decomposition fan-out's explicit ABORT overrides that declaration, so nothing is
+  // displaced there either.
   const breakable = breakableForeignKeys(ctx.schemaManager, tableReference.tableSchema, {
     operation: 'update',
     assignedColumns,
-    displacesRows: tableDeclaresReplaceConflict(tableReference.tableSchema),
+    displacesRows: onConflict === ConflictResolution.REPLACE
+      || (onConflict === undefined && tableDeclaresReplaceConflict(tableReference.tableSchema)),
   });
 
   // Pre-build DEFAULT evaluators for NOT NULL columns (used by REPLACE substitution).
@@ -423,7 +437,7 @@ export function buildUpdateStmt(
       mutationContextValues.size > 0 ? mutationContextValues : undefined,
       contextAttributes.length > 0 ? contextAttributes : undefined,
       contextDescriptor,
-      undefined, // onConflict — UPDATE has no statement-level OR clause; per-constraint defaults apply
+      onConflict, // undefined for an authored UPDATE (per-constraint defaults apply); ABORT for a decomposition fan-out member write
       notNullDefaults.length > 0 ? notNullDefaults : undefined
     );
 
@@ -432,14 +446,14 @@ export function buildUpdateStmt(
       constraintCheckNode,
       tableReference,
       'update',
-      undefined, // onConflict — UPDATE has no statement-level OR clause
+      onConflict, // see the ConstraintCheckNode above
       mutationContextValues.size > 0 ? mutationContextValues : undefined,
       contextAttributes.length > 0 ? contextAttributes : undefined,
       contextDescriptor,
       undefined, // upsertClauses — UPDATE has none
       lensRouted,
       undefined, // upsertUpdateValidation — INSERT only
-      updateWriteSite(constraintCheckNode, tableReference),
+      updateWriteSite(constraintCheckNode, tableReference, onConflict),
       foreignKeysChecked,
       breakable,
     );
@@ -476,7 +490,7 @@ export function buildUpdateStmt(
     mutationContextValues.size > 0 ? mutationContextValues : undefined,
     contextAttributes.length > 0 ? contextAttributes : undefined,
     contextDescriptor,
-    undefined, // onConflict — UPDATE has no statement-level OR clause; per-constraint defaults apply
+    onConflict, // undefined for an authored UPDATE (per-constraint defaults apply); ABORT for a decomposition fan-out member write
     notNullDefaults.length > 0 ? notNullDefaults : undefined
   );
 
@@ -485,14 +499,14 @@ export function buildUpdateStmt(
     constraintCheckNode,
     tableReference,
     'update',
-    undefined, // onConflict — UPDATE has no statement-level OR clause
+    onConflict, // see the ConstraintCheckNode above
     mutationContextValues.size > 0 ? mutationContextValues : undefined,
     contextAttributes.length > 0 ? contextAttributes : undefined,
     contextDescriptor,
     undefined, // upsertClauses — UPDATE has none
     lensRouted,
     undefined, // upsertUpdateValidation — INSERT only
-    updateWriteSite(constraintCheckNode, tableReference),
+    updateWriteSite(constraintCheckNode, tableReference, onConflict),
     foreignKeysChecked,
     breakable,
   );
@@ -501,8 +515,8 @@ export function buildUpdateStmt(
 }
 
 /** The write-scope memo for an UPDATE site, from the same values the executor takes. */
-function updateWriteSite(check: ConstraintCheckNode, table: TableReferenceNode): WriteSiteAnalysis {
-  return new WriteSiteAnalysis({ check, table, operation: 'update', onConflict: undefined, upsertClauses: undefined });
+function updateWriteSite(check: ConstraintCheckNode, table: TableReferenceNode, onConflict: ConflictResolution | undefined): WriteSiteAnalysis {
+  return new WriteSiteAnalysis({ check, table, operation: 'update', onConflict, upsertClauses: undefined });
 }
 
 /** Column indices an UPDATE writes: its SET targets plus the generated columns it recomputes. */

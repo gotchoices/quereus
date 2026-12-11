@@ -38,6 +38,7 @@ export type MutationDiagnosticReason =
 	| 'lens-read-only'             // logical table whose PK is not reconstructible at the lens boundary
 	| 'lens-set-level-conflict-resolution' // upsert against a commit-time set-level lens key (no index backs it, so no conflict target can match; statement OR clauses are refused by the general commit-only seam)
 	| 'lens-row-local-unenforceable' // a row-local logical CHECK on a decomposition write cannot be evaluated on the logical row (the shared key is hidden/composite, so the post-write logical row cannot be addressed) — refuse loudly rather than skip enforcement
+	| 'decomposition-conflict-resolution' // a non-ABORT conflict clause (`or ignore` / `or replace` / `or fail`) or an upsert clause on an INSERT through a decomposition that fans out over several basis rows per logical row — the member ops run one basis table at a time, so the resolution would apply to one member's part of a row and leave the rest written or orphaned
 	// --- decomposition (lens multi-source put) fan-out, advertisement-driven ---
 	| 'unsupported-decomposition-insert'    // internal guard: a decomposition INSERT is built via buildDecompositionInsert (envelope), not propagate
 	| 'unsupported-decomposition-update'    // UPDATE targets a decomposition shared-key (identity) column, or assigns an optional/EAV member a non-constant value (which would need the per-row capture substrate) — the optional/EAV constant-value materialization itself is supported

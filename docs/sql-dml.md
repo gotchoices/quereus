@@ -50,6 +50,8 @@ When inserting a row that would violate a `UNIQUE`, `PRIMARY KEY`, `NOT NULL`, `
 - **`OR IGNORE`**: Silently skip the row that would cause a conflict and continue with the next row.
 - **`OR REPLACE`**: For `UNIQUE`/`PRIMARY KEY` conflicts, delete the existing row and insert the new one (destructive—loses unspecified column values). For `NOT NULL` conflicts, substitute the column's `DEFAULT` value if one is declared (otherwise behaves like `ABORT`). `CHECK` and foreign-key constraints are *not* relaxed by `REPLACE` — those still abort.
 
+**Writes through a logical table stored as several basis tables.** An `OR IGNORE` / `OR REPLACE` / `OR FAIL` clause, and any `ON CONFLICT DO …` clause, is **refused at plan time** when the target is a logical (lens) table whose rows are each stored as more than one basis row: the write fans out one basis table at a time, so the clause would resolve for one basis table's part of a row and leave the rest written or orphaned. `OR ABORT` and `OR ROLLBACK` are accepted — each undoes the whole statement. See [lens-default-mapper.md § INSERT](lens-default-mapper.md#insert).
+
 **Per-constraint defaults.** A column- or table-level constraint may carry its own `ON CONFLICT <action>` clause:
 
 ```sql
@@ -61,7 +63,7 @@ create table products (
 );
 ```
 
-The action precedence is: **statement-level OR clause > per-constraint default > ABORT**. So `INSERT OR ABORT INTO products ...` overrides every column-level directive above.
+The action precedence is: **statement-level OR clause > per-constraint default > ABORT**. So `INSERT OR ABORT INTO products ...` overrides every column-level directive above. A write through a logical table stored as several basis tables uses that precedence deliberately: every basis write of the fan-out is issued with an explicit `ABORT`, so a conflict action declared on a basis constraint cannot resolve for one basis table's part of a logical row. It keeps acting for writes made directly to that basis table.
 
 A declared `ON CONFLICT FAIL` behaves like `OR FAIL`, on `INSERT`, `UPDATE` and `DELETE`: the rows written before the violation remain — including the multi-base-table exception above. The action is the one the failing row resolves to, so if another constraint on the same table resolves to `ABORT` and is the one violated, the statement's earlier rows are undone.
 
