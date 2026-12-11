@@ -34,3 +34,68 @@ A seek argument comes only from a constraint whose `handledFilters` entry is tru
 
 - `docs/module-authoring.md` documents the first-`=` rule as the positional contract; it should say the rule is over handled constraints once this lands.
 - Lamina mirrors the current pickers (`engineSeekPickFor` in lamina's `packages/lamina-quereus/src/planner.ts`, once that ticket lands); after a publish with this fix, lamina can simplify that mirror.
+
+## Second symptom: rows come back unsorted when the unclaimed comparison is a range bound under another collation
+
+Measured 2026-12-11 against the engine source on `main` at commit `09b1dcbc9`. Found while planning `feat-prefix-range-seek-judges-prefix-equalities-as-equalities`; that ticket does not fix it.
+
+Same root cause as above: the pickers test "handled" per column. Here the picked constraint is a range bound the module did not claim, and the effect is a missing sort instead of a bad seek argument. The query returns the right rows in the wrong order, with no error.
+
+### Reproduction
+
+The module is the stock memory module with one change: before it plans, every filter whose `collation` is `'NOCASE'` is presented to it as unusable, so it claims none of them. Nothing else differs, and the module still runs every scan itself.
+
+```ts
+class ClaimsOnlyBinaryFiltersModule extends MemoryTableModule {
+	override getBestAccessPlan(db: Database, tableInfo: TableSchema, request: BestAccessPlanRequest): BestAccessPlanResult {
+		const filters = request.filters.map(f => f.collation === 'NOCASE' ? { ...f, usable: false } : f);
+		return super.getBestAccessPlan(db, tableInfo, { ...request, filters });
+	}
+}
+```
+
+Registered as `later_bound`:
+
+```sql
+create table m (id integer primary key, name text) using later_bound;
+insert into m values (1, 'd'), (2, 'b'), (3, 'c'), (4, 'B');
+create index idx_m on m (name);
+select id, name from m where name > 'a' collate nocase and name < 'm' order by name;
+```
+
+`name` and `idx_m` are BINARY. The planner sends the module two filters on `name`: `> 'a'` under NOCASE and `< 'm'` under BINARY, with a required ordering on `name` ascending. The module answers `handledFilters: [false, true]`, `indexName: 'idx_m'`, `seekColumnIndexes: [1]`, `providesOrdering: [{ columnIndex: 1, desc: false }]`. That answer is sound on its own terms: a range seek on `idx_m` with the upper bound `'m'` returns rows in `name` order, and the lower bound stays in a filter above it.
+
+Plan observed (`select op, detail from query_plan(?)`, scalar nodes left out):
+
+```
+FILTER  | WHERE name > 'a' collate nocase
+FILTER  | WHERE name > 'a' collate nocase and name < 'm'
+SEQSCAN | SEQ SCAN m
+```
+
+There is no `SORT` node and no index access.
+
+Rows returned: `(1, 'd'), (2, 'b'), (3, 'c'), (4, 'B')`, which is primary-key order.
+
+Rows expected: `(4, 'B'), (2, 'b'), (3, 'c'), (1, 'd')`. All four rows satisfy the predicate, and `order by name` compares under BINARY, where `'B'` sorts before `'b'`.
+
+Control: the same table and module with `select id, name from m where name < 'm' order by name` plans `INDEXSEEK | INDEX RANGE m USING idx_m ORDER BY 1` and returns the expected order.
+
+The order of the two comparisons in the `where` clause makes no difference: `where name < 'm' and name > 'a' collate nocase order by name` gives the same plan and the same unsorted rows (the module then answers `[true, false]`). A lower bound and an upper bound are different roles, so the picker takes the first lower bound on the column wherever it stands.
+
+### The two code sites that disagree
+
+- `packages/quereus/src/planner/rules/access/rule-select-access-path.ts:729` and `:733-734`. `isHandled` asks whether the constraint's **column** carries any handled filter, and `findLower` returns the first `>` / `>=` on such a column. The leading-range arm (`:1021-1048`) therefore picks `name > 'a' collate nocase`, which the module did not claim, as the seek's lower bound. Its collation check (`:1038-1048`) compares that bound's NOCASE with the index's BINARY, finds a mismatch, and replaces the seek with a sequential scan (`:1045`).
+- The same file at `:1915`, inside `orderingClaimSurvivesCollation` (`:1900-1923`). For a range bound it reads `accessPlan.handledFilters[i]`, the **constraint's own** flag. The NOCASE lower bound is not claimed, so it is skipped, nothing else mismatches, and the function answers that the module's ordering claim holds. `planDeliversOrdering` (`packages/quereus/src/planner/rules/retrieve/rule-grow-retrieve.ts:620-628`) removes the `Sort` on that answer.
+
+So one function decides the seek will be built from the module's claimed filters and drops the sort, and the other builds the seek from a filter the module did not claim and then abandons it for a scan that has no order.
+
+### What the fix in *Expected* does here
+
+If every picker skips constraints whose `handledFilters` entry is false, the leading-range arm seeks `idx_m` with the upper bound alone (BINARY against BINARY, no mismatch), the seek emits rows in `name` order, and the unclaimed lower bound is re-applied above it as it already is. The two sites then read the same flag. No separate change to `orderingClaimSurvivesCollation` is needed for this case; a test for the fix should include this query and assert the row order.
+
+### Notes
+
+- The module in this reproduction does what `docs/module-authoring.md` (the bullet "Only the first filter of each role on a column counts") tells authors not to do: when the first lower bound on a column fails the collation test, claim nothing on that column. Both bundled modules follow that advice (`findRangeMatch` in `packages/quereus/src/vtab/memory/module.ts`, `rangeServedOn` in `packages/quereus-store/src/common/store-module-access-plan.ts`), so neither reaches this plan. The `tradeoffs:` line above applies to this symptom as well.
+- The same per-column pick is used for the trailing bounds of a prefix-range seek (`:934-935`) and for the legacy primary-key range arm (`:1276-1281`, which filters on `handledByCol`), so the same result is expected there. Only the leading-range arm on a secondary index was measured.
+- In the plan above the lower bound appears in both filters. That duplication is harmless here and is not part of this symptom.
