@@ -222,6 +222,8 @@ The composed effective mapping is inspectable on demand (not editable text — s
 | `advertisement_anchor` | the resolved decomposition's existence-anchor `relationId` (= advertisement id), or `NULL` when no advertisement backs this logical table |
 | `effective_sql` | the composed effective body SQL (repeated on every row) |
 
+Both advertisement columns are also `NULL` when the default lens addresses the advertisement's [whole-row relation](lens-default-mapper.md#the-whole-row-relation): the slot of such a table carries no advertisement, because its body is a single-table projection over that relation rather than the member join, and `effective_sql` / `effective_targets` name the relation.
+
 ## Constraint Attachment
 
 Moved to [Lens Constraint Attachment](lens-constraints.md). The rules you declared on the logical table — `not null`, `check`, `unique`, foreign keys — are real, and the lens is what enforces them when you write through it. A plain view cannot do this: its `where` filters what you *read* but constrains nothing on write. So the lens carries each declared rule down to the storage write and enforces it there, classified at deploy into *how* it is enforced: per row, by a key lookup against a covering structure, or by a scan at commit. Only writes routed through the lens bear these rules; a write straight to a basis table bears only the basis's own.

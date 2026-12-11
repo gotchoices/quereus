@@ -105,6 +105,11 @@ export interface StorageShape {
 	 * rules, defaults, materialized-view maintenance, change capture, foreign-key
 	 * checks and actions, conflict clauses and RETURNING all apply.
 	 *
+	 * Read only from the logical table's single `primary-storage` advertisement — the
+	 * one that drives the write path. An `auxiliary-access` advertisement describes a
+	 * read-path structure the planner chooses among, so a `rowRelation` on one is
+	 * neither validated nor used.
+	 *
 	 * Only a module's own `getMappingAdvertisements` can set this; there is no
 	 * `quereus.lens.decomp.*` tag form. A tag-declared decomposition's members are
 	 * separately stored tables of a generic module with no second table presenting
