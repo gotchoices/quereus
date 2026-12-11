@@ -14,6 +14,54 @@ import { isTruthy } from '../../util/comparison.js';
 
 
 /**
+ * Module-scope counter producing unique fan-out savepoint names. Shares the
+ * uniqueness requirement of the executor's `__stmt_atomic_N` names: a fan-out can be
+ * reached from inside another statement (a referenced data-modifying CTE, an FK
+ * cascade), so a per-emission counter would collide with the enclosing one.
+ */
+let fanOutSavepointCounter = 0;
+
+/**
+ * Run `body` under one savepoint spanning a whole multi-base-op fan-out.
+ *
+ * Each base op is a DML executor that opens and releases its own `__stmt_atomic_N`
+ * savepoint, so each op is atomic on its own but nothing spans them: when op N
+ * raises, ops 1..N-1 have already released and their rows stay written. Autocommit
+ * masks that (the failed statement rolls its implicit transaction back), but inside
+ * `begin … commit` — or a user savepoint — the commit would store half of the
+ * statement.
+ *
+ * Rolls back on EVERY error, `FailConflictError` included: a logical row spread
+ * across several base tables has no row-at-a-time boundary a caller could reason
+ * about, so `or fail` through a fan-out keeps nothing rather than a half row. The
+ * error is rethrown unchanged, so what the statement runner does with it is
+ * unaffected (for `or fail` the implicit transaction still commits — now holding
+ * nothing from the statement; for `or rollback` the whole transaction still rolls
+ * back, after this inner rollback-and-release).
+ *
+ * Uses the broadcast helpers, like every other savepoint on the write path, so
+ * per-connection savepoint stacks stay in lockstep with the TransactionManager's
+ * (see docs/runtime-dml.md § Statement-Level Atomicity). No `_ensureTransaction()`
+ * first: the executor opens its own savepoint in this same statement without one, so
+ * the precondition already holds on every path that reaches a base op.
+ */
+async function runInFanOutSavepoint(
+	rctx: RuntimeContext,
+	body: () => Promise<RuntimeValue>,
+): Promise<RuntimeValue> {
+	const name = `__vm_atomic_${fanOutSavepointCounter++}`;
+	await rctx.db._createSavepointBroadcast(name);
+	try {
+		const result = await body();
+		await rctx.db._releaseSavepointBroadcast(name);
+		return result;
+	} catch (e) {
+		await rctx.db._rollbackAndReleaseSavepointBroadcast(name);
+		throw e;
+	}
+}
+
+/**
  * Emit a view-/MV-mediated mutation.
  *
  * Each base op is a fully-built base-table DML subtree (Sink-topped for the
@@ -77,6 +125,14 @@ import { isTruthy } from '../../util/comparison.js';
  * Without a `returning` clause every base op is a side-effect statement that
  * yields nothing and this node yields nothing; the block emitter treats it like a
  * Sink for result selection.
+ *
+ * **Fan-out atomicity.** When the node has more than one base op, `run` wraps
+ * everything it does — the identity captures, the envelope materialization and its
+ * row checks, every base op, and the post-mutation RETURNING re-query — in one
+ * savepoint (see {@link runInFanOutSavepoint}). A single base op is left unwrapped:
+ * that op's own statement savepoint already gives the statement atomicity, and
+ * wrapping it would change `insert or fail` through a single-source view from
+ * "earlier rows stay" to "nothing stays".
  */
 export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): Instruction {
 	const baseOpInstructions = plan.baseOps.map(op => emitCallFromPlan(op, ctx));
@@ -233,7 +289,18 @@ export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): 
 		return rows;
 	}
 
+	/**
+	 * Gate the fan-out savepoint. Safe to release before the caller consumes the
+	 * result because every branch of `runBody` returns either `null` or an iterable
+	 * over an already-collected array, so no row is produced — and no base table
+	 * touched — after the release.
+	 */
 	async function run(rctx: RuntimeContext, ...args: RuntimeValue[]): Promise<RuntimeValue> {
+		if (baseOpCount <= 1) return runCaptures(rctx, args);
+		return runInFanOutSavepoint(rctx, () => runCaptures(rctx, args));
+	}
+
+	async function runCaptures(rctx: RuntimeContext, args: RuntimeValue[]): Promise<RuntimeValue> {
 		const baseCbs = args.slice(0, baseOpCount);
 
 		// Identity captures (multi-source UPDATE / multi-side DELETE fan-out, and the

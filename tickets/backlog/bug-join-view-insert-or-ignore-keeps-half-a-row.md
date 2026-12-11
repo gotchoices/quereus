@@ -1,4 +1,4 @@
-description: Inserting through a view built on a join with "or ignore" or "or fail" can write one table's half of a row and drop the other half, leaving an orphaned row that the view no longer shows. A rejected row should be skipped (or stopped) as a whole.
+description: Inserting through a view built on a join with "or ignore" — or with no clause at all, when one of the underlying tables declares its own way of handling a conflict — can write one table's half of a row and drop the other half, leaving an orphaned row that the view no longer shows. A rejected row should be skipped as a whole.
 architecture: docs/vu-operators.md
 files: packages/quereus/src/planner/building/view-mutation-builder.ts, packages/quereus/src/planner/mutation/multi-source.ts, packages/quereus/src/runtime/emit/view-mutation.ts, docs/vu-operators.md, docs/lens-constraints.md
 repro: verified
@@ -7,11 +7,13 @@ likelihood: unusual
 tradeoffs: A plain `insert` (abort) is atomic already and is what most writers use; making each logical row all-or-nothing needs a per-row savepoint or a pre-check across sides, which costs per-row work on every conflict-clause insert through a join.
 ----
 
-# Join-view insert with `or ignore` / `or fail` keeps half a row
+# Join-view insert with `or ignore` keeps half a row
 
 ## What goes wrong
 
-An insert through a join view fans out into one insert per joined table, run one after another, each with the statement's conflict clause. Under `or ignore`, a row that one table rejects is skipped **on that table only**: the tables already inserted for that row keep their row. Under `or fail`, the statement stops, but the earlier tables' part of the failing row stays written. Either way a basis row is left with no partner, so the logical row is half-written: an inner-join view does not show it at all, and an outer-join view shows it with the rejected side's columns as NULL.
+An insert through a join view fans out into one insert per joined table, run one after another, each with the statement's conflict clause. Under `or ignore`, a row that one table rejects is skipped **on that table only**: the tables already inserted for that row keep their row. The basis row is left with no partner, so the logical row is half-written: an inner-join view does not show it at all, and an outer-join view shows it with the rejected side's columns as NULL.
+
+`or fail` **no longer** has this gap: `bug-view-write-fan-out-is-not-atomic-inside-a-transaction` now runs a multi-base-op fan-out under one savepoint that rolls back on a FAIL conflict too, so `or fail` through a multi-side insert keeps no part of any of its rows. The `or ignore` arm is untouched by that fix — `or ignore` raises nothing, so there is no error for the savepoint to roll back on.
 
 Observed (Quereus, 2026-11-16) with a plain view, no lens involved:
 
@@ -25,14 +27,14 @@ select * from V;     -- [(2, 'b', 'b@c')]
 select * from Core;  -- [(1, 'a'), (2, 'b')]   ← row 1 is orphaned
 
 insert or fail into V values (3, 'a', 'nope');  -- fails, as it should
-select * from Core;  -- now also holds (3, 'a')
+select * from Core;  -- held (3, 'a') when this was observed; the fan-out savepoint now leaves nothing
 ```
 
 The same thing happens through a join-backed logical table (an application-schema table declared with `declare lens … as select … from y.Core c join y.Contact k …`), now that its insert enforces the table's rules on each side (`bug-join-backed-logical-table-enforces-no-rules-on-insert`): a `check (email like '%@%')` that rejects the Contact half under `or ignore` leaves the Core half behind. Under a left join the row stays visible with `email` NULL, so the supplied value is silently dropped instead of the row being skipped.
 
 ## Expected
 
-A conflict clause applies to the **logical row**: `or ignore` skips every table's part of a rejected row, and `or fail` leaves none of the failing row's parts written (earlier rows keep their changes, as `or fail` specifies). `insert` / `or abort` / `or rollback` are already atomic, because the whole statement or transaction is undone.
+A conflict clause applies to the **logical row**: `or ignore` skips every table's part of a rejected row. `insert` / `or abort` / `or fail` / `or rollback` are already whole-statement atomic, in autocommit and inside an open transaction alike (the fan-out savepoint), so only `or ignore` — which skips rather than raises — is still per-side.
 
 ## Notes for whoever picks this up
 
@@ -65,4 +67,3 @@ Both inserts report success in all four cases.
 
 Expected: as for the statement clause. Either the declared action is resolved for the whole view row, or a side insert of a multi-side fan-out is issued so that a declared action cannot act on one side alone (an explicit abort, as the decomposition fan-out does), and the conflict raises and undoes the statement.
 
-Correction to "Expected" above: `insert` / `or abort` through a join view is undone as a whole only in autocommit. Inside `begin … commit` a side that raises leaves the sides already written in the transaction. That is tracked as `bug-view-write-fan-out-is-not-atomic-inside-a-transaction`.

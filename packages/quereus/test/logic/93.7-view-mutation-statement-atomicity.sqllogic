@@ -1,0 +1,307 @@
+-- Statement atomicity of a view write that fans out over several base tables.
+--
+-- A write through a view can plan more than one base operation: an insert, update or
+-- delete through a logical table backed by a decomposition (one operation per member),
+-- an insert through a join view (one per side), an update of both sides, a multi-side
+-- delete. Each base operation is an ordinary DML executor with its own statement
+-- savepoint, so each is atomic on its own — but nothing used to span them: when
+-- operation N raised, operations 1..N-1 had already released their savepoints and their
+-- rows stayed written. Autocommit masked that (the failed statement rolls its implicit
+-- transaction back), but inside `begin … commit`, or inside a user savepoint, the commit
+-- stored half of the statement.
+--
+-- `emitViewMutation` now runs a multi-base-operation fan-out under one `__vm_atomic_N`
+-- savepoint. Every section below writes a row that must survive, runs a failing fan-out,
+-- writes one more surviving row, commits, and reads every base table: the failed
+-- statement contributes nothing and its neighbours in the same transaction are untouched.
+--
+-- Companion to 93.3, which pins OR-clause behaviour for single-source views. Those are
+-- one base operation each, are deliberately NOT wrapped, and must keep passing unchanged.
+
+-- The anchor key default below is non-deterministic (a `max()` over the anchor plus
+-- `mutation_ordinal()`), which is exactly the shared-surrogate shape a decomposition
+-- insert mints once per logical row.
+pragma nondeterministic_schema = true;
+
+-- run
+
+-- ===================================
+-- Basis for §1–§3: logical `tfan(id, name)` decomposed over a mandatory anchor holding
+-- the surrogate key plus `id`, and an OPTIONAL member holding `name` behind a CHECK
+-- that rejects 'bad'. An insert fans out anchor-then-member, so the member's CHECK
+-- fires after the anchor row is already written.
+-- ===================================
+
+create table t_id (
+	rowId integer primary key default ((select coalesce(max(rowId), 0) from t_id) + mutation_ordinal()),
+	value integer unique
+) with tags (
+	"quereus.lens.decomp.logical.d1" = 'tfan',
+	"quereus.lens.decomp.role.d1" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d1" = 't_id',
+	"quereus.lens.decomp.presence.d1" = 'mandatory',
+	"quereus.lens.decomp.keykind.d1" = 'surrogate',
+	"quereus.lens.decomp.key.d1" = 'rowId',
+	"quereus.lens.decomp.col.d1.id" = 'value'
+);
+
+create table t_name (rowId integer primary key, value text null check (value <> 'bad')) with tags (
+	"quereus.lens.decomp.logical.d1" = 'tfan',
+	"quereus.lens.decomp.role.d1" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d1" = 't_id',
+	"quereus.lens.decomp.presence.d1" = 'optional',
+	"quereus.lens.decomp.keykind.d1" = 'surrogate',
+	"quereus.lens.decomp.key.d1" = 'rowId',
+	"quereus.lens.decomp.col.d1.name" = 'value'
+);
+
+-- run
+
+declare logical schema appx { table tfan { id integer primary key, name text null } }
+
+-- run
+
+apply schema appx;
+
+-- run
+
+insert into appx.tfan values (1, 'a'), (2, 'b');
+
+-- run
+
+select * from appx.tfan order by id;
+→ [{"id":1,"name":"a"},{"id":2,"name":"b"}]
+
+-- ===================================
+-- 1. Decomposition insert inside a transaction, later member fails. The anchor rows for
+--    5 and 6 were already written when the member's CHECK rejected 'bad'; the whole
+--    fan-out unwinds, and the plain inserts bracketing it in the same transaction stay.
+-- ===================================
+
+begin;
+insert into appx.tfan values (3, 'three');
+insert into appx.tfan values (5, 'ok'), (6, 'bad');
+-- error: CHECK constraint failed: _check_value
+
+insert into appx.tfan values (4, 'four');
+commit;
+
+-- run
+
+select rowId, value from t_id order by rowId;
+→ [{"rowId":1,"value":1},{"rowId":2,"value":2},{"rowId":3,"value":3},{"rowId":4,"value":4}]
+
+select rowId, value from t_name order by rowId;
+→ [{"rowId":1,"value":"a"},{"rowId":2,"value":"b"},{"rowId":3,"value":"three"},{"rowId":4,"value":"four"}]
+
+select * from appx.tfan order by id;
+→ [{"id":1,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"three"},{"id":4,"name":"four"}]
+
+-- ===================================
+-- 2. Same statement between `savepoint` and `release`: the fan-out savepoint nests
+--    inside the user's, which keeps its own earlier write.
+-- ===================================
+
+begin;
+insert into appx.tfan values (7, 'seven');
+savepoint s1;
+insert into appx.tfan values (8, 'ok'), (9, 'bad');
+-- error: CHECK constraint failed: _check_value
+
+release s1;
+insert into appx.tfan values (10, 'ten');
+commit;
+
+-- run
+
+select rowId, value from t_id order by rowId;
+→ [{"rowId":1,"value":1},{"rowId":2,"value":2},{"rowId":3,"value":3},{"rowId":4,"value":4},{"rowId":5,"value":7},{"rowId":6,"value":10}]
+
+select rowId, value from t_name order by rowId;
+→ [{"rowId":1,"value":"a"},{"rowId":2,"value":"b"},{"rowId":3,"value":"three"},{"rowId":4,"value":"four"},{"rowId":5,"value":"seven"},{"rowId":6,"value":"ten"}]
+
+-- ===================================
+-- 3. Decomposition delete: the member row goes first so the anchor's children are gone
+--    before it, and a child row referencing the anchor makes the anchor delete fail.
+--    The member row must come back with the fan-out.
+-- ===================================
+
+create table child (cid integer primary key, rid integer references t_id(rowId));
+
+-- run
+
+insert into child values (1, 1);
+
+-- run
+
+begin;
+insert into appx.tfan values (11, 'eleven');
+delete from appx.tfan where id = 1;
+-- error: CHECK constraint failed: _fk_child_rid
+
+insert into appx.tfan values (12, 'twelve');
+commit;
+
+-- run
+
+-- Logical row 1 is intact: its name was not left behind by the failed delete.
+select rowId, value from t_name order by rowId;
+→ [{"rowId":1,"value":"a"},{"rowId":2,"value":"b"},{"rowId":3,"value":"three"},{"rowId":4,"value":"four"},{"rowId":5,"value":"seven"},{"rowId":6,"value":"ten"},{"rowId":7,"value":"eleven"},{"rowId":8,"value":"twelve"}]
+
+select id, name from appx.tfan where id in (1, 11, 12) order by id;
+→ [{"id":1,"name":"a"},{"id":11,"name":"eleven"},{"id":12,"name":"twelve"}]
+
+-- ===================================
+-- 4. Decomposition update: both members are assigned, so the fan-out is two UPDATEs.
+--    The anchor's CHECK rejects the new `a`, after the other member's `b` was written.
+-- ===================================
+
+create table T_core (id integer primary key, a integer check (a < 100)) with tags (
+	"quereus.lens.decomp.logical.d2" = 'tupd',
+	"quereus.lens.decomp.role.d2" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d2" = 'T_core',
+	"quereus.lens.decomp.presence.d2" = 'mandatory',
+	"quereus.lens.decomp.keykind.d2" = 'logical-tuple',
+	"quereus.lens.decomp.key.d2" = 'id',
+	"quereus.lens.decomp.col.d2.id" = 'id',
+	"quereus.lens.decomp.col.d2.a" = 'a'
+);
+
+create table T_b (id integer primary key, b integer) with tags (
+	"quereus.lens.decomp.logical.d2" = 'tupd',
+	"quereus.lens.decomp.role.d2" = 'primary-storage',
+	"quereus.lens.decomp.anchor.d2" = 'T_core',
+	"quereus.lens.decomp.presence.d2" = 'mandatory',
+	"quereus.lens.decomp.keykind.d2" = 'logical-tuple',
+	"quereus.lens.decomp.key.d2" = 'id',
+	"quereus.lens.decomp.col.d2.b" = 'b'
+);
+
+-- run
+
+declare logical schema xupd { table tupd { id integer primary key, a integer, b integer } }
+
+-- run
+
+apply schema xupd;
+
+-- run
+
+insert into xupd.tupd values (1, 10, 100), (2, 20, 200);
+
+-- run
+
+begin;
+update xupd.tupd set b = 111 where id = 2;
+update xupd.tupd set a = 500, b = 999 where id = 1;
+-- error: CHECK constraint failed: _check_a
+
+update xupd.tupd set b = 222 where id = 2;
+commit;
+
+-- run
+
+select * from T_core order by id;
+→ [{"id":1,"a":10},{"id":2,"a":20}]
+
+-- Row 1's `b` is 100, not the 999 the failed statement wrote into this member.
+select * from T_b order by id;
+→ [{"id":1,"b":100},{"id":2,"b":222}]
+
+-- ===================================
+-- Basis for §5, §7 and §8: a plain join view over two tables, no lens. An insert fans
+-- out parent-then-child, and the child's CHECK rejects a mail with no '@'.
+-- ===================================
+
+create table Core (id integer primary key, name text null);
+create table Contact (id integer primary key references Core(id), mail text null check (mail like '%@%'));
+create view V as select c.id, c.name, k.mail as email from Core c join Contact k on c.id = k.id;
+
+-- run
+
+-- ===================================
+-- 5. Join-view insert, second side fails: the `Core` row written by the first base op
+--    must not survive the failure.
+-- ===================================
+
+begin;
+insert into V values (1, 'a', 'a@b');
+insert into V values (2, 'b', 'nope');
+-- error: CHECK constraint failed: _check_mail
+
+insert into V values (3, 'c', 'c@d');
+commit;
+
+-- run
+
+select * from Core order by id;
+→ [{"id":1,"name":"a"},{"id":3,"name":"c"}]
+
+select * from Contact order by id;
+→ [{"id":1,"mail":"a@b"},{"id":3,"mail":"c@d"}]
+
+-- ===================================
+-- 6. Join-view update of both sides, second op fails. The single-side update bracketing
+--    it is one base op, so it is unwrapped and behaves as it always did.
+-- ===================================
+
+create table Core2 (id integer primary key, name text null);
+create table Contact2 (id integer primary key, mail text null check (mail like '%@%'));
+create view V2 as select c.id, c.name, k.mail as email from Core2 c join Contact2 k on c.id = k.id;
+
+-- run
+
+insert into Core2 values (1, 'a'), (2, 'b');
+insert into Contact2 values (1, 'a@b'), (2, 'b@c');
+
+-- run
+
+begin;
+update V2 set name = 'kept' where id = 2;
+update V2 set name = 'changed', email = 'nope' where id = 1;
+-- error: CHECK constraint failed: _check_mail
+
+update V2 set name = 'kept2' where id = 2;
+commit;
+
+-- run
+
+-- Row 1's name is still 'a': the `Core2` op ran and was unwound with the fan-out.
+select * from Core2 order by id;
+→ [{"id":1,"name":"a"},{"id":2,"name":"kept2"}]
+
+select * from Contact2 order by id;
+→ [{"id":1,"mail":"a@b"},{"id":2,"mail":"b@c"}]
+
+-- ===================================
+-- 7. `or fail` through a fan-out keeps NOTHING, in autocommit. This is the deliberate
+--    behaviour change: on a single table `or fail` keeps the rows before the violating
+--    one, but a logical row spread across base tables has no such boundary — a kept
+--    half row is worse than no row. Row 4 is accepted by both sides, row 5 is not.
+-- ===================================
+
+insert or fail into V values (4, 'd', 'd@e'), (5, 'e', 'nope');
+-- error: CHECK constraint failed: _check_mail
+
+select * from Core order by id;
+→ [{"id":1,"name":"a"},{"id":3,"name":"c"}]
+
+select * from Contact order by id;
+→ [{"id":1,"mail":"a@b"},{"id":3,"mail":"c@d"}]
+
+-- ===================================
+-- 8. `or rollback` through a fan-out still rolls the whole transaction back: the inner
+--    fan-out rollback-and-release happens first, then the statement runner unwinds the
+--    transaction, so the row written earlier in it is gone too.
+-- ===================================
+
+begin;
+insert into V values (6, 'f', 'f@g');
+insert or rollback into V values (7, 'g', 'nope');
+-- error: CHECK constraint failed: _check_mail
+
+select * from Core order by id;
+→ [{"id":1,"name":"a"},{"id":3,"name":"c"}]
+
+select * from Contact order by id;
+→ [{"id":1,"mail":"a@b"},{"id":3,"mail":"c@d"}]

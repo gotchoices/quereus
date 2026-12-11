@@ -100,6 +100,34 @@ backing connection, which registers lazily on the first maintenance call:
 the statement savepoint) onto it, so the backing write participates in the same
 rollback/release.
 
+**A view write that fans out over several base tables** gets a second savepoint, one
+layer up. A write through a view can plan more than one base operation: an insert,
+update or delete through a logical table backed by a decomposition (one operation per
+member), an insert through a join view (one per side), an update of both sides, a
+multi-side delete. Each base operation is an ordinary DML executor with its own
+`__stmt_atomic_N` savepoint, so each is atomic on its own, but nothing spans them: when
+operation N raises, operations 1..N-1 have already released and their rows stay written.
+So `emitViewMutation` (`runtime/emit/view-mutation.ts`) opens one `__vm_atomic_N`
+savepoint around the whole fan-out whenever the node has more than one base operation.
+It covers everything that node does — the up-front identity captures, the
+shared-surrogate envelope materialization and its per-row logical CHECKs, every base
+operation in order, and the post-mutation `returning` re-query — and any error rolls it
+back and is rethrown unchanged, so what the statement runner then does with the error is
+unaffected.
+
+That includes a `FailConflictError`: **`or fail` through a multi-operation view write
+keeps no rows**, unlike `or fail` on a single table. A logical row spread across several
+base tables has no row-at-a-time boundary a caller could reason about, and a kept half
+row is worse than no row. `or rollback` still rolls the whole transaction back, after
+this inner rollback-and-release.
+
+A view write with exactly **one** base operation is deliberately left unwrapped: that
+operation's own statement savepoint already makes the statement atomic, and wrapping it
+would change `insert or fail` through a single-source view from "earlier rows stay" to
+"nothing stays". Pinned by `test/logic/93.7-view-mutation-statement-atomicity.sqllogic`
+(the fan-out) and `test/logic/93.3-view-mutation-or-clause.sqllogic` (the single-source
+`or` clauses, unchanged).
+
 ## DML executor: read/write phase separation (physical Halloween)
 
 A predicate `DELETE`/`UPDATE` reads its target table (the source scan) and writes
