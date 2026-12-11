@@ -22,6 +22,17 @@
  *
  * NaN/Infinity → `null` and `-0` → `0` follow `JSON.stringify` unchanged, so no
  * new round-trip mismatch is introduced relative to `safeJsonParse`.
+ *
+ * NOTE: that `null` fold is the one place this function breaks the equal-iff-identical
+ * contract above — `{a: NaN}` and `{a: null}` key alike while `deepCompareJson` ranks
+ * them apart (it orders by JSON type first, and a NaN is a number). No SQL reaches it:
+ * `prepareJsonValue` (`func/builtins/json.ts`) already writes a non-finite number as
+ * `null` before it can become a JSON value, and JSON text cannot spell one — only a
+ * bound parameter holding a JS object with a non-finite number inside, which is not a
+ * JSON value at all, gets past that. If such objects ever need handling, reject or
+ * normalize them at bind time rather than teaching this encoder a non-JSON spelling:
+ * `deepCompareJson` is not even a total order over them (it ranks a NaN equal to every
+ * number), so there is no coherent equality for a new spelling to agree with.
  */
 import type { JSONValue } from '../common/json-types.js';
 

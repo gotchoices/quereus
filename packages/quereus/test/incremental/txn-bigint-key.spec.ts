@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { Database } from '../../src/index.js';
 import type { SqlValue } from '../../src/common/types.js';
+import type { JSONValue } from '../../src/common/json-types.js';
 import { encodeKeyTuple, decodeKeyTuple } from '../../src/util/key-tuple-codec.js';
 
 /** Drain `Statement.all()` (an async iterable) into an array of row objects. */
@@ -113,6 +114,25 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
+ * JSON equality as `deepCompareJson` (`src/types/json-type.ts`) defines it: object
+ * key order is insignificant, array element order is significant. Spelled out rather
+ * than borrowed from chai's `deep.equal`, so the oracle below states the rule it is
+ * holding the codec to instead of inheriting an assertion library's notion of it.
+ */
+function sameJson(a: JSONValue, b: JSONValue): boolean {
+	if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return a === b;
+	if (Array.isArray(a) !== Array.isArray(b)) return false;
+	if (Array.isArray(a) && Array.isArray(b)) {
+		return a.length === b.length && a.every((el, i) => sameJson(el, b[i]));
+	}
+	const objA = a as Record<string, JSONValue>, objB = b as Record<string, JSONValue>;
+	const keysA = Object.keys(objA).sort(), keysB = Object.keys(objB).sort();
+	return keysA.length === keysB.length
+		&& keysA.every((k, i) => k === keysB[i])
+		&& keysA.every(k => sameJson(objA[k], objB[k]));
+}
+
+/**
  * Oracle for "the engine treats these two values as one", written independently
  * of the codec: `-0` and `0` are one value (every identity layer folds them),
  * `NaN` is the same only as itself, and two JSON values are one when they are
@@ -128,9 +148,7 @@ function sameValue(a: SqlValue, b: SqlValue): boolean {
 			return Object.is(na, nb) || (na === 0 && nb === 0);
 		}
 		case 'blob': return sameBytes(a as Uint8Array, b as Uint8Array);
-		case 'json': {
-			try { expect(a).to.deep.equal(b); return true; } catch { return false; }
-		}
+		case 'json': return sameJson(a as JSONValue, b as JSONValue);
 		default: return a === b;
 	}
 }
@@ -183,13 +201,15 @@ describe('key-tuple-codec: type-faithful reversible round-trip', () => {
 		[], [1, 2], [2, 1], [1, 'x', null],
 	];
 
-	it('round-trips, and shares a key exactly between values the engine calls equal', () => {
+	it('decodes every value back to the value that was encoded', () => {
 		for (const v of VALUES) {
 			const decoded = decodeKeyTuple(encodeKeyTuple([v]));
 			expect(decoded, `tuple length for ${label(v)}`).to.have.length(1);
 			expectSameDecoded(decoded[0], v);
 		}
+	});
 
+	it('shares a key between two values exactly when the engine calls them equal', () => {
 		for (const a of VALUES) {
 			for (const b of VALUES) {
 				const shared = encodeKeyTuple([a]) === encodeKeyTuple([b]);

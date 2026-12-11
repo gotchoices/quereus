@@ -1,0 +1,50 @@
+description: Two rows in one transaction whose identifying key was infinite or not-a-number used to look like the same row, so a constraint check that should have failed the commit was silently dropped; the key encoding now keeps those values apart.
+architecture: docs/types.md#the-numeric-seek-key-space
+files:
+  - packages/quereus/src/util/key-tuple-codec.ts  # the fix: encodeElement's number arm + the new decodeNumber helper
+  - packages/quereus/src/util/json-canonical.ts  # comment only: the tripwire NOTE added in review
+  - packages/quereus/test/incremental/txn-bigint-key.spec.ts  # two old codec tests replaced by two property tests
+  - packages/quereus/test/logic/41.17-deferred-check-on-superseded-row.sqllogic  # new sr_nan section at end of file
+  - docs/runtime.md  # paragraph after the `rowIdentity` paragraph (~line 977)
+  - docs/types.md  # one sentence at the end of "The numeric seek key space"
+----
+
+# What landed
+
+`encodeElement` in `packages/quereus/src/util/key-tuple-codec.ts` wrote `'n' + JSON.stringify(value)` for every number. `JSON.stringify` writes `null` for `NaN`, `+Infinity` and `-Infinity`, so all three encoded as `nnull` and decoded as JS `null`. The change log (`TransactionManager.serializeKeyTuple`) and the deferred-constraint queue key rows by that encoding, so two rows whose primary keys were different non-finite reals looked like two versions of one row and the earlier row's deferred check was dropped as superseded — a commit that should have failed its foreign key succeeded instead.
+
+A finite number keeps its old spelling; a non-finite number is now spelled out (`nNaN`, `nInfinity`, `n-Infinity`). A new `decodeNumber` helper matches exactly those three bodies and sends everything else through `JSON.parse` as before — deliberately not `Number(rest)`, which would read a corrupt body (`Number('')` is `0`) as a valid key instead of throwing. `-0` still folds onto `0`, now with a comment saying that is deliberate: `compareNumericTotal` ranks them equal and every other identity layer treats them as one value. The stale `NOTE:` claiming a non-finite primary key was unreachable via DML is gone — plain SQL mints one (`sum()` over `1e309` and `-1e309`).
+
+The reproduction is a new section at the end of `test/logic/41.17-deferred-check-on-superseded-row.sqllogic`: two rows keyed `NaN` and `+Infinity`, the first referencing a missing parent, now raises a constraint error at commit and leaves the table empty. `delta-executor`'s `tupleKey` already partitioned numbers this way and was not touched.
+
+# Review findings
+
+Read the implement-stage diff (`ticket(implement): bug-nonfinite-real-primary-keys-collide-in-change-log`) before the handoff summary.
+
+## Checked
+
+- **The fix is at the only site.** `encodeKeyTuple` is the sole keyer on this path: `serializeKeyTuple` and the `getChangedTuples` de-dup (`core/database-transaction.ts` l.991) on one side, `deferred-constraint-queue.ts` l.50 on the other. There is no second encoder to keep in step. These keys live only in in-memory `Map`s for the life of one transaction and are never persisted, so there is no stale-key compatibility question and no `nnull` body from an older build can ever reach `decodeNumber`.
+- **The two halves cannot drift.** `Number.isFinite` is false for exactly `NaN`, `+Infinity` and `-Infinity`, and `String` on those three yields exactly the three bodies `decodeNumber` matches, so the encode side's reliance on `String` and the decode side's literal list are exhaustive against each other for every reachable input. The "keep in step" obligation is a comment rather than a shared table because the encode side derives the spelling instead of listing it; a shared table would be more code, not less.
+- **Agreement with the sibling numeric keyers**, which is the claim the two doc edits make. `canonicalNumeric` (`util/key-serializer.ts`) already falls to `String(n)` for the three non-finites and folds `-0` onto `0` via `BigInt(-0)`; `delta-executor`'s `tupleKey` uses the same `String` conversion through a template literal. `compareNumericTotal` returns 0 for `(-0, 0)` and ranks a `NaN` equal only to another `NaN`, so the new comment's justification for the `-0` fold holds as written.
+- **An interaction the handoff did not claim.** `recordUpdate`'s NOTE (`core/database-transaction.ts` ~l.833) asserts that codec identity is *coarser* than `primaryKeyRelocated` — "over-broad, never wrong". Before this fix an UPDATE moving a REAL primary key from `NaN` to `+Infinity` was under-broad: one key, recorded as an in-place update, while the primary key's own comparator says the row moved. The fix restores the property that NOTE states. Read, not separately tested; the NOTE needed no edit.
+- **Watch matching.** `getChangedKeyTuples` now decodes a non-finite key as the number itself, which `tupleKey` spells `n:NaN` / `n:Infinity` and can therefore intersect against a watch literal of the same value; before the fix it decoded `null` and matched nothing. Read, not tested — the same standing as the handoff's note about `getChangedTuples`.
+- **No over-separation.** The risk a fix of this shape carries is splitting keys that must coalesce. `-0` versus `0` is the only such pair, and the pairwise property test asserts they share a key, so an accidental split fails the suite.
+- **Corrupt key bodies** (`n`, `nfoo`, `nnull`) still throw out of `JSON.parse`, matching every other tag (`BigInt(rest)` and the `j` arm do the same). Left as-is: unreachable, per the in-memory-only lifetime above, and a `QuereusError` wrapper here alone would be inconsistent with the rest of `decodeElement`.
+- **Docs, read rather than assumed.** The two edited files are the right two. `docs/sql-constraints.md` § 7.4.1 already defines the identity this bug broke — "A row is its table plus primary key", i.e. value identity — and needs no non-finite clause under it. `docs/types-ordering.md` governs ordering, not key derivation, and the change-log codec is not an ordering layer. `docs/types.md`'s new "a fourth numeric keyer" reads correctly against that section's opening "Three independent layers". `docs/plugins.md`'s NaN note already tells module authors to use `compareSqlValues` "wherever a non-finite value reaches a key" and stays true.
+- **Sibling tickets and accepted tradeoffs.** Ran the site-claim grep over the board; nothing open claims `key-tuple-codec.ts` or `json-canonical.ts` except this ticket and `backlog/known/4-first-class-row-types`. `util/comparison.ts` carries an accepted-tradeoff NOTE against the neighbouring "map a bound NaN to NULL" direction, whose revisit condition (a change to `docs/types.md` REAL) has not tripped — so the project's settled stance is that each keyer keeps the non-finites apart, which is what this fix does.
+
+## Found and fixed in this pass
+
+- **The new property test got its JSON equality out of chai by catching an assertion.** `sameValue`'s `json` arm was `try { expect(a).to.deep.equal(b); return true } catch { return false }` — it swallows any throw, a bug in the test included, and leaves the rule the oracle enforces implicit in a library's semantics. Replaced with an explicit `sameJson` that states the rule `deepCompareJson` defines: object key order insignificant, array element order significant. The oracle is now independent of both the codec and chai, which is what makes it an oracle.
+- **One `it()` covered two behaviours**, so a round-trip regression aborted before the key-sharing check ever ran. Split into "decodes every value back to the value that was encoded" and "shares a key between two values exactly when the engine calls them equal". Net test count for this ticket is two property tests plus the one sqllogic section, against the two codec tests they replaced.
+- **The known JSON-value gap was recorded only in prose.** Parked it as a `NOTE:` at its site, `util/json-canonical.ts`: the `NaN → null` fold is the one place that file breaks its own stated equal-iff-identical-key contract (`{a: NaN}` and `{a: null}` key alike while `deepCompareJson` ranks them apart); no SQL reaches it, because `prepareJsonValue` writes a non-finite as `null` before it can become a JSON value — pinned by `test/logic/97.1-json-blob-and-special-values.sqllogic` — and JSON text cannot spell one; and if such objects ever need handling the fix belongs at bind-time ingress, not in the encoder, because `deepCompareJson` is not even a total order over non-finites (it ranks a `NaN` equal to every number), so a new encoder spelling would have no coherent equality to agree with.
+- **A stale cross-reference on the board.** `backlog/bug-materialized-view-merges-nonfinite-and-null-groups` said `encodeKeyTuple` "has the same non-finite defect today", which this change made false. Corrected in place so the next agent weighing that ticket's two candidate keyers is not told a fixed site is broken.
+
+## Not filed
+
+- **No tickets.** The JSON-value gap was the only candidate, and it belongs at its site as a tripwire rather than in the queue: it needs an API caller to bind a JS object that is not a JSON value, the encoder is the wrong layer to fix it at, and the board already carries three sibling non-finite-real tickets (`backlog/bug-materialized-view-merges-nonfinite-and-null-groups`, `backlog/bug-sliding-window-sum-poisoned-by-non-finite-real`, `backlog/bug-sync-nonfinite-real-replicates-as-null`) plus `implement/bug-store-nonfinite-real-stored-as-null`, every one of which is more reachable.
+- **One tripwire parked**, the `json-canonical.ts` NOTE above. The handoff's other candidate — `docs/types.md` sitting 73 words from the 12000-word cap — needs no marker: `yarn docs:check` prints that notice on every run, for this doc and four others, and says what to do about it.
+
+## Validation
+
+`yarn workspace @quereus/quereus lint` clean, and `tsc -p tsconfig.test.json --noEmit --listFiles` confirms that pass really covers the edited spec rather than zero files. `yarn workspace @quereus/quereus test`: 11341 passing, 23 pending, 0 failing. `yarn docs:check` passes. No pre-existing failures surfaced.
