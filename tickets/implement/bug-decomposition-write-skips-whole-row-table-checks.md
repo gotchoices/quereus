@@ -11,6 +11,13 @@ files:
 difficulty: medium
 repro: verified
 ----
+<!-- resume-note -->
+RESUME: A prior agent run on this ticket did not complete.
+  Prior run: 2026-12-11T02:33:15.344Z (agent: claude)
+  Log file: C:\Projects\quereus\tickets\.logs\bug-decomposition-write-skips-whole-row-table-checks.implement.2026-12-11T02-33-15-342Z.log
+Read the log to see what was done. Resume where it left off.
+If the prior run hit a timeout or repeated error, be cautious not to rush into the same situation.
+<!-- /resume-note -->
 
 # A logical table whose module names a whole-row relation is read and written through that relation
 
