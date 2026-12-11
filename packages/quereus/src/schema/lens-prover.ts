@@ -639,7 +639,8 @@ function buildNullabilityDemotion(ctx: ProveContext): (outputIndex: number) => b
  * `presence: 'optional'`. The outer join that member rides is then the only source
  * of a NULL there — the absence the advertisement declares. The member and column
  * come from the slot's provenance (`advertisedBy` / `memberColumn`, recorded by the
- * compiler's resolution of the body, never set for an override) and the shape from
+ * compiler's resolution of the body; an override's provenance is annotated with
+ * `advertisedBy` for introspection but never with `memberColumn`) and the shape from
  * `slot.decomposition`, set only for that body — so an override gets no demotion
  * from either half; the basis column's declaration is read now, so a re-prove after
  * `drop not null` stops demoting.

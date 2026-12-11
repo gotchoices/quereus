@@ -318,7 +318,7 @@ The lens layer introduces no new runtime: at execution time a logical table is a
 |---|---|
 | Schema kind + per-schema lens-slot registry | `src/schema/schema.ts` (`Schema.kind: 'physical' \| 'logical'`) |
 | Logical-table spec (optional `vtabModule`, `isLogical`) | `src/schema/table.ts` |
-| The lens slot (logical spec, basis binding, compiled body, attached constraints, obligations, injected INDs, advertisement) | `src/schema/lens.ts` (`LensSlot`) |
+| The lens slot (logical spec, basis binding, compiled body, attached constraints, obligations, injected INDs, the storage advertisement, and separately the shape the compiled body *is*) | `src/schema/lens.ts` (`LensSlot`; `advertisement` says how the table is stored, `decomposition` is set only when the body is the synthesized member join) |
 | Parse `declare logical schema` / `declare lens for X over Y` + DDL round-trip | `src/parser/parser.ts`, `src/parser/ast.ts`, `src/emit/ast-stringify.ts` |
 | Default name-based aligner, sparse-override merger, basis binding, n-way `get` synthesis (`compileDecompositionBody`), advertisement resolution (`resolveAdvertisement`), existence-anchor IND injection | `src/schema/lens-compiler.ts` |
 | `put` fan-out + surrogate threading (DELETE / UPDATE / INSERT over a decomposition) | `src/planner/mutation/decomposition.ts` |

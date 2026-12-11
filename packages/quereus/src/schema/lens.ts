@@ -259,10 +259,15 @@ export interface LensTableSnapshot {
 	relationBacking: ReadonlyMap<string, LensRelationBacking>;
 	/**
 	 * When a surrogate-keyed decomposition advertisement backs this table, the
-	 * basis-relation keys (`schema.table`, lowercased) of its surrogate members.
-	 * Used to defer an unsound multi-member surrogate split (threading one
-	 * surrogate across members is `lens-multi-source-put-fanout`'s concern).
-	 * Absent for a logical-tuple key / name-match.
+	 * basis-relation keys (`schema.table`, lowercased) of the surrogate members this
+	 * table's body actually reads — every member for the synthesized member join, and
+	 * for an authored override only the ones its body names as a source
+	 * (`deriveSurrogateMemberKeys`). Used to defer an unsound multi-member surrogate
+	 * split (threading one surrogate across members is
+	 * `lens-multi-source-put-fanout`'s concern), and folded into `@quereus/sync`'s
+	 * directly-mapped set so a member backing the table indirectly is not an eviction
+	 * candidate. Absent for a logical-tuple key / name-match, or when the body reads
+	 * no such member.
 	 */
 	surrogateMemberKeys?: ReadonlySet<string>;
 }

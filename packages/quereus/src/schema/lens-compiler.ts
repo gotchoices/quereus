@@ -388,6 +388,17 @@ function sourceRelKey(src: OverrideSource): string {
 }
 
 /**
+ * The same lowercased `schema.table` identity for a relation named the way an
+ * advertisement member or a FROM `table` node names it — schema optional, an absent
+ * one meaning the basis schema. Every set that matches advertised members against
+ * body sources is keyed through this, so the two sides cannot drift in how they
+ * default or case the schema.
+ */
+function basisRelKey(schema: string | undefined, table: string, basisSchemaName: string): string {
+	return `${(schema || basisSchemaName).toLowerCase()}.${table.toLowerCase()}`;
+}
+
+/**
  * The basis columns an engine-generated skeleton insert must supply: NOT NULL,
  * no default, non-generated. A column that is nullable, defaulted, or generated
  * has its own value source, so a skeleton may soundly omit it; these have none,
@@ -601,8 +612,7 @@ function deriveSurrogateMemberKeys(
 	const bodyReads = slot.decomposition ? undefined : bodyTableSourceKeys(slot.compiledBody, basis.schemaName);
 	const keys = new Set<string>();
 	for (const m of storage.members) {
-		const schemaName = (m.relation.schema || basis.schemaName).toLowerCase();
-		const key = `${schemaName}.${m.relation.table.toLowerCase()}`;
+		const key = basisRelKey(m.relation.schema, m.relation.table, basis.schemaName);
 		if (bodyReads && !bodyReads.has(key)) continue;
 		keys.add(key);
 	}
@@ -612,15 +622,19 @@ function deriveSurrogateMemberKeys(
 /**
  * Every relation a body names as a `table` source, anywhere in it, keyed
  * `schema.table` lowercased with an unqualified name resolved to the basis schema.
- * A CTE name lands here too (it cannot be told from a basis table by shape alone);
- * harmless for the one caller, which intersects the set with advertised members.
+ * A CTE name lands here too (it cannot be told from a basis table by shape alone),
+ * so a CTE deliberately named after an advertised member over-reports that member.
+ * Not filtered through {@link collectCteNames}: that set is flat across scopes, so
+ * filtering would also drop a member the body really does read in another scope —
+ * and for the one caller over-reporting only over-exempts a relation from
+ * retirement, while under-reporting would retire one the lens maps.
  */
 function bodyTableSourceKeys(body: AST.SelectStmt, basisSchemaName: string): ReadonlySet<string> {
 	const keys = new Set<string>();
 	forEachAstNode(body, node => {
 		if (node.type !== 'table') return;
 		const { table } = node as unknown as AST.TableSource;
-		keys.add(`${(table.schema || basisSchemaName).toLowerCase()}.${table.name.toLowerCase()}`);
+		keys.add(basisRelKey(table.schema, table.name, basisSchemaName));
 	});
 	return keys;
 }
@@ -1438,13 +1452,12 @@ function compileOverrideBody(
 	// back to name-match, or errors precisely).
 	const overrideSourceByRel = new Map<string, string>();
 	for (const s of sources) {
-		overrideSourceByRel.set(`${s.table.schemaName.toLowerCase()}.${s.table.name.toLowerCase()}`, s.refName);
+		overrideSourceByRel.set(sourceRelKey(s), s.refName);
 	}
 	const overrideAliasOf = (relationId: string): string | undefined => {
 		const member = advertisement?.storage?.members.find(m => m.relationId === relationId);
 		if (!member) return undefined;
-		const key = `${(member.relation.schema || basisSchemaName).toLowerCase()}.${member.relation.table.toLowerCase()}`;
-		return overrideSourceByRel.get(key);
+		return overrideSourceByRel.get(basisRelKey(member.relation.schema, member.relation.table, basisSchemaName));
 	};
 
 	// Coverage map: lowercased output-column name -> the expression producing it,
@@ -2297,14 +2310,13 @@ function validateOverrideAdvertisementConflict(
 	const storage = ad.storage;
 	if (!storage) return;
 	const memberRelations = new Set(
-		storage.members.map(m => `${(m.relation.schema || basisSchemaName).toLowerCase()}.${m.relation.table.toLowerCase()}`),
+		storage.members.map(m => basisRelKey(m.relation.schema, m.relation.table, basisSchemaName)),
 	);
 	const { sources } = collectOverrideSources(
 		override.select.from, basisSchemaName, schemaManager, collectCteNames(override.select),
 	);
 	for (const src of sources) {
-		const key = `${src.table.schemaName.toLowerCase()}.${src.table.name.toLowerCase()}`;
-		if (!memberRelations.has(key)) {
+		if (!memberRelations.has(sourceRelKey(src))) {
 			throw new QuereusError(
 				`lens: override for logical table '${logicalSchemaName}.${logicalName}' references basis relation '${src.table.schemaName}.${src.table.name}', which is not part of the advertised decomposition (anchor '${storage.anchorRelationId}', members: ${storage.members.map(m => `'${m.relation.table}'`).join(', ')}); a partial override may not re-anchor or change the shared key — cover every logical column explicitly to author a full body that bypasses the advertisement, or align the override's FROM with the decomposition`,
 				StatusCode.ERROR,
