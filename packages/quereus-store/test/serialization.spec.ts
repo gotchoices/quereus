@@ -54,8 +54,16 @@ function generateValue(rand: () => number): SqlValue {
   switch (kind) {
     case 'null':
       return null;
-    case 'number':
-      return Math.round((rand() - 0.5) * 20000) / 10;
+    case 'number': {
+      // One draw in four is non-finite: JSON has no spelling for those, so they only
+      // survive via the `$real` marker. `+ 0` normalizes a rounded `-0` to `0`, which
+      // is what the codec stores (`-0` is not a marker case).
+      const roll = rand();
+      if (roll < 0.25) return NaN;
+      if (roll < 0.375) return Infinity;
+      if (roll < 0.5) return -Infinity;
+      return Math.round((rand() - 0.5) * 20000) / 10 + 0;
+    }
     case 'bigintSafe':
       return BigInt(randomInt(rand, 1000));
     case 'bigintUnsafe':
@@ -81,15 +89,15 @@ function generateValue(rand: () => number): SqlValue {
     case 'jsonPlain':
       return { a: randomInt(rand, 100), b: 'value' };
     case 'jsonMarkerCollision':
-      return { $bigint: 'not-a-bigint', extra: true };
+      return { $bigint: 'not-a-bigint', $real: 'NaN', extra: true };
     case 'jsonArray':
-      return [randomInt(rand, 10), 'x', { $blob: 'fake' }];
+      return [randomInt(rand, 10), 'x', { $blob: 'fake' }, { $real: 'Infinity' }];
     case 'jsonNestedMarker':
       return { outer: { inner: [{ $bigint: 'deep' }] } };
     case 'jsonCollidingKeyLate':
       return { lead: randomInt(rand, 100), $blob: 'fake' };
     case 'jsonEscapedLookalike':
-      return { $$bigint: 'pre-escaped', $json: { $$blob: 'nested' } };
+      return { $$bigint: 'pre-escaped', $$real: 'x', $json: { $$blob: 'nested' } };
   }
 }
 
@@ -152,16 +160,18 @@ describe('Row Serialization', () => {
     });
 
     it('should handle special float values', () => {
-      // Note: JSON doesn't support Infinity/-Infinity (they become null)
-      // and -0 becomes 0. This is expected behavior.
-      const row = [0, 1.5, -1.5, 3.14159];
+      // NaN and ±Infinity travel as `$real` markers, since JSON has no spelling for
+      // them. `-0` is stored as `0` by design: the engine ranks the two equal and keys
+      // them as one value, so nothing observable is lost.
+      const row = [0, 1.5, -1.5, 3.14159, NaN, Infinity, -Infinity, -0];
       const serialized = serializeRow(row);
       const deserialized = deserializeRow(serialized);
 
-      expect(deserialized[0]).to.equal(0);
-      expect(deserialized[1]).to.equal(1.5);
-      expect(deserialized[2]).to.equal(-1.5);
-      expect(deserialized[3]).to.equal(3.14159);
+      expect(deserialized.slice(0, 4)).to.deep.equal([0, 1.5, -1.5, 3.14159]);
+      expect(deserialized[4]).to.be.NaN;
+      expect(deserialized[5]).to.equal(Infinity);
+      expect(deserialized[6]).to.equal(-Infinity);
+      expect(Object.is(deserialized[7], 0)).to.equal(true);
     });
 
     it('should handle unicode strings', () => {
@@ -252,6 +262,9 @@ describe('Row Serialization', () => {
         { label: 'bigint past 2^53', value: 9007199254740993n },
         { label: 'negative bigint past 2^53', value: -9007199254740993n },
         { label: 'real', value: 3.5 },
+        { label: 'NaN', value: NaN },
+        { label: 'positive infinity', value: Infinity },
+        { label: 'negative infinity', value: -Infinity },
         { label: 'text', value: 'hello' },
         { label: 'text shaped like a marker', value: '{"$bigint":"1"}' },
         { label: 'empty text', value: '' },

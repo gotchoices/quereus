@@ -388,13 +388,18 @@ Composite keys are encoded to preserve lexicographic sort order:
 Rows are stored as values using Quereus's extended JSON serializer, which handles:
 - `bigint` via `{"$bigint": "12345..."}`
 - `Uint8Array` via `{"$blob": "base64..."}`
+- a `number` that is NaN or ±Infinity via `{"$real": "NaN" | "Infinity" | "-Infinity"}`
 - Standard JSON types
 
 A JSON/object value whose own keys collide with a marker name is escaped on write
-by prefixing one extra `$` (`$bigint` → `$$bigint`, `$$blob` → `$$$blob`) and
-unescaped on read, at any nesting depth. Escaping rather than wrapping is required
+by prefixing one extra `$` (`$bigint` → `$$bigint`, `$real` → `$$real`, `$$blob` →
+`$$$blob`) and unescaped on read, at any nesting depth. Escaping rather than wrapping is required
 because `JSON.parse` runs its reviver bottom-up, so an enclosing wrapper is visited
 only after the value it was meant to protect has already been decoded.
+
+A record written before the `$real` marker existed holds a bare `null` where a
+non-finite value was, indistinguishable from an intentional NULL, so it reads back as
+NULL and stays NULL — there is no migration and no stored-format version.
 
 ## Secondary Indexes
 

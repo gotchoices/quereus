@@ -379,6 +379,7 @@ Planner conclusions read `nullable` alone; `declaredNotNull` keeps a declaration
   (`compareSqlValuesFast`) applies the same one, because both run the single
   `compareNumericTotal` (`util/comparison.ts`) — see
   [Semantic ordering](./types-ordering.md#semantic-ordering) for why they must agree
+- Storage: a store-backed table keeps NaN and ±Infinity as `{"$real":"NaN"|"Infinity"|"-Infinity"}` markers in its row JSON — see [Row Serialization](./store.md#row-serialization)
 - Collations: None
 
 **NUMERIC** (SQLite's NUMERIC affinity — integer if it fits, else real)

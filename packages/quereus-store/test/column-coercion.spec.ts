@@ -95,6 +95,14 @@ describe('StoreTable column type coercion', () => {
 			expect(row?.r).to.equal(2.71);
 			expect(row?.tr).to.equal('real');
 		});
+
+		it('keeps a non-finite value in a not null column', async () => {
+			await db.exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL NOT NULL) USING store`);
+			await db.exec(`INSERT INTO t VALUES (1, 1e309)`);
+			const row = await db.get(`SELECT r, typeof(r) as tr FROM t WHERE id = 1`);
+			expect(row?.r).to.equal(Infinity);
+			expect(row?.tr).to.equal('real');
+		});
 	});
 
 	describe('TEXT affinity', () => {

@@ -4,6 +4,7 @@
  * Uses extended JSON format that preserves SQL value types:
  * - bigint: { "$bigint": "12345678901234567890" }
  * - Uint8Array: { "$blob": "base64..." }
+ * - non-finite number: { "$real": "NaN" | "Infinity" | "-Infinity" }
  * - Other types: Native JSON representation
  *
  * JSON/object values whose own keys collide with a marker name are escaped on
@@ -22,15 +23,28 @@ import type { ColumnStatistics, Row, SqlValue, TableSchema } from '@quereus/quer
 
 const BIGINT_MARKER = '$bigint';
 const BLOB_MARKER = '$blob';
+const REAL_MARKER = '$real';
+
+/** The three non-finite `number`s, by the text their `$real` marker carries. */
+const NON_FINITE_BY_TEXT: Readonly<Record<string, number>> = {
+  NaN: NaN,
+  Infinity: Infinity,
+  '-Infinity': -Infinity,
+};
 
 /** Legacy write-side wrapper; still unwrapped on read for rows written before key escaping. */
 const JSON_MARKER = '$json';
 
+// NOTE: rows written before `$real` joined these patterns that hold user JSON with a
+// `$real` key (a single-key object whose value is `NaN`, `Infinity` or `-Infinity`) read
+// back as that number, and a `$$real` key reads back as `$real`; telling the two apart
+// needs a stored-format version, which the store lacks; if one is ever added, key the
+// escaping on it.
 /** A user key that would collide with a marker, or with an escaped marker key. */
-const COLLIDING_KEY = /^\$+(?:bigint|blob|json)$/;
+const COLLIDING_KEY = /^\$+(?:bigint|blob|real|json)$/;
 
 /** An escaped user key produced by `escapeKey` — one `$` more than a colliding key. */
-const ESCAPED_KEY = /^\$\$+(?:bigint|blob|json)$/;
+const ESCAPED_KEY = /^\$\$+(?:bigint|blob|real|json)$/;
 
 const DOLLAR_CHAR_CODE = 36;
 
@@ -53,7 +67,7 @@ const decoder = new TextDecoder();
  * one pass; the narrower checks then run only for text that already contains a
  * quoted `$`, keeping ordinary values like `"$125.00 fee"` off the slow path.
  *
- * Centralized so a future fourth marker type can't add a new marker shape
+ * Centralized so a future additional marker type can't add a new marker shape
  * while forgetting this gate.
  *
  * NOTE: a row that does contain a marker (any bigint or blob column) is scanned
@@ -162,6 +176,11 @@ function replacer(_key: string, value: unknown): unknown {
     return { [BLOB_MARKER]: uint8ArrayToBase64(value) };
   }
 
+  // JSON has no spelling for these three and `JSON.stringify` would emit `null`.
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return { [REAL_MARKER]: String(value) };
+  }
+
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
     return escapeMarkerKeys(value as Record<string, unknown>);
   }
@@ -189,6 +208,12 @@ function reviver(_key: string, value: unknown): unknown {
 
       if (key === BLOB_MARKER && typeof obj[BLOB_MARKER] === 'string') {
         return base64ToUint8Array(obj[BLOB_MARKER]);
+      }
+
+      // Any other `$real` payload is not a marker: it falls through to the unescape below.
+      const real = obj[REAL_MARKER];
+      if (key === REAL_MARKER && typeof real === 'string' && Object.hasOwn(NON_FINITE_BY_TEXT, real)) {
+        return NON_FINITE_BY_TEXT[real];
       }
 
       // Legacy wrapper from before key escaping; user data now escapes `$json`.
