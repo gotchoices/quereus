@@ -49,8 +49,7 @@ function costing(ms: number): () => void {
 	};
 }
 
-/** A function that does nothing measurable — the degenerate input the duration floors
- * and the `maxBatch` ceiling exist for. */
+/** A function that does nothing measurable. */
 const free = () => { /* nothing */ };
 
 /** A synthetic benchmark paired with a clock that advances ONLY when it is called, so
@@ -63,9 +62,12 @@ const free = () => { /* nothing */ };
  * fails on a loaded machine, where a 0.125 ms call has been measured at 1.9 ms. Those
  * tests use this instead, and assert the policy exactly rather than approximately.
  *
+ * A `perCallMs` of 0 gives a clock that never advances — the degenerate input the
+ * duration floors and the `maxBatch` ceiling exist for.
+ *
  * Tests that pin the loops against REAL elapsed time (that warmup honours a duration
- * target, that the timed loop respects its wall-clock ceiling) keep using `costing` —
- * reading a real clock is the behaviour under test there. */
+ * target, that the timed loop respects its wall-clock ceiling) keep reading the real
+ * clock — reading a real clock is the behaviour under test there. */
 function virtual(perCallMs: number): { now: () => number; fn: () => void } {
 	let clock = 0;
 	return { now: () => clock, fn: () => { clock += perCallMs; } };
@@ -238,14 +240,28 @@ describe('bench/lib/calibrate.mjs', () => {
 			// The bug this pins: a call count derived from a cold measurement capped warmup
 			// at 50 calls, giving a 4 µs benchmark 0.2 ms of warmup where 250 ms was asked
 			// for. A duration loop must go far past any such cap.
+			//
+			// 1/256 ms is 3.90625 µs and a power of two, so every reading of the virtual clock
+			// is exact and the loop ends on the call that brings elapsed to exactly the target.
+			const perCall = 1 / 256;
+			const { now, fn } = virtual(perCall);
+			const calls = await warmUp(fn, FAST, now);
+			expect(calls).to.equal(FAST.warmupTargetMs / perCall);
+			expect(calls).to.be.greaterThan(FAST.minWarmup);
+			expect(calls).to.be.lessThan(FAST.maxWarmup);
+
+			// The default clock is the real one. Against it only a floor on elapsed is safe:
+			// load lengthens a real 5 ms window and cannot shorten it.
 			const start = performance.now();
-			const calls = await warmUp(free, FAST);
-			expect(calls).to.be.greaterThan(1000);
+			await warmUp(free, FAST);
 			expect(performance.now() - start).to.be.greaterThanOrEqual(FAST.warmupTargetMs);
 		});
 
 		it('respects maxWarmup as a backstop on a free function', async () => {
-			const calls = await warmUp(free, { ...FAST, maxWarmup: 10, warmupTargetMs: 10_000 });
+			// At 1/256 ms a call the 10 000 ms target is 2 560 000 calls away, so only the call
+			// cap can end the loop this early.
+			const { now, fn } = virtual(1 / 256);
+			const calls = await warmUp(fn, { ...FAST, maxWarmup: 10, warmupTargetMs: 10_000 }, now);
 			expect(calls).to.equal(10);
 		});
 	});
@@ -271,10 +287,12 @@ describe('bench/lib/calibrate.mjs', () => {
 		});
 
 		it('terminates at maxBatch on a function too fast to ever clear the minimum', async () => {
-			const { batch, perCallMs } = await sizeBatch(free, { ...FAST, maxBatch: 64, minSampleMs: 1e9 });
+			const { now, fn } = virtual(0);
+			const { batch, perCallMs } = await sizeBatch(fn, { ...FAST, maxBatch: 64, minSampleMs: 1e9 }, now);
 			expect(batch).to.equal(64);
-			// Floored, never zero — a zero here sends the sample count to Infinity.
-			expect(perCallMs).to.be.greaterThanOrEqual(FAST.durationFloorMs);
+			// Floored, never zero — a zero here sends the sample count to Infinity. The clock
+			// never advanced, so the measured elapsed was zero and the floor is the whole value.
+			expect(perCallMs).to.equal(FAST.durationFloorMs);
 		});
 	});
 
