@@ -134,10 +134,25 @@ export interface RowSlot {
 	 * This is the *child-shadows-operator* resolution of the "source-attr
 	 * contexts and child pulls" invariant (docs/runtime.md); call it before
 	 * yielding (see emit/asof-scan.ts). The mirror direction —
-	 * operator-shadows-child — is resolved by tear-down-before-pull instead
-	 * (see emit/aggregate.ts and emit/window.ts).
+	 * operator-shadows-child — is resolved by tear-down-before-pull, i.e.
+	 * {@link release} (or direct map manipulation, as emit/aggregate.ts and
+	 * emit/window.ts do). The two are **not** an either/or: an operator that
+	 * holds a look-ahead row across a child pull needs both, releasing before
+	 * the pull and re-claiming before each emitted row — see
+	 * emit/merge-join.ts and `emitAsofScanMerge`.
 	 */
 	reactivate(): void;
+	/**
+	 * Drop this slot's descriptor from the context map while keeping the slot
+	 * itself usable: the row and getter survive, so a later {@link reactivate}
+	 * re-inserts the descriptor at the end of the map's insertion order exactly
+	 * as the first install did.
+	 *
+	 * This is the *operator-shadows-child* resolution (tear-down-before-pull):
+	 * call it before pulling the child so the child's own per-row slot wins the
+	 * shared attribute IDs while it reads its rows. Idempotent.
+	 */
+	release(): void;
 	/** Tear down (removes descriptor from context) */
 	close(): void;
 }
@@ -154,6 +169,10 @@ export function createRowSlot(
 ): RowSlot {
 	// Internal boxed reference - one allocation per slot
 	const ref = { current: undefined as Row | undefined };
+	// Whether the descriptor is currently in the context map. Tracked so
+	// `release()` and `close()` are both idempotent and a `close()` after a
+	// `release()` does not pay for a second index rebuild.
+	let registered = true;
 
 	const getter: RowGetter = () => ref.current!;
 
@@ -178,9 +197,16 @@ export function createRowSlot(
 			// Re-call set() on the context map so attributeIndex points back at
 			// this slot's getter for all attribute IDs in `descriptor`.
 			rctx.context.set(descriptor, getter, installer);
+			registered = true;
+		},
+		release() {
+			if (!registered) return;
+			rctx.context.delete(descriptor);
+			registered = false;
 		},
 		close() {
-			rctx.context.delete(descriptor);
+			if (registered) rctx.context.delete(descriptor);
+			registered = false;
 			if (ctxLog.enabled && rctx.contextTracker) {
 				rctx.contextTracker.removeContext(descriptor);
 			}

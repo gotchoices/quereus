@@ -258,12 +258,29 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 				// is never read ahead, so while this row is being emitted the left scan's
 				// own context — which wins the shared attribute IDs — is parked on this
 				// very row. Only the right cursor's lookahead creates a disagreement.
+				// No `release()` either, for the same reason in reverse: this slot never
+				// re-claims the index, so it never shadows a reader in the left subtree.
+				// The right slot cannot shadow one either — the two sides carry disjoint
+				// attribute IDs and nothing in the left subtree names a right column.
 				leftSlot.set(leftRow);
 				let matched = false;
 
 				// A NULL in any key column matches nothing and must leave the right
 				// cursor where it is, so the next non-NULL left key still finds its run.
 				if (!hasNullKey(leftRow, leftIndices)) {
+					// Tear-down-before-pull, the other half of the invariant: every
+					// right-input pull of this advance happens inside `rowsFor`, and a
+					// `Filter` in that input reading one of these attribute IDs per row
+					// must win them while it does. Without this the filter resolves
+					// against the previous matched right row — the shape the previous
+					// `reactivate()` left behind when the residual rejected it, so no
+					// consumer context cycle cleared the claim.
+					// NOTE: one context-map `delete` per left row, and `delete` rebuilds
+					// the index entries for the released attribute IDs by walking the
+					// remaining live contexts. Same shape of cost as the per-emitted-row
+					// `reactivate()` below (whose NOTE says what to do if merge join ever
+					// shows up in a profile), but on the per-left-row path.
+					rightSlot.release();
 					for (const rightRow of await rightCursor.rowsFor(leftRow)) {
 						rightSlot.set(rightRow);
 						// The right input's scan is still open and its row context — parked

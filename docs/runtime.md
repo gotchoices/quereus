@@ -411,23 +411,41 @@ shadowed *by* a still-running child cursor (a look-ahead peek) must re-win the
 index *before yielding* so downstream resolves through the operator's intended
 row, not the child cursor's position.
 
-There are two tools, picked by which side must win at the moment of the next pull:
+There are two tools, picked by which side must win at the moment of the next
+pull. They are **not** alternatives: an operator that keeps a look-ahead row on
+an input needs both, because both directions are live within one iteration — it
+must release before pulling that input and re-claim before each row it emits.
+`emit/merge-join.ts` and `emitAsofScanMerge` (in `emit/asof-scan.ts`) are the two
+such operators, and both pair `release()` with `reactivate()`. Reading the pair
+as an either/or is what produced
+`bug-merge-join-right-slot-shadows-right-child-filter`, where a `Filter` in the
+right input evaluated against the join's previous matched row.
 
-- **Tear-down-before-pull (`delete`)** — for the *operator-shadows-child*
-  direction. The operator drops its source-attr context after yielding and before
-  pulling the next child row, letting the deepest child reclaim the index, and
-  re-establishes it when the next row arrives. `emit/aggregate.ts` (streaming
-  GROUP BY) tears down the just-yielded group's representative-row context before
-  pulling the next source row. `emit/window.ts` (streaming variant) `demote()`s
-  its `myDesc` at the end of each iteration and `promote()`s again on the next —
+- **Tear-down-before-pull (`release()` / `delete`)** — for the
+  *operator-shadows-child* direction. The operator drops its source-attr context
+  after yielding and before pulling the next child row, letting the deepest child
+  reclaim the index, and re-establishes it when the next row arrives. Emitters
+  holding a `createRowSlot` use `slot.release()`, which deletes the descriptor
+  but keeps the slot's row and getter so a later `reactivate()` re-inserts it at
+  the end of the map's insertion order exactly as the first install did.
+  `emit/merge-join.ts` releases its right slot immediately before the advance
+  that pulls the right input (every such pull happens inside
+  `RightRunCursor.rowsFor`); `emitAsofScanMerge` releases at the top of its
+  left-row loop, ahead of all three right-input peek loops. `emit/aggregate.ts`
+  (streaming GROUP BY) manipulates the map directly instead, tearing down the
+  just-yielded group's representative-row context before pulling the next source
+  row. `emit/window.ts` (streaming variant) likewise hand-rolls `demote()` /
+  `promote()` over its own private `myDesc` — it deliberately does not co-tenant
+  Window's outer `sourceSlot`, which the shared primitive cannot express — and is
   also the canonical *stacked same-attr operator* case: `set(row)` alone does not
   re-insert, so `promote()` does delete+set to win for its own callbacks and at
   the yield, while `demote()` releases the index across the pull.
 - **`reactivate()` before yield** — for the *child-shadows-operator* direction.
   The operator re-`set`s its descriptor (re-winning the index) just before it
   yields. `emit/asof-scan.ts` (merge variant) calls `rightSlot.reactivate()`
-  before yielding the matched / null-padded row, so downstream reads the matched
-  row rather than the right scan's look-ahead cursor. `emit/merge-join.ts` calls
+  before yielding the matched / null-padded row — including the NULL-match and
+  NULL-partition left rows it pads and drops early — so downstream reads the
+  matched row rather than the right scan's look-ahead cursor. `emit/merge-join.ts` calls
   it before **every** emitted row of a right-key run, and again for its LEFT null
   padding. Once per run is not enough: a consumer that reads a right-side column
   in an `ORDER BY` (`emit/sort.ts` wraps each source row's key extraction in

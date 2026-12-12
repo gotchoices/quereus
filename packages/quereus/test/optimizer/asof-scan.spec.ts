@@ -374,4 +374,34 @@ describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
 		expect(mergeNonStrict).to.deep.equal(hashNonStrict);
 		expect(mergeStrict).to.deep.equal(hashStrict);
 	});
+
+	it('merge strategy produces identical results to hash when the right input carries a filter', async () => {
+		// Regression: the merge asof scan's right slot must not shadow a Filter
+		// inside its own right input while the right cursor peeks ahead
+		// (bug-merge-join-right-slot-shadows-right-child-filter). The filter has
+		// to live in a nested subquery — an extra predicate written directly in
+		// the lateral body blocks the asof rewrite altogether. Deliberately no
+		// outer `order by`: a Sort above the asof scan installs and drops its own
+		// row context per row, which clears the stale claim and hides the bug.
+		const sql = `select t.id, q.bid from (select id, ts from trades order by ts) t left join lateral (
+			select bid from (select ts, bid from quotes where bid <> 2.0) q
+			where q.ts >= t.ts order by q.ts asc limit 1
+		) q on true`;
+
+		const collect = async () => {
+			const out: { id: number; bid: number | null }[] = [];
+			for await (const r of db.eval(sql)) {
+				out.push(r as unknown as { id: number; bid: number | null });
+			}
+			return out;
+		};
+
+		db.optimizer.updateTuning(DEFAULT_TUNING);
+		const hashRows = await collect();
+
+		db.optimizer.updateTuning({ ...DEFAULT_TUNING, asof: { mergeRowThreshold: 0 } });
+		const mergeRows = await collect();
+
+		expect(mergeRows).to.deep.equal(hashRows);
+	});
 });

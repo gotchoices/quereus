@@ -404,6 +404,15 @@ function emitAsofScanMerge(plan: AsofScanNode, ctx: EmissionContext): Instructio
 
 		try {
 			while (true) {
+				// Tear-down-before-pull, the other half of the invariant the per-yield
+				// `reactivate()` calls below implement: the right input is peeked from
+				// three separate loops (the partition drain and each direction's
+				// advance), so release once here — before any pull of this iteration —
+				// rather than in front of every peek. A `Filter` inside the right input
+				// reading one of these attribute IDs per row must win them while it
+				// reads, or it resolves against the previously matched right row.
+				rightSlot.release();
+
 				const leftRow = await leftIter.peek();
 				if (!leftRow) break;
 
@@ -411,7 +420,15 @@ function emitAsofScanMerge(plan: AsofScanNode, ctx: EmissionContext): Instructio
 				if (leftRow[leftMatchIdx] === null || hasNullPartitionLeft(leftRow)) {
 					leftSlot.set(leftRow);
 					const padding = joinOutputRow(outerJoinType, false, false, leftRow, projectedRightColCount, rightSlot);
-					if (padding) yield padding;
+					if (padding) {
+						// Re-claim, as on the matched / padded paths below: the release at
+						// the top of this loop handed the right attribute IDs back to the
+						// right scan, so without this a downstream read of a right column
+						// would resolve to the scan's cursor row instead of the NULL
+						// padding `joinOutputRow` just set into the slot.
+						rightSlot.reactivate();
+						yield padding;
+					}
 					leftIter.consume();
 					continue;
 				}

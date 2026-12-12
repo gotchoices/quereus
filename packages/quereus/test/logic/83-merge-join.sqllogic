@@ -263,6 +263,37 @@ DROP TABLE mm_t3;
 DROP TABLE mm_a;
 DROP TABLE mm_b;
 
+-- Regression: the merge join's right-hand row slot must not shadow a Filter
+-- inside its own right input while the right cursor reads ahead
+-- (bug-merge-join-right-slot-shadows-right-child-filter). `d.keep = 1` is the
+-- join's residual, so the right row published for left row 1 is rejected and
+-- never yielded — nothing downstream cycles a row context to clear the slot.
+-- `where s.v <> 99` stays a Filter directly above the right index scan, and
+-- without the release it reads `v` through the join's stale slot.
+create table mj_shadow_drv (id integer primary key, keep integer);
+insert into mj_shadow_drv values (1, 0), (2, 1), (3, 1);
+create table mj_shadow_src (id integer primary key, v integer);
+insert into mj_shadow_src values (1, 10), (2, 20), (3, 99);
+
+-- Load-bearing: the planner only costs a merge join below once both tables have
+-- exact row counts recorded, which a full scan supplies. Without these the plan
+-- is a nested-loop join and the case below passes vacuously.
+select count(*) as c from mj_shadow_drv;
+→ [{"c":3}]
+
+select count(*) as c from mj_shadow_src;
+→ [{"c":3}]
+
+select node_type from query_plan('select d.id, s.v from mj_shadow_drv d join mj_shadow_src s on s.id = d.id and d.keep = 1 where s.v <> 99 order by d.id') where node_type like '%Join%';
+→ [{"node_type":"MergeJoin"}]
+
+select d.id, s.v from mj_shadow_drv d join mj_shadow_src s on s.id = d.id and d.keep = 1 where s.v <> 99 order by d.id;
+→ [{"id":2,"v":20}]
+
+DROP TABLE mj_shadow_drv;
+DROP TABLE mj_shadow_src;
+
+
 -- Cleanup
 DROP TABLE mj_left;
 DROP TABLE mj_right;
