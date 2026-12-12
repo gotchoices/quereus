@@ -505,13 +505,14 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	private eventEmitter?: VTableEventEmitter;
 
 	/**
-	 * Per-`Database` unsubscribe handle for {@link ensureCatalogSubscription}, so one module
-	 * instance serving two databases subscribes to each one's notifier exactly once. Weakly
-	 * keyed: the listener lives as long as the Database, and needs no teardown — closing a
-	 * Database clears its catalog, which destroys every table and empties
-	 * {@link tables}, after which an event finds no manager and does nothing.
+	 * The `Database`s {@link ensureCatalogSubscription} has already subscribed to, so one
+	 * module instance serving two databases subscribes to each one's notifier exactly once.
+	 * Weakly held, and no unsubscribe handle is kept: the listener is reachable only from
+	 * that Database's own notifier, so it dies with the Database, and closing one clears its
+	 * catalog — which destroys every table and empties {@link tables}, after which an event
+	 * finds no manager and does nothing.
 	 */
-	private readonly catalogSubscriptions = new WeakMap<Database, () => void>();
+	private readonly catalogSubscriptions = new WeakSet<Database>();
 
 	constructor(eventEmitter?: VTableEventEmitter) {
 		this.eventEmitter = eventEmitter;
@@ -530,10 +531,8 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	 */
 	private ensureCatalogSubscription(db: Database): void {
 		if (this.catalogSubscriptions.has(db)) return;
-		this.catalogSubscriptions.set(
-			db,
-			db.schemaManager.getChangeNotifier().addListener(event => this.onCatalogChange(db, event)),
-		);
+		this.catalogSubscriptions.add(db);
+		db.schemaManager.getChangeNotifier().addListener(event => this.onCatalogChange(db, event));
 	}
 
 	/**
@@ -543,7 +542,7 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	 * Synchronous, and never throws — `SchemaChangeNotifier.notifyChange` reduces a
 	 * listener's throw to a log line, so a failure here would be invisible.
 	 *
-	 * Three details earn their keep:
+	 * Four details earn their keep:
 	 *
 	 * - **The record is read from the catalog by name, not taken from the event payload.**
 	 *   `materialized_view_removed` carries only `oldObject`, the table still holding the
@@ -563,6 +562,14 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	 * - **`manager.db === db`.** Two databases can share one module instance, and the
 	 *   `tables` map is keyed by `<schema>.<table>` alone; a manager follows only the
 	 *   Database that created it.
+	 * - **The two other table-record events are deliberately out of the set.**
+	 *   `table_added` announces a record that differs from the manager's own copy only in
+	 *   object identity — `finalizeCreatedTableSchema` re-stamps the `vtab*` fields the
+	 *   module was already handed. `materialized_view_refreshed` announces no new record at
+	 *   all: a refresh mutates the derivation in place on the record it was given, and its
+	 *   reshape arm re-registers through this module's own `alterTable` calls and announces
+	 *   the result as `table_modified`. (The store module subscribes to `_refreshed` for its
+	 *   own reason — it persists the refreshed definition.)
 	 */
 	private onCatalogChange(db: Database, event: SchemaChangeEvent): void {
 		switch (event.type) {

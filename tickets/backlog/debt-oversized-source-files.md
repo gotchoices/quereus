@@ -86,6 +86,11 @@ constraint — each a schema rewrite plus a row migration); constraint enforceme
 existing rows (UNIQUE / CHECK); connection registry bookkeeping.
 Measured 2026-08 with `(Get-Content … | Measure-Object -Line).Lines`.
 Reference: `packages/quereus/src/vtab/memory/module.ts` (988 lines) drives it.
+Re-measured with `wc -l` on 2026-12-11: 4,074 lines. The growth since is catalog-side: the
+`alterTable` arms, and `bug-alter-table-reverts-tags-written-after-create`'s
+`adoptRegisteredSchema` plus its two layer-walk helpers (+87). That ticket put the shape
+comparison in its own file (`layer/schema-congruence.ts`, 167 lines) rather than here, which is
+the extraction direction this entry describes.
 
 ### `packages/quereus/src/runtime/emit/materialized-view-helpers.ts` — 3,107 lines
 
@@ -185,7 +190,7 @@ the start of that module.
 
 Measured with `wc -l` on 2026-08-21. The index-seek row-estimate ticket added ~123 lines of
 costing helpers (1,107 → 1,230) and pushed it past the seam; the DESC-ordering
-NULL-placement ticket added ~54 more (1,230 → 1,284), all of them in the costing half. Re-measured with `wc -l` on 2026-11-07: 1,433 lines; the backwards-index-walk ticket (`reverse-index-walk-engine-and-memory`) added most of the growth, again all in the ordering/costing half (`orderingPrefixWalked`, `walkDirectionFields`, the tri-state `indexSatisfiesOrdering`).
+NULL-placement ticket added ~54 more (1,230 → 1,284), all of them in the costing half. Re-measured with `wc -l` on 2026-11-07: 1,433 lines; the backwards-index-walk ticket (`reverse-index-walk-engine-and-memory`) added most of the growth, again all in the ordering/costing half (`orderingPrefixWalked`, `walkDirectionFields`, the tri-state `indexSatisfiesOrdering`). Re-measured with `wc -l` on 2026-12-11: 1,579 lines; `bug-alter-table-reverts-tags-written-after-create` added the catalog subscription and its listener (+~75) — lifecycle, i.e. the half that stays after the costing extraction.
 
 `MemoryTableModule` mixes two jobs that share almost nothing: the **module lifecycle**
 (create / connect / rename / destroy, schema-change events, the table registry) and the

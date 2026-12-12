@@ -59,9 +59,18 @@ export class MemoryTable extends VirtualTable {
 		this.tableSchema = manager.tableSchema;
 	}
 
-	/** Returns the canonical schema from the manager */
+	/**
+	 * Returns the canonical schema from the manager.
+	 *
+	 * NOTE: the engine-facing {@link tableSchema} FIELD is refreshed only at this class's own
+	 * ALTER sites, so it lags the manager's copy after a catalog-only adoption
+	 * (`MemoryTableManager.adoptRegisteredSchema`, which no `MemoryTable` sees). Harmless
+	 * today: its only readers are the comparator / PK-index helpers below and
+	 * `assertCatalogMatchesModule`, and every field those read is one adoption's congruence
+	 * test holds fixed. If anything starts reading tags, statistics or the derivation off that
+	 * field, have it read the manager's copy — or refresh the field on adoption.
+	 */
 	getSchema(): TableSchema | undefined {
-		// Always return the potentially updated schema from the manager
 		return this.manager.tableSchema;
 	}
 
