@@ -19,6 +19,8 @@ if-nothing: No deadline. The store test suite and the memory-table content store
 reversible: costly — once released, callers match the number; removing or renumbering a status code needs a major release.
 confidence: high — the docs define BUSY as "retry the transaction" and NOTFOUND as a missing named entity; only the name UNAVAILABLE is taste.
 checked: 2026-12-11
+decision: A
+decided: Nathan Allan, 2026-12-12
 ----
 
 Blocked category: the specification is silent on a design question of consequence. It unblocks when a maintainer picks option A or B. Both options send this ticket to `implement/`, and the body below is the complete specification for each, so no further planning is needed.
