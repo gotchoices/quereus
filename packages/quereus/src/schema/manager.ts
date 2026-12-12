@@ -22,6 +22,7 @@ import type { ViewSchema } from './view.js';
 import { normalizeBackingModule } from './view.js';
 import { isMaintainedTable, type MaintainedTableSchema, type TableDerivation } from './derivation.js';
 import { isHiddenImplicitIndex, isImplicitCoveringIndex, findExposedImplicitConstraintIndex, assertNoDuplicateUniqueConstraints, assertNoDuplicateConstraintNames } from './catalog.js';
+import { assertContentStoreForReferenceColumns } from './content-reference-gate.js';
 import { assertCatalogObjectPersistable } from './catalog-persistability.js';
 import { buildLensBasisFkGate } from './lens-fk-discovery.js';
 import { createLogger } from '../common/logger.js';
@@ -3277,6 +3278,22 @@ export class SchemaManager {
 			baseTableSchema.columns,
 			`create table '${tableName}'`,
 		);
+
+		// Refuse a column of a reference type (its content kept outside the row) on a table whose
+		// module has no content store — such a table would accept references it can never store or
+		// read. Deliberately here rather than in `buildTableSchemaFromAST`: that builder is shared
+		// with catalog import, and a catalog whose type gained `contentReference` in a later release
+		// of the module that owns it must still open (same placement rationale as the guards above).
+		// A maintained table is skipped: its rows are computed from source tables that were each
+		// checked, a user cannot write to it, and checking it would forbid a materialized view over
+		// a reference column for no benefit. `alter table … drop maintained` makes it writable, and
+		// is checked there.
+		if (stmt.maintained === undefined) {
+			assertContentStoreForReferenceColumns(
+				moduleInfo.module, moduleName, targetSchemaName, tableName,
+				baseTableSchema.columns, `create table '${tableName}'`,
+			);
+		}
 
 		// Ask every registered module whether it could durably persist this table's
 		// definition — the same veto CREATE VIEW / CREATE MATERIALIZED VIEW / the RENAME

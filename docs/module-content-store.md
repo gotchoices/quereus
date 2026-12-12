@@ -97,6 +97,23 @@ interface VirtualTableModule {
 
 **A module that wraps another exposes the method exactly when the wrapped module has it.** `IsolationModule` does: `getContentStore` is classified `'mirrors'` in its `WRAPPER_HOOK_POLICY` and assigned in the constructor only when the underlying has it ([module-capabilities.md](module-capabilities.md)). Storing and reading content are outside transactions (rule 4), so the wrapper's per-connection table of uncommitted rows has nothing to stage and a plain forward is correct.
 
+## Where a reference column may be declared
+
+A table a user declares, and can write to, may have a column of a reference type only if its module has a content store. Otherwise the table would accept references to content nobody keeps, and the row and the content it names would drift apart with nothing to notice. The engine refuses the declaration, naming the column, its type and the module:
+
+```
+Cannot create table 'Attachment': column 'Content' of table 'main.Attachment' has type 'contentref',
+which references content kept outside the row, and module 'memory' provides no content store
+```
+
+Four statements are checked, each before it changes anything, so a refusal leaves no storage behind and no column half-altered: `create table`, `alter table … add column`, `alter table … alter column … set data type` (the new type is what is checked, so retyping *away* from a reference type always passes), and `alter table … drop maintained`. Each raises `StatusCode.UNSUPPORTED`, the code the engine already uses when a module lacks an optional ability. The remedy is a module with a store, or a different column type.
+
+**The check reads only whether the module has the method**, by value (`typeof module.getContentStore === 'function'`). It never calls it: at `create table` the table does not exist yet, so there is nothing to ask about. A module that provides stores for only some of its tables therefore passes, and refuses the others itself from its own `create` or `alterTable`.
+
+**A materialized view, and a table declared `create table … maintained as select …`, is not checked.** Its rows are computed, a user cannot write to it, and every reference in it was written first to a source table that *was* checked — a host reads the content through that source table's store, as it does for a view. Checking the derived table would forbid a materialized view over a reference column unless the view's own module could keep content, for no benefit. `alter table … drop maintained` is the moment such a table becomes ordinary and writable, which is why it is one of the four.
+
+**Reopening a stored catalog is not checked**, following the rule the neighbouring create-time guards keep: a catalog written before a guard existed must still open. Two legitimate histories lead there — the type was registered without `contentReference` when the table was created and a later release of the module that owns the type added the flag; or the type name was not registered at all, so the column was typed by the name-affinity rules and a later process registered the name as a reference type. Such a table opens, reads and writes as before, and `Table.getContentStore()` answers `undefined` for it. New declarations on it are checked like any other, so adding a second reference column is refused.
+
 ## What a store guarantees
 
 Normative. The bracketed codes are cited by the conformance suite's failure messages.

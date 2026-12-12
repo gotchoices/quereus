@@ -500,6 +500,8 @@ export interface VirtualTableModule<
 	 * when this table has none. Presence of the method is the capability, read by value
 	 * (`typeof module.getContentStore === 'function'`). A module that wraps another exposes it
 	 * exactly when the wrapped module has it.
+	 * A column of a reference type can be declared only on a table whose module has this method
+	 * (see docs/module-content-store.md § Where a reference column may be declared).
 	 *
 	 * Synchronous: return the store without doing I/O. Every `ContentStore` method is already
 	 * asynchronous, so a module that resolves a table's storage lazily returns a store whose

@@ -50,6 +50,7 @@ import {
 import { assertColumnRenameCascadePublishable, runColumnRenameCascade } from './column-rename-cascade.js';
 import { isMaintainedTable } from '../../schema/derivation.js';
 import { inferType } from '../../types/registry.js';
+import { assertContentStoreForReferenceColumns } from '../../schema/content-reference-gate.js';
 
 const log = createLogger('runtime:emit:alter-table');
 const warnLog = log.extend('warn');
@@ -767,7 +768,8 @@ async function runAddColumn(
 	// included) or it does not fold — those carry `backfill` instead. Used by the NOT NULL
 	// gate below and by the batched-event remap's backfill value. An unconvertible literal
 	// (`integer default 'abc'`) throws MISMATCH here, before anything is mutated.
-	const foldedDefault = foldDefaultToType(defaultConstraint?.expr, inferType(columnDef.dataType), columnDef.name);
+	const newColumnLogicalType = inferType(columnDef.dataType);
+	const foldedDefault = foldDefaultToType(defaultConstraint?.expr, newColumnLogicalType, columnDef.name);
 
 	// Call module.alterTable for data + schema update
 	const module = requireVtabModule(tableSchema);
@@ -777,6 +779,15 @@ async function runAddColumn(
 			StatusCode.UNSUPPORTED,
 		);
 	}
+
+	// A column whose content is kept outside the row needs a module that keeps it — the same
+	// rule CREATE TABLE enforces, so a reference column cannot be added to a table that could
+	// not have declared one. Pre-module, so a refusal touches no storage.
+	assertContentStoreForReferenceColumns(
+		module, tableSchema.vtabModuleName, tableSchema.schemaName, tableSchema.name,
+		[{ name: columnDef.name, logicalType: newColumnLogicalType }],
+		`add column '${columnDef.name}' to table '${tableSchema.name}'`,
+	);
 
 	// NOT NULL without a usable value source cannot backfill existing rows. A DEFAULT whose
 	// folded value is NULL is equivalent to "no DEFAULT" for this purpose. A per-row source
@@ -1648,6 +1659,13 @@ async function runAlterColumn(
 		// though it re-parses and re-folds to the same value. If a DDL round-trip ever needs canonical
 		// defaults (a schema-hash compare across a retype, say), rewrite the AST from this fold's result.
 		foldDefaultToType(tableSchema.columns[colIndex].defaultValue, newLogicalType, action.columnName);
+		// Retyping INTO a reference type needs a module that keeps the content the references
+		// name. The NEW type is what is checked, so retyping AWAY from one always passes.
+		assertContentStoreForReferenceColumns(
+			requireVtabModule(tableSchema), tableSchema.vtabModuleName, tableSchema.schemaName, tableSchema.name,
+			[{ name: action.columnName, logicalType: newLogicalType }],
+			`set data type of column '${action.columnName}' in table '${tableSchema.name}'`,
+		);
 	}
 
 	// Route a SET DEFAULT through the same DDL validator CREATE TABLE uses, so the
@@ -2353,7 +2371,9 @@ async function runSetMaintained(
  * stops, the table becomes ordinary and user-writable). Allowed on a STALE
  * maintained table too — the flag leaves with the derivation. Resolved against
  * the LIVE table. Refused while a column whose NOT NULL the body does not verify
- * holds a NULL ({@link assertDetachKeepsNotNullTrue}).
+ * holds a NULL ({@link assertDetachKeepsNotNullTrue}), and refused when the table
+ * holds a reference column its module has no content store for — the table is about
+ * to become one a user writes to ({@link assertContentStoreForReferenceColumns}).
  */
 async function runDropMaintained(
 	rctx: RuntimeContext,
@@ -2367,6 +2387,14 @@ async function runDropMaintained(
 			StatusCode.ERROR,
 		);
 	}
+	// Detaching turns a derived table into an ordinary, user-writable one, which is the moment
+	// its reference columns stop being copies of a checked source table's and become references
+	// this table is answerable for. Without this check, `create materialized view … ; alter table
+	// … drop maintained` would be a way around the CREATE TABLE rule.
+	assertContentStoreForReferenceColumns(
+		requireVtabModule(live), live.vtabModuleName, live.schemaName, live.name,
+		live.columns, `drop maintained on '${live.name}'`,
+	);
 	await assertDetachKeepsNotNullTrue(rctx.db, live);
 	const plain = detachMaintainedDerivation(rctx.db, live);
 	// Retire the durable backing store the attach materialized, migrating its
