@@ -118,7 +118,7 @@ Normative. The bracketed codes are cited by the conformance suite's failure mess
 
 ### `read`
 
-- **[D1]** The call itself never throws. Every failure, a bad argument included, is delivered by the iterator.
+- **[D1]** The call itself never throws. Every failure, a bad argument included, is delivered by the iterator. Declaring `read` as an `async function*` is what satisfies this: nothing in the body runs — the option check of [D2] included, which throws — until the consumer's first `next()`. A `read` that checks its options before returning an iterator breaks this rule.
 - **[D2]** It checks its options with `resolveContentReadRange` before anything else (`MisuseError`), then the reference's form (`StatusCode.MISMATCH`).
 - **[D3]** A `length` of 0 yields nothing and completes without consulting the content.
 - **[D4]** Otherwise it yields exactly the bytes `clipContentRange` selects, in order, in chunks of the store's choosing, none of them empty. An `offset` at or past the size yields nothing and completes.

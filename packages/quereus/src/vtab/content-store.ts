@@ -95,6 +95,10 @@ function requireByteCount(value: number | undefined, field: string): void {
  * Checks a read's options and applies the defaults. Every store calls this first, so two
  * stores cannot differ on a bad argument.
  *
+ * It throws, while `ContentStore.read` must not — so a store calls it from INSIDE the iterator
+ * it returns (an `async function*` body does this by construction), never before returning one
+ * (docs/module-content-store.md § `read`, [D1]).
+ *
  * @throws MisuseError when `offset` or `length` is not a non-negative safe integer, when
  *   `waitMs` is negative or not finite, or when `from` is neither 'anywhere' nor 'here'.
  */
@@ -123,6 +127,9 @@ export function resolveContentReadRange(options?: ContentReadOptions): ContentRe
  * Pure arithmetic over an already-checked range: pass the result of
  * {@link resolveContentReadRange} and the store's own byte count.
  */
+// NOTE: accepted tradeoff — `size` is unchecked. It is the store's OWN byte count, not caller
+// input, and a check would run on every read; a bogus size yields a nonsensical-but-empty range
+// instead of an error. Revisit if a store is ever observed passing one.
 export function clipContentRange(range: ContentReadRange, size: number): { start: number; end: number } {
 	const start = Math.min(range.offset, size);
 	const end = range.length === undefined ? size : Math.min(range.offset + range.length, size);
