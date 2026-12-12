@@ -50,7 +50,7 @@ import { requireVtabModule } from '../../../schema/table.js';
 import { isAggregateFunctionSchema } from '../../../schema/function.js';
 import { bindAggregateSchema, createAggregateFunction, createScalarFunction, type AggValue } from '../../../func/registration.js';
 import type { CollationResolver, LogicalType } from '../../../types/logical-type.js';
-import { registeredCallIsDeterministic } from '../../../schema/declaration-calls.js';
+import { permissiveDeterminismProbe } from '../../../schema/declaration-calls.js';
 import type { SqlValue } from '../../../common/types.js';
 import { seqScanCost, filterCost, projectCost, aggregateCost, hashJoinCost } from '../../cost/index.js';
 import {
@@ -103,8 +103,7 @@ export function ruleMaterializedViewRewrite(node: PlanNode, context: OptContext)
 	// DETERMINISTIC flag (a registered MV is already deterministic, so this is
 	// defense in depth). Unknown functions are treated as deterministic, matching
 	// `validateCheckConstraintDeterminism`.
-	const isDeterministic: DeterminismProbe = (name, argc) =>
-		registeredCallIsDeterministic((n, nArg) => sm.findFunction(n, nArg), name, argc) !== false;
+	const isDeterministic: DeterminismProbe = permissiveDeterminismProbe(sm);
 
 	if (node instanceof ProjectNode) {
 		// Single-source projection/filter first; fall back to the join arm when the

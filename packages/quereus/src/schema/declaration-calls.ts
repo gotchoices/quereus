@@ -78,6 +78,28 @@ export function registeredCallIsDeterministic(findFunction: FindFunction, name: 
 	return (schema.flags & FunctionFlags.DETERMINISTIC) !== 0;
 }
 
+/** Just enough of `SchemaManager` for a probe to resolve a call against the registry. */
+export interface FunctionRegistry {
+	findFunction(name: string, nArg: number): FunctionSchema | undefined;
+}
+
+/**
+ * The determinism test for a gate that only ever *declines* work — constant
+ * folding, the materialized-view rewrite, the lens prover's deploy-time
+ * evaluation: a call counts as deterministic unless a registration says
+ * otherwise, so an unknown name (which the build refuses elsewhere, so the call
+ * can never run) does not make the gate decline. Matches
+ * `SchemaManager.findNonDeterministicCall`, which offends only on a resolved
+ * `deterministic: false`.
+ *
+ * Contrast `deterministicCallProbe` (`planner/analysis/check-extraction.ts`),
+ * which *draws a fact* and so counts an unknown name as non-deterministic —
+ * nothing vouches for it.
+ */
+export function permissiveDeterminismProbe(registry: FunctionRegistry): (name: string, argCount: number) => boolean {
+	return (name, argCount) => registeredCallIsDeterministic((n, nArg) => registry.findFunction(n, nArg), name, argCount) !== false;
+}
+
 /**
  * The first call under a CHECK / GENERATED body that the write-time build would
  * refuse no matter what row is written:

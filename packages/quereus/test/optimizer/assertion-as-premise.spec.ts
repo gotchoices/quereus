@@ -165,6 +165,12 @@ describe('classifyAssertionForHoisting (unit)', () => {
 		const nonDet = assertion('nondet', notExistsOnTable('orders', bin('<>', col('qty'), fn('f'))));
 		expect(classifyAssertionForHoisting(nonDet, db.schemaManager)).to.equal(undefined);
 
+		// Positive control: the same shape over a deterministic function qualifies, so
+		// the rejection above is the determinism gate and not a blanket reject of calls.
+		db.createScalarFunction('g', { numArgs: 0, deterministic: true }, () => 0);
+		const det = assertion('det', notExistsOnTable('orders', bin('<>', col('qty'), fn('g'))));
+		expect(classifyAssertionForHoisting(det, db.schemaManager), 'deterministic call qualifies').to.not.equal(undefined);
+
 		// The same gate's other arm: a subquery inside the inner predicate.
 		const innerSubquery: AST.SubqueryExpr = {
 			type: 'subquery',

@@ -57,6 +57,13 @@ interface PerManagerRegistry {
 	unsubscribe: () => void;
 }
 
+/**
+ * NOTE: the generation counter tracks assertion changes only, but an entry also
+ * depends on which functions the predicate's calls resolve to
+ * ({@link deterministicCallProbe}). A function re-registered with a different
+ * determinism flag is not seen here — see backlog
+ * bug-function-reregistration-leaves-stale-optimizer-facts.
+ */
 const registries = new WeakMap<SchemaManager, PerManagerRegistry>();
 
 function getRegistry(schemaManager: SchemaManager): PerManagerRegistry {

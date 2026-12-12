@@ -24,7 +24,7 @@ import { getReservedTagByTemplate, LENS_WRITABLE_INTENT_TAG } from './reserved-t
 import type { AcknowledgedAdvisory } from './lens-ack.js';
 import { createLogger } from '../common/logger.js';
 import { ConflictResolution } from '../common/constants.js';
-import { registeredCallIsDeterministic } from './declaration-calls.js';
+import { permissiveDeterminismProbe } from './declaration-calls.js';
 import { compareSqlValues } from '../util/comparison.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import type { SqlValue } from '../common/types.js';
@@ -1499,9 +1499,7 @@ function withinRange(v: SqlValue, r: Extract<DomainConstraint, { kind: 'range' }
  * evaluation failing falls through {@link evalDeployConstant}'s degrade anyway.
  */
 function constEvaluable(db: Database, expr: AST.Expression): boolean {
-	const isDeterministic = (name: string, argc: number): boolean =>
-		registeredCallIsDeterministic((n, nArg) => db.schemaManager.findFunction(n, nArg), name, argc) !== false;
-	return !containsNonDeterministicCall(expr, isDeterministic);
+	return !containsNonDeterministicCall(expr, permissiveDeterminismProbe(db.schemaManager));
 }
 
 /** Replace each (qualifier-agnostic) base-column reference with its literal image. */

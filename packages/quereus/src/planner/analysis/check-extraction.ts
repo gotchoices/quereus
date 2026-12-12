@@ -29,13 +29,6 @@ export interface CheckExtraction {
 }
 
 /**
- * Walk each CHECK constraint and emit FD/EC/binding/domain contributions.
- * `columnIndexMap` is the table's name → index map (lowercase keys).
- * `isDeterministic` returns true when the named function with `argc` arguments
- * is registered as deterministic. Constraints invoking any non-deterministic
- * function are skipped wholesale.
- */
-/**
  * Cached schema-keyed view, replaced when the schema manager swaps the schema
  * instance (ALTER TABLE), since the cache is keyed by reference.
  *
@@ -117,6 +110,12 @@ export function getTrustedCheckExtraction(tableSchema: TableSchema, schemaManage
 }
 
 /**
+ * Walk each CHECK constraint and emit FD/EC/binding/domain contributions.
+ * `columnIndexMap` is the table's name → index map (lowercase keys).
+ * `isDeterministic` returns true when the named function with `argc` arguments
+ * is registered as deterministic; a check invoking any function it rejects is
+ * skipped wholesale, as is one reading a subquery.
+ *
  * `columns` carries each column's declared collation + logical type (indexed
  * by column position; `ColumnSchema` is assignable) for the value-discrimination
  * gate: a value-level fact (FD / EC / binding / domain) is minted only when
@@ -143,6 +142,10 @@ export function extractCheckConstraints(
 	for (const check of checks) {
 		if (!check.expr) continue;
 		if (!isRowInvariantCheck(check)) continue;
+		// NOTE: whole-expression gate, so a mixed check loses facts a conjunct of it
+		// could still support — `check (a > 0 and b = f())` drops the `a > 0` range
+		// along with `b = f()`. Narrowing it to the conjunct walk below would recover
+		// those; worth doing if a real schema is seen paying for it.
 		if (containsNonDeterministicCall(check.expr, isDeterministic)) continue;
 		walkConjunction(check.expr, columnIndexMap, columns, contextVariables, fds, equivPairs, constantBindings, domainConstraints);
 	}
@@ -746,10 +749,12 @@ export function containsNonDeterministicCall(
  *
  * A window function's inner call is skipped: window calls resolve against their own
  * registry (`resolveWindowFunction`), not `findFunction`, so probing one would read
- * as an unknown function every time. A window call can only sit inside a subquery,
- * and a CHECK or assertion predicate reading a subquery is never a source of facts,
- * so skipping it withholds nothing. Mirrors `findUnbuildableCall`'s `windowCalls`
- * set (schema/declaration-calls.ts).
+ * as an unknown function every time — `rank`, `lag` and friends are registered
+ * nowhere else. Skipping withholds nothing: a window call reaches a fact-drawing
+ * expression only through a subquery, which already costs the whole CHECK or
+ * assertion its facts, and no fact shape recognizes a window call. Its arguments
+ * are still walked, so `sum(random()) over (…)` is rejected on `random`. Mirrors
+ * `findUnbuildableCall`'s `windowCalls` set (schema/declaration-calls.ts).
  */
 function callsRejectedFunction(
 	expr: AST.Expression,

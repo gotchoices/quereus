@@ -18,7 +18,7 @@ import { buildExpression } from '../building/expression.js';
 import { columnSchemaToScalarType } from '../type-utils.js';
 import { createRuntimeExpressionEvaluator } from '../analysis/const-evaluator.js';
 import { containsNonDeterministicCall } from '../analysis/check-extraction.js';
-import { registeredCallIsDeterministic } from '../../schema/declaration-calls.js';
+import { permissiveDeterminismProbe } from '../../schema/declaration-calls.js';
 import { analyzeBodyLineage, type BackwardColumn } from './backward-body.js';
 import { keyColumnName, capturedValueSubquery, type MultiSourceKeyCapture } from './multi-source.js';
 import { captureKeyEquality, keyColumnInfo } from './capture-correlation.js';
@@ -1684,8 +1684,7 @@ function selfMaterializeNonEmptyFilter(cells: readonly OptionalCell[], member: D
  * edge-case and the `hasSelf` branch's own contract (only a *foldable* dead materialize is skipped).
  */
 function foldsConstantFalse(ctx: PlanningContext, expr: AST.Expression): boolean {
-	const isDeterministic = (name: string, argc: number): boolean =>
-		registeredCallIsDeterministic((n, nArg) => ctx.schemaManager.findFunction(n, nArg), name, argc) !== false;
+	const isDeterministic = permissiveDeterminismProbe(ctx.schemaManager);
 	if (containsNonDeterministicCall(expr, isDeterministic)) return false;
 	try {
 		const node = buildExpression(ctx, expr);
