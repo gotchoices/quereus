@@ -426,6 +426,14 @@ function emitAsofScanMerge(plan: AsofScanNode, ctx: EmissionContext): Instructio
 						// right scan, so without this a downstream read of a right column
 						// would resolve to the scan's cursor row instead of the NULL
 						// padding `joinOutputRow` just set into the slot.
+						// NOTE: kept for that symmetry, not because a test observes it.
+						// Under the merge premise a NULL match or partition value sorts to
+						// the front of its partition, so in an unpartitioned plan this
+						// branch runs before the right input has been pulled at all and
+						// there is no cursor row to resolve to. Only a later partition's
+						// leading left row reaches it with the right scan live, and no
+						// fixture the asof rule promotes to a *partitioned* merge was found
+						// to build that. Removing this line changes no test result.
 						rightSlot.reactivate();
 						yield padding;
 					}

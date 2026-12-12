@@ -444,10 +444,10 @@ right input evaluated against the join's previous matched row.
   The operator re-`set`s its descriptor (re-winning the index) just before it
   yields. `emit/asof-scan.ts` (merge variant) calls `rightSlot.reactivate()`
   before yielding the matched / null-padded row — including the NULL-match and
-  NULL-partition left rows it pads and drops early — so downstream reads the
-  matched row rather than the right scan's look-ahead cursor. `emit/merge-join.ts` calls
-  it before **every** emitted row of a right-key run, and again for its LEFT null
-  padding. Once per run is not enough: a consumer that reads a right-side column
+  NULL-partition left rows it pads and drops early (a `NOTE:` at that site records
+  that no fixture observes it) — so downstream reads the matched row rather than
+  the right scan's look-ahead cursor. `emit/merge-join.ts` calls it before
+  **every** emitted row of a right-key run, and again for its LEFT null padding. Once per run is not enough: a consumer that reads a right-side column
   in an `ORDER BY` (`emit/sort.ts` wraps each source row's key extraction in
   `withAsyncRowContext`) installs and drops its own context around each row it
   takes, and `RowContextMap.delete` rebuilds the affected attribute IDs in the

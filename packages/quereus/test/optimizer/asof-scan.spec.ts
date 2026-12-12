@@ -40,10 +40,39 @@ function asofPropsOf(rows: PlanRow[]): AsofProps | undefined {
 	return JSON.parse(row.properties) as AsofProps;
 }
 
+interface IdBid { id: number; bid: number | null }
+
+async function collectRows(db: Database, sql: string): Promise<IdBid[]> {
+	const out: IdBid[] = [];
+	for await (const r of db.eval(sql)) {
+		out.push(r as unknown as IdBid);
+	}
+	return out;
+}
+
 function physicalOf(rows: PlanRow[], op: string): PhysicalProps | undefined {
 	const row = findOp(rows, op);
 	if (!row || !row.physical) return undefined;
 	return JSON.parse(row.physical) as PhysicalProps;
+}
+
+/**
+ * Run `sql` once under each asof strategy and return both row sets for comparison.
+ *
+ * Asserts the merge leg really planned a merge: the rewrite is fragile (an extra
+ * predicate in the lateral body declines it outright), so without this check a
+ * shape that stops being recognized leaves both legs on hash and the comparison
+ * passes while covering nothing.
+ */
+async function rowsUnderBothStrategies(db: Database, sql: string): Promise<{ hash: IdBid[]; merge: IdBid[] }> {
+	db.optimizer.updateTuning(DEFAULT_TUNING);
+	const hash = await collectRows(db, sql);
+
+	db.optimizer.updateTuning({ ...DEFAULT_TUNING, asof: { mergeRowThreshold: 0 } });
+	expect(asofPropsOf(await getPlanRows(db, sql))?.strategy, 'merge leg planned a merge asof scan').to.equal('merge');
+	const merge = await collectRows(db, sql);
+
+	return { hash, merge };
 }
 
 describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
@@ -275,23 +304,8 @@ describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
 			select bid from quotes q where q.ts <= t.ts order by q.ts desc limit 1
 		) q on true order by t.id`;
 
-		const collect = async () => {
-			const out: { id: number; bid: number | null }[] = [];
-			for await (const r of db.eval(sql)) {
-				out.push(r as unknown as { id: number; bid: number | null });
-			}
-			return out;
-		};
-
-		// Hash: default tuning (threshold above row count).
-		db.optimizer.updateTuning(DEFAULT_TUNING);
-		const hashRows = await collect();
-
-		// Merge: threshold = 0.
-		db.optimizer.updateTuning({ ...DEFAULT_TUNING, asof: { mergeRowThreshold: 0 } });
-		const mergeRows = await collect();
-
-		expect(mergeRows).to.deep.equal(hashRows);
+		const { hash, merge } = await rowsUnderBothStrategies(db, sql);
+		expect(merge).to.deep.equal(hash);
 	});
 
 	it('merge strategy produces identical results to hash for the unpartitioned asc case', async () => {
@@ -301,21 +315,8 @@ describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
 			select bid from quotes q where q.ts >= t.ts order by q.ts asc limit 1
 		) q on true order by t.id`;
 
-		const collect = async () => {
-			const out: { id: number; bid: number | null }[] = [];
-			for await (const r of db.eval(sql)) {
-				out.push(r as unknown as { id: number; bid: number | null });
-			}
-			return out;
-		};
-
-		db.optimizer.updateTuning(DEFAULT_TUNING);
-		const hashRows = await collect();
-
-		db.optimizer.updateTuning({ ...DEFAULT_TUNING, asof: { mergeRowThreshold: 0 } });
-		const mergeRows = await collect();
-
-		expect(mergeRows).to.deep.equal(hashRows);
+		const { hash, merge } = await rowsUnderBothStrategies(db, sql);
+		expect(merge).to.deep.equal(hash);
 	});
 
 	it('merge strategy handles strict desc and inner-join semantics identically to hash', async () => {
@@ -325,54 +326,38 @@ describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
 			select bid from quotes q where q.ts < t.ts order by q.ts desc limit 1
 		) q order by t.id`;
 
-		const collect = async () => {
-			const out: { id: number; bid: number | null }[] = [];
-			for await (const r of db.eval(sql)) {
-				out.push(r as unknown as { id: number; bid: number | null });
-			}
-			return out;
-		};
-
-		db.optimizer.updateTuning(DEFAULT_TUNING);
-		const hashRows = await collect();
-
-		db.optimizer.updateTuning({ ...DEFAULT_TUNING, asof: { mergeRowThreshold: 0 } });
-		const mergeRows = await collect();
-
-		expect(mergeRows).to.deep.equal(hashRows);
+		const { hash, merge } = await rowsUnderBothStrategies(db, sql);
+		expect(merge).to.deep.equal(hash);
 	});
 
 	it('merge strategy preserves boundary-tie semantics (non-strict vs strict)', async () => {
 		// Add an exact-match quote at one of the trade timestamps and verify
 		// both non-strict (= matches) and strict (= excluded) cases produce
-		// identical results under both strategies.
+		// identical results under both strategies. Trade 2's ts is the tie, so
+		// the two statements disagree on its bid and agree on every other row.
+		//
+		// Deliberately unfiltered: a `where t.id = 2` here plans the left side
+		// through the `id` primary key, whose ordering is not the `ts` prefix the
+		// merge rule requires, so the merge leg silently fell back to hash and the
+		// comparison compared hash with hash. `rowsUnderBothStrategies` now fails
+		// on that rather than passing vacuously.
 		await db.exec("INSERT INTO quotes VALUES (200,'A',9.9,10.1)");
 
 		const nonStrictSql = `select t.id, q.bid from (select id, ts from trades order by ts) t left join lateral (
 			select bid from quotes q where q.ts <= t.ts order by q.ts desc limit 1
-		) q on true where t.id = 2 order by t.id`;
+		) q on true order by t.id`;
 		const strictSql = `select t.id, q.bid from (select id, ts from trades order by ts) t left join lateral (
 			select bid from quotes q where q.ts < t.ts order by q.ts desc limit 1
-		) q on true where t.id = 2 order by t.id`;
+		) q on true order by t.id`;
 
-		const collect = async (sql: string) => {
-			const out: { id: number; bid: number | null }[] = [];
-			for await (const r of db.eval(sql)) {
-				out.push(r as unknown as { id: number; bid: number | null });
-			}
-			return out;
-		};
+		const nonStrict = await rowsUnderBothStrategies(db, nonStrictSql);
+		const strict = await rowsUnderBothStrategies(db, strictSql);
 
-		db.optimizer.updateTuning(DEFAULT_TUNING);
-		const hashNonStrict = await collect(nonStrictSql);
-		const hashStrict = await collect(strictSql);
-
-		db.optimizer.updateTuning({ ...DEFAULT_TUNING, asof: { mergeRowThreshold: 0 } });
-		const mergeNonStrict = await collect(nonStrictSql);
-		const mergeStrict = await collect(strictSql);
-
-		expect(mergeNonStrict).to.deep.equal(hashNonStrict);
-		expect(mergeStrict).to.deep.equal(hashStrict);
+		expect(nonStrict.merge).to.deep.equal(nonStrict.hash);
+		expect(strict.merge).to.deep.equal(strict.hash);
+		// The tie is what this case is about: without this the two statements
+		// could agree everywhere and the comparison above would prove nothing.
+		expect(nonStrict.merge).to.not.deep.equal(strict.merge);
 	});
 
 	it('merge strategy produces identical results to hash when the right input carries a filter', async () => {
@@ -388,20 +373,7 @@ describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
 			where q.ts >= t.ts order by q.ts asc limit 1
 		) q on true`;
 
-		const collect = async () => {
-			const out: { id: number; bid: number | null }[] = [];
-			for await (const r of db.eval(sql)) {
-				out.push(r as unknown as { id: number; bid: number | null });
-			}
-			return out;
-		};
-
-		db.optimizer.updateTuning(DEFAULT_TUNING);
-		const hashRows = await collect();
-
-		db.optimizer.updateTuning({ ...DEFAULT_TUNING, asof: { mergeRowThreshold: 0 } });
-		const mergeRows = await collect();
-
-		expect(mergeRows).to.deep.equal(hashRows);
+		const { hash, merge } = await rowsUnderBothStrategies(db, sql);
+		expect(merge).to.deep.equal(hash);
 	});
 });

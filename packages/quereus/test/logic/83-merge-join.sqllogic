@@ -293,7 +293,6 @@ select d.id, s.v from mj_shadow_drv d join mj_shadow_src s on s.id = d.id and d.
 DROP TABLE mj_shadow_drv;
 DROP TABLE mj_shadow_src;
 
-
 -- Cleanup
 DROP TABLE mj_left;
 DROP TABLE mj_right;

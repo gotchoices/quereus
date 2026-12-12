@@ -275,11 +275,16 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 					// against the previous matched right row — the shape the previous
 					// `reactivate()` left behind when the residual rejected it, so no
 					// consumer context cycle cleared the claim.
-					// NOTE: one context-map `delete` per left row, and `delete` rebuilds
-					// the index entries for the released attribute IDs by walking the
-					// remaining live contexts. Same shape of cost as the per-emitted-row
-					// `reactivate()` below (whose NOTE says what to do if merge join ever
-					// shows up in a profile), but on the per-left-row path.
+					// NOTE: at most one context-map `delete` per left row — skipped for a
+					// NULL key, and a no-op when nothing re-claimed the slot since. Unlike
+					// the `reactivate()` below (a plain `set`), `delete` also rebuilds the
+					// index entries for the released attribute IDs by walking the remaining
+					// live contexts, so it is the dearer of the two; it also runs on the
+					// advances `rowsFor` answers from its buffered run without pulling. Not
+					// profiled — `bench:gate` moves no counter, and its counters are rows
+					// and instruction executions, not time. If merge join ever shows up in
+					// a profile, the remedy is the one the `reactivate()` NOTE names:
+					// collapse both to once per advance.
 					rightSlot.release();
 					for (const rightRow of await rightCursor.rowsFor(leftRow)) {
 						rightSlot.set(rightRow);

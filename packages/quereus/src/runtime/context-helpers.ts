@@ -121,7 +121,12 @@ export class RowContextMap {
  * Avoids per-row Map mutations while maintaining context safety.
  */
 export interface RowSlot {
-	/** Replace the current row (cheap field write) */
+	/**
+	 * Replace the current row (cheap field write). Does **not** claim the context
+	 * map — a slot that has been {@link release}d stays released, and its reads
+	 * keep resolving through whichever live context won the attribute IDs, until
+	 * {@link reactivate}.
+	 */
 	set(row: Row): void;
 	/**
 	 * Re-claim this slot's descriptor in the context map so its `attributeIndex`
