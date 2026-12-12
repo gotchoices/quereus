@@ -8,6 +8,7 @@ import { BinaryOpNode } from '../../nodes/scalar.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { MAX_ROW_ESTIMATE, physicalSourceRows } from '../../util/row-estimates.js';
+import { restoreOutputOrder } from '../../util/attr-order.js';
 
 const log = createLogger('optimizer:rule:quickpick');
 
@@ -353,7 +354,13 @@ export function ruleQuickPickJoinEnumeration(node: PlanNode, context: OptContext
   context.diagnostics.quickpick = { tours, bestCost };
   if (bestCost < baselineCost * 0.9) {
     log('QuickPick replaced join plan (%d -> %d)', baselineCost, bestCost);
-    return bestPlan as unknown as PlanNode;
+    // A re-ordered spine carries the same attribute IDs (the leaf relations are
+    // reused verbatim) but concatenates them in the tour's order, so the output
+    // POSITIONS move. Positional consumers — a bare `select *` whose identity
+    // projection was elided, `insert ... select`, set-operation branches — would
+    // read the wrong column, so the chosen plan is capped with the written order
+    // restored above it (OPT-065).
+    return restoreOutputOrder(bestPlan, node.getAttributes().slice(), node.scope);
   }
   return null;
 }

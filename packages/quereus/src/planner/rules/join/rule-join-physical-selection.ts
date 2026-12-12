@@ -53,6 +53,7 @@ import {
 	latencyCost,
 } from '../../cost/index.js';
 import { toBatchedOuter } from './rule-fanout-batched-outer.js';
+import { restoreOutputOrder } from '../../util/attr-order.js';
 import { peelToSeekableAccessLeaf } from '../shared/access-leaf.js';
 import {
 	extractEquiPairs,
@@ -370,6 +371,14 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 	const indexNLCost = indexNL ? indexNL.cost + leftReadCost : Infinity;
 	const mirroredNLCost = mirroredNL ? mirroredNL.cost + rightReadCost : Infinity;
 
+	// The logical join's output order — `[...left, ...right]`, right nullable-widened
+	// for LEFT. Serves two purposes below: it preserves attribute IDs through every
+	// physical rebuild, and it is the order the side-swapping candidates must restore
+	// above themselves (OPT-065). It also pins the un-mirrored batched fan-out's
+	// layout, which is exactly the fan-out's `[...outer, ...branch]` with
+	// `isLeftBranchMode` widening, so attribute identity carries verbatim.
+	const preserveAttrs = node.getAttributes().slice() as Attribute[];
+
 	// Rebuild with the seek-bearing inner side, KEEPING the ON condition on the
 	// join. It is redundant when the seek is exact, but it is the safety net
 	// when the seek over-fetches (a COARSER_SAFE collation cover, a module
@@ -388,20 +397,26 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 	// to attributes by id, and `buildJoinAttributes` concatenates the two
 	// sides' Attribute objects as-is (no `preserveAttributeIds` list is passed),
 	// so the swap changes the join's attribute ORDER, never an attribute id.
-	// Order is harmless: column references resolve by id at runtime, every
-	// positional consumer derives its row descriptor from this node's own
-	// `getAttributes()` at emit time, the nested-loop emitter yields
-	// `[...leftRow, ...rightRow]` where "left" is now the old right on both
-	// sides of that equation, and `JoinNode.computePhysical` advertises no
-	// `ordering` — so no ancestor Sort was elided on the strength of the join's
-	// emission order. What DOES change is the order rows come out in for a query
-	// without ORDER BY, which is permitted (hash join already does it).
+	// Attribute IDs survive the swap, so every id-bound consumer is fine: column
+	// references resolve by id at runtime, every positional consumer derives its row
+	// descriptor from this node's own `getAttributes()` at emit time, and the
+	// nested-loop emitter yields `[...leftRow, ...rightRow]` where "left" is now the
+	// old right on both sides of that equation. Attribute POSITIONS do NOT survive,
+	// and three consumers bind by position (a bare `select *` whose identity
+	// projection was elided, `insert ... select`, set-operation branches) — so the
+	// mirrored join is capped with `restoreOutputOrder`, which republishes
+	// `preserveAttrs` above it (OPT-065).
+	// Still true and unchanged by the cap: `JoinNode.computePhysical` advertises no
+	// `ordering`, so no ancestor Sort was elided on the strength of the join's
+	// emission order; and the order ROWS come out in for a query without ORDER BY
+	// does change, which is permitted (hash join already does it).
 	// `existence` is omitted: `mayMirrorIndexNestedLoop` excludes flag joins.
 	const rebuildWithMirroredNL = (): PlanNode => {
 		log('Selecting mirrored index-nested-loop join (cost=%d) for %d outer rows (sides exchanged)',
 			mirroredNL!.cost, rightRows);
-		return new JoinNode(node.scope, node.right, mirroredNL!.newInner, 'inner',
+		const mirrored = new JoinNode(node.scope, node.right, mirroredNL!.newInner, 'inner',
 			node.condition, node.usingColumns);
+		return restoreOutputOrder(mirrored, preserveAttrs, node.scope);
 	};
 
 	// A join exposing `exists … as` match flags stays the nested-loop JoinNode (the
@@ -415,19 +430,14 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 		return null;
 	}
 
-	// Preserve attribute IDs from the logical JoinNode. Also pins the un-mirrored
-	// batched fan-out's layout: the logical join's `[...left, ...right]` (right
-	// nullable-widened for LEFT) is exactly the fan-out's `[...outer, ...branch]`
-	// with `isLeftBranchMode` widening, so attribute identity carries verbatim.
-	const preserveAttrs = node.getAttributes().slice() as Attribute[];
-
 	// Batched index-nested-loop candidates: each proved-at-most-one orientation
 	// re-driven as a one-branch batched fan-out. Only `inner` / `left` — the
 	// fan-out node has no semi/anti mode, and existence joins returned above
 	// (no existence-flag support either). The mirrored one passes no
 	// `preserveAttrs` and lets the node derive `[...right, ...leftRebuilt]`,
-	// matching what `rebuildWithMirroredNL` produces. Absent candidates cost
-	// Infinity, as above.
+	// matching what `rebuildWithMirroredNL` produces — which is why a win on it is
+	// capped with `restoreOutputOrder` below, exactly as the serial mirror is.
+	// Absent candidates cost Infinity, as above.
 	const batchedNL = joinType === 'inner' || joinType === 'left'
 		? tryBatchedIndexNestedLoop(
 			node, node.left, indexNL, joinType, preserveAttrs, leftRows, leftReadCost, tuning)
@@ -539,7 +549,7 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 	if (bestAlgo === 'index-nl-mirrored-batched') {
 		log(`Selecting mirrored batched index-nested-loop join (${COSTS}) for %d outer rows (sides exchanged)`,
 			...costArgs, rightRows);
-		return mirroredBatchedNL!.node;
+		return restoreOutputOrder(mirroredBatchedNL!.node, preserveAttrs, node.scope);
 	}
 
 	log(`Selecting %s join (${COSTS}) for %d x %d rows`, bestAlgo, ...costArgs, leftRows, rightRows);
@@ -613,7 +623,11 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 		];
 	}
 
-	return new BloomJoinNode(
+	// `hashAttrs` is the join's EMITTED layout and must stay permuted (see the
+	// INVARIANT above). The written column order is restored ABOVE the physical node
+	// instead, against `preserveAttrs` — unpermuted — so positional consumers see the
+	// logical order (OPT-065). `restoreOutputOrder` is a no-op when no swap happened.
+	const hashJoin = new BloomJoinNode(
 		node.scope,
 		probeSource,
 		buildSource,
@@ -622,4 +636,5 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 		extracted.residual,
 		hashAttrs
 	);
+	return restoreOutputOrder(hashJoin, preserveAttrs, node.scope);
 }

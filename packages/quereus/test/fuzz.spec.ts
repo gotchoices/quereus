@@ -743,14 +743,29 @@ describe('Grammar-Based SQL Fuzzing', function () {
 							if (r1 === null) continue; // query errored, skip
 							const r2 = await tryCollectRows(db, sql);
 							if (r2 === null) throw new Error(`Query succeeded first time but failed second time\nSQL: ${sql}`);
-							const s1 = r1.map(r => JSON.stringify(r));
-							const s2 = r2.map(r => JSON.stringify(r));
+							// `JSON.stringify` per row is key-ORDER sensitive, which is the point: it is
+							// what detects a join reordering permuting a `select *`'s result columns
+							// (OPT-065).
+							//
+							// The row SEQUENCE, though, is not specified for a query without ORDER BY, and
+							// the generator emits plenty of those: warm statistics can flip the plan between
+							// the two executions, and a cross join's emission order follows its drive order.
+							// So the two runs are compared as MULTISETS — same rows, in any order.
+							//
+							// NOTE: the generator also emits `limit` without `order by`, for which even the
+							// multiset is unspecified — WHICH rows survive the limit depends on emission
+							// order. It does not bite at the seeds tried; if it ever reports a spurious
+							// multiset difference, skip the comparison for a generated SQL containing
+							// `limit` but no `order by` rather than weakening the comparison further.
+							const s1 = r1.map(r => JSON.stringify(r)).sort();
+							const s2 = r2.map(r => JSON.stringify(r)).sort();
 							if (s1.length !== s2.length) {
 								throw new Error(`Determinism violation: row count ${s1.length} vs ${s2.length}\nSQL: ${sql}`);
 							}
 							for (let i = 0; i < s1.length; i++) {
 								if (s1[i] !== s2[i]) {
-									throw new Error(`Determinism violation at row ${i}\nSQL: ${sql}`);
+									throw new Error(
+										`Determinism violation at row ${i}\n  SQL: ${sql}\n  R1: ${s1[i]}\n  R2: ${s2[i]}`);
 								}
 							}
 						}

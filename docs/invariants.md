@@ -160,6 +160,33 @@ output shape rebuilds it explicitly (`AggregateNode.preserveAttributeIds`,
 `EmptyRelationNode`'s attribute-carrying constructor), rather than relying on generic
 reconstruction.
 
+### OPT-065 — A rewrite that permutes output positions restores them
+
+- code: `packages/quereus/src/planner/util/attr-order.ts` — `restoreOutputOrder`
+- guard: `packages/quereus/test/optimizer/join-reorder-column-order.spec.ts` — `join reordering preserves result column order`
+- doc: [Optimizer § Attribute ID Preservation](optimizer.md#attribute-id-preservation)
+
+OPT-012 is about attribute *identity*; this is its companion about attribute *position*. A
+rewrite is free to re-mint a relation's output positions, but it must republish the original
+order before handing the plan on — by capping the rewritten node with `restoreOutputOrder`,
+which adds a `ProjectNode` of bare column references re-emitting each original attribute ID
+at its new source index (and is a no-op when the order did not actually move).
+
+Position matters because three consumers bind by it, not by attribute ID: a statement's
+result columns whenever no `ProjectNode` sits above the rewritten node (the builder elides
+the select-list projection for a bare `select *`, so the rewritten relation *is* the output
+relation), `insert ... select` (source columns map onto target columns positionally), and
+set operations (branches align positionally). Every other consumer resolves by ID and is
+already safe, which is what makes this failure mode quiet: the values are right, the columns
+they arrive in are not.
+
+The sites that need it are the ones that exchange a relation's inputs or reorder its output
+list — the join commute, both mirrored index-nested-loop rebuilds, the hash build/probe
+swap, QuickPick's re-ordered spine, and the GROUP BY FD simplification's picker layout. A
+physical join's own advertised attribute order must stay equal to its emitted row layout
+(see `hashAttrs` in `rule-join-physical-selection.ts`), so the restoration goes *above* the
+physical node, never by un-permuting what it advertises.
+
 ### OPT-014 — An attribute ID is originated exactly once
 
 - code: `packages/quereus/src/planner/analysis/attribute-provenance.ts` — `computeAttributeProvenance`

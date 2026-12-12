@@ -22,6 +22,7 @@ import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
 import type { PlanNode, RelationalPlanNode } from '../../src/planner/nodes/plan-node.js';
 import { JoinNode } from '../../src/planner/nodes/join-node.js';
+import { ProjectNode } from '../../src/planner/nodes/project-node.js';
 import { TableAccessNode } from '../../src/planner/nodes/table-access-nodes.js';
 import { ruleJoinGreedyCommute } from '../../src/planner/rules/join/rule-join-greedy-commute.js';
 import { quickPickBaseOrder } from '../../src/planner/rules/join/rule-quickpick-enumeration.js';
@@ -127,9 +128,13 @@ describe('join ordering reads physical row estimates', () => {
 		});
 
 		it('leaves SELECT * column order and values untouched when it commutes', async () => {
-			// `usingColumns` must survive the rebuild, and the star expanded to
-			// explicit projections at build time — long before the commute — so the
-			// columns stay in the order the query wrote the tables.
+			// `usingColumns` must survive the rebuild. A `using` join's star keeps a real
+			// select-list ProjectNode above the join (the builder's identity-projection
+			// elision does not apply), so this shape pins column order independently of
+			// the commute's own order-restoring cap — which is what makes it worth
+			// keeping alongside the cap's assertions. A bare `select *` over a plain
+			// `on` join IS the output relation and relies on the cap: see
+			// test/optimizer/join-reorder-column-order.spec.ts.
 			const plan = tableOrder(db.getPlan('select * from big join little using (id)'));
 			expect(plan, 'the plan really did commute').to.deep.equal(['little', 'big']);
 			const rows = await drain(db, 'select * from big join little using (id) order by id');
@@ -205,10 +210,24 @@ describe('join ordering reads physical row estimates', () => {
 		});
 
 		it('commutes a join whose right side is the smaller known input', () => {
-			const swapped = commute(scanOf(db, 'many'), scanOf(db, 'few'));
-			expect(swapped, 'expected a swap').to.be.instanceOf(JoinNode);
-			expect((swapped as JoinNode).getLeftSource().physical.estimatedRows).to.equal(10);
-			expect((swapped as JoinNode).getRightSource().physical.estimatedRows).to.equal(500);
+			const original = new JoinNode(
+				scanOf(db, 'many').scope, scanOf(db, 'many'), scanOf(db, 'few'), 'inner', undefined);
+			const originalAttrs = original.getAttributes().map(a => a.id);
+			// The rule hands back an order-restoring ProjectNode over the swapped join
+			// (OPT-065): exchanging a join's children permutes its output POSITIONS, and
+			// a bare `select *` over the join binds its result columns by position.
+			const swapped = ruleJoinGreedyCommute(original, ctx);
+			expect(swapped, 'expected a swap').to.be.instanceOf(ProjectNode);
+			const join = (swapped as ProjectNode).source;
+			expect(join, 'cap sits directly over the join').to.be.instanceOf(JoinNode);
+			expect((join as JoinNode).getLeftSource().physical.estimatedRows).to.equal(10);
+			expect((join as JoinNode).getRightSource().physical.estimatedRows).to.equal(500);
+			// The whole point of the cap: the join itself now advertises few-then-many,
+			// and the cap republishes the written many-then-few order above it.
+			expect((join as JoinNode).getAttributes().map(a => a.id), 'join advertises the swapped order')
+				.to.not.deep.equal(originalAttrs);
+			expect((swapped as ProjectNode).getAttributes().map(a => a.id), 'cap restores the written order')
+				.to.deep.equal(originalAttrs);
 		});
 
 		it('leaves a join whose right side is the larger input alone', () => {

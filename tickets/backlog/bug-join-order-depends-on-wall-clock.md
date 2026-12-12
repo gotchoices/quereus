@@ -26,10 +26,15 @@ machines run different plans for the identical query against identical data.
 The same reasoning applies to one machine twice: a run competing with a compile or a test
 suite can plan differently from a run on an idle box.
 
-This is not a wrong-answer bug. Both plans return the same rows. What is lost is
-**reproducibility**: the plan a query gets is a function of how fast the machine was that
-day, so `explain` output, plan-shape assertions, and any checked-in expectation about how a
-query executes are all conditional on hardware and load.
+This is not a wrong-answer bug — with one qualification. Two orderings of the same join
+return the same rows in the same columns, but not necessarily in the same row *sequence*: a
+query without `order by` has no specified row order, and a re-ordered spine drives its
+emission differently. (Before `bug-join-reordering-permutes-select-star-columns` landed, two
+orderings of a `select *` also differed in result *column* order; that is fixed, and the
+column order is now stable whichever ordering wins.) What is lost is **reproducibility**: the
+plan a query gets is a function of how fast the machine was that day, so `explain` output,
+plan-shape assertions, and any checked-in expectation about how a query executes are all
+conditional on hardware and load.
 
 # When it is reachable
 

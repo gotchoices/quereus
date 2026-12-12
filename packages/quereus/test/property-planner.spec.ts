@@ -279,6 +279,14 @@ describe('Property-Based Planner/Optimizer Tests', function () {
 		//     commutativity — is covered by the 'Join commutativity' suite below.
 		//     (Verified by dumping enabled/disabled query_plan for the asymmetric-data
 		//     shape: the op/node_type streams were byte-identical.)
+		//     Two caveats on that "not plan-observable" claim, both post-dating the
+		//     byte-identical dump above. The swap IS observable in a `select *`'s
+		//     RESULT COLUMN ORDER — that was a wrong-column bug, now fixed and pinned
+		//     by test/optimizer/join-reorder-column-order.spec.ts (OPT-065). And the
+		//     fix caps a fired swap with an order-restoring PROJECT, which DOES reach
+		//     the op/node_type stream. So the rule is no longer invisible to this diff
+		//     in general; re-dump before adding it to the set above, rather than
+		//     trusting the parenthetical.
 		//
 		// NOTE: neither removed rule has a "disabling it leaves the result set
 		// unchanged" check here. If that specific coverage is ever wanted, a plan

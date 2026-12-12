@@ -6,6 +6,7 @@ import { hasSingletonFd } from '../../util/fd-utils.js';
 import { isCorrelatedSubquery } from '../../cache/correlation-detector.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { physicalSourceRows } from '../../util/row-estimates.js';
+import { restoreOutputOrder } from '../../util/attr-order.js';
 
 const log = createLogger('optimizer:rule:join-greedy-commute');
 
@@ -24,7 +25,11 @@ function isSingleton(node: RelationalPlanNode): boolean {
  * and swaps left/right when beneficial.
  *
  * Safety:
- * - INNER joins are commutative; ColumnReferenceNode uses attribute IDs, so swapping sides preserves semantics.
+ * - INNER joins are commutative, and ColumnReferenceNode binds by attribute ID, so every
+ *   id-bound consumer above the join still reads the right value after the swap. Attribute
+ *   POSITIONS are not preserved, though — a JoinNode's output attributes are strictly
+ *   left++right — so the swapped join is capped with `restoreOutputOrder` to republish the
+ *   written column order for the consumers that bind positionally (OPT-065).
  * - We do NOT change associativity; we only commute immediate children of a JoinNode.
  */
 export function ruleJoinGreedyCommute(node: PlanNode, _context: OptContext): PlanNode | null {
@@ -99,5 +104,7 @@ export function ruleJoinGreedyCommute(node: PlanNode, _context: OptContext): Pla
   // rule-join-predicate-pushdown and rule-semi-join-pushdown apply. (`existence`
   // threads through too, but the guard above means there is never any.)
   const condition = node.getJoinCondition();
-  return node.withChildren(condition ? [right, left, condition] : [right, left]);
+  const originalAttrs = node.getAttributes().slice();
+  const swapped = node.withChildren(condition ? [right, left, condition] : [right, left]);
+  return restoreOutputOrder(swapped as RelationalPlanNode, originalAttrs, node.scope);
 }
