@@ -386,7 +386,7 @@ function buildDeploymentSnapshot(
 
 /** Lowercased `schema.table` identity for an override source's basis relation. */
 function sourceRelKey(src: OverrideSource): string {
-	return `${src.table.schemaName.toLowerCase()}.${src.table.name.toLowerCase()}`;
+	return qualifiedTableName(src.table);
 }
 
 /**
@@ -2338,9 +2338,11 @@ function validateOverrideAdvertisementConflict(
 /**
  * Whether every introspectable FROM source of an override is the advertisement's
  * whole-row relation. Identity is decided the way `validateRowRelation` decides
- * "the whole-row relation is not a member": resolve the reference and compare
- * {@link qualifiedTableName} of the two resolved tables. An unresolved reference
- * answers false, which leaves the ordinary refusal loop to run.
+ * "the whole-row relation is not a member": resolve the reference and compare the
+ * two resolved tables' {@link qualifiedTableName} — which for a source is what
+ * {@link sourceRelKey} returns, so this test and the refusal loop below cannot
+ * drift apart. An unresolved reference answers false, which leaves the ordinary
+ * refusal loop to run.
  */
 function readsOnlyRowRelation(
 	sources: ReadonlyArray<OverrideSource>,
@@ -2351,6 +2353,6 @@ function readsOnlyRowRelation(
 	const rowTable = storage.rowRelation && resolveBasisRelation(db, storage.rowRelation, basis);
 	if (!rowTable) return false;
 	const rowKey = qualifiedTableName(rowTable);
-	return sources.every(src => qualifiedTableName(src.table) === rowKey);
+	return sources.every(src => sourceRelKey(src) === rowKey);
 }
 

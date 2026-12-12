@@ -14,6 +14,11 @@
  * actions, conflict clauses, RETURNING and plan invalidation. The fan-out skipped all
  * of it, because nothing wrote the whole table — test 1 keeps that path, and the
  * defect it carries, visible.
+ *
+ * One group covers the field's single effect on a table that DOES have an override
+ * (ticket `feat-sparse-override-may-read-the-whole-row-relation`): an override
+ * covering only some logical columns whose `FROM` tables are all the relation
+ * deploys, where without the field it is refused as a re-anchor.
  */
 
 import { expect } from 'chai';
