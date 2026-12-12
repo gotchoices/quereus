@@ -1,5 +1,7 @@
 import type { TableSchema } from '../schema/table.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
+import type { ContentStore } from '../vtab/content-store.js';
+import type { Database } from './database.js';
 import { tryGetEventEmitter, type VTableEventEmitter } from '../vtab/events.js';
 
 /**
@@ -25,14 +27,17 @@ export class Table {
 	readonly moduleName: string;
 
 	private readonly module: AnyVirtualTableModule;
+	/** The database this handle was taken from; the module hooks below are called with it. */
+	private readonly db: Database;
 
 	/** @internal */
-	constructor(schema: TableSchema, moduleName: string, module: AnyVirtualTableModule) {
+	constructor(schema: TableSchema, moduleName: string, module: AnyVirtualTableModule, db: Database) {
 		this.schema = schema;
 		this.schemaName = schema.schemaName;
 		this.tableName = schema.name;
 		this.moduleName = moduleName;
 		this.module = module;
+		this.db = db;
 	}
 
 	/**
@@ -55,5 +60,14 @@ export class Table {
 	 */
 	getEventEmitter(): VTableEventEmitter | undefined {
 		return tryGetEventEmitter(this.module);
+	}
+
+	/**
+	 * The store that keeps this table's large content outside its rows, or undefined when the
+	 * table's module provides none for it. Asked of the module on each call. See
+	 * docs/module-content-store.md.
+	 */
+	getContentStore(): ContentStore | undefined {
+		return this.module.getContentStore?.(this.db, this.schemaName, this.tableName);
 	}
 }

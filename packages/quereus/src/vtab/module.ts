@@ -9,6 +9,7 @@ import type { ModuleCapabilities } from './capabilities.js';
 import type { ModuleCostProfile } from './cost-profile.js';
 import type { MappingAdvertisement } from './mapping-advertisement.js';
 import type { BackingHost } from './backing-host.js';
+import type { ContentStore } from './content-store.js';
 import type { Schema } from '../schema/schema.js';
 import type { ViewSchema } from '../schema/view.js';
 import type { LensDeploymentSnapshot } from '../schema/lens.js';
@@ -492,6 +493,26 @@ export interface VirtualTableModule<
 	 * vtab/backing-host.ts for the semantic and cost contract.
 	 */
 	getBackingHost?(db: Database, schemaName: string, tableName: string): BackingHost | undefined;
+
+	/**
+	 * Optional. The content store that keeps, outside the rows, the content referenced by
+	 * `tableName`'s columns of a reference type (`LogicalType.contentReference`), or undefined
+	 * when this table has none. Presence of the method is the capability, read by value
+	 * (`typeof module.getContentStore === 'function'`). A module that wraps another exposes it
+	 * exactly when the wrapped module has it.
+	 *
+	 * Synchronous: return the store without doing I/O. Every `ContentStore` method is already
+	 * asynchronous, so a module that resolves a table's storage lazily returns a store whose
+	 * methods await that resolution.
+	 *
+	 * The store belongs to the table, because a reference means something only where its bytes
+	 * are kept: two tables on two networks have two stores. Called by `Table.getContentStore()`,
+	 * outside any statement and without the execution mutex, any number of times; returning a new
+	 * object each time is fine. Neither this method nor the store's methods may run SQL on `db`:
+	 * a host may call them while a statement of its own is executing.
+	 * See docs/module-content-store.md.
+	 */
+	getContentStore?(db: Database, schemaName: string, tableName: string): ContentStore | undefined;
 
 	/**
 	 * Optional. Materialize a durable backing for an ALREADY-EXISTING ordinary

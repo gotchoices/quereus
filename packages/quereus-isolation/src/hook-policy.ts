@@ -105,6 +105,13 @@ export const WRAPPER_HOOK_POLICY: Readonly<Record<OptionalModuleMember, WrapperH
 	 */
 	renameTable: 'mirrors',
 
+	/**
+	 * Storing and reading content happens outside transactions and never touches a row, so the
+	 * per-connection overlay of uncommitted rows has nothing to stage and a plain forward is
+	 * correct (docs/module-content-store.md § Rules the design keeps, rule 4).
+	 */
+	getContentStore: 'mirrors',
+
 	/** Mirrored since before this record; see each one's doc comment in `isolation-module.ts`. */
 	getBackingHost: 'mirrors',
 	normalizeCreateSchema: 'mirrors',

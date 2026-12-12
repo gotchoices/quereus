@@ -142,6 +142,13 @@ export interface LogicalType {
 	isTextual?: boolean;
 	/** Is this a temporal type? */
 	isTemporal?: boolean;
+	/**
+	 * Values of this type are references to content that the table's storage module keeps outside
+	 * the row (see `ContentStore`, docs/module-content-store.md). The value itself stays an ordinary
+	 * text value: stored, compared, indexed and replicated as text. Requires a physicalType of TEXT.
+	 * Nothing in planning or execution reads this flag.
+	 */
+	contentReference?: true;
 
 	/**
 	 * For monotone-but-lossy scalar transforms (e.g. date(ts) = D), compute the

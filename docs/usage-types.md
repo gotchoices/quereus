@@ -252,6 +252,23 @@ const random = await db.prepare("select randomblob(16) as random_bytes").get();
 console.log(random.random_bytes instanceof Uint8Array); // true
 ```
 
+## Working with Large Content
+
+> **Stability: Experimental** — see [Stability Tiers](stability.md#tiers).
+
+A `blob` column holds its bytes inside the row, so every read or write of that row loads the whole value. For content too large to hold in memory, or that should be fetched on demand, use a **reference column** instead: the row holds a short text reference, and the table's storage module keeps the bytes outside the row in a content store. This needs a storage module that provides one — no built-in module does today — and a column declared with that module's reference type.
+
+```typescript
+const store = db.getTable(undefined, 'Attachment')!.getContentStore()!;
+const { ref, size } = await store.put(fileStream);
+await db.exec('insert into Attachment (Id, Name, ByteSize, Content) values (?, ?, ?, ?)', [id, name, size, ref]);
+
+const row = await db.get('select Content from Attachment where Id = ?', [id]);
+for await (const bytes of store.read(row.Content, { offset: 0, length: 65536 })) { /* … */ }
+```
+
+The bytes are stored before the statement that references them, and the reference stays live for as long as a committed row holds it. See [Content References and Content Stores](module-content-store.md) for the whole contract.
+
 ## Working with Large Integers
 
 JavaScript `number` type is limited to safe integers (±2^53 - 1). For larger integers, Quereus uses `bigint`:

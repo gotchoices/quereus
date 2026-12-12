@@ -147,6 +147,21 @@ export function isAbortError(e: unknown): boolean {
 }
 
 /**
+ * The bytes a content store holds do not match their reference: the store's integrity check
+ * failed while reading them. Carries StatusCode.CORRUPT. Raised by the store, through the
+ * iterator a `read` returns — see docs/module-content-store.md § Errors.
+ */
+export class ContentCorruptError extends QuereusError {
+	readonly ref: string;
+	constructor(ref: string, message?: string, cause?: Error) {
+		super(message ?? `Content '${ref}' is corrupt: the stored bytes do not match the reference`, StatusCode.CORRUPT, cause);
+		this.name = 'ContentCorruptError';
+		this.ref = ref;
+		Object.setPrototypeOf(this, ContentCorruptError.prototype);
+	}
+}
+
+/**
  * Error thrown when the API is used incorrectly
  */
 export class MisuseError extends QuereusError {

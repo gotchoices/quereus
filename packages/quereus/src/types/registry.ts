@@ -1,4 +1,3 @@
-import type { LogicalType } from './logical-type.js';
 import {
 	NULL_TYPE,
 	INTEGER_TYPE,
@@ -10,6 +9,7 @@ import {
 	ANY_TYPE,
 	quantityClass,
 } from './builtin-types.js';
+import { PhysicalType, type LogicalType } from './logical-type.js';
 import { DATE_TYPE, TIME_TYPE, DATETIME_TYPE, TIMESTAMP_TYPE, TIMESPAN_TYPE } from './temporal-types.js';
 import { JSON_TYPE } from './json-type.js';
 import { createLogger } from '../common/logger.js';
@@ -30,6 +30,21 @@ function assertValidQuantityDeclaration(type: LogicalType): void {
 	if (quantityClass(type) !== undefined && type.isTemporal !== true) return;
 	throw new QuereusError(
 		`Type '${type.name}' sets isQuantity, which requires isNumeric, a physicalType of INTEGER or REAL, a name other than NUMERIC, and no isTemporal`,
+		StatusCode.ERROR,
+	);
+}
+
+/**
+ * Refuses a type that marks its values as content references without storing them as TEXT.
+ * A reference travels through rows, parameters, statements, change capture and sync as an
+ * ordinary text value, so a non-TEXT reference type would make that promise false everywhere
+ * at once (docs/module-content-store.md § Rules the design keeps, rule 1).
+ */
+function assertValidContentReferenceDeclaration(type: LogicalType): void {
+	if (type.contentReference !== true) return;
+	if (type.physicalType === PhysicalType.TEXT) return;
+	throw new QuereusError(
+		`Type '${type.name}' sets contentReference, which requires a physicalType of TEXT`,
 		StatusCode.ERROR,
 	);
 }
@@ -112,6 +127,7 @@ class TypeRegistry {
 	 */
 	registerType(type: LogicalType): void {
 		assertValidQuantityDeclaration(type);
+		assertValidContentReferenceDeclaration(type);
 		const upperName = type.name.toUpperCase();
 		if (this.types.has(upperName)) {
 			warnLog(`Overwriting existing type: ${upperName}`);

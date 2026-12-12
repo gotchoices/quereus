@@ -181,7 +181,7 @@ See [Store Documentation](../../docs/store.md) for the storage architecture and 
 * [Type System](../../docs/types.md) — logical/physical types, temporal types, JSON, custom types
 * [Functions](../../docs/functions.md) — built-in scalar, aggregate, window, and JSON functions
 * [Memory Tables](../../docs/memory-table.md) — built-in MemoryTable module
-* [Module Authoring](../../docs/module-authoring.md) — virtual table module development. Deep dive: [capability negotiation](../../docs/module-capabilities.md) — every negotiation surface, DDL transactionality tiers, per-arm `alterTable` mandates
+* [Module Authoring](../../docs/module-authoring.md) — virtual table module development. Deep dive: [capability negotiation](../../docs/module-capabilities.md) — every negotiation surface, DDL transactionality tiers, per-arm `alterTable` mandates, and [content references and content stores](../../docs/module-content-store.md) — keeping large content outside a table's rows
 * [Database-Level Event System](../../docs/module-events.md) — data and schema change events
 * [Date/Time Handling](../../docs/datetime.md) — temporal parsing, functions, and ISO 8601 formats
 * [Runtime](../../docs/runtime.md) — instruction-based execution and opcodes

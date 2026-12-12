@@ -1,4 +1,4 @@
-import type { Database, VirtualTableModule, BaseModuleConfig, TableSchema, TableIndexSchema as IndexSchema, ModuleCapabilities, VirtualTable, BestAccessPlanRequest, BestAccessPlanResult, SchemaChangeInfo, TagChangeInfo, Row, Schema, MappingAdvertisement, LensDeploymentSnapshot, VtabConcurrencyMode, VirtualTableConnection, BackingHost, EffectiveRowSource, IssuerRowSources, DatabaseInternal, CatalogObjectKind, ViewSchema, ModuleRowCount, ModuleCostProfile, RestorableRowStates } from '@quereus/quereus';
+import type { Database, VirtualTableModule, BaseModuleConfig, TableSchema, TableIndexSchema as IndexSchema, ModuleCapabilities, VirtualTable, BestAccessPlanRequest, BestAccessPlanResult, SchemaChangeInfo, TagChangeInfo, Row, Schema, MappingAdvertisement, LensDeploymentSnapshot, VtabConcurrencyMode, VirtualTableConnection, BackingHost, ContentStore, EffectiveRowSource, IssuerRowSources, DatabaseInternal, CatalogObjectKind, ViewSchema, ModuleRowCount, ModuleCostProfile, RestorableRowStates } from '@quereus/quereus';
 import { describeAlterColumn, rolledBackRowsWouldViolate, MemoryTableModule, PhysicalType, QuereusError, StatusCode } from '@quereus/quereus';
 import type { ConnectionOverlayState, IsolationModuleConfig, Predicate, UnderlyingTableState } from './isolation-types.js';
 import { IsolatedTable } from './isolated-table.js';
@@ -370,6 +370,12 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		if (underlyingAdvertisements) {
 			this.getMappingAdvertisements = (db, basisSchema) =>
 				underlyingAdvertisements.call(this.underlying, db, basisSchema);
+		}
+
+		const underlyingContentStore = this.underlying.getContentStore;
+		if (underlyingContentStore) {
+			this.getContentStore = (db, schemaName, tableName) =>
+				underlyingContentStore.call(this.underlying, db, schemaName, tableName);
 		}
 
 		const underlyingBeginBatch = this.underlying.beginSchemaBatch;
@@ -855,6 +861,23 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * presence mirrors the underlying's (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`).
 	 */
 	getMappingAdvertisements?: (db: Database, basisSchema: Schema) => readonly MappingAdvertisement[];
+
+	/**
+	 * Forwards the content-store capability to the underlying module.
+	 *
+	 * A table's content store keeps the content its reference columns name OUTSIDE the rows,
+	 * and `put` / `stat` / `read` take no engine lock and are not part of any transaction
+	 * (docs/module-content-store.md § Rules the design keeps, rule 4). So the per-connection
+	 * overlay of uncommitted rows has nothing to stage here and a straight delegate is correct:
+	 * a reference staged in the overlay is just text, and the bytes it names were stored before
+	 * the transaction opened.
+	 *
+	 * Assigned in the constructor only when the underlying implements it, so the wrapper's
+	 * presence mirrors the underlying's (see `WRAPPER_HOOK_POLICY` in `hook-policy.ts`) —
+	 * presence IS the capability, and `Table.getContentStore()` must answer `undefined` for a
+	 * wrapped module that keeps no content outside its rows.
+	 */
+	getContentStore?: (db: Database, schemaName: string, tableName: string) => ContentStore | undefined;
 
 	/**
 	 * Forwards APPLY SCHEMA's batch-begin signal to the underlying module.

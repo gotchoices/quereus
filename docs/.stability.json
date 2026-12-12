@@ -25,6 +25,7 @@
 		"docs/module-authoring-transactions.md": "Stable",
 		"docs/module-authoring.md": "Stable",
 		"docs/module-capabilities.md": "Stable",
+		"docs/module-content-store.md": "Experimental",
 		"docs/module-committed-reads.md": "Beta",
 		"docs/module-events.md": "Beta",
 		"docs/mv-backing-host.md": "Beta",

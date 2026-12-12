@@ -11,6 +11,17 @@ export type { RegisterCollationOptions } from './core/database.js';
 export type { DatabaseInternal, ExternalRowChange, IngestExternalChangesOptions, IngestExternalChangesResult } from './core/database-internal.js';
 export type { AssertionViolation } from './core/database-assertions.js';
 export type { BackingRowChange, MaintenanceOp, BackingHost, BackingScanRequest } from './vtab/backing-host.js';
+export type {
+	ContentStore,
+	ContentLocality,
+	ContentPutOptions,
+	ContentPutResult,
+	ContentStatOptions,
+	ContentStat,
+	ContentReadOptions,
+	ContentReadRange,
+} from './vtab/content-store.js';
+export { resolveContentReadRange, clipContentRange } from './vtab/content-store.js';
 export { Statement } from './core/statement.js';
 export { Table } from './core/table-handle.js';
 
@@ -19,7 +30,7 @@ export { StatusCode, SqlDataType } from './common/types.js';
 export type { SqlValue, JsonSqlValue, SqlParameters, StatementOptions, ExecOptions, Row, MaybePromise, RowOp, ConstraintType, UpdateResult, CompareFn } from './common/types.js';
 export { isUpdateOk, isConstraintViolation, isSqlValue } from './common/types.js';
 export { ConflictResolution, IndexConstraintOp, VTabConfig, FunctionFlags } from './common/constants.js';
-export { QuereusError, MisuseError, ConstraintError, AbortError, RelationNotFoundError, TransactionActiveError, throwIfAborted, isAbortError, unwrapError, formatErrorChain, getPrimaryError } from './common/errors.js';
+export { QuereusError, MisuseError, ConstraintError, AbortError, ContentCorruptError, RelationNotFoundError, TransactionActiveError, throwIfAborted, isAbortError, unwrapError, formatErrorChain, getPrimaryError } from './common/errors.js';
 export type { ErrorInfo } from './common/errors.js';
 
 // Virtual Table API
