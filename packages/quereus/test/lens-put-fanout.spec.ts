@@ -1512,6 +1512,94 @@ describe('lens decomposition put: INSERT fan-out (surrogate)', () => {
 });
 
 /**
+ * Surrogate decomposition whose anchor key default reads a **logical** column of the row
+ * it is keying: anchor `Profile_core(rid pk, uid)` + optional `Profile_bio(prid, bio)`,
+ * joined on the surrogate `rid`/`prid`. `rid`'s declared default resolves the parent id
+ * out of `Users_core` by the inserted `new.userId` — a logical name the anchor's own base
+ * table does not carry (it spells that column `uid`).
+ *
+ * `buildKeyDefault` builds this default against the envelope's supplied-logical-column
+ * scope, which is the only vocabulary it resolves in. Every other DML path builds the same
+ * column's default against the member base table's own columns, so until the build was
+ * gated on whether a statement could substitute it, `rid`'s default was rebuilt — and threw
+ * `new.userId isn't a column` — on every INSERT and UPDATE reaching the anchor member,
+ * making it unwritable by either spelling.
+ */
+function logicalNameDefaultAd(): MappingAdvertisement {
+	return {
+		id: 'Profile_core',
+		logicalTable: 'Profile',
+		role: 'primary-storage',
+		storage: {
+			anchorRelationId: 'Profile_core',
+			members: [
+				{ relationId: 'Profile_core', relation: { schema: 'main', table: 'Profile_core' }, presence: 'mandatory', columns: [colMap('userId', 'uid')] },
+				{ relationId: 'Profile_bio', relation: { schema: 'main', table: 'Profile_bio' }, presence: 'optional', columns: [colMap('bio', 'bio')] },
+			],
+			sharedKey: {
+				kind: 'surrogate',
+				keyColumnsByRelation: keyMap(['Profile_core', ['rid']], ['Profile_bio', ['prid']]),
+			},
+		},
+	};
+}
+
+async function setupLogicalNameDefault(db: Database): Promise<void> {
+	const mod = new AdvertisingModule();
+	mod.ads = [logicalNameDefaultAd()];
+	db.registerModule('profmod', mod);
+	// Parent the surrogate is resolved from; an ordinary table, not part of the decomposition.
+	await db.exec('create table Users_core (rid integer primary key, uid integer)');
+	await db.exec('insert into Users_core values (900, 1), (901, 2)');
+	await db.exec(`create table Profile_core (
+		rid integer not null primary key default (select h.rid from Users_core as h where h.uid = new.userId),
+		uid integer
+	) using profmod`);
+	await db.exec('create table Profile_bio (prid integer primary key, bio text) using profmod');
+	await db.exec('declare logical schema x { table Profile { userId integer primary key, bio text } }');
+	await db.exec('apply schema x');
+}
+
+describe('lens decomposition put: anchor key default written in logical column names', () => {
+	it('sources the surrogate at insert time and leaves it alone on update, by either spelling', async () => {
+		const db = new Database();
+		try {
+			await setupLogicalNameDefault(db);
+
+			// INSERT through the lens: the default resolves `new.userId` in the envelope's
+			// logical-name scope, so the surrogate is the parent id for uid 1 (900), threaded
+			// across both members.
+			await db.exec("insert into x.Profile (userId, bio) values (1, 'a-bio')");
+			expect(await rows(db, 'select rid, uid from main.Profile_core')).to.deep.equal([{ rid: 900, uid: 1 }]);
+			expect(await rows(db, 'select prid, bio from main.Profile_bio')).to.deep.equal([{ prid: 900, bio: 'a-bio' }]);
+
+			// UPDATE through the lens: routes to the anchor member, which rebuilt `rid`'s default
+			// in the base-table vocabulary and failed to plan. It now plans — and lands IN PLACE:
+			// the surrogate is an insert-time value source and is never re-derived, so `rid` stays
+			// 900 even though the formula would now produce 901.
+			await db.exec('update x.Profile set userId = 2 where userId = 1');
+			expect(await rows(db, 'select rid, uid from main.Profile_core')).to.deep.equal([{ rid: 900, uid: 2 }]);
+
+			// PutGet: the logical table reads back what was written.
+			expect(await rows(db, 'select * from x.Profile')).to.deep.equal([{ userId: 2, bio: 'a-bio' }]);
+
+			// The non-lens spelling of the same plan-time failure — a direct UPDATE of the member
+			// relation — plans too.
+			await db.exec('update main.Profile_core set uid = 3 where uid = 2');
+			expect(await rows(db, 'select rid, uid from main.Profile_core')).to.deep.equal([{ rid: 900, uid: 3 }]);
+
+			// So does a direct INSERT supplying every column, which needs no default at all.
+			await db.exec('insert into main.Profile_core (rid, uid) values (901, 2)');
+			expect(await rows(db, 'select rid, uid from main.Profile_core order by rid')).to.deep.equal([
+				{ rid: 900, uid: 3 }, { rid: 901, uid: 2 },
+			]);
+		} finally {
+			await db.close();
+		}
+	});
+});
+
+/**
  * Singleton (`primary key ()`): two value-carrying members joined on `1 = 1`, no
  * key to thread. Inserts are unconditional over the empty key.
  */
@@ -3558,3 +3646,4 @@ describe('lens decomposition put: anchor-resolvable upsert under a NULL stitch k
 		}
 	});
 });
+

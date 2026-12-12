@@ -493,6 +493,13 @@ function buildUpsertUpdateValidation(
 	lensRouted: boolean,
 	/** The statement's one read of `foreign_keys` (see `DmlExecutorNode.foreignKeysCheckedAtBuild`). */
 	foreignKeysChecked: boolean,
+	/**
+	 * The statement's OR clause, for the NOT NULL DEFAULT gate. The parser rejects
+	 * `insert or … on conflict …`, so an authored upsert always passes `undefined` here and
+	 * its defaults build iff the COLUMN declares REPLACE; a synthesized member insert
+	 * carrying a `do update` arm passes the fan-out's forced ABORT, which builds none.
+	 */
+	stmtOnConflict: ConflictResolution | undefined,
 ): UpsertUpdateValidation {
 	const tableSchema = tableReference.tableSchema;
 
@@ -550,7 +557,7 @@ function buildUpsertUpdateValidation(
 	}
 
 	const notNullDefaults = buildNotNullDefaults(
-		schemaAuthoredCtx, tableSchema, newAttributes, contextAttributes
+		schemaAuthoredCtx, tableSchema, newAttributes, stmtOnConflict, contextAttributes
 	);
 
 	return { checks, flatRowDescriptor, notNullDefaults };
@@ -1036,10 +1043,11 @@ export function buildInsertStmt(
 	}
 	rejectConflictClauseForCommitOnlyChecks(constraintChecks, stmt.onConflict, stmt.loc);
 
-	// Pre-build DEFAULT evaluators for NOT NULL columns. Used by REPLACE to
-	// substitute the default when the user supplied NULL.
+	// Pre-build DEFAULT evaluators for the NOT NULL columns REPLACE could substitute.
+	// `stmt.onConflict` is the same action threaded onto the ConstraintCheckNode below, so
+	// the planner's gate and the runtime's decision read one value.
 	const notNullDefaults = stmt.skipRowChecks ? [] : buildNotNullDefaults(
-		schemaAuthoredCtx, tableReference.tableSchema, newAttributes, contextAttributes, defaultRowContextScope
+		schemaAuthoredCtx, tableReference.tableSchema, newAttributes, stmt.onConflict, contextAttributes, defaultRowContextScope
 	);
 
 	const insertNode = new InsertNode(
@@ -1089,7 +1097,7 @@ export function buildInsertStmt(
 	// exactly what buildUpdateStmt would build for the equivalent plain UPDATE, so the
 	// two spellings of the same write are refused (or accepted) identically.
 	const upsertUpdateValidation = upsertClausePlans?.some(clause => clause.action === 'update')
-		? buildUpsertUpdateValidation(ctx, schemaAuthoredCtx, tableReference, contextAttributes, lensRouted, foreignKeysChecked)
+		? buildUpsertUpdateValidation(ctx, schemaAuthoredCtx, tableReference, contextAttributes, lensRouted, foreignKeysChecked, stmt.onConflict)
 		: undefined;
 
 	// Add DML executor node to perform the actual database insert operations

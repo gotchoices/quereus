@@ -985,6 +985,17 @@ type RoutedAssignment =
  */
 function routeAssignment(view: MutableViewLike, shape: DecompShape, declaredNames: ReadonlyMap<string, string>, asg: AST.UpdateStmt['assignments'][number], canCapture: boolean): RoutedAssignment {
 	const logical = asg.column.toLowerCase();
+	// NOTE: accepted tradeoff — a surrogate shared key is sourced from the anchor key column's
+	// declared `default`, and that default is an INSERT-time value source only: an UPDATE never
+	// re-derives it. So a write that changes a column the default READS (routed below to the
+	// member that carries it) lands in place and leaves the stored surrogate as it was; the row is
+	// not moved to the key the formula would now produce. Re-deriving on UPDATE would make the
+	// column behave like a generated column, would depend on whether the write arrived through the
+	// lens or directly at the basis, and would need statement-wide all-deletes-before-all-inserts
+	// ordering the fan-out does not have. A module that needs the stored surrogate to keep tracking
+	// its formula declares that itself: a CHECK on the member relation, or `StorageShape.rowRelation`
+	// (where such a write is ordinary DML on one table). The move is parked with its evidence as
+	// `feat-decomposition-update-moves-a-row-to-a-rederived-surrogate` — do not re-argue it here.
 	if (isSharedKeyColumn(shape, logical)) {
 		raiseMutationDiagnostic({
 			reason: 'unsupported-decomposition-update',

@@ -48,12 +48,17 @@ describe('DML side-expression exposure to the optimizer', () => {
 		db = new Database();
 		await db.exec('create table src (id integer primary key, v integer)');
 		await db.exec("insert into src values (1, 10), (2, 20)");
+		// `w`'s `on conflict replace` is load-bearing, not decoration: the planner only builds a
+		// NOT NULL column's DEFAULT when some statement could substitute it, and the statements
+		// below carry no OR clause. Without the declared REPLACE the default child slot goes
+		// empty and the `one NOT NULL default` guards pass vacuously — which is exactly the
+		// unbounded-default-slice regression they exist to catch.
 		await db.exec(`
 			create table t (
 				id integer primary key,
 				email text unique,
 				tag text,
-				w integer not null default 0,
+				w integer not null on conflict replace default 0,
 				constraint chk check (w >= 0)
 			) with context (
 				who integer

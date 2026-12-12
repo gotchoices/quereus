@@ -323,9 +323,11 @@ export function buildUpdateStmt(
       || (onConflict === undefined && tableDeclaresReplaceConflict(tableReference.tableSchema)),
   });
 
-  // Pre-build DEFAULT evaluators for NOT NULL columns (used by REPLACE substitution).
+  // Pre-build DEFAULT evaluators for the NOT NULL columns REPLACE could substitute.
+  // `onConflict` is the same action threaded onto the DmlExecutorNode below, so the
+  // planner's gate and the runtime's decision read one value.
   const notNullDefaults = buildNotNullDefaults(
-    schemaAuthoredUpdateCtx, tableReference.tableSchema, newAttributes, contextAttributes
+    schemaAuthoredUpdateCtx, tableReference.tableSchema, newAttributes, onConflict, contextAttributes
   );
 
   if (stmt.returning && stmt.returning.length > 0) {

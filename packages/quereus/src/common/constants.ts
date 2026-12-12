@@ -65,3 +65,20 @@ export enum ChangesetOperation {
 	INSERT = 18,
 	UPDATE = 23,
 }
+
+/**
+ * The effective conflict action for one failure: statement-level OR clause >
+ * per-constraint (or per-column) declared default > ABORT.
+ *
+ * Shared deliberately. The runtime decides a NOT NULL failure's action with it
+ * (`runtime/row-constraints.ts`), and the planner uses the same call to decide whether a
+ * NOT NULL column's DEFAULT could ever be substituted and therefore needs building
+ * (`planner/building/constraint-builder.ts`). Two copies of the rule could drift, and a
+ * planner that under-built would turn a legitimate REPLACE into a NOT NULL error.
+ */
+export function resolveConflictAction(
+	stmtOR: ConflictResolution | undefined,
+	constraintDefault: ConflictResolution | undefined,
+): ConflictResolution {
+	return stmtOR ?? constraintDefault ?? ConflictResolution.ABORT;
+}

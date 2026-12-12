@@ -1,6 +1,6 @@
 import type { PlanningContext } from '../planning-context.js';
 import type { TableSchema, RowConstraintSchema, ConstraintCheckCommitOnly } from '../../schema/table.js';
-import { ConflictResolution } from '../../common/constants.js';
+import { ConflictResolution, resolveConflictAction } from '../../common/constants.js';
 import { QuereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
 import { RowOpFlag, writeRowRelationCorrelation } from '../../schema/table.js';
@@ -257,11 +257,28 @@ export function buildConstraintChecks(
  * Error attribution for a NOT NULL violation is NOT decided here: it happens at
  * check time in `checkNotNullConstraints` by column index (the first NOT-NULL
  * column with a NULL effective value), so don't look for it in this builder.
+ *
+ * Only the columns whose default a statement could actually substitute are built — see
+ * `stmtOnConflict`. Building the rest cost nothing until a default was written in a
+ * vocabulary the member base table does not carry (a decomposition anchor's surrogate
+ * key default, spelled in the LOGICAL row's column names), at which point the build
+ * threw `new.<col> isn't a column` and took every INSERT and UPDATE of that table with
+ * it.
  */
 export function buildNotNullDefaults(
   ctx: PlanningContext,
   tableSchema: TableSchema,
   newAttributes: Attribute[],
+  /**
+   * The writing statement's OR clause (`insert or replace`), or `undefined` for a
+   * statement that carries none. With the column's own declared `on conflict` action it
+   * decides, exactly and per column, whether this default could ever be substituted —
+   * both inputs are static at plan time, and the statement's action reaches the runtime
+   * verbatim on the `ConstraintCheckNode` / `DmlExecutorNode`. Required, not defaulted:
+   * omitting it would silently narrow to the column-declared case and turn a legitimate
+   * `insert or replace` into a NOT NULL error.
+   */
+  stmtOnConflict: ConflictResolution | undefined,
   contextAttributes: ReadonlyArray<MutationContextAttribute> = [],
   /**
    * Parent scope for `new.<col>` resolution, threaded by a synthetic decomposition /
@@ -284,6 +301,10 @@ export function buildNotNullDefaults(
     if (!column.notNull) continue;
     const defaultExpr = column.defaultValue;
     if (!defaultExpr || typeof defaultExpr !== 'object' || !('type' in defaultExpr)) continue;
+    // Only REPLACE substitutes a DEFAULT for a supplied NULL (`checkNotNullConstraints`);
+    // every other action throws or skips without reading the list. Same precedence call the
+    // runtime makes, so a default this skips is one that could not have been reached.
+    if (resolveConflictAction(stmtOnConflict, column.defaultConflict) !== ConflictResolution.REPLACE) continue;
 
     const scope = new RegisteredScope(defaultRowContextScope ?? ctx.scope);
 
@@ -313,9 +334,15 @@ export function buildNotNullDefaults(
 
     const planningCtx = { ...ctx, scope };
     const defaultNode = buildExpression(planningCtx, defaultExpr as AST.Expression) as ScalarPlanNode;
-    // NOTE: built for every INSERT / UPDATE on the table, so a catalog-loaded NOT NULL default
-    // holding a write refuses even writes that supply the column; refusing loudly was preferred
-    // over a substitution path that could run the write. Revisit if such catalogs need a way out.
+    // NOTE: accepted tradeoff — this write-time backstop now runs only for a default the
+    // statement could actually substitute (the REPLACE gate above), so a catalog-loaded NOT NULL
+    // default holding a write no longer refuses every INSERT / UPDATE of the table — only the ones
+    // that could evaluate it. Nothing becomes runnable: a skipped default is never evaluated, and
+    // the declaration-time gate plus the row-expansion build (`buildInsertStmt`) are unchanged;
+    // only the loudness narrows. Narrowing was weighed against keeping the louder refusal and
+    // chosen, because the unconditional build made a decomposition anchor's surrogate key default
+    // unwritable by any direct INSERT or UPDATE. Revisit if a catalog's stored body-write needs to
+    // be refused at write time for a non-REPLACE statement too.
     rejectColumnBodyWrites(defaultNode, { kind: 'default', column: column.name, table: tableSchema.name });
     result.push({ columnIndex, defaultExpr: defaultExpr as AST.Expression, defaultNode });
   }

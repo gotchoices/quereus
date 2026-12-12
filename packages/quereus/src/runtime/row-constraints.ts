@@ -5,7 +5,7 @@ import { ConstraintError, constraintErrorForAction } from '../common/errors.js';
 import type { RowConstraintSchema, TableSchema } from '../schema/table.js';
 import type { RowDescriptor } from '../planner/nodes/plan-node.js';
 import { RowOpFlag } from '../schema/table.js';
-import { ConflictResolution } from '../common/constants.js';
+import { ConflictResolution, resolveConflictAction } from '../common/constants.js';
 import { expressionToString } from '../emit/ast-stringify.js';
 import { isTruthy } from '../util/comparison.js';
 import { referencedKeyValueChanged } from './fk-column-match.js';
@@ -117,18 +117,6 @@ function constraintFailed(metadata: ConstraintMetadataEntry, result: SqlValue): 
 	return metadata.messageValued
 		? result !== null && result !== undefined
 		: result !== null && !isTruthy(result);
-}
-
-/**
- * Resolve the effective conflict action for a single failure.
- *
- * Precedence: statement-level OR clause > per-constraint default > ABORT.
- */
-function pickAction(
-	stmtOR: ConflictResolution | undefined,
-	constraintDefault: ConflictResolution | undefined,
-): ConflictResolution {
-	return stmtOR ?? constraintDefault ?? ConflictResolution.ABORT;
 }
 
 /**
@@ -250,7 +238,7 @@ async function checkNotNullConstraints(
 		const value = (mutableRow ?? flatRow)[newValueIndex];
 		if (value !== null && value !== undefined) continue;
 
-		const action = pickAction(stmtOR, column.defaultConflict);
+		const action = resolveConflictAction(stmtOR, column.defaultConflict);
 		const message = `NOT NULL constraint failed: ${tableSchema.name}.${column.name}`;
 
 		if (action === ConflictResolution.IGNORE) {
@@ -365,7 +353,7 @@ async function checkCheckConstraints(
 		// check reading OTHER relations, which already hold their final state. A commit-only
 		// check reads the relation this write lands in: at row time it cannot see the row
 		// and would pass a violation, so it stays deferred whatever the action.
-		const effectiveAction = pickAction(stmtOR, metadata.schema.defaultConflict);
+		const effectiveAction = resolveConflictAction(stmtOR, metadata.schema.defaultConflict);
 		const mustEvaluateNow = effectiveAction !== ConflictResolution.ABORT;
 
 		if (metadata.shouldDefer && (metadata.commitOnly || !mustEvaluateNow)) {
