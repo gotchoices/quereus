@@ -66,8 +66,8 @@ const free = () => { /* nothing */ };
  * duration floors and the `maxBatch` ceiling exist for.
  *
  * Tests that pin the loops against REAL elapsed time (that warmup honours a duration
- * target, that the timed loop respects its wall-clock ceiling) keep reading the real
- * clock — reading a real clock is the behaviour under test there. */
+ * target, that the timed loop respects its wall-clock ceiling) pass no clock, because
+ * reading the real one is the behaviour under test there. */
 function virtual(perCallMs: number): { now: () => number; fn: () => void } {
 	let clock = 0;
 	return { now: () => clock, fn: () => { clock += perCallMs; } };
@@ -249,9 +249,17 @@ describe('bench/lib/calibrate.mjs', () => {
 			expect(calls).to.equal(FAST.warmupTargetMs / perCall);
 			expect(calls).to.be.greaterThan(FAST.minWarmup);
 			expect(calls).to.be.lessThan(FAST.maxWarmup);
+		});
 
-			// The default clock is the real one. Against it only a floor on elapsed is safe:
-			// load lengthens a real 5 ms window and cannot shorten it.
+		it('honours the duration target against the real clock it defaults to', async () => {
+			// The same claim as above, but on the default clock, which the test above cannot
+			// reach because it passes one. Only a floor on elapsed is safe here: load
+			// lengthens a real 5 ms window and cannot shorten it.
+			//
+			// NOTE: the one way load could not defeat this floor is `maxWarmup` ending the
+			// loop before the target — measured at 96 ms for 1e6 awaited no-op calls, 19x the
+			// 5 ms target. If `maxWarmup` is ever lowered (CALIBRATION warns against it) or
+			// FAST overrides it, this test fails for a reason unrelated to its name.
 			const start = performance.now();
 			await warmUp(free, FAST);
 			expect(performance.now() - start).to.be.greaterThanOrEqual(FAST.warmupTargetMs);
