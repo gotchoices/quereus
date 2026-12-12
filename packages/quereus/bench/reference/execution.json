@@ -1,12 +1,12 @@
 {
 	"suite": "execution",
 	"accepted": {
-		"by": "Nathan Allan <nate@digithought.com>",
-		"commit": "df663de68",
-		"date": "2026-11-01T11:26:19.946Z",
+		"by": "n8allan <3095770+n8allan@users.noreply.github.com>",
+		"commit": "0642a6c43",
+		"date": "2026-12-12T09:20:21.587Z",
 		"node": "v24.2.0",
 		"platform": "win32",
-		"reason": "unknown-size-join-scans-instead-of-seeking: never-analyzed right_t is now priced at the 1000-row no-statistics default instead of a flat 100, so the hash join builds on the filtered left range seek (est. 250, real 100) and probes the 1000-row scan; same instructions and row counts, emission order swapped"
+		"reason": "join reordering now caps a swapped join with a Project that restores the written column order (bug-join-reordering-permutes-select-star-columns); join-1kx1k gains one 1000-row Project under its select list, rows read unchanged"
 	},
 	"benchmarks": {
 		"correlated-subquery": {
@@ -1354,30 +1354,67 @@
 					},
 					{
 						"executions": 1,
-						"in": 3,
+						"in": 0,
 						"key": "r#6",
+						"out": 1
+					},
+					{
+						"executions": 1,
+						"in": 0,
+						"key": "r#7",
+						"out": 1
+					},
+					{
+						"executions": 1,
+						"in": 0,
+						"key": "r#8",
+						"out": 1
+					},
+					{
+						"executions": 1,
+						"in": 6,
+						"key": "r#9",
+						"nodeType": "Project",
+						"out": 1000
+					},
+					{
+						"executions": 1,
+						"in": 0,
+						"key": "r#10",
+						"out": 1
+					},
+					{
+						"executions": 1,
+						"in": 0,
+						"key": "r#11",
+						"out": 1
+					},
+					{
+						"executions": 1,
+						"in": 3,
+						"key": "r#12",
 						"nodeType": "Project",
 						"out": 1000
 					},
 					{
 						"executions": 1,
 						"in": 1,
-						"key": "r#7",
+						"key": "r#13",
 						"nodeType": "Block",
 						"out": 1000
 					}
 				],
 				"plan": {
-					"nodeCount": 12,
+					"nodeCount": 18,
 					"nodeTypes": {
 						"Alias": 2,
 						"Block": 1,
-						"ColumnReference": 2,
+						"ColumnReference": 7,
 						"HashJoin": 1,
 						"IndexScan": 1,
 						"IndexSeek": 1,
 						"Literal": 1,
-						"Project": 1,
+						"Project": 2,
 						"TableReference": 2
 					}
 				},
@@ -1394,9 +1431,9 @@
 					}
 				},
 				"totals": {
-					"instructionExecutions": 8,
+					"instructionExecutions": 14,
 					"queryCalls": 2,
-					"rowsOut": 4103,
+					"rowsOut": 5108,
 					"rowsScanned": 1100,
 					"updateCalls": 0
 				}
@@ -1449,30 +1486,67 @@
 						},
 						{
 							"executions": 1,
-							"in": 3,
+							"in": 0,
 							"key": "r#6",
+							"out": 1
+						},
+						{
+							"executions": 1,
+							"in": 0,
+							"key": "r#7",
+							"out": 1
+						},
+						{
+							"executions": 1,
+							"in": 0,
+							"key": "r#8",
+							"out": 1
+						},
+						{
+							"executions": 1,
+							"in": 6,
+							"key": "r#9",
+							"nodeType": "Project",
+							"out": 1000
+						},
+						{
+							"executions": 1,
+							"in": 0,
+							"key": "r#10",
+							"out": 1
+						},
+						{
+							"executions": 1,
+							"in": 0,
+							"key": "r#11",
+							"out": 1
+						},
+						{
+							"executions": 1,
+							"in": 3,
+							"key": "r#12",
 							"nodeType": "Project",
 							"out": 1000
 						},
 						{
 							"executions": 1,
 							"in": 1,
-							"key": "r#7",
+							"key": "r#13",
 							"nodeType": "Block",
 							"out": 1000
 						}
 					],
 					"plan": {
-						"nodeCount": 12,
+						"nodeCount": 18,
 						"nodeTypes": {
 							"Alias": 2,
 							"Block": 1,
-							"ColumnReference": 2,
+							"ColumnReference": 7,
 							"HashJoin": 1,
 							"IndexScan": 1,
 							"IndexSeek": 1,
 							"Literal": 1,
-							"Project": 1,
+							"Project": 2,
 							"TableReference": 2
 						}
 					},
@@ -1489,9 +1563,9 @@
 						}
 					},
 					"totals": {
-						"instructionExecutions": 8,
+						"instructionExecutions": 14,
 						"queryCalls": 2,
-						"rowsOut": 4103,
+						"rowsOut": 5108,
 						"rowsScanned": 1100,
 						"updateCalls": 0
 					}
