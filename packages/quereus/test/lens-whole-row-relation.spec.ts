@@ -48,13 +48,15 @@ interface DeployOptions {
 	readonly pre?: readonly string[];
 	/** Statements run after the deploy — seed rows, a child table. */
 	readonly post?: readonly string[];
+	/** Body of the `declare lens` block (default empty, so every table takes its default body). */
+	readonly lens?: string;
 }
 
 /**
  * Registers `mod` as `wrm`, builds the basis, and deploys logical schema `app` over
- * `main` with an empty lens declaration, so every logical table takes its default
- * body. A test that expects the deploy itself to fail wraps this in
- * {@link expectThrows}.
+ * `main` with the lens body {@link DeployOptions.lens} — empty by default, so every
+ * logical table takes its default body. A test that expects the deploy itself to fail
+ * wraps this in {@link expectThrows}.
  */
 async function deploy(db: Database, mod: WholeRowMemberModule, opts: DeployOptions = {}): Promise<void> {
 	db.registerModule('wrm', mod);
@@ -63,7 +65,7 @@ async function deploy(db: Database, mod: WholeRowMemberModule, opts: DeployOptio
 	for (const sql of opts.pre ?? []) await db.exec(sql);
 	for (const sql of opts.members ?? MEMBERS_T) await db.exec(sql);
 	await db.exec(`declare logical schema app { ${opts.logical ?? LOGICAL_T} }`);
-	await db.exec('declare lens for app over main { }');
+	await db.exec(`declare lens for app over main { ${opts.lens ?? ''} }`);
 	await db.exec('apply schema app');
 	for (const sql of opts.post ?? []) await db.exec(sql);
 }
@@ -484,6 +486,57 @@ describe('lens whole-row relation: logical rules and logical foreign keys', () =
 			}
 		});
 	}
+});
+
+describe('lens whole-row relation: a sparse override over the relation', () => {
+	const WHOLE_LW = 'create table t (id integer primary key, v integer, w integer null)';
+	const LOGICAL_LW = 'table t { id integer primary key, v integer, w integer null, constraint lw check (w < 1000) }';
+
+	it('refuses a sparse override that joins the relation to a member', async () => {
+		// The one branch of the new condition no other case reaches: the field is set, but
+		// not every introspectable source is the relation. An implementation that asked
+		// "is SOME source the relation" would accept this.
+		const db = new Database();
+		try {
+			await expectThrows(
+				() => deploy(db, new WholeRowMemberModule(), {
+					whole: WHOLE_LW,
+					logical: LOGICAL_LW,
+					lens: 'view t as select r.id, r.v from main.t r join main.t__col_w m on m.id = r.id',
+				}),
+				/references basis relation 'main\.t', which is not part of the advertised decomposition/,
+			);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('deploys a sparse override over the relation, gap-fills from it, and enforces the logical rule', async () => {
+		const db = new Database();
+		try {
+			await deploy(db, new WholeRowMemberModule(), {
+				whole: WHOLE_LW,
+				logical: LOGICAL_LW,
+				lens: 'view t as select id, v from main.t',
+				post: ['insert into main.t values (1, 10, 20)'],
+			});
+
+			expect(await rows(db, "select logical_column, source from quereus_effective_lens('app', 't') order by logical_column"))
+				.to.deep.equal([
+					{ logical_column: 'id', source: 'override' },
+					{ logical_column: 'v', source: 'override' },
+					{ logical_column: 'w', source: 'default' },
+				]);
+			expect(await tRows(db, 'app.t')).to.deep.equal([{ id: 1, v: 10, w: 20 }]);
+
+			await expectThrows(
+				() => db.exec('insert into app.t (id, v, w) values (2, 1, 5000)'),
+				/CHECK constraint failed: lens:lw/,
+			);
+		} finally {
+			await db.close();
+		}
+	});
 });
 
 describe('lens whole-row relation: deploy parity with a table stored whole', () => {

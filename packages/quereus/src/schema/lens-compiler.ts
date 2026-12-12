@@ -140,13 +140,15 @@ export function deployLogicalSchema(
 			effectiveColumns = merged.effectiveColumns;
 			// Override ⊕ advertisement composition (docs/lens-default-mapper.md § Override composition with an advertisement):
 			// a *sparse* override (one that relies on gap-fill) must not re-anchor or
-			// reference relations outside the advertised decomposition. A *full*
+			// reference relations outside the advertised decomposition — except when
+			// its FROM is entirely the advertisement's whole-row relation, which holds
+			// the decomposition's own rows and so is not a re-anchor. A *full*
 			// hand-authored override (no gap-fill) bypasses the advertisement and is
 			// not conflict-checked. Gap-fill *execution* from the advertisement lands
 			// in `lens-multi-source-decomposition`; this ticket validates the conflict.
 			if (advertisement && provenance.some(p => p.source === 'default')) {
 				validateOverrideAdvertisementConflict(
-					advertisement, override, basis.schemaName, schemaManager, logicalSchemaName, logicalTable.name,
+					advertisement, override, basis, db, logicalSchemaName, logicalTable.name,
 				);
 			}
 		} else if (rowRelation) {
@@ -2298,22 +2300,30 @@ function annotateProvenanceWithAdvertisement(
  * otherwise the developer is silently re-anchoring and must instead author a full
  * hand-authored body (which bypasses the advertisement entirely). Opaque sources
  * (subquery / function) are not introspectable and do not trip the check.
+ *
+ * One exception: a FROM made up entirely of the advertisement's whole-row relation
+ * ({@link StorageShape.rowRelation}) is not a re-anchor — that relation holds the
+ * decomposition's own rows with every mapped column under its logical name, so
+ * gap-fill by name from it is complete and reading or writing it is reading or
+ * writing the decomposition. See docs/lens-default-mapper.md § Override
+ * composition with an advertisement.
  */
 function validateOverrideAdvertisementConflict(
 	ad: MappingAdvertisement,
 	override: AST.LensOverride,
-	basisSchemaName: string,
-	schemaManager: SchemaManager,
+	basis: { schema: Schema; schemaName: string },
+	db: Database,
 	logicalSchemaName: string,
 	logicalName: string,
 ): void {
 	const storage = ad.storage;
 	if (!storage) return;
-	const memberRelations = new Set(
-		storage.members.map(m => basisRelKey(m.relation.schema, m.relation.table, basisSchemaName)),
-	);
 	const { sources } = collectOverrideSources(
-		override.select.from, basisSchemaName, schemaManager, collectCteNames(override.select),
+		override.select.from, basis.schemaName, db.schemaManager, collectCteNames(override.select),
+	);
+	if (readsOnlyRowRelation(sources, storage, basis, db)) return;
+	const memberRelations = new Set(
+		storage.members.map(m => basisRelKey(m.relation.schema, m.relation.table, basis.schemaName)),
 	);
 	for (const src of sources) {
 		if (!memberRelations.has(sourceRelKey(src))) {
@@ -2323,5 +2333,24 @@ function validateOverrideAdvertisementConflict(
 			);
 		}
 	}
+}
+
+/**
+ * Whether every introspectable FROM source of an override is the advertisement's
+ * whole-row relation. Identity is decided the way `validateRowRelation` decides
+ * "the whole-row relation is not a member": resolve the reference and compare
+ * {@link qualifiedTableName} of the two resolved tables. An unresolved reference
+ * answers false, which leaves the ordinary refusal loop to run.
+ */
+function readsOnlyRowRelation(
+	sources: ReadonlyArray<OverrideSource>,
+	storage: StorageShape,
+	basis: { schema: Schema; schemaName: string },
+	db: Database,
+): boolean {
+	const rowTable = storage.rowRelation && resolveBasisRelation(db, storage.rowRelation, basis);
+	if (!rowTable) return false;
+	const rowKey = qualifiedTableName(rowTable);
+	return sources.every(src => qualifiedTableName(src.table) === rowKey);
 }
 

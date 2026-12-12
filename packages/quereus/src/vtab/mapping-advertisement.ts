@@ -93,6 +93,14 @@ export interface StorageShape {
 	 * buys, and what introspection then reports, is
 	 * docs/lens-default-mapper.md § The whole-row relation; read it before setting this.
 	 *
+	 * It also changes one thing for an override: a `view T as ...` override that
+	 * covers only some logical columns and whose FROM tables are all this relation is
+	 * accepted, and its uncovered columns are read from the relation's same-named
+	 * columns. Without the field such an override is refused as a re-anchor, because
+	 * the engine cannot tell this table from an unrelated basis table that merely
+	 * shares the logical table's name. Every other override — full, or sparse over any
+	 * other FROM — composes with the advertisement as if the field were unset.
+	 *
 	 * Read only from the logical table's single `primary-storage` advertisement. A
 	 * `rowRelation` on an `auxiliary-access` advertisement is neither validated nor
 	 * used — that role describes a read-path structure the planner may choose or
