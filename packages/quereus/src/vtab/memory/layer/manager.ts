@@ -35,6 +35,7 @@ import type { EffectiveRowSource, IssuerRowSources } from '../../module.js';
 import { describeAddForeignKey, distinctRestorableRows, judgeRestorableStates, type RestorableRows, type RestorableRowStates } from '../../rollback-states.js';
 import { convertRowAtIndex, mapRows, mapRowsAsync, type RowMapper } from './row-convert.js';
 import { buildAlterColumnPlan, describeAlterColumn, planColumnAttributeChange, type AlterColumnChange, type AlterColumnPlan, type EffectiveRows, type RestorableState } from './alter-column.js';
+import { firstLayerVisibleDifference } from './schema-congruence.js';
 
 let tableManagerCounter = 0;
 const logger = createMemoryTableLoggers('layer:manager');
@@ -665,6 +666,11 @@ export class MemoryTableManager {
 				// Database runs one transaction at a time. If sibling connections ever hold
 				// concurrent pending layers over one manager, compare column shape here
 				// rather than schema-object identity.
+				// A CATALOG-ONLY write (a tag edit, a rename-rewritten foreign-key target) moves
+				// `tableSchema` the same way and can land while any connection holds open work,
+				// which is why `adoptRegisteredSchema` re-points every reachable layer that held
+				// the previous object — including a sibling's — rather than one chain. So this
+				// arm no longer follows from one of those.
 				if (pendingLayer.getSchema() !== this.tableSchema) {
 					connection.pendingTransactionLayer = null;
 					connection.clearSavepoints();
@@ -1609,6 +1615,87 @@ export class MemoryTableManager {
 		// No emit here (or in any other ALTER-arm manager method): the module-level
 		// `alterTable`/`renameTable` raises the statement's ONE schema event, gated on the
 		// engine-set `change.ddl` — so a wrapper-driven manager call announces nothing.
+	}
+
+	/**
+	 * Replaces this manager's copy of the table with the record the engine's catalog now
+	 * holds, so the next `alterTable` answer is built from current state rather than from a
+	 * copy that catalog-only writes have left behind.
+	 *
+	 * Between structural changes the registered record is the authority (docs/module-authoring-schema-changes.md
+	 * § The registered record is the authority). The engine registers an `alterTable` answer
+	 * verbatim apart from constraint-verification state, so without this every tag, every
+	 * foreign-key target a rename rewrote, every `ANALYZE` measurement and every derivation
+	 * attached since the last structural change is overwritten by the stale copy. Driven by
+	 * {@link import('../module.js').MemoryTableModule}'s catalog subscription.
+	 *
+	 * **A pure pointer swap.** No `MemoryIndex`, no BTree, no row moves — see
+	 * {@link TransactionLayer.adoptCatalogState} for why rebuilding here corrupts a published
+	 * committed head. That is sound only for a record whose layer-visible shape matches this
+	 * manager's, which {@link firstLayerVisibleDifference} decides; an incongruent record is
+	 * declined with a warning and the table keeps its pre-adoption behaviour. Congruence also
+	 * guarantees the primary-key functions are unchanged, so neither
+	 * {@link initializePrimaryKeyFunctions} nor `BaseLayer.updateSchema` runs.
+	 *
+	 * Never throws for a congruent record: the caller is a `SchemaChangeNotifier` listener,
+	 * and `notifyChange` reduces a listener's throw to a log line.
+	 *
+	 * @returns true when the record was adopted (or was already this manager's copy).
+	 */
+	public adoptRegisteredSchema(record: TableSchema): boolean {
+		if (record === this.tableSchema) return true;
+
+		const difference = firstLayerVisibleDifference(this.tableSchema, record);
+		if (difference !== undefined) {
+			logger.warn('Adopt Registered Schema', this._tableName,
+				`Declining the catalog's record: it differs from this table's own schema in state the storage layers read (${difference}). Catalog-only changes to this table will not survive the next ALTER.`,
+				{ schemaName: this.schemaName });
+			return false;
+		}
+
+		const previous = this.tableSchema;
+		this.baseLayer.tableSchema = record;
+		this.tableSchema = record;
+		this.adoptCatalogStateOnLayers(previous, record);
+		return true;
+	}
+
+	/**
+	 * Hands `record` to every {@link TransactionLayer} this manager can reach that still holds
+	 * `previous` — the committed chain above the base, each known connection's read/pending
+	 * chain, and each connection's savepoint stack.
+	 *
+	 * Wider than {@link openTransactionLayersOldestFirst} (the DDL connection's own chain)
+	 * because a catalog-only write is not a DDL statement: it can land while any connection
+	 * holds open work, and `commitTransaction` compares schema objects by IDENTITY in two
+	 * places — the snapshot-wrap check and the sibling-rebase check — so a layer left on
+	 * `previous` would fail one of them.
+	 *
+	 * The `previous` guard is load-bearing in the other direction: those same identity checks
+	 * REFUSE a layer that "carries an out-of-date schema", which is how a stale snapshot is
+	 * kept out of the committed chain. A layer already off `previous` is such a stale layer,
+	 * and re-pointing it would launder it into acceptance.
+	 */
+	private adoptCatalogStateOnLayers(previous: TableSchema, record: TableSchema): void {
+		for (const layer of this.reachableTransactionLayers()) {
+			if (layer.getSchema() === previous) layer.adoptCatalogState(record);
+		}
+	}
+
+	/** Every {@link TransactionLayer} above the base that this manager can reach, deduplicated. */
+	private reachableTransactionLayers(): Set<TransactionLayer> {
+		const found = new Set<TransactionLayer>();
+		const collectChain = (from: Layer | null): void => {
+			for (let cur = from; cur && cur !== this.baseLayer; cur = cur.getParent()) {
+				if (cur instanceof TransactionLayer) found.add(cur);
+			}
+		};
+		collectChain(this._currentCommittedLayer);
+		for (const connection of this.knownConnections()) {
+			collectChain(connection.pendingTransactionLayer ?? connection.readLayer);
+			for (const layer of connection.savepointLayers()) collectChain(layer);
+		}
+		return found;
 	}
 
 	/**

@@ -297,6 +297,28 @@ export class TransactionLayer implements Layer {
 	}
 
 	/**
+	 * Points this layer at a schema object that differs from its current one ONLY in state
+	 * the layers never read — tags, foreign-key targets, statistics, a derivation — and
+	 * rebuilds nothing.
+	 *
+	 * This is the layer half of {@link import('./manager.js').MemoryTableManager.adoptRegisteredSchema},
+	 * whose caller has already proved congruence with `firstLayerVisibleDifference`. It is
+	 * deliberately NOT {@link adoptSchema}: that method treats an `IndexSchema` object it
+	 * does not already hold as re-keyed and rebuilds the layer's `MemoryIndex` over its
+	 * parent's tree, and a catalog-only write arrives carrying fresh `IndexSchema` objects
+	 * with identical content. Over a published committed head — whose parent is the base
+	 * "in name only", so its inherited rows live in structures copied at fork time — that
+	 * rebuild drops the head's inherited rows from every secondary index, leaving primary-key
+	 * scans correct while index scans and lookups silently lose rows.
+	 *
+	 * Unlike `adoptSchema` this needs no oldest-first ordering: nothing is built over a
+	 * parent's structures.
+	 */
+	public adoptCatalogState(newSchema: TableSchema): void {
+		this.tableSchemaAtCreation = newSchema;
+	}
+
+	/**
 	 * Adopts a schema change that re-keys the PRIMARY KEY — `alter column … set collate` on a
 	 * PK column — applied while THIS layer's transaction is still open. Rebuilds
 	 * {@link pkFunctions}, the primary tree, and every secondary index (each of which derives

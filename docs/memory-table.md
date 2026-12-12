@@ -634,6 +634,52 @@ The snapshot-wrap refusal is also now logged at warning level (`commitTransactio
 schema, table and connection, so a future arm that forgets to adopt shows up in a log rather than
 as silently vanished rows.
 
+**Catalog-only writes are adopted, not rebuilt.** Some changes the engine makes to a table never
+reach a module at all: a tag edit on the table, a column, a named constraint or an index; a foreign
+key's target rewritten because the table or column it references was renamed; `ANALYZE`
+measurements; a derivation attached or detached. Because the engine registers an `alterTable`
+answer verbatim, and every arm here builds its answer by spreading `manager.tableSchema`, a manager
+whose copy predates such a write puts the pre-write state back on the next structural ALTER — which
+for a rewritten foreign-key target means every write to the referring table then fails, valid or
+not. So `MemoryTableModule` subscribes once per `Database` (`ensureCatalogSubscription`, called from
+`create` and `connect` — the module the `Database` constructor registers never gets `onRegister`)
+and, on `table_modified` and the three `materialized_view_*` events, hands
+`MemoryTableManager.adoptRegisteredSchema` the record the catalog holds **under the event's name**.
+Reading by name rather than taking the event payload is what makes `DROP MAINTAINED` work: its
+event carries the departing object, which still holds the derivation. The manager is looked up in
+the module's own `tables` map rather than through `record.vtabModule`, which is how the memory
+instance under an isolation wrapper is covered without the wrapper forwarding anything.
+
+Adoption **accepts only a congruent record**, decided by `firstLayerVisibleDifference`
+(`layer/schema-congruence.ts`): the table's name and schema name, the columns' names, logical types
+and collations, the primary-key definition, each declared index's key shape / uniqueness / partial
+predicate, and the UNIQUE constraints' names, columns, backing index and predicate. That list is
+exactly what `BaseLayer`, `TransactionLayer`, `MemoryIndex` and the UNIQUE-enforcement paths read;
+everything else — tags, foreign keys, CHECKs, defaults, generated columns, NOT NULL and its
+verification bit, statistics, derivations, `coveringStructureName` — is deliberately excluded,
+because letting those through is the whole point. An incongruent record is declined with a warning
+and the table keeps its pre-adoption behaviour; the only known reachable source is importing an
+index onto a table this module already created, where the catalog and the module disagree
+structurally to begin with.
+
+What adoption does is then a **pure pointer swap** — `baseLayer.tableSchema`, `tableSchema`, and
+`TransactionLayer.adoptCatalogState` on each reachable layer. It is deliberately *not*
+`adoptSchema`: that method treats an `IndexSchema` object it does not already hold as re-keyed, and
+a catalog-only write arrives carrying fresh `IndexSchema` objects with identical content, so it
+would rebuild each layer's `MemoryIndex` over its parent's tree. Over a published committed head
+that loses rows: the head's parent is the base in name only, and its inherited rows were copied at
+fork time, so a rebuild over the base's *current* trees drops whatever an earlier head contributed.
+The symptom is a correct `count(*)` beside an index lookup that returns nothing
+(`test/logic/41.21-alter-keeps-catalog-only-state.sqllogic`, case 5).
+
+The walk is wider than `openTransactionLayersOldestFirst` — the committed chain above the base,
+plus every known connection's read/pending chain and savepoint stack — because a catalog-only write
+is not a DDL statement and can land while any connection holds open work, and `commitTransaction`
+compares schema objects by identity in two places. It is also **guarded on identity**: a layer is
+re-pointed only if it still holds the exact object the manager held, because those same identity
+checks are what keep a layer carrying an out-of-date schema out of the committed chain, and
+re-pointing such a layer would launder it into acceptance.
+
 **A savepoint's *restore view* is re-pointed at the base too.** A `SAVEPOINT` taken while the
 connection holds no pending layer stores a lazy marker naming the layer it was *reading* —
 typically the committed head — as the view to reinstate. `ensureSchemaChangeSafety` drains that

@@ -1265,6 +1265,12 @@ async function scanDeclaredConstraintsOverContents(
 	if (applicableChecks.length === 0 && fks.length === 0) return;
 
 	const schema = db.schemaManager.getSchemaOrFail(mt.schemaName);
+	// NOTE: this swap is deliberately SILENT — no `table_modified` fires for it, so a module
+	// that refreshes its own copy of the table from that event (store and memory both do; see
+	// docs/module-authoring-schema-changes.md § The registered record is the authority) never
+	// sees the stripped record. Keep it that way: an event raised between this `addTable` and
+	// the `finally` below would leave such a module holding a table with no CHECKs and no
+	// foreign keys, and its next ALTER answer would put that into the catalog.
 	const stripped: MaintainedTableSchema = {
 		...mt,
 		columns: validationColumns ?? mt.columns,

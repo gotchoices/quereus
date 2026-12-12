@@ -582,8 +582,10 @@ export interface VirtualTableModule<
 	 * not this method. See docs/module-authoring-schema-changes.md § "Schema Changes
 	 * (`SchemaChangeInfo`)" for the per-arm mandate each arm carries.
 	 *
-	 * Returns the updated TableSchema after the operation. The engine
-	 * registers this in the schema catalog.
+	 * Returns the updated TableSchema after the operation. The engine registers it
+	 * verbatim, carrying over only constraint-verification state, so build it from the
+	 * REGISTERED record: a module that keeps its own copy refreshes it from `table_modified`
+	 * (docs/module-authoring-schema-changes.md § The registered record is the authority).
 	 *
 	 * If not implemented, the engine rejects data-affecting ALTER operations
 	 * (`renameColumn` degrades to an engine-side schema-only rename instead).

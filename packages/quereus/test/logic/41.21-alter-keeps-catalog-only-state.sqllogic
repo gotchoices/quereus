@@ -1,0 +1,378 @@
+-- 41.21-alter-keeps-catalog-only-state.sqllogic — a structural ALTER must keep the state the
+-- engine writes straight into the catalog without ever calling the table's module: tags on every
+-- holder, a foreign-key target rewritten by a rename of the table or column it points at, and a
+-- derivation that was attached or detached. A module that keeps its own copy of the table has to
+-- refresh it from `table_modified`, or its next ALTER answer reinstates the copy and throws all of
+-- that away. See docs/module-authoring-schema-changes.md § The registered record is the authority.
+--
+-- requires-capability: standalone-index-ddl
+
+-- ===================================================================
+-- 1: tags written AND removed on every holder, then ADD COLUMN
+-- ===================================================================
+
+create table p (pid integer primary key);
+create table t (id integer primary key, a integer null, d text null, h integer null, c integer null,
+    constraint ck check (a is null or a >= 0), constraint uq unique (a),
+    constraint uqh unique (h) with tags ("quereus.expose_implicit_index" = true, k = 'UQH-inline'),
+    constraint fk foreign key (c) references p(pid), check (a is null or a < 100000))
+    with tags (gone = 'inline-table');
+create index ix on t(d);
+insert into p values (1);
+
+alter table t set tags (tt = 'T');
+alter table t alter column a set tags (k = 'COL-A');
+alter table t alter column d set tags (k = 'COL-D');
+alter table t alter constraint ck set tags (k = 'CK');
+alter table t alter constraint uq set tags (k = 'UQ');
+alter table t alter constraint fk set tags (k = 'FK');
+alter table t alter constraint "_check_1" set tags (k = 'CK1');
+alter table t alter constraint uqh drop tags (k);
+alter index ix set tags (k = 'IX');
+alter index uqh set tags (k = 'UQH-IDX');
+alter table t add column z integer null;
+-- run
+
+-- Table tags: the whole-set replace stands, the inline key it replaced stays gone.
+select json_extract(tags, '$.tt') as tt, json_extract(tags, '$.gone') as gone
+    from schema() where type = 'table' and name = 't';
+→ [{"tt":"T","gone":null}]
+
+select name, json_extract(tags, '$.k') as k from table_info('t') where name in ('a', 'd') order by cid;
+→ [{"name":"a","k":"COL-A"},{"name":"d","k":"COL-D"}]
+
+select name, json_extract(tags, '$.k') as k from check_constraint_info('t') order by id;
+→ [{"name":"ck","k":"CK"},{"name":"_check_1","k":"CK1"}]
+
+select name, json_extract(tags, '$.k') as k from unique_constraint_info('t') order by id;
+→ [{"name":"uq","k":"UQ"},{"name":"uqh","k":null}]
+
+select name, json_extract(tags, '$.k') as k from foreign_key_info('t');
+→ [{"name":"fk","k":"FK"}]
+
+select index_name, json_extract(tags, '$.k') as k from index_info('t') order by index_name;
+→ [{"index_name":"ix","k":"IX"},{"index_name":"uqh","k":"UQH-IDX"}]
+
+-- The dropped inline constraint tag stays dropped, while the reserved exposure key it sat
+-- beside survives — so the ALTER neither resurrected the removed key nor lost the kept one.
+select json_extract(tags, '$."quereus.expose_implicit_index"') as exposed,
+       json_extract(tags, '$.k') as k
+    from unique_constraint_info('t') where name = 'uqh';
+→ [{"exposed":true,"k":null}]
+
+-- ===================================================================
+-- 2: the same writes, then an arm that REBUILDS index structures
+-- (`alter column … set collate` on the indexed column)
+-- ===================================================================
+
+create table t2 (id integer primary key, d text null) with tags (gone = 'inline');
+create index ix2 on t2(d);
+insert into t2 values (1, 'b'), (2, 'm');
+
+alter table t2 set tags (tt = 'T2');
+alter table t2 alter column d set tags (k = 'COL-D');
+alter index ix2 set tags (k = 'IX2');
+alter table t2 alter column d set collate nocase;
+-- run
+
+select json_extract(tags, '$.tt') as tt from schema() where type = 'table' and name = 't2';
+→ [{"tt":"T2"}]
+
+select json_extract(tags, '$.k') as k from table_info('t2') where name = 'd';
+→ [{"k":"COL-D"}]
+
+select index_name, collation, json_extract(tags, '$.k') as k from index_info('t2');
+→ [{"index_name":"ix2","collation":"NOCASE","k":"IX2"}]
+
+-- The rebuilt index still answers.
+select id from t2 where d = 'B';
+→ [{"id":1}]
+
+-- ===================================================================
+-- 3: a foreign-key target the engine rewrote when the referenced table
+-- or column was renamed
+-- ===================================================================
+
+pragma foreign_keys = true;
+create table fp (pid integer primary key);
+create table fa (id integer primary key, c integer null, constraint fka foreign key (c) references fp(pid));
+insert into fp values (1);
+alter table fp rename to fp2;
+alter table fa add column z integer null;
+-- run
+
+select referenced_table, "to" from foreign_key_info('fa');
+→ [{"referenced_table":"fp2","to":"pid"}]
+
+insert into fa (id, c) values (10, 1);
+select id, c from fa order by id;
+→ [{"id":10,"c":1}]
+
+insert into fa (id, c) values (11, 999);
+-- error: CHECK constraint failed: fka
+
+-- The referenced COLUMN renamed instead of the table.
+create table gp (pid integer primary key);
+create table ga (id integer primary key, c integer null, constraint fkg foreign key (c) references gp(pid));
+insert into gp values (1);
+alter table gp rename column pid to pid2;
+alter table ga add column z integer null;
+-- run
+
+select referenced_table, "to" from foreign_key_info('ga');
+→ [{"referenced_table":"gp","to":"pid2"}]
+
+insert into ga (id, c) values (10, 1);
+select id, c from ga order by id;
+→ [{"id":10,"c":1}]
+
+insert into ga (id, c) values (11, 999);
+-- error: CHECK constraint failed: fkg
+
+-- A self-referential key, where the rename moves the key's own table.
+create table sa (id integer primary key, c integer null, constraint sfk foreign key (c) references sa(id));
+insert into sa (id, c) values (1, null);
+alter table sa rename to sa2;
+alter table sa2 add column z integer null;
+-- run
+
+select referenced_table, "to" from foreign_key_info('sa2');
+→ [{"referenced_table":"sa2","to":"id"}]
+
+insert into sa2 (id, c) values (10, 1);
+select id, c from sa2 order by id;
+→ [{"id":1,"c":null},{"id":10,"c":1}]
+
+insert into sa2 (id, c) values (11, 999);
+-- error: CHECK constraint failed: sfk
+
+pragma foreign_keys = false;
+-- run
+
+-- ===================================================================
+-- 4: a derivation DETACHED catalog-only. `drop maintained` re-registers the
+-- table without its derivation but announces only the departing object, so the
+-- refresh has to read the record the catalog holds under that name — adopting
+-- the event payload would put the derivation back and make the next ALTER
+-- re-register a maintained table, whose writes are then dropped on the floor.
+-- ===================================================================
+
+create table src (id integer primary key, x integer null);
+insert into src values (1, 10), (2, 20);
+create table m (id integer primary key, x integer null);
+alter table m set maintained as select id, x from src;
+alter table m drop maintained;
+alter table m add column z integer null;
+insert into m (id, x) values (9, 90);
+-- run
+
+select id from m order by id;
+→ [{"id":1},{"id":2},{"id":9}]
+
+-- ===================================================================
+-- 5: a catalog-only write while a COMMITTED transaction layer is still ahead of
+-- the committed base. The refresh must swap the schema pointer and nothing else:
+-- rebuilding a secondary index over such a layer's parent loses the rows the
+-- layer inherited at fork time, which shows up as a correct row COUNT with
+-- empty index lookups.
+-- ===================================================================
+
+create table h (id integer primary key, d text null);
+insert into h values (1, 'm'), (2, 'b');
+create index hx on h(d);
+-- run
+
+begin;
+insert into h values (80, 'h');
+commit;
+-- run
+
+begin;
+insert into h values (81, 'g');
+alter index hx set tags (k = 'HX');
+insert into h values (82, 'f');
+commit;
+-- run
+
+select id from h order by d;
+→ [{"id":2},{"id":82},{"id":81},{"id":80},{"id":1}]
+
+select id from h where d = 'b';
+→ [{"id":2}]
+
+select id from h where d = 'f';
+→ [{"id":82}]
+
+select count(*) as n from h;
+→ [{"n":5}]
+
+-- Two successive commits leave a head whose INHERITED rows came from the head before it,
+-- which the publish cut out of the layer chain — so rebuilding its secondary index over the
+-- base loses the first transaction's row. A catalog-only write in autocommit here is the
+-- case that discriminates: `count(*)` reads the primary key and stays right either way,
+-- while the equality lookup on the indexed column comes back empty.
+create table h2 (id integer primary key, d text null);
+insert into h2 values (1, 'm'), (2, 'b');
+create index hx2 on h2(d);
+-- run
+
+begin;
+insert into h2 values (80, 'h');
+commit;
+-- run
+
+begin;
+insert into h2 values (81, 'g');
+commit;
+-- run
+
+alter index hx2 set tags (k = 'HX2');
+-- run
+
+select id from h2 order by d;
+→ [{"id":2},{"id":81},{"id":80},{"id":1}]
+
+select id from h2 where d = 'h';
+→ [{"id":80}]
+
+select id from h2 where d = 'g';
+→ [{"id":81}]
+
+select id from h2 where d = 'm';
+→ [{"id":1}]
+
+select count(*) as n from h2;
+→ [{"n":4}]
+
+-- ===================================================================
+-- 6: tag writes inside a transaction, and across a savepoint rollback
+-- ===================================================================
+
+create table tx (id integer primary key, d text null);
+insert into tx values (1, 'm'), (2, 'b');
+create index tix on tx(d);
+-- run
+
+begin;
+insert into tx values (50, 'e');
+alter index tix set tags (k = 'TIX');
+alter table tx alter column d set tags (k = 'TD');
+alter table tx set tags (tt = 'TX');
+insert into tx values (51, 'd');
+commit;
+-- run
+
+alter table tx add column z integer null;
+-- run
+
+select index_name, json_extract(tags, '$.k') as k from index_info('tx');
+→ [{"index_name":"tix","k":"TIX"}]
+
+select json_extract(tags, '$.tt') as tt from schema() where type = 'table' and name = 'tx';
+→ [{"tt":"TX"}]
+
+-- Rolled back: DDL on this backend is NOT transactional, so the tags the rolled-back
+-- transaction wrote stay in the catalog — and they survive the following ADD COLUMN just
+-- like committed ones. The surviving-the-rollback half is the behaviour
+-- `feat-transactional-ddl-native-backends` owns and will change; the surviving-the-ALTER
+-- half is this file's subject either way.
+begin;
+insert into tx (id, d) values (52, 'c');
+alter index tix set tags (k = 'TIX-RB');
+rollback;
+-- run
+
+alter table tx add column y integer null;
+-- run
+
+select index_name, json_extract(tags, '$.k') as k from index_info('tx');
+→ [{"index_name":"tix","k":"TIX-RB"}]
+
+-- A savepoint rollback around a catalog-only write leaves the row ledger intact.
+create table sp (id integer primary key, d text null);
+insert into sp values (1, 'm'), (2, 'b');
+create index spx on sp(d);
+-- run
+
+begin;
+insert into sp values (60, 'c');
+savepoint s1;
+insert into sp values (61, 'g');
+alter index spx set tags (k = 'SPX');
+insert into sp values (62, 'h');
+rollback to savepoint s1;
+insert into sp values (63, 'f');
+commit;
+-- run
+
+select id from sp order by d;
+→ [{"id":2},{"id":60},{"id":63},{"id":1}]
+
+select index_name, json_extract(tags, '$.k') as k from index_info('sp');
+→ [{"index_name":"spx","k":"SPX"}]
+
+-- ===================================================================
+-- 7: a FAILED ADD COLUMN reverts the catalog to the pre-statement record;
+-- the tags written before it must still be there for the next ALTER
+-- ===================================================================
+
+create table rv (id integer primary key, d text null) with tags (gone = 'inline');
+create index rvx on rv(d);
+insert into rv values (1, 'm');
+
+alter table rv set tags (tt = 'RV');
+alter index rvx set tags (k = 'RVX');
+-- run
+
+alter table rv add column z integer null default -1 check (z > 0);
+-- error: CHECK constraint
+
+select json_extract(tags, '$.tt') as tt from schema() where type = 'table' and name = 'rv';
+→ [{"tt":"RV"}]
+
+alter table rv add column y integer null;
+-- run
+
+select json_extract(tags, '$.tt') as tt from schema() where type = 'table' and name = 'rv';
+→ [{"tt":"RV"}]
+
+select index_name, json_extract(tags, '$.k') as k from index_info('rv');
+→ [{"index_name":"rvx","k":"RVX"}]
+
+-- ===================================================================
+-- 8: ADD COLUMN carrying two inline constraints — each is installed by its own
+-- module call, so the statement's own answer is built on top of two earlier ones
+-- ===================================================================
+
+create table ic (id integer primary key, d text null) with tags (gone = 'inline');
+create index icx on ic(d);
+insert into ic values (1, 'm');
+
+alter table ic set tags (tt = 'IC');
+alter index icx set tags (k = 'ICX');
+alter table ic add column z integer null constraint zu unique with tags (k = 'ZU')
+    constraint zc check (z is null or z > 0) with tags (k = 'ZC');
+-- run
+
+select json_extract(tags, '$.tt') as tt from schema() where type = 'table' and name = 'ic';
+→ [{"tt":"IC"}]
+
+select index_name, json_extract(tags, '$.k') as k from index_info('ic') where index_name = 'icx';
+→ [{"index_name":"icx","k":"ICX"}]
+
+select name, json_extract(tags, '$.k') as k from unique_constraint_info('ic') where name = 'zu';
+→ [{"name":"zu","k":"ZU"}]
+
+select name, json_extract(tags, '$.k') as k from check_constraint_info('ic') where name = 'zc';
+→ [{"name":"zc","k":"ZC"}]
+
+-- Both new constraints still enforce.
+insert into ic (id, d, z) values (2, 'b', 5);
+select count(*) as n from ic;
+→ [{"n":2}]
+
+insert into ic (id, d, z) values (3, 'c', 5);
+-- error: UNIQUE constraint failed
+
+insert into ic (id, d, z) values (4, 'd', -5);
+-- error: CHECK constraint failed: zc

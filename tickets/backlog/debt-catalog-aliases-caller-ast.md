@@ -60,7 +60,12 @@ only that subtree:
 An alternative shape is to make rename propagation non-mutating (rewrite into a fresh tree
 and swap it into the catalog). That is a larger change to a well-tested walker, and it
 removes the hazard rather than fencing it, so it is worth comparing before committing to
-the copy-on-store shape.
+the copy-on-store shape. Nothing in the memory backend blocks that shape any
+more: a CHECK or DEFAULT expression that rename propagation rewrites used to survive a
+memory `alterTable` only because the module's own copy of the table and the registered
+record shared the expression objects the propagation edited in place, and since
+`bug-alter-table-reverts-tags-written-after-create` the module instead adopts the rewritten
+record when the rename announces it.
 
 Either way the property to pin is one general test, not another instance check: *executing
 any statement AST, then renaming anything, leaves the caller's AST byte-identical.* Today

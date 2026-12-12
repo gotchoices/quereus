@@ -252,6 +252,26 @@ export class MemoryTableConnection {
 	}
 
 	/**
+	 * Every layer reachable from this connection's savepoint stack — each entry's eager
+	 * snapshot and the read view it captured — regardless of whether `rollback to` that
+	 * entry would reinstate it.
+	 *
+	 * Broader than {@link savepointRestoreLayersByDepth}, which answers "which of these hold
+	 * this connection's own uncommitted rows". The caller here is
+	 * {@link MemoryTableManager.adoptRegisteredSchema}, which re-points schema objects: a
+	 * layer whose rollback would restore committed rows still carries a schema pointer, and
+	 * leaving it behind would reinstate a pre-adoption copy on `rollback to`.
+	 */
+	public savepointLayers(): Layer[] {
+		const layers: Layer[] = [];
+		for (const entry of this.savepointStack) {
+			if (entry.snapshot) layers.push(entry.snapshot);
+			layers.push(entry.readLayer);
+		}
+		return layers;
+	}
+
+	/**
 	 * Per OPEN savepoint, indexed by its depth: the layer `rollback to` it would reinstate as this
 	 * connection's read view when that layer holds this connection's own uncommitted rows — an
 	 * eager entry's snapshot, or a lazy marker taken while an eager snapshot served as the read

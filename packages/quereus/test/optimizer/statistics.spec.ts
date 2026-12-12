@@ -536,6 +536,30 @@ describe('ANALYZE command', () => {
 		expect(byTable.get('widgets')).to.equal(3);
 	});
 
+	it('keeps ANALYZE statistics across ADD COLUMN on the memory backend', async () => {
+		// ANALYZE stamps its measurements onto the REGISTERED schema without calling the
+		// module, so a module whose own copy of the table has fallen behind reinstates a
+		// statistics-less schema on its next ALTER answer. The memory module refreshes its
+		// copy from `table_modified`, so the measurements ride along instead.
+		await db.exec(`
+			CREATE TABLE measured (id INTEGER PRIMARY KEY, d TEXT, u INTEGER, c INTEGER) USING memory
+		`);
+		await db.exec("INSERT INTO measured VALUES (1, 'a', 10, 100), (2, 'b', 20, 200)");
+		for await (const _ of db.eval('ANALYZE measured')) { /* consume */ }
+
+		await db.exec('ALTER TABLE measured ADD COLUMN z INTEGER NULL');
+		const afterAdd = db.schemaManager.getTable('main', 'measured')!.statistics;
+		expect(afterAdd, 'statistics survive ADD COLUMN').to.not.be.undefined;
+		expect(afterAdd!.rowCount).to.equal(2);
+		expect([...afterAdd!.columnStats.keys()].sort()).to.deep.equal(['c', 'd', 'id', 'u']);
+
+		// RENAME COLUMN re-keys the measurements rather than dropping them, as it already
+		// did on the store backend.
+		await db.exec('ALTER TABLE measured RENAME COLUMN d TO d2');
+		const afterRename = db.schemaManager.getTable('main', 'measured')!.statistics;
+		expect([...afterRename!.columnStats.keys()].sort()).to.deep.equal(['c', 'd2', 'id', 'u']);
+	});
+
 	it('collects per-column distinct counts', async () => {
 		await db.exec(`
 			CREATE TABLE colors (id INTEGER PRIMARY KEY, color TEXT) USING memory

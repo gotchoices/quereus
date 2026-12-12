@@ -335,8 +335,8 @@ describe('Cardinality feedback overlay', () => {
 
 			// Statistics covering only some columns of a composite set (a column added since
 			// the last ANALYZE): coverage fails wholesale and the observation answers, as both
-			// modules' fallback does. The memory backend drops statistics on ALTER, so the
-			// partly-covered schema is a by-value copy with one column's entry removed.
+			// modules' fallback does. A hand-built partly-covered schema stands in for a column
+			// added since the last ANALYZE: a by-value copy with one column's entry removed.
 			const analyzed = table('child');
 			const partial = new Map(analyzed.statistics!.columnStats);
 			partial.delete('note');

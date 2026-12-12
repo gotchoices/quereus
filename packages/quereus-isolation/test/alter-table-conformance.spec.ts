@@ -844,6 +844,28 @@ describe('ADD COLUMN with an inline constraint (isolation layer)', () => {
 		await expectConstraint(db, `insert into t values (3, 'z', 0)`, 'retried inline CHECK');
 	});
 
+	it('a child ALTER after a parent column rename keeps the foreign key target', async () => {
+		// The rename rewrites the child's key target in the catalog without calling any
+		// module. Under the wrapper the underlying memory instance keeps its own copy of the
+		// child, and the next structural ALTER returns it — so unless that copy is refreshed
+		// from `table_modified`, the target reverts to the OLD column name and every insert
+		// into the child fails, valid or not.
+		await db.exec(`pragma foreign_keys = true`);
+		await db.exec(`create table p (pid integer primary key) using isolated`);
+		await db.exec(`create table t (id integer primary key, c integer null, constraint fk foreign key (c) references p(pid)) using isolated`);
+		await db.exec(`insert into p values (1)`);
+		await db.exec(`alter table p rename column pid to pid2`);
+		await db.exec(`alter table t add column z integer null`);
+
+		expect(await rows(db, `select referenced_table, "to" from foreign_key_info('t')`))
+			.to.deep.equal([{ referenced_table: 'p', to: 'pid2' }]);
+
+		await db.exec(`insert into t (id, c) values (1, 1)`); // satisfied reference is accepted
+		const err = await attemptAlter(db, `insert into t (id, c) values (2, 9)`);
+		expect(err, 'orphan must still reject').to.be.instanceOf(QuereusError);
+		expect(err!.message).to.contain('CHECK constraint failed: fk');
+	});
+
 	it('an inline CHECK reaches staged overlay rows and holds past commit', async () => {
 		await db.exec(`create table t (id integer primary key, junk text null) using isolated`);
 		await db.exec('begin');

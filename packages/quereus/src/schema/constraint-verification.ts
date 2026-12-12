@@ -135,10 +135,10 @@ export function foreignKeyMarkPending(table: TableSchema, fk: ForeignKeyConstrai
  * (inside its `alterTable` is fine: `live` is read after it returns). Returns `result` itself
  * when nothing differs. See docs/module-capabilities.md § Constraint verification state.
  *
- * NOTE: declined alternative — each module adopting the registered record into its own copy
- * (the store already refreshes its copy on `table_modified`). That needs the same code in every
- * module, third-party ones included, and one that forgets it fails toward a wrong result; one
- * carry at the registration seam covers them all.
+ * NOTE: the bundled modules DO adopt the registered record into their own copy on
+ * `table_modified` (store and memory alike), but this carry stays: adoption is not required of
+ * a module, third-party ones included, and some registrations announce nothing at all — so the
+ * seam still has to carry verification state onto an answer built from a copy that is behind.
  */
 export function carryConstraintVerification(
 	live: TableSchema,

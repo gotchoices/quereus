@@ -31,6 +31,7 @@ import { alterEventShape } from '../alter-event-shape.js';
 import type { ModuleCapabilities } from '../capabilities.js';
 import type { MappingAdvertisement } from '../mapping-advertisement.js';
 import type { Schema } from '../../schema/schema.js';
+import type { SchemaChangeEvent } from '../../schema/change-events.js';
 import { buildAdvertisementsFromTags } from '../../schema/mapping-advertisement-tags.js';
 import { PRIMARY_INDEX_NAME, reversedIndexDescriptor } from '../index-descriptor.js';
 import { combineConjunctive } from '../../planner/stats/selectivity-combine.js';
@@ -503,8 +504,81 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	public readonly tables: Map<string, MemoryTableManager> = new Map();
 	private eventEmitter?: VTableEventEmitter;
 
+	/**
+	 * Per-`Database` unsubscribe handle for {@link ensureCatalogSubscription}, so one module
+	 * instance serving two databases subscribes to each one's notifier exactly once. Weakly
+	 * keyed: the listener lives as long as the Database, and needs no teardown — closing a
+	 * Database clears its catalog, which destroys every table and empties
+	 * {@link tables}, after which an event finds no manager and does nothing.
+	 */
+	private readonly catalogSubscriptions = new WeakMap<Database, () => void>();
+
 	constructor(eventEmitter?: VTableEventEmitter) {
 		this.eventEmitter = eventEmitter;
+	}
+
+	/**
+	 * Subscribe (once per `Database`) to the engine's catalog-change notifier, so each of
+	 * this module's managers refreshes its own copy of a table whenever the catalog
+	 * announces a change to it (see {@link MemoryTableManager.adoptRegisteredSchema} for
+	 * what that repairs).
+	 *
+	 * Called from `create` and `connect` rather than `onRegister`: the Database-constructed
+	 * instance is registered through `schemaManager.registerModule('memory', …)`, which never
+	 * calls `onRegister`, so those two hooks are the only ones every instance gets. Mirrors
+	 * the store module's `ensureSchemaSubscription`.
+	 */
+	private ensureCatalogSubscription(db: Database): void {
+		if (this.catalogSubscriptions.has(db)) return;
+		this.catalogSubscriptions.set(
+			db,
+			db.schemaManager.getChangeNotifier().addListener(event => this.onCatalogChange(db, event)),
+		);
+	}
+
+	/**
+	 * Catalog-change listener: hand the announced table's CURRENT registered record to this
+	 * module's manager for it, if any.
+	 *
+	 * Synchronous, and never throws — `SchemaChangeNotifier.notifyChange` reduces a
+	 * listener's throw to a log line, so a failure here would be invisible.
+	 *
+	 * Three details earn their keep:
+	 *
+	 * - **The record is read from the catalog by name, not taken from the event payload.**
+	 *   `materialized_view_removed` carries only `oldObject`, the table still holding the
+	 *   derivation the detach has just removed from the catalog; adopting that payload would
+	 *   put the derivation back into the manager's copy and make the next structural ALTER
+	 *   re-register the table as a materialized view (whose writes are then silently
+	 *   dropped). For the other three events the payload IS the registered object
+	 *   (`assertAnnouncedTableIsRegistered` checks it before dispatch), so reading by name
+	 *   costs a lookup and changes nothing.
+	 * - **The manager comes from this module's own `tables` map, not from
+	 *   `record.vtabModule`.** That is what covers an isolation wrapper's underlying memory
+	 *   instance without the wrapper forwarding anything: that instance got its own `create`
+	 *   call for the same table name and holds its own manager. (The wrapper's per-connection
+	 *   OVERLAY tables are invisible here, by two independent reasons: they are created
+	 *   through a different module instance under a different name, and they are never
+	 *   registered in the catalog.)
+	 * - **`manager.db === db`.** Two databases can share one module instance, and the
+	 *   `tables` map is keyed by `<schema>.<table>` alone; a manager follows only the
+	 *   Database that created it.
+	 */
+	private onCatalogChange(db: Database, event: SchemaChangeEvent): void {
+		switch (event.type) {
+			case 'table_modified':
+			case 'materialized_view_added':
+			case 'materialized_view_modified':
+			case 'materialized_view_removed':
+				break;
+			default:
+				return;
+		}
+		const manager = this.tables.get(`${event.schemaName}.${event.objectName}`.toLowerCase());
+		if (!manager || manager.db !== db) return;
+		const record = db.schemaManager.getTable(event.schemaName, event.objectName);
+		if (!record) return;
+		manager.adoptRegisteredSchema(record);
 	}
 
 	/**
@@ -557,6 +631,8 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	 * Creates a new memory table definition
 	 */
 	async create(db: Database, tableSchema: TableSchema): Promise<MemoryTable> {
+		this.ensureCatalogSubscription(db);
+
 		// Ensure table doesn't already exist
 		const tableKey = `${tableSchema.schemaName}.${tableSchema.name}`.toLowerCase();
 		if (this.tables.has(tableKey)) {
@@ -604,6 +680,8 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	 * Connects to an existing memory table definition
 	 */
 	async connect(db: Database, pAux: unknown, moduleName: string, schemaName: string, tableName: string, options: MemoryTableConfig, _tableSchema?: TableSchema): Promise<MemoryTable> {
+		this.ensureCatalogSubscription(db);
+
 		const tableKey = `${schemaName}.${tableName}`.toLowerCase();
 		const existingManager = this.tables.get(tableKey);
 
@@ -1440,16 +1518,10 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 			});
 		}
 
-		// NOTE: `manager.tableSchema` is the manager's own cached copy, which ANALYZE's
-		// stamp (which lands on the REGISTERED schema) never touched — so a column-level
-		// ALTER on this backend returns a schema with no `statistics` and the engine
-		// installs that, silently discarding the last ANALYZE. The store backend instead
-		// copies its pre-ALTER statistics across (minus whatever `pruneStaleColumnStatistics`
-		// drops), so the two backends need a re-ANALYZE at different times. Fail-safe rather
-		// than wrong — the planner falls back to its default guesses — and RENAME COLUMN is
-		// already exempt (the engine re-keys the pre-ALTER measurements itself; see
-		// `carryStatisticsAcrossColumnRename`). Revisit if the difference ever shows up as a
-		// plan discrepancy between backends.
+		// `manager.tableSchema` is the manager's own copy, kept current with the registered
+		// record by `ensureCatalogSubscription` — so the statistics, tags, rewritten
+		// foreign-key targets and derivation the catalog holds ride along on this answer
+		// instead of being overwritten by a copy that fell behind.
 		return manager.tableSchema;
 	}
 
