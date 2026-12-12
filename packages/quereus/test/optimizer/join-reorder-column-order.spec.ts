@@ -128,6 +128,32 @@ describe('join reordering preserves result column order', () => {
 			['a1', 'k1', 'b1', 'k2', 'c1', 'k3']);
 	});
 
+	it('aligns a set-operation branch whose join commutes with one whose does not', async () => {
+		// The third positional consumer named by OPT-065, and the one with its own
+		// runtime path: `emitSetOperation` yields each branch's rows verbatim, so the
+		// branches align by column POSITION. Branch 1 projects `b2 + 0`, which the
+		// builder cannot elide, so it publishes the written order whatever its join
+		// does; branch 2 is a bare `select *` over the same commuting join. A permuted
+		// branch 2 therefore lands `small`'s values under `big`'s column names —
+		// pre-fix, half the rows read `{b1: 7, b2: 10, s1: <big.b1>, s2: <big.b2>}`.
+		await db.exec('create table big (b1 integer primary key, b2 integer)');
+		await db.exec('create table small (s1 integer primary key, s2 integer)');
+		await db.exec(`insert into big values ${seq(40, k => `(${k}, ${100 + k})`)}`);
+		await db.exec('insert into small values (7, 10)');
+		for await (const _ of db.eval('analyze')) { /* consume */ }
+
+		const rows = await collect(db, `select b1, b2 + 0 as b2, s1, s2 from big cross join small
+			union all
+			select * from big cross join small`);
+
+		expect(rows, 'both branches, 40 rows each').to.have.lengthOf(80);
+		// `small` holds one row, so every output row must carry it in the last two
+		// columns — on either side of the union.
+		const misaligned = rows.filter(r => r.s1 !== 7 || r.s2 !== 10);
+		expect(misaligned, `rows whose small-side columns hold big-side values: ${
+			JSON.stringify(misaligned.slice(0, 2))}`).to.have.lengthOf(0);
+	});
+
 	it('writes insert ... select * into the columns the source order names', async () => {
 		// The data-corruption face of the same defect: `insert ... select` maps source
 		// columns onto target columns positionally, so a permuted source writes every

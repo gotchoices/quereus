@@ -627,6 +627,13 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 	// INVARIANT above). The written column order is restored ABOVE the physical node
 	// instead, against `preserveAttrs` — unpermuted — so positional consumers see the
 	// logical order (OPT-065). `restoreOutputOrder` is a no-op when no swap happened.
+	// NOTE: when it is NOT a no-op, this rule returns a Project rather than a HashJoin,
+	// so `eager-prefetch-probe` — registered later in this same PostOptimization pass and
+	// anchored on `HashJoin` — never sees the swapped join and its probe side goes
+	// unwrapped. Inert locally (that rule needs a declared network-scale first-row
+	// latency), so it is left as is; if a remote module ever shows a swapped hash join
+	// reading its probe without prefetch, this is the cause. See the NOTE on
+	// `restoreOutputOrder` for the general shape of the hazard.
 	const hashJoin = new BloomJoinNode(
 		node.scope,
 		probeSource,

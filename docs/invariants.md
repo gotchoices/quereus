@@ -1,33 +1,17 @@
 # Invariant Register
 
-A single file holding **only** statements the code must satisfy. It is meant to be read
-end-to-end against the implementation in one sitting, a few times a year. The topic docs
-keep the exposition and explain *why*; this register is the **normative text**. When the
-two disagree, the register wins and the topic doc is wrong.
+A single file holding **only** statements the code must satisfy, read end-to-end against
+the implementation in one sitting a few times a year. The topic docs explain *why*; this
+register is the **normative text**, and wins when the two disagree.
 
 An entry earns its place only if all four hold: it states a property the **code** upholds
-(not a description of behaviour, not advice); violating it is a **bug**, not a missed
-optimization; it fits in **120 words** without its topic doc; and it names a **concrete
-code site**. Cost-model constants, the rule catalog, performance advice, and rejected
-alternatives are deliberately absent.
+(not behaviour, not advice); violating it is a **bug**, not a missed optimization; it fits
+in **120 words** without its topic doc; and it names a **concrete code site**. Cost-model
+constants, the rule catalog, performance advice, and rejected alternatives are absent.
 
-Each entry carries:
-
-- `code:` — one or more `` `path` — `symbol` `` pointers at the implementation.
-- `guard:` — exactly one. A test, a runtime assertion, or `none — <reason>`.
-- `doc:` — the topic-doc section that explains it.
-
-`scripts/check-docs.mjs` (`yarn docs:check`) machine-checks the *pointers*: every `code:`
-path exists, every named symbol still appears in it, every `doc:` link resolves. It never
-checks that an invariant **holds** — that is what `guard:` is for. So a rename or deletion
-fails the build and forces someone to re-read the entry; a semantic regression does not.
-
-IDs ascend within an area and gaps are expected: a retired invariant's number is never
-reused. Back-links from the topic docs use the full heading slug
-(`invariants.md#opt-014--an-attribute-id-is-originated-exactly-once`), not the short
-`#opt-014` form, which GitHub does not mint.
-
-See [Documentation Conventions § The invariant register](doc-conventions.md#the-invariant-register).
+Entry shape, ID ordering, back-link slug form, and what `yarn docs:check` verifies are
+specified once, in
+[Documentation Conventions § The invariant register](doc-conventions.md#the-invariant-register).
 
 ## OPT — Query optimizer
 
@@ -159,33 +143,6 @@ rewrite that re-mints an ID orphans every `ColumnReferenceNode` above it and eve
 output shape rebuilds it explicitly (`AggregateNode.preserveAttributeIds`,
 `EmptyRelationNode`'s attribute-carrying constructor), rather than relying on generic
 reconstruction.
-
-### OPT-065 — A rewrite that permutes output positions restores them
-
-- code: `packages/quereus/src/planner/util/attr-order.ts` — `restoreOutputOrder`
-- guard: `packages/quereus/test/optimizer/join-reorder-column-order.spec.ts` — `join reordering preserves result column order`
-- doc: [Optimizer § Attribute ID Preservation](optimizer.md#attribute-id-preservation)
-
-OPT-012 is about attribute *identity*; this is its companion about attribute *position*. A
-rewrite is free to re-mint a relation's output positions, but it must republish the original
-order before handing the plan on — by capping the rewritten node with `restoreOutputOrder`,
-which adds a `ProjectNode` of bare column references re-emitting each original attribute ID
-at its new source index (and is a no-op when the order did not actually move).
-
-Position matters because three consumers bind by it, not by attribute ID: a statement's
-result columns whenever no `ProjectNode` sits above the rewritten node (the builder elides
-the select-list projection for a bare `select *`, so the rewritten relation *is* the output
-relation), `insert ... select` (source columns map onto target columns positionally), and
-set operations (branches align positionally). Every other consumer resolves by ID and is
-already safe, which is what makes this failure mode quiet: the values are right, the columns
-they arrive in are not.
-
-The sites that need it are the ones that exchange a relation's inputs or reorder its output
-list — the join commute, both mirrored index-nested-loop rebuilds, the hash build/probe
-swap, QuickPick's re-ordered spine, and the GROUP BY FD simplification's picker layout. A
-physical join's own advertised attribute order must stay equal to its emitted row layout
-(see `hashAttrs` in `rule-join-physical-selection.ts`), so the restoration goes *above* the
-physical node, never by un-permuting what it advertises.
 
 ### OPT-014 — An attribute ID is originated exactly once
 
@@ -679,6 +636,24 @@ input rows only through `ColumnReferenceNode` children, plus the attribute-id fi
 adds by hand (hash and merge join `equiPairs`). An operator that reads a column any other way
 stays off those lists and so reads its inputs whole. The stamp is relative to the plan root:
 a subtree emitted on its own is re-stamped first.
+
+### OPT-065 — A rewrite that permutes output positions restores them
+
+- code: `packages/quereus/src/planner/util/attr-order.ts` — `restoreOutputOrder`
+- guard: `packages/quereus/test/optimizer/join-reorder-column-order.spec.ts` — `join reordering preserves result column order`
+- doc: [Optimizer § Attribute ID Preservation](optimizer.md#attribute-id-preservation)
+
+OPT-012 is about attribute *identity*; this is its companion about attribute *position*. A
+rewrite may re-mint a relation's output positions, but it must republish the original order
+before handing the plan on, by capping the rewritten node with `restoreOutputOrder`.
+
+Three consumers bind by position, not ID: a statement's result columns
+whenever no `ProjectNode` sits above the rewritten node, `insert ... select`, and a set
+operation's branches. Every other consumer resolves by ID, which is what makes a violation
+quiet — the values are right, the columns they arrive in are not.
+
+A physical join's advertised attribute order must stay equal to its emitted row layout, so
+the restoration goes *above* the rewritten node, never by un-permuting what it advertises.
 
 ## MV — Materialized views
 

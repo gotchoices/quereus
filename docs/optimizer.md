@@ -219,7 +219,8 @@ Plan nodes are never mutated after construction. All transformations create new 
 
 ### Attribute ID Preservation
 
-> **Invariant:** [OPT-012](invariants.md#opt-012--withchildren-preserves-attribute-ids)
+> **Invariants:** [OPT-012](invariants.md#opt-012--withchildren-preserves-attribute-ids),
+> [OPT-065](invariants.md#opt-065--a-rewrite-that-permutes-output-positions-restores-them)
 
 The optimizer guarantees that attribute IDs remain stable across transformations:
 ```typescript
@@ -230,6 +231,31 @@ const newProjections = this.projections.map((proj, i) => ({
   attributeId: proj.attributeId // ✅ Preserved from original
 }));
 ```
+
+Stable IDs are not stable *positions*. A rewrite may re-mint a relation's output order —
+exchanging a join's two children does exactly that — and the consumers that bind by column
+position rather than by attribute ID (a bare `select *`'s result columns, `insert … select`,
+set-operation branches) would then read the wrong column. OPT-065 is the companion rule: a
+permuting rewrite caps itself with `restoreOutputOrder`
+(`planner/util/attr-order.ts`), which republishes the original order above the rewritten
+node and is a no-op when nothing moved. The cap is a `ProjectNode` of bare column references
+re-emitting each original attribute ID at its new source index; it goes *above* a physical
+node rather than un-permuting what that node advertises, because a physical join's
+advertised attribute order **is** its emitted row layout
+([Optimizer Joins § Bloom (Hash) Join](optimizer-joins.md#bloom-hash-join)).
+
+The rewrites that need it are the ones that exchange a relation's inputs or reorder its
+output list: the greedy join commute, both mirrored index-nested-loop rebuilds, the hash
+build/probe swap, QuickPick's re-ordered spine, and the GROUP BY FD simplification's picker
+layout.
+
+Capping changes the node type a rule hands back, which costs something within that rule's
+own pass: `applyPassRules` dispatches on `nodeType` and no traversal re-offers rules to a
+rewrite's own children, so a rule registered later in the same pass and anchored on the
+rewritten node's type stops seeing it. One live instance — a swapped hash join no longer
+reaching `eager-prefetch-probe`, which is latency-gated and therefore inert on local plans —
+is recorded as a `NOTE:` on `restoreOutputOrder` and at that call site. It is the same hazard
+already noted on `key-set-seek`.
 
 ### Two-Phase Transformation
 1. **Logical Phase**: Builder creates plan nodes without physical properties

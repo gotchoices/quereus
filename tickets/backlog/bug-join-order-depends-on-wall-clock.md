@@ -100,3 +100,31 @@ Two consequences for whoever picks this up:
 
 Both arms resolve at the same site (`rule-quickpick-enumeration.ts`, the tour
 loop), which is why this is an arm here rather than a separate ticket.
+
+## Review arm (from the review of `bug-join-reordering-permutes-select-star-columns`): a reordered spine drops every non-equality join condition
+
+Read from the code while reviewing the order-restoring cap this rule now applies; not
+observed in a failing run, because the 10%-cheaper gate declines on every shape tried (see
+the arm above).
+
+`extractJoinGraph` records a join condition only when a conjunct is an `=` whose two sides
+are both bare column references resolving to two *different* flattened relations. Every
+other conjunct is discarded, and `buildLeftDeepPlan` / `buildBushyPlan` then build the
+replacement plan's conditions **solely** from the recorded set. So whatever the walk did not
+recognize is simply absent from the plan the rule hands back:
+
+- `... on a.k = b.k and a.v > b.v` — the `>` conjunct is gone, and the reordered plan
+  returns every row the equality alone matches. A theta conjunct between two relations is
+  exactly the kind predicate pushdown cannot move below the join, so it is still sitting on
+  the join when this rule runs.
+- `... on a.x = b.y + 1` — not two bare column references, so nothing is recorded for that
+  pair at all and the two relations join as a **cross product**.
+
+Both are wrong rows, not a worse plan. They are dormant only because the cost gate currently
+never opens — which means fixing the gate (either arm above) makes them reachable, so
+whoever picks this up has to fix the extraction in the same change: either carry the
+unrecognized conjuncts through as a residual on the rebuilt spine, or decline enumeration
+outright when the walk did not account for every conjunct of every condition it visited.
+
+Same file and the same rule as the two arms above; the specific functions are
+`extractJoinGraph` and the two plan builders rather than the tour loop.

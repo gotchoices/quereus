@@ -10,6 +10,10 @@ files:
 
 **Update (2026-11-17, release prep):** it already went red. `create-table-names-every-unnamed-constraint` grew SCH-005 and took the register to 12,026 words. SCH-005 was tightened back under its 120-word entry limit, which leaves the register at 11,987 words, 13 under the cap. The next invariant added to any area fails `yarn check`.
 
+**Update (2026-12-12, review of `bug-join-reordering-permutes-select-star-columns`):** it went red a second time, and this time an invariant shipped first and the check was not run. That ticket's implement pass added `OPT-065` (266 words with its metadata), taking the register from 11,986 to 12,252 words — `yarn docs:check` failed at commit `ticket(implement): bug-join-reordering-permutes-select-star-columns`, which ran lint, typecheck and tests but not `docs:check`. The review pass brought it back green by trimming OPT-065 to 120 words (its exposition moved to `docs/optimizer.md` § Attribute ID Preservation, the `doc:` target) and by cutting the register's preamble down to a pointer at `docs/doc-conventions.md` § The invariant register, which already stated the entry grammar, the ID ordering, the back-link slug form and what the checker verifies.
+
+The register is now at **exactly 12,000 words — zero room**. Option 4 ("keep it under the cap by pruning or tightening") has been exercised twice and is spent: there is no duplicated preamble left to reclaim, so the next invariant in any area fails `yarn check` with no in-ticket remedy short of evicting an existing entry. The count of invariants held back here for lack of room is now nine.
+
 ## Background, for a reader with no context
 
 `docs/invariants.md` is the list of statements the code must always satisfy — "a logical removal never drops basis storage", "every registered optimizer rule declares its side-effect mode". Each entry is at most 120 words, names the code that upholds it and the test that guards it, and the checker verifies those pointers still exist. Topic docs link to entries by their heading anchor (126 such links across `docs/` and source today).

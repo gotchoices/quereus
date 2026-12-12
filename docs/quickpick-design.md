@@ -134,12 +134,20 @@ export function ruleQuickPickJoinEnumeration(
   // Only return if significantly better
   const newCost = estimateCurrentPlanCost(optimizedPlan);
   if (newCost < currentCost * 0.9) {  // 10% improvement threshold
-    return optimizedPlan;
+    // Capped so the re-ordered spine still publishes the written column order
+    // (OPT-065 — the tour concatenates the leaves in its own order).
+    return restoreOutputOrder(optimizedPlan, node.getAttributes().slice(), node.scope);
   }
   
   return null;
 }
 ```
+
+A re-ordered spine keeps every leaf relation's attribute IDs but concatenates them in the
+tour's order, so output *positions* move. The chosen plan is therefore capped with
+`restoreOutputOrder`
+([OPT-065](invariants.md#opt-065--a-rewrite-that-permutes-output-positions-restores-them)),
+which republishes the written order for the consumers that bind by position.
 
 ## Architecture Decisions
 

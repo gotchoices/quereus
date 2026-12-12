@@ -46,6 +46,23 @@ import type * as AST from '../../parser/ast.js';
  * If the row-copy overhead ever shows up in a profile, collapse a permutation-only
  * Project over Project; the collapse needs no index rebinding because column references
  * resolve by attribute id at runtime (see runtime/emit/column-reference.ts).
+ *
+ * NOTE: the cap changes which rules a permuting rewrite's output is offered, because
+ * `applyPassRules` dispatches on `nodeType` and neither traversal re-offers rules to a
+ * rewrite's own children. Two consequences, both per-pass:
+ *   - Rules registered LATER in the same pass that anchor on the rewritten node's type no
+ *     longer see it. In the bottom-up PostOptimization pass this costs a swapped hash join
+ *     its `eager-prefetch-probe` wrap (anchored on `HashJoin`); `key-set-seek` is semi-only
+ *     and the two nested-loop cache rules decline a mirrored join's correlated right side,
+ *     so those three are unaffected today. The Structural pass is top-down, so its commute
+ *     cap's child IS re-visited and loses nothing. Mirrors the same hazard already recorded
+ *     on `key-set-seek` in planner/optimizer.ts. If a high-latency remote module shows a
+ *     swapped hash join reading its probe side without prefetch, that is this.
+ *   - The cap IS a `Project` over the rewritten node, so Project-anchored rules in the same
+ *     pass now match a shape they could not reach before (for a bare `select *` there was
+ *     no Project above the join at all) — `fanout-lookup-join`, `join-elimination` and the
+ *     materialized-view rewrite among them. All three rebuild the anchor Project over their
+ *     replacement, so the restoration survives; checked, not merely assumed.
  */
 export function restoreOutputOrder(
 	rewritten: RelationalPlanNode,
