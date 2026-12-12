@@ -135,6 +135,13 @@ share one message, `<subject> contains a(n) <VERB> on '<target>'`:
   every generated-column build, and the view-write envelope checks and shared-key
   default). This catches a body that never met the declaration arm: one saved
   before it existed, or loaded through `importCatalog`. It names the base table.
+  One of those sites is **conditional**: a NOT NULL column's DEFAULT is built only
+  for a statement whose conflict action could substitute it (`buildNotNullDefaults`
+  in `planner/building/constraint-builder.ts`), so a stored body-write in such a
+  default is refused by this arm only on those statements. Nothing becomes
+  runnable — a default that is not built is never evaluated — and the INSERT
+  default projection still refuses the same body unconditionally when the column
+  is omitted.
   A foreign key's `on delete` / `on update set default` cascade inlines the child
   column's default into its own `update` rather than building it as a default, so
   that statement's assembly (`fkChildWriteHead` in `runtime/foreign-key-actions.ts`)

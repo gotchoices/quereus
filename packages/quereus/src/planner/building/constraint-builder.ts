@@ -239,10 +239,10 @@ export function buildConstraintChecks(
 }
 
 /**
- * Pre-builds DEFAULT-value evaluators for every NOT NULL column that has a
- * DEFAULT clause. The returned plans are consumed by the constraint-check
- * runtime when REPLACE substitutes a default for an explicitly-NULL value
- * (per SQLite OR REPLACE semantics on NOT NULL).
+ * Pre-builds DEFAULT-value evaluators for the NOT NULL columns whose DEFAULT the writing
+ * statement could substitute (see `stmtOnConflict`). The returned plans are consumed by
+ * the constraint-check runtime when REPLACE substitutes a default for an explicitly-NULL
+ * value (per SQLite OR REPLACE semantics on NOT NULL).
  *
  * Defaults are evaluated against the same scope used for CHECK constraints:
  * every column resolves as `new.<col>` (and unqualified, unless shadowed by a
@@ -257,26 +257,18 @@ export function buildConstraintChecks(
  * Error attribution for a NOT NULL violation is NOT decided here: it happens at
  * check time in `checkNotNullConstraints` by column index (the first NOT-NULL
  * column with a NULL effective value), so don't look for it in this builder.
- *
- * Only the columns whose default a statement could actually substitute are built — see
- * `stmtOnConflict`. Building the rest cost nothing until a default was written in a
- * vocabulary the member base table does not carry (a decomposition anchor's surrogate
- * key default, spelled in the LOGICAL row's column names), at which point the build
- * threw `new.<col> isn't a column` and took every INSERT and UPDATE of that table with
- * it.
  */
 export function buildNotNullDefaults(
   ctx: PlanningContext,
   tableSchema: TableSchema,
   newAttributes: Attribute[],
   /**
-   * The writing statement's OR clause (`insert or replace`), or `undefined` for a
-   * statement that carries none. With the column's own declared `on conflict` action it
-   * decides, exactly and per column, whether this default could ever be substituted —
-   * both inputs are static at plan time, and the statement's action reaches the runtime
-   * verbatim on the `ConstraintCheckNode` / `DmlExecutorNode`. Required, not defaulted:
-   * omitting it would silently narrow to the column-declared case and turn a legitimate
-   * `insert or replace` into a NOT NULL error.
+   * The writing statement's OR clause (`insert or replace`), or `undefined` for a statement
+   * that carries none. With the column's own declared `on conflict` action it decides, per
+   * column, whether this default could ever be substituted; the statement's action reaches the
+   * runtime verbatim on the `ConstraintCheckNode` / `DmlExecutorNode`, so the gate and the
+   * runtime read one value. Required, not defaulted: omitting it would silently narrow to the
+   * column-declared case and turn a legitimate `insert or replace` into a NOT NULL error.
    */
   stmtOnConflict: ConflictResolution | undefined,
   contextAttributes: ReadonlyArray<MutationContextAttribute> = [],
@@ -301,9 +293,15 @@ export function buildNotNullDefaults(
     if (!column.notNull) continue;
     const defaultExpr = column.defaultValue;
     if (!defaultExpr || typeof defaultExpr !== 'object' || !('type' in defaultExpr)) continue;
-    // Only REPLACE substitutes a DEFAULT for a supplied NULL (`checkNotNullConstraints`);
-    // every other action throws or skips without reading the list. Same precedence call the
-    // runtime makes, so a default this skips is one that could not have been reached.
+    // Only REPLACE substitutes a DEFAULT for a supplied NULL (`checkNotNullConstraints`); every
+    // other action throws or skips without reading the list, and this is the same precedence call
+    // the runtime makes, so a default skipped here could not have been reached. Building the rest
+    // cost nothing until a default was authored in a vocabulary this base table does not carry — a
+    // decomposition anchor's surrogate key default, spelled in the LOGICAL row's column names — at
+    // which point the build threw `new.<col> isn't a column` and took the statement with it. The
+    // gate narrows that class but does not close it: a statement the gate admits (`insert or
+    // replace`, or a column declaring `on conflict replace`) still builds in the base vocabulary
+    // and still throws — `bug-surrogate-key-default-still-built-in-the-wrong-vocabulary`.
     if (resolveConflictAction(stmtOnConflict, column.defaultConflict) !== ConflictResolution.REPLACE) continue;
 
     const scope = new RegisteredScope(defaultRowContextScope ?? ctx.scope);
@@ -334,15 +332,14 @@ export function buildNotNullDefaults(
 
     const planningCtx = { ...ctx, scope };
     const defaultNode = buildExpression(planningCtx, defaultExpr as AST.Expression) as ScalarPlanNode;
-    // NOTE: accepted tradeoff — this write-time backstop now runs only for a default the
-    // statement could actually substitute (the REPLACE gate above), so a catalog-loaded NOT NULL
-    // default holding a write no longer refuses every INSERT / UPDATE of the table — only the ones
-    // that could evaluate it. Nothing becomes runnable: a skipped default is never evaluated, and
-    // the declaration-time gate plus the row-expansion build (`buildInsertStmt`) are unchanged;
-    // only the loudness narrows. Narrowing was weighed against keeping the louder refusal and
-    // chosen, because the unconditional build made a decomposition anchor's surrogate key default
-    // unwritable by any direct INSERT or UPDATE. Revisit if a catalog's stored body-write needs to
-    // be refused at write time for a non-REPLACE statement too.
+    // NOTE: accepted tradeoff — this write-time backstop now runs only for a default the gate
+    // above built, so a catalog-loaded NOT NULL default holding a write no longer refuses every
+    // INSERT / UPDATE of the table. Nothing becomes runnable (a default that is not built is never
+    // evaluated, and the declaration-time gate and the row-expansion build in `buildInsertStmt` are
+    // unchanged) — only the loudness narrows, which was chosen over keeping a louder refusal that
+    // made a decomposition anchor's surrogate key default unwritable by any direct INSERT or
+    // UPDATE. Revisit if a stored body-write must be refused at write time under a non-REPLACE
+    // statement too.
     rejectColumnBodyWrites(defaultNode, { kind: 'default', column: column.name, table: tableSchema.name });
     result.push({ columnIndex, defaultExpr: defaultExpr as AST.Expression, defaultNode });
   }
