@@ -62,9 +62,10 @@ describe('memory module access plans read the predicate collation', () => {
 		expect(plan.providesOrdering).to.deep.equal([{ columnIndex: C, desc: false }]);
 	});
 
-	it('offers only the prefix seek when a BINARY prefix equality over a NOCASE index precedes a range', async () => {
-		// The engine's prefix-range arm checks prefix keys as range bounds (exact collation
-		// only), so claiming the trailing range here would get the seek declined to a scan.
+	it('offers the prefix-range seek when a BINARY prefix equality over a NOCASE index precedes a range', async () => {
+		// A BINARY prefix equality refines the NOCASE key column, which is all the engine's
+		// prefix-range arm asks of a prefix: it keeps the seek and re-applies the equality
+		// above it. Only the trailing bound is held to the key column's own collation.
 		await db.exec('create table n (id integer primary key, b text collate nocase, c integer) using memory');
 		await db.exec('create index idx_n_bc on n(b, c)');
 		const table = db.schemaManager.getTable('main', 'n')!;
@@ -77,6 +78,6 @@ describe('memory module access plans read the predicate collation', () => {
 			estimatedRows: 1000,
 		});
 		expect(plan.indexName).to.equal('idx_n_bc');
-		expect(plan.handledFilters).to.deep.equal([true, false]);
+		expect(plan.handledFilters).to.deep.equal([true, true]);
 	});
 });

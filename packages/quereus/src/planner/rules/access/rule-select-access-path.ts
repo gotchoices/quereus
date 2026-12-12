@@ -26,6 +26,7 @@ import {
 	moduleSeekFiltersProblem,
 	provesEmpty,
 	type ColumnMeta,
+	type ConstraintOp,
 	type BestAccessPlanRequest,
 	type BestAccessPlanResult,
 } from '../../../vtab/best-access-plan.js';
@@ -663,10 +664,12 @@ function moduleSeekKey(tableRef: TableReferenceNode, c: PlannerPredicateConstrai
 /**
  * The collation cover for a module seek's listed filters. Every listed filter, equalities
  * included, takes the RANGE rule: the module compares each one inside its own index, which
- * may order by that column, so any collation mismatch declines. The index's key collation
- * is read through {@link resolveIndexKeyCollations}; a column the index does not describe,
- * or an index that does not resolve at all, is taken as BINARY — the module gets no
- * collation with its constraints, so BINARY is what it compares under.
+ * may order by that column, so any collation mismatch declines. That is forced per
+ * constraint with `rule: 'range'`, since {@link classifyCollationCover} otherwise derives
+ * the rule from the operator. The index's key collation is read through
+ * {@link resolveIndexKeyCollations}; a column the index does not describe, or an index that
+ * does not resolve at all, is taken as BINARY — the module gets no collation with its
+ * constraints, so BINARY is what it compares under.
  *
  * Shared with {@link orderingClaimSurvivesCollation} so the arm and the ordering check
  * cannot disagree about whether the seek survives.
@@ -683,8 +686,7 @@ function moduleSeekCover(
 ): CollationCoverDecision {
 	const collations = resolveIndexKeyCollations(tableSchema, accessPlan, accessPlan.indexName!);
 	return classifyCollationCover(
-		listed.map(c => ({ colIdx: c.columnIndex, constraint: c })),
-		false,
+		listed.map(c => ({ colIdx: c.columnIndex, constraint: c, rule: 'range' as const })),
 		colIdx => collations?.get(colIdx) ?? 'BINARY',
 		accessPlan.honorsCollatedRangeBounds === true,
 	);
@@ -763,7 +765,6 @@ function selectPhysicalNodeFromPlan(
 				const constraint = eqBySeekCol.get(colIdx)!;
 				return { colIdx, constraint, collation: filterCollationOn(constraint, colIdx) };
 			}),
-			true,
 			indexColumnCollationLookup(tableRef.tableSchema, accessPlan, idxStrName),
 			honorsCollatedRangeBounds,
 		);
@@ -783,7 +784,7 @@ function selectPhysicalNodeFromPlan(
 			return cover.residual ? new FilterNode(tableRef.scope, scan, cover.residual) : scan;
 		}
 		const finishSeek = (leaf: IndexSeekNode): RelationalPlanNode =>
-			cover.residual ? new FilterNode(tableRef.scope, leaf, cover.residual) : leaf;
+			withCoverResidual(tableRef, leaf, cover);
 
 		const hasMultiValueIn = picks.some(c =>
 			c.op === 'IN' && Array.isArray(c.value) && (c.value as unknown[]).length > 1
@@ -935,8 +936,9 @@ function selectPhysicalNodeFromPlan(
 			const upper = findUpper(trailingRangeCol);
 
 			// Every arm below returns, consuming the prefix equalities plus the first
-			// lower/upper trailing bound — as seek keys, or (on a collation decline) as
-			// the residual re-applied above the scan.
+			// lower/upper trailing bound — as seek keys, as the residual re-applied above
+			// the scan on a collation decline, or (for a coarser-safe prefix equality) as
+			// the residual re-applied above the seek itself.
 			for (const { constraint } of prefixConstraints) consumed.add(constraint);
 			if (lower) consumed.add(lower);
 			if (upper) consumed.add(upper);
@@ -951,19 +953,22 @@ function selectPhysicalNodeFromPlan(
 				return createEmptyResultNode(tableRef);
 			}
 
-			// Collation-cover: any collation mismatch on a prefix-range seek reorders
-			// the walked index window (it is no longer a contiguous superset), so it
-			// cannot be salvaged with a residual — decline to a scan + residual.
-			{
-				const coverConstraints: ConsumedConstraint[] = [...prefixConstraints];
-				if (lower) coverConstraints.push({ colIdx: trailingRangeCol, constraint: lower });
-				if (upper) coverConstraints.push({ colIdx: trailingRangeCol, constraint: upper });
-				const cover = classifyCollationCover(coverConstraints, false, indexColumnCollationLookup(tableRef.tableSchema, accessPlan, idxStrName), honorsCollatedRangeBounds);
-				if (!cover.useIndex) {
-					log('Declining prefix-range seek on %s (collation mismatch) — sequential scan + residual', physicalIndexName);
-					const scan = createSeqScan(tableRef);
-					return cover.residual ? new FilterNode(tableRef.scope, scan, cover.residual) : scan;
-				}
+			// Collation-cover: each constraint is judged by its own operator's rule. A
+			// prefix equality pins its column to ONE group of the index — contiguous, and
+			// ordered inside by the trailing bound's column — so it takes the equality
+			// rule, and a BINARY one over a coarser key column keeps the seek with the
+			// equality re-applied above it (the group is a superset). The trailing bound
+			// takes the range rule: a bound compared under a collation other than the key
+			// column's selects rows that are not a contiguous slice of the group, so it
+			// declines to a scan + residual.
+			const coverConstraints: ConsumedConstraint[] = [...prefixConstraints];
+			if (lower) coverConstraints.push({ colIdx: trailingRangeCol, constraint: lower });
+			if (upper) coverConstraints.push({ colIdx: trailingRangeCol, constraint: upper });
+			const cover = classifyCollationCover(coverConstraints, indexColumnCollationLookup(tableRef.tableSchema, accessPlan, idxStrName), honorsCollatedRangeBounds);
+			if (!cover.useIndex) {
+				log('Declining prefix-range seek on %s (collation mismatch) — sequential scan + residual', physicalIndexName);
+				const scan = createSeqScan(tableRef);
+				return cover.residual ? new FilterNode(tableRef.scope, scan, cover.residual) : scan;
 			}
 
 			const seekKeys: ScalarPlanNode[] = [];
@@ -996,7 +1001,7 @@ function selectPhysicalNodeFromPlan(
 			);
 
 			log('Using index prefix-range seek on %s (prefix=%d cols)', physicalIndexName, prefixEqCols.length);
-			return makeIndexSeek(
+			return withCoverResidual(tableRef, makeIndexSeek(
 				tableRef,
 				fi,
 				physicalIndexName,
@@ -1005,7 +1010,7 @@ function selectPhysicalNodeFromPlan(
 				providesOrdering,
 				accessPlan.cost,
 				advertisement,
-			);
+			), cover);
 		}
 	}
 
@@ -1039,7 +1044,7 @@ function selectPhysicalNodeFromPlan(
 			const coverConstraints: ConsumedConstraint[] = [];
 			if (lower) coverConstraints.push({ colIdx: rangeCol, constraint: lower });
 			if (upper) coverConstraints.push({ colIdx: rangeCol, constraint: upper });
-			const cover = classifyCollationCover(coverConstraints, false, indexColumnCollationLookup(tableRef.tableSchema, accessPlan, idxStrName), honorsCollatedRangeBounds);
+			const cover = classifyCollationCover(coverConstraints, indexColumnCollationLookup(tableRef.tableSchema, accessPlan, idxStrName), honorsCollatedRangeBounds);
 			if (!cover.useIndex) {
 				log('Declining range seek on %s (collation mismatch) — sequential scan + residual', physicalIndexName);
 				const scan = createSeqScan(tableRef);
@@ -1099,7 +1104,6 @@ function selectPhysicalNodeFromPlan(
 		{
 			const cover = classifyCollationCover(
 				[{ colIdx: orRangeConstraint.columnIndex, constraint: orRangeConstraint }],
-				false,
 				indexColumnCollationLookup(tableRef.tableSchema, accessPlan, idxStrName),
 				honorsCollatedRangeBounds,
 			);
@@ -1237,7 +1241,6 @@ function selectPhysicalNodeLegacy(
 		// for a coarser PK collation; decline to a scan + residual otherwise.
 		const cover = classifyCollationCover(
 			pkCols.map(pk => ({ colIdx: pk.index, constraint: eqByCol.get(pk.index)! })),
-			true,
 			primaryKeyCollationLookup(tableRef.tableSchema),
 			honorsCollatedRangeBounds,
 		);
@@ -1270,7 +1273,7 @@ function selectPhysicalNodeLegacy(
 			accessPlan.cost,
 			advertisement,
 		);
-		return cover.residual ? new FilterNode(tableRef.scope, pkSeek, cover.residual) : pkSeek;
+		return withCoverResidual(tableRef, pkSeek, cover);
 	}
 
 	const rangeCols = constraints
@@ -1297,7 +1300,7 @@ function selectPhysicalNodeLegacy(
 			const coverConstraints: ConsumedConstraint[] = [];
 			if (lower) coverConstraints.push({ colIdx: primaryFirstCol, constraint: lower });
 			if (upper) coverConstraints.push({ colIdx: primaryFirstCol, constraint: upper });
-			const cover = classifyCollationCover(coverConstraints, false, primaryKeyCollationLookup(tableRef.tableSchema), honorsCollatedRangeBounds);
+			const cover = classifyCollationCover(coverConstraints, primaryKeyCollationLookup(tableRef.tableSchema), honorsCollatedRangeBounds);
 			if (!cover.useIndex) {
 				log('Declining PK range seek (collation mismatch) — sequential scan + residual (legacy)');
 				const scan = createSeqScan(tableRef);
@@ -1806,7 +1809,7 @@ function reduceLiteralSeekTuples(tuples: readonly SqlValue[][]): SqlValue[][] {
  *                       the seek over-fetches a superset, so a residual recovers the
  *                       exact matches.
  * - `MISMATCH_UNSAFE` — anything else (a finer index that under-fetches, or any
- *                       range/prefix mismatch that reorders the walked window): the
+ *                       range-bound mismatch that reorders the walked window): the
  *                       seek cannot be made correct with a residual.
  */
 type CollationCover = 'MATCH' | 'COARSER_SAFE' | 'MISMATCH_UNSAFE';
@@ -1817,6 +1820,32 @@ interface ConsumedConstraint {
 	constraint: PlannerPredicateConstraint;
 	/** The comparison's collation on `colIdx` when it is not `constraint.collation` (a `TUPLE_IN`'s later columns). */
 	collation?: string;
+	/**
+	 * Judge this constraint by the range rule although its operator is an equality. Only ever
+	 * stricter: the range rule accepts a subset of what the equality rule accepts and never
+	 * answers `COARSER_SAFE`. There is no converse — a range operator cannot take the
+	 * equality rule. Set by {@link moduleSeekCover}, whose module compares each listed filter
+	 * inside an index the engine may not be able to describe.
+	 */
+	rule?: 'range';
+}
+
+/** True for the operators that pin a column to one value: `=`, `IN` and `TUPLE_IN`. */
+function isEqualityOp(op: ConstraintOp): boolean {
+	return op === '=' || op === 'IN' || op === 'TUPLE_IN';
+}
+
+/**
+ * The leaf a seek arm built, with `cover`'s residual re-applied above it when the index
+ * over-fetches a provable superset (a `COARSER_SAFE` equality). Callers must have checked
+ * `cover.useIndex`; a decline scans instead and re-applies every consumed constraint.
+ */
+function withCoverResidual(
+	tableRef: TableReferenceNode,
+	leaf: RelationalPlanNode,
+	cover: CollationCoverDecision,
+): RelationalPlanNode {
+	return cover.residual ? new FilterNode(tableRef.scope, leaf, cover.residual) : leaf;
 }
 
 /** Aggregate cover decision for a seek's consumed constraints. */
@@ -1887,15 +1916,6 @@ function indexColumnCollationLookup(
  *
  * Whether the ordered columns themselves sort as the index does is the module's to answer,
  * since it can see both collations: see `providesOrdering` in docs/module-authoring.md.
- *
- * NOTE: the prefix-range arm (`selectPhysicalNodeFromPlan`) classifies its prefix equalities
- * by the range rule, which is stricter than the equality lattice below (a BINARY prefix
- * equality over a NOCASE key column, or a matched non-BINARY one without
- * `honorsCollatedRangeBounds`). For that shape this check can let a Sort go while the arm
- * declines to an unordered scan. Not reproduced: the collation-blind memory double plans
- * such a query as an equality seek. If a module is seen claiming an order over a declined
- * prefix-range seek, derive this answer from that arm's cover, as `moduleSeekKeepsItsSeek`
- * does for the module-listed arm.
  */
 export function orderingClaimSurvivesCollation(
 	tableSchema: TableSchema,
@@ -1909,7 +1929,7 @@ export function orderingClaimSurvivesCollation(
 	const honorsCollatedRangeBounds = accessPlan.honorsCollatedRangeBounds === true;
 	return constraints.every((c, i) => {
 		if (c.op === 'IS NULL' || c.op === 'IS NOT NULL') return true;
-		const isEquality = c.op === '=' || c.op === 'IN' || c.op === 'TUPLE_IN';
+		const isEquality = isEqualityOp(c.op);
 		// A TUPLE_IN pins no column, so only its own seek bears on the claim: a mismatch
 		// declines that seek to a scan, which emits no claimed order.
 		const bearsOnClaim = isEquality && c.op !== 'TUPLE_IN' ? c.usable : accessPlan.handledFilters[i] === true;
@@ -2020,24 +2040,27 @@ export function classifyConstraintCover(predColl: string, indexColl: string | un
  *  - else (some `COARSER_SAFE`) → use the seek but re-apply the AND of the
  *    `COARSER_SAFE` constraints as a residual to discard the over-fetched rows.
  *
- * `isEquality` gates the `COARSER_SAFE` class: a coarser index can only over-fetch a
- * *superset* for an equality/IN seek. For a range/prefix-range/OR_RANGE seek a
- * collation mismatch reorders the index, so the walked window is not a superset and
- * any mismatch is `MISMATCH_UNSAFE`. `honorsCollatedRangeBounds` (the module's
- * advertisement, off by default) gates the collation-matched non-BINARY range MATCH;
- * it is forwarded to {@link classifyConstraintCover} and ignored for equality.
+ * Each constraint's OPERATOR selects its rule ({@link isEqualityOp}), so one call may mix
+ * the two — a prefix-range seek passes its prefix equalities beside its trailing bounds and
+ * each is judged as what it is. `ConsumedConstraint.rule` can force the range rule onto an
+ * equality, never the other way round. Only an equality can be `COARSER_SAFE`: a coarser
+ * index over-fetches a *superset* for an equality seek, whereas for a range bound a
+ * collation mismatch reorders the index, so the walked window is not a superset and any
+ * mismatch is `MISMATCH_UNSAFE`. `honorsCollatedRangeBounds` (the module's advertisement,
+ * off by default) gates the collation-matched non-BINARY range MATCH; it is forwarded to
+ * {@link classifyConstraintCover} and ignored for equality.
  */
 function classifyCollationCover(
 	consumed: ConsumedConstraint[],
-	isEquality: boolean,
 	collationForColumn: (colIdx: number) => string | undefined,
 	honorsCollatedRangeBounds: boolean
 ): CollationCoverDecision {
 	const coarser: PlannerPredicateConstraint[] = [];
 	let anyUnsafe = false;
 
-	for (const { colIdx, constraint, collation } of consumed) {
+	for (const { colIdx, constraint, collation, rule } of consumed) {
 		const indexColl = collationForColumn(colIdx);
+		const isEquality = rule !== 'range' && isEqualityOp(constraint.op);
 		const cover = classifyConstraintCover(collation ?? constraint.collation, indexColl, isEquality, honorsCollatedRangeBounds);
 		if (cover === 'COARSER_SAFE') {
 			coarser.push(constraint);

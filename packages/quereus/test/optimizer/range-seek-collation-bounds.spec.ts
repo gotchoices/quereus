@@ -1,8 +1,29 @@
 import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
 import type { SqlValue } from '../../src/common/types.js';
+import type { PlanNode } from '../../src/planner/nodes/plan-node.js';
+import { IndexSeekNode, SeqScanNode } from '../../src/planner/nodes/table-access-nodes.js';
+import { FilterNode } from '../../src/planner/nodes/filter.js';
+import { SortNode } from '../../src/planner/nodes/sort.js';
+import { MemoryTableModule } from '../../src/vtab/memory/module.js';
+import { CollationBlindMemoryModule } from '../vtab/_collation-blind-memory-module.js';
+import type { BestAccessPlanRequest, BestAccessPlanResult } from '../../src/vtab/best-access-plan.js';
+import type { TableSchema } from '../../src/schema/table.js';
 
 type ResultRow = Record<string, SqlValue>;
+
+/**
+ * The stock memory module with `honorsCollatedRangeBounds` stripped from every plan, so it
+ * plans like a module that compares range bounds under BINARY. Its *equalities* still
+ * compare under the index collation — the flag never governed those — which is what lets a
+ * prefix-range seek over a NOCASE prefix stand.
+ */
+class FlaglessBoundsMemoryModule extends MemoryTableModule {
+	override getBestAccessPlan(db: Database, tableInfo: TableSchema, request: BestAccessPlanRequest): BestAccessPlanResult {
+		const { honorsCollatedRangeBounds: _flag, ...plan } = super.getBestAccessPlan(db, tableInfo, request);
+		return plan;
+	}
+}
 
 /**
  * Coverage for `memory-range-seek-collation-bounds`: the memory vtab range/prefix
@@ -216,6 +237,83 @@ describe('memory range/prefix seek honours index collation (memory-range-seek-co
 			expect(idxRows).to.deep.equal((await rows(scanQ)).map(r => r.id));
 			// year=2024 keeps {apple,Banana,CHERRY,BANANA}; NOCASE name>'banana' keeps CHERRY (id 3).
 			expect(idxRows).to.deep.equal([3]);
+		});
+	});
+
+	// --- prefix equalities of a prefix-range seek are judged as equalities -------
+	describe('prefix equalities are judged as equalities, not as range bounds', () => {
+		function collectNodes<T extends PlanNode>(root: PlanNode, predicate: (n: PlanNode) => n is T): T[] {
+			const found: T[] = [];
+			const walk = (n: PlanNode): void => {
+				if (predicate(n)) found.push(n);
+				for (const c of n.getChildren()) walk(c as PlanNode);
+			};
+			walk(root);
+			return found;
+		}
+
+		const isIndexSeek = (n: PlanNode): n is IndexSeekNode => n instanceof IndexSeekNode;
+		const isFilter = (n: PlanNode): n is FilterNode => n instanceof FilterNode;
+
+		/** The single prefix-range `IndexSeek` in `sql`'s plan, and that plan's root. */
+		function solePrefixRangeSeek(sql: string): { root: PlanNode; seek: IndexSeekNode } {
+			const root = db.getPlan(sql);
+			const seeks = collectNodes(root, isIndexSeek);
+			expect(seeks, `exactly one IndexSeek for: ${sql}`).to.have.lengthOf(1);
+			const path = seeks[0].filterInfo.accessPath;
+			expect(path?.kind, `an index access path for: ${sql}`).to.equal('index');
+			expect(path?.kind === 'index' ? path.plan : undefined).to.equal('prefixRangeSeek');
+			return { root, seek: seeks[0] };
+		}
+
+		// Case variants of 'ALICE' interleave by `g`, so a walk that stopped at the first
+		// row differing from the seek key under BINARY would lose ('ALICE', 4). Two rows
+		// differing only in the case of `k` coexist because `g` differs.
+		const DATA = "('alice', 1), ('ALICE', 2), ('alice', 3), ('ALICE', 4), ('Alice', 5), ('bob', 2), ('ALICE ', 6)";
+
+		async function setup(using: string): Promise<void> {
+			await db.exec(`create table pe (k text collate nocase, g integer, primary key (k, g)) using ${using}`);
+			await db.exec(`insert into pe values ${DATA}`);
+		}
+
+		it('seeks with a residual for a BINARY prefix equality over the NOCASE key column', async () => {
+			await setup('memory');
+			const sql = "select k, g from pe where k = 'ALICE' collate binary and g > 1";
+			const { root, seek } = solePrefixRangeSeek(sql);
+			// The BINARY equality is COARSER_SAFE: the seek walks the whole NOCASE group and
+			// one Filter directly above it trims the group down to the byte-equal rows.
+			const filters = collectNodes(root, isFilter);
+			expect(filters).to.have.lengthOf(1);
+			expect(filters[0].getChildren()[0]).to.equal(seek);
+			expect((await rows(sql)).map(r => [r.k, r.g])).to.deep.equal([['ALICE', 2], ['ALICE', 4]]);
+		});
+
+		it('seeks a matched prefix for a module that does not honour collated range bounds', async () => {
+			db.registerModule('flagless', new FlaglessBoundsMemoryModule());
+			await setup('flagless');
+			// `order by g desc` is served by the seek walked backwards: the NOCASE group is
+			// contiguous and ordered by `g` inside, and nothing re-sorts above it.
+			const sql = "select k, g from pe where k = 'ALICE' and g > 1 order by g desc";
+			const { root } = solePrefixRangeSeek(sql);
+			expect(collectNodes(root, isFilter)).to.be.empty;
+			expect(collectNodes(root, (n): n is SortNode => n instanceof SortNode)).to.be.empty;
+			expect(collectNodes(root, (n): n is SeqScanNode => n instanceof SeqScanNode)).to.be.empty;
+			expect((await rows(sql)).map(r => [r.k, r.g]))
+				.to.deep.equal([['Alice', 5], ['ALICE', 4], ['alice', 3], ['ALICE', 2]]);
+		});
+
+		it('declines to a scan for an RTRIM prefix equality over the NOCASE key column', async () => {
+			// The collation-blind module offers the seek because it cannot see the predicate's
+			// collation; the engine must refuse it. The NOCASE group excludes ('ALICE ', 6),
+			// which the RTRIM predicate accepts, so a seek would lose that row.
+			db.registerModule('blind', new CollationBlindMemoryModule());
+			await setup('blind');
+			const sql = "select k, g from pe where k = 'ALICE' collate rtrim and g > 1";
+			const root = db.getPlan(sql);
+			expect(collectNodes(root, isIndexSeek)).to.be.empty;
+			expect(collectNodes(root, (n): n is SeqScanNode => n instanceof SeqScanNode)).to.have.lengthOf(1);
+			expect((await rows(sql)).map(r => [r.k, r.g]))
+				.to.deep.equal([['ALICE', 2], ['ALICE', 4], ['ALICE ', 6]]);
 		});
 	});
 

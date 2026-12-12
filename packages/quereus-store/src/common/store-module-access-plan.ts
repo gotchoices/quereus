@@ -470,8 +470,8 @@ function equalityRoles(colIdxs: readonly number[]): SeekRole[] {
 
 /**
  * The equality-pinned leading run of a key column list, with its seek arithmetic
- * ({@link EqualityPrefix}: `picks`, `seekKeyCount`, `isMultiSeek`, `collationsExact`), plus
- * the table columns it pins.
+ * ({@link EqualityPrefix}: `picks`, `seekKeyCount`, `isMultiSeek`), plus the table columns
+ * it pins.
  */
 interface EqualityPins extends EqualityPrefix {
 	/** The pinned leading key columns' table column indexes, in key order; parallel to `picks`. */
@@ -941,12 +941,12 @@ function leadingPkRangePlan(
  * single-valued run never reaches here: the point arm returned first.
  *
  * The trailing bound on member `p` (the prefix length) mirrors the secondary
- * `prefixRange` arm in {@link tryIndexAccessPlan}. It needs a prefix that is
- * collation-exact (the rule checks a prefix-range's prefix equalities as range bounds), a
- * bound {@link rangeServedOn} that member, and key bytes ordered like the comparator at
- * position `p` (`pkOrderPreservingPrefix > p`). That last test also requires every prefix
- * member to be order-safe, which an equality prefix does not strictly need; accepted as
- * slightly conservative. It is also refused when the run was CUT at `p`: member `p` then
+ * `prefixRange` arm in {@link tryIndexAccessPlan}. It needs a bound {@link rangeServedOn}
+ * that member and key bytes ordered like the comparator at position `p`
+ * (`pkOrderPreservingPrefix > p`); the prefix equalities need only what any equality seek
+ * needs, since the rule judges them as equalities. That key-byte test also requires every
+ * prefix member to be order-safe, which an equality prefix does not strictly need; accepted
+ * as slightly conservative. It is also refused when the run was CUT at `p`: member `p` then
  * carries a multi-value pin, and the rule would read it as an equality seek column and
  * build the whole-key multi-seek the cut exists to avoid. A refused bound stays unclaimed
  * and survives as a residual over the plain prefix window, the same degradation the
@@ -982,13 +982,13 @@ function pkPrefixPlan(
 	const pk = tableInfo.primaryKeyDefinition;
 	const run = resolveEqualityPins(request.filters, pk);
 	const cut = run.picks.findIndex(i => isMultiValueEquality(request.filters[i]));
-	// Re-resolved over the cut key rather than sliced, so `collationsExact` describes the
-	// members actually seeked.
+	// Re-resolved over the cut key rather than sliced, so the pins describe the members
+	// actually seeked.
 	const prefix = cut < 0 ? run : resolveEqualityPins(request.filters, pk.slice(0, cut));
 	const prefixLen = prefix.cols.length;
 	if (prefixLen === 0 || prefixLen >= pk.length) return null;
 
-	const boundMember = cut < 0 && prefix.collationsExact && pkOrderPreservingPrefix > prefixLen
+	const boundMember = cut < 0 && pkOrderPreservingPrefix > prefixLen
 		&& rangeServedOn(request.filters, pk[prefixLen])
 		? pk[prefixLen]
 		: undefined;
@@ -1401,10 +1401,10 @@ function primaryKeyMultiSeekPlan(
  * The first asks whether the PREDICATE compares under a collation the index column can
  * serve, reading `PredicateConstraint.collation` against `index.columns[i].collation` (the
  * collation the engine's index descriptor reports). An equality pins a column only when it
- * refines that collation ({@link resolveEqualityPins}); a range bound, and every equality in
- * a prefix-range's prefix, must equal it ({@link rangeServedOn}, `collationsExact`). These
- * are the engine's own collation-cover rules, so `rule-select-access-path` never declines a
- * plan offered here on collation grounds. A predicate this gate rejects leaves its column
+ * refines that collation ({@link resolveEqualityPins}), in a prefix-range's prefix as
+ * anywhere else; a range bound must equal it ({@link rangeServedOn}). These are the engine's
+ * own collation-cover rules, so `rule-select-access-path` never declines a plan offered here
+ * on collation grounds. A predicate this gate rejects leaves its column
  * out of every arm, and when no arm remains the function returns null: the index cannot
  * serve this predicate. Not cost-only, which would advertise the arm's cheaper shape for
  * what is really a sequential scan.
@@ -1473,7 +1473,6 @@ function tryIndexAccessPlan(
 		cols: eqCols,
 		seekKeyCount: inCount,
 		isMultiSeek,
-		collationsExact: prefixCollationsExact,
 	} = resolveEqualityPins(request.filters, index.columns);
 	const leadingCol = index.columns[0].index;
 	const hasLeadingRange = rangeServedOn(request.filters, index.columns[0]);
@@ -1488,16 +1487,15 @@ function tryIndexAccessPlan(
 	// index can still serve on the IN alone. MemoryTableModule.evaluateIndexAccess records
 	// the same restriction for the same reason.
 	//
-	// So is a prefix whose equalities merely refine their key columns' collations rather
-	// than equal them (`prefixCollationsExact`): the rule checks a prefix-range's prefix as
-	// range bounds, so a BINARY `a = 'x'` over a NOCASE `a` would have the whole seek
-	// declined. The trailing bounds need their own collation match ({@link rangeServedOn});
-	// when the equality run stopped at the next column because its first equality failed,
-	// that test fails and the arm stays `eq` on the prefix.
+	// The prefix equalities need only what any equality seek needs (the pin test above): the
+	// rule judges a prefix-range's prefix as equalities and re-applies a coarser-safe one
+	// above the seek. The trailing bound needs its own collation match
+	// ({@link rangeServedOn}); when the equality run stopped at the next column because its
+	// first equality failed, that test fails and the arm stays `eq` on the prefix.
 	const nextKeyCol = eqCols.length > 0 && eqCols.length < index.columns.length
 		? index.columns[eqCols.length]
 		: undefined;
-	const trailingRangeCol = (!isMultiSeek && prefixCollationsExact && nextKeyCol !== undefined
+	const trailingRangeCol = (!isMultiSeek && nextKeyCol !== undefined
 		&& rangeServedOn(request.filters, nextKeyCol))
 		? nextKeyCol.index
 		: undefined;

@@ -70,9 +70,9 @@ const CASES: readonly Case[] = [
 	},
 	// n(id, b text collate nocase, c integer) with ix_n_bc(b, c), NOCASE on b.
 	{
-		name: 'a BINARY prefix equality over a NOCASE key column keeps only the prefix seek',
+		name: 'a BINARY prefix equality over a NOCASE key column still serves a prefix-range',
 		table: 'n', filters: [filter(B, '=', 'x', 'BINARY'), filter(C, '>', 5, 'BINARY')],
-		indexName: 'ix_n_bc', handled: [true, false],
+		indexName: 'ix_n_bc', handled: [true, true],
 	},
 	// p(id text primary key, v integer): the text key takes the store's default key collation, NOCASE.
 	{

@@ -1000,12 +1000,11 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 		// under a selective trailing range ever shows up as slow, teach the multi-seek a
 		// per-group range (the rule a cross-product prefix-range seek) rather than claiming it here.
 		//
-		// Only over a prefix whose equalities compare under the index's own collations
-		// (`collationsExact`): the rule's prefix-range arm checks the prefix keys as range
-		// bounds, which admit no coarser-safe superset, so `b = 'x' collate binary and c > 5`
-		// over a NOCASE `(b, c)` would be declined to a full scan. Such a prefix falls through
-		// to the equality-only prefix seek below, which the rule keeps with a residual.
-		if (equalityMatches.collationsExact && !equalityMatches.isMultiSeek
+		// The prefix needs only what any equality seek needs (`equalityServesKeyColumn`, via
+		// `resolveEqualityPrefix`): the rule judges a prefix-range's prefix equalities as
+		// equalities, and re-applies a coarser-safe one above the seek. The trailing bound
+		// still needs its own collation match, which `findRangeMatch` tests.
+		if (!equalityMatches.isMultiSeek
 			&& equalityMatches.matchCount > 0 && equalityMatches.matchCount < indexCols.length) {
 			const trailingCol = indexCols[equalityMatches.matchCount];
 			const trailingRange = this.findRangeMatch(trailingCol, request.filters);
@@ -1120,7 +1119,7 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	private findEqualityMatches(
 		indexCols: ReadonlyArray<IndexColumnSchema>,
 		filters: readonly PredicateConstraint[]
-	): { matchCount: number; handledFilters: boolean[]; inCardinality: number; isMultiSeek: boolean; collationsExact: boolean } {
+	): { matchCount: number; handledFilters: boolean[]; inCardinality: number; isMultiSeek: boolean } {
 		const prefix = resolveEqualityPrefix(filters, indexCols);
 		const handledFilters = new Array(filters.length).fill(false);
 		for (const i of prefix.picks) handledFilters[i] = true;
@@ -1129,7 +1128,6 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 			handledFilters,
 			inCardinality: prefix.seekKeyCount,
 			isMultiSeek: prefix.isMultiSeek,
-			collationsExact: prefix.collationsExact,
 		};
 	}
 

@@ -532,6 +532,32 @@ describe('Isolated Store Module', () => {
 			await db.exec('ROLLBACK');
 		});
 
+		// Regression for `feat-prefix-range-seek-judges-prefix-equalities-as-equalities`: a
+		// BINARY prefix equality over a NOCASE key column now seeks (plan=7), with the
+		// engine re-applying the equality above the seek. This composition exercises the
+		// store's byte window, the wrapper's re-check of staged rows under the key
+		// collation, and the merge of the two streams, all for the new shape.
+		it('seeks a BINARY prefix equality with a trailing bound across the merge', async () => {
+			await db.exec(`create table pe (k text collate nocase, g integer, primary key (k, g)) using store`);
+			await db.exec(`insert into pe values ('alice', 1), ('ALICE', 2), ('ALICE', 4), ('bob', 2)`);
+			await db.exec('BEGIN');
+			await db.exec(`insert into pe values ('alice', 3), ('Alice', 5), ('ALICE', 6), ('bob', 9)`);
+
+			const sql = "select k, g from pe where k = 'ALICE' collate binary and g > 1";
+			const props = await asyncIterableToArray(
+				db.eval(`select json_group_array(properties) as props from query_plan(?)`, [sql]),
+			);
+			const text = typeof props[0].props === 'string' ? props[0].props : JSON.stringify(props[0].props);
+			expect(text).to.match(/plan=7;prefixLen=1/);
+
+			// The NOCASE group for 'ALICE' spans both halves of the merge; the engine's
+			// residual then keeps only the byte-equal rows, in the walk's `g` order.
+			const rows = await asyncIterableToArray(db.eval(sql));
+			expect(rows.map(r => [r.k, r.g])).to.deep.equal([['ALICE', 2], ['ALICE', 4], ['ALICE', 6]]);
+
+			await db.exec('ROLLBACK');
+		});
+
 		// An undecorated text key reaches NOCASE through the store's CREATE-time column
 		// rewrite; the overlay filters staged rows with the primary-key definition's
 		// collation, so this pins that the definition follows the column.

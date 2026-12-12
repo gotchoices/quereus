@@ -254,11 +254,6 @@ export interface EqualityPrefix {
 	readonly seekKeyCount: number;
 	/** Any picked filter is multi-valued ({@link isMultiValueEquality}); a `TUPLE_IN` always is. */
 	readonly isMultiSeek: boolean;
-	/**
-	 * Every pick compares under its key column's own collation ({@link rangeServesKeyColumn}),
-	 * not merely a finer one — what a prefix-range seek needs of its prefix.
-	 */
-	readonly collationsExact: boolean;
 }
 
 /**
@@ -286,7 +281,6 @@ export function resolveEqualityPrefix(
 	const counted = new Set<number>();
 	let seekKeyCount = 1;
 	let isMultiSeek = false;
-	let collationsExact = true;
 	for (const keyCol of keyColumns) {
 		const i = equalityRoleFilterIndex(filters, keyCol.index);
 		if (i < 0 || !equalityServesKeyColumn(filters[i], keyCol)) break;
@@ -296,9 +290,8 @@ export function resolveEqualityPrefix(
 			seekKeyCount *= equalitySeekKeyCount(filters[i])!;
 		}
 		if (isMultiValueEquality(filters[i])) isMultiSeek = true;
-		if (!rangeServesKeyColumn(filters[i], keyCol)) collationsExact = false;
 	}
-	return { picks, seekKeyCount, isMultiSeek, collationsExact };
+	return { picks, seekKeyCount, isMultiSeek };
 }
 
 /** The collation a key column compares under, which is what the engine's index descriptor reads. */
@@ -333,8 +326,8 @@ export function equalityServesKeyColumn(f: PredicateConstraint, keyCol: Pick<Ind
 }
 
 /**
- * Whether range bound `f` (or an `OR_RANGE`, or an equality in a prefix-range seek's prefix)
- * may be walked on key column `keyCol`: it must compare under the key column's own collation.
+ * Whether range bound `f` (or an `OR_RANGE`) may be walked on key column `keyCol`: it must
+ * compare under the key column's own collation.
  * A non-BINARY match also requires the module's runtime to filter the bounds under that
  * collation and to advertise `honorsCollatedRangeBounds`. Any other pairing walks a window
  * ordered differently from the predicate.
@@ -592,9 +585,13 @@ export interface BestAccessPlanResult {
 
 	/**
 	 * The module honours each index column's declared COLLATION when filtering and
-	 * positioning a NON-equality (range / BETWEEN / prefix-range / OR_RANGE) index
-	 * seek — i.e. it compares range bounds and early-terminates the walk under the
-	 * index collation, not a fixed BINARY comparator.
+	 * positioning a range bound — a plain range, a `BETWEEN`, an `OR_RANGE`, or the
+	 * trailing bound of a prefix-range seek — i.e. it compares those bounds and
+	 * early-terminates the walk under the index collation, not a fixed BINARY comparator.
+	 *
+	 * A module that offers a prefix-range plan evaluates each prefix equality under that
+	 * index key column's declared collation, exactly as it does for an equality seek,
+	 * whether or not it sets this flag. Equalities are outside what this flag governs.
 	 *
 	 * Default/absent ⇒ the access-path collation-cover analysis
 	 * (`classifyConstraintCover` in `rule-select-access-path.ts`) conservatively
