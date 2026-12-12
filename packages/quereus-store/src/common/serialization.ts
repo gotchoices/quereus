@@ -70,11 +70,11 @@ const decoder = new TextDecoder();
  * Centralized so a future additional marker type can't add a new marker shape
  * while forgetting this gate.
  *
- * NOTE: a row that does contain a marker (any bigint or blob column) is scanned
- * up to three times before its reviver runs. Measured neutral against the
- * unconditional-reviver baseline on such rows; if very wide rows or large blobs
- * ever make these scans show up in a profile, fold the three passes into one
- * hand-rolled character scan.
+ * NOTE: a row that does contain a marker (a bigint, a blob, or a non-finite
+ * real) is scanned up to three times before its reviver runs. Measured neutral
+ * against the unconditional-reviver baseline on such rows; if very wide rows or
+ * large blobs ever make these scans show up in a profile, fold the three passes
+ * into one hand-rolled character scan.
  */
 function needsReviver(json: string): boolean {
   if (!json.includes('"$')) return false;
@@ -211,9 +211,11 @@ function reviver(_key: string, value: unknown): unknown {
       }
 
       // Any other `$real` payload is not a marker: it falls through to the unescape below.
-      const real = obj[REAL_MARKER];
-      if (key === REAL_MARKER && typeof real === 'string' && Object.hasOwn(NON_FINITE_BY_TEXT, real)) {
-        return NON_FINITE_BY_TEXT[real];
+      if (key === REAL_MARKER) {
+        const text = obj[REAL_MARKER];
+        if (typeof text === 'string' && Object.hasOwn(NON_FINITE_BY_TEXT, text)) {
+          return NON_FINITE_BY_TEXT[text];
+        }
       }
 
       // Legacy wrapper from before key escaping; user data now escapes `$json`.

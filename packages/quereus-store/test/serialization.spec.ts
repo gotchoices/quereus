@@ -59,9 +59,9 @@ function generateValue(rand: () => number): SqlValue {
       // survive via the `$real` marker. `+ 0` normalizes a rounded `-0` to `0`, which
       // is what the codec stores (`-0` is not a marker case).
       const roll = rand();
-      if (roll < 0.25) return NaN;
-      if (roll < 0.375) return Infinity;
-      if (roll < 0.5) return -Infinity;
+      if (roll < 0.0833) return NaN;
+      if (roll < 0.1667) return Infinity;
+      if (roll < 0.25) return -Infinity;
       return Math.round((rand() - 0.5) * 20000) / 10 + 0;
     }
     case 'bigintSafe':
@@ -395,6 +395,24 @@ describe('Row Serialization', () => {
       // with a genuinely escaped `$bigint`.
       const row: Row = [{ $$bigint: 'x', $bigint: 'y' }];
       expect(deserializeRow(serializeRow(row))).to.deep.equal(row);
+    });
+
+    it('leaves a `$real` payload that is not one of the three texts alone', () => {
+      // Hand-written records: the writer escapes a user `$real` key, so these shapes are
+      // only reachable from a record written before `$real` joined the key patterns. The
+      // reviver must match the three texts by OWN key — `NON_FINITE_BY_TEXT['toString']`
+      // is an inherited function, and returning it would hand a `Function` to a caller
+      // typed `SqlValue`.
+      for (const payload of ['toString', '__proto__', 'constructor', 'nan', 'infinity', '']) {
+        const json = `[${JSON.stringify({ $real: payload })}]`;
+        const row = deserializeRow(new TextEncoder().encode(json));
+        expect(row[0], payload).to.deep.equal({ $real: payload });
+      }
+      for (const payload of ['5', 'null', '{"a":1}']) {
+        const json = `[{"$real":${payload}}]`;
+        const row = deserializeRow(new TextEncoder().encode(json));
+        expect(row[0], payload).to.deep.equal(JSON.parse(`{"$real":${payload}}`));
+      }
     });
 
     it('leaves non-marker keys starting with $ untouched', () => {

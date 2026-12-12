@@ -59,14 +59,12 @@ drop table b_real;
 -- unrelated values, and ORDER BY was non-transitive. Expectations carry ids, counts and
 -- typeof() only — expected rows are parsed as JSON, which has no NaN literal.
 
--- `using memory` is deliberate, and the only non-default module choice in this file: a
--- store-backed row loses every non-finite REAL on write (its JSON serialization has no
--- marker for one, so NaN and ±Infinity both land as literal null — see
--- bug-store-nonfinite-real-stored-as-null), which would make this block assert a value
--- the store cannot yet hold. Drop the clause once that ticket lands. The store's own
--- agreement with this ordering is covered at the byte level by @quereus/store's
--- encoding tests ("mixed int/real sort order", and the NaN key test beside it).
-create table b_nan (id integer primary key, val real null, grp integer, unique (val, grp)) using memory;
+-- Runs on the default module, so `yarn test:store` asserts this ordering against a
+-- store-backed row too: a store row keeps a non-finite REAL as a `$real` marker in its
+-- JSON (docs/store.md#row-serialization), and the key bytes agree — covered at the byte
+-- level by @quereus/store's encoding tests ("mixed int/real sort order", and the NaN key
+-- test beside it).
+create table b_nan (id integer primary key, val real null, grp integer, unique (val, grp));
 insert into b_nan select 1, sum(val), 10 from (select 1e309 as val union all select -1e309);
 insert into b_nan values (2, 1.5, 20), (3, 3.5, 30);
 

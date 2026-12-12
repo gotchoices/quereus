@@ -393,13 +393,17 @@ Rows are stored as values using Quereus's extended JSON serializer, which handle
 
 A JSON/object value whose own keys collide with a marker name is escaped on write
 by prefixing one extra `$` (`$bigint` → `$$bigint`, `$real` → `$$real`, `$$blob` →
-`$$$blob`) and unescaped on read, at any nesting depth. Escaping rather than wrapping is required
-because `JSON.parse` runs its reviver bottom-up, so an enclosing wrapper is visited
-only after the value it was meant to protect has already been decoded.
+`$$$blob`) and unescaped on read, at any nesting depth. Escaping rather than wrapping
+is required because `JSON.parse` runs its reviver bottom-up, so an enclosing wrapper
+is visited only after the value it was meant to protect has already been decoded.
 
 A record written before the `$real` marker existed holds a bare `null` where a
 non-finite value was, indistinguishable from an intentional NULL, so it reads back as
-NULL and stays NULL — there is no migration and no stored-format version.
+NULL and stays NULL — there is no migration and no stored-format version. Such a record
+is also read under the current key patterns, so a JSON value it holds with a `$real` key
+reads back as a number (and a `$$real` key loses one `$`) — the same exposure adding
+`$bigint` / `$blob` / `$json` to the patterns created, and accepted for the same reason:
+distinguishing the two needs a stored-format version the store does not have.
 
 ## Secondary Indexes
 
