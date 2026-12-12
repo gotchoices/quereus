@@ -1,5 +1,8 @@
 import { StatusCode } from './types.js';
 import { ConflictResolution } from './constants.js';
+// NOTE: type-only on purpose — content-store.ts imports MisuseError from here, so a value import
+// would close a runtime cycle through the most-imported module in the package. Keep it erasable,
+// or move ContentLocality into common/.
 import type { ContentLocality } from '../vtab/content-store.js';
 
 /**
