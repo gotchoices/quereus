@@ -159,6 +159,48 @@ Normative. The bracketed codes are cited by the conformance suite's failure mess
 
 - **[U1]** A module accepts, in a row, a well-formed reference whose content it does not hold. This is the state of a row replicated ahead of its bytes, and of a reference `put` to a different store. Reading it ends with `ContentUnavailableError`. The engine does not try to detect it.
 
+## Checking a store: the conformance suite
+
+`runContentStoreConformance`, exported from `@quereus/quereus` (`src/vtab/test-support/content-store-conformance.ts`), is the runnable form of the list above. It is framework-agnostic — it throws one `Error` on failure and returns a result object on success — so it runs under Mocha, Vitest or a plain script.
+
+```ts
+import { runContentStoreConformance } from '@quereus/quereus';
+
+const result = await runContentStoreConformance({
+	createStore: async () => ({ store: await openMyStore(), unheldReference, malformedReference }),
+});
+// result.skipped lists the cases that need a hook this call did not supply
+```
+
+It runs **every** case and reports all failures in one error, each on its own line as `[codes] case name: what was expected and what happened`. `createStore` is called once per case, so a fault in one case cannot change another; the stores may share storage, since every case uses bytes no other case uses. `largeContentBytes` (default 1048576, minimum 4096) sizes the content the range and streaming cases use — set it above the store's own chunk size so a range crosses a chunk boundary.
+
+Beyond `store`, every field of the object `createStore` returns is optional, and a case that needs an absent one is reported in `result.skipped` with the hook's name rather than passed: `unheldReference` and `malformedReference` (a well-formed reference the store does not hold, and text its reference type rejects), `damage` (change a stored byte behind the store's back, so the integrity check fails), `reopen` (a store over the same storage, as after a restart), `lifetime` (`reclaim`, `expireHolding`, `addReference`, `removeReference`), `transaction` (`begin`, `rollback`), and `dispose`. **The suite never reads a clock and never waits for real time**: a store whose holding period is real time is given one the `expireHolding` hook can advance, and the caller's test framework supplies the timeout for a store that hangs.
+
+| Code | Checked by |
+| --- | --- |
+| [P1] | `put: buffer-reusing source round-trips` |
+| [P2] | Not checked — working-memory use is not observable from outside the store. The buffer-reusing source of [P1] catches the commonest violation, a store that keeps chunk objects. |
+| [P3] | `put: buffer-reusing source round-trips`, `put: empty content`, `read: after a restart` (`reopen`) |
+| [P4] | `put: equal bytes give equal references`, `put: different bytes give different references`, `put: two at once of the same bytes` |
+| [P5] | `put: source failure is passed on`, `put: abort stops and releases the source`, `put: signal already aborted`. Its last clause — a failed `put` leaves nothing readable — is not checked: nobody was given a reference to probe. |
+| [P6] | `lifetime: a repeated put starts the holding period again`, `lifetime: content can be stored again after it was reclaimed` (`lifetime`) |
+| [S1] | Not checked — whether `stat` read content bytes is not observable on every platform. |
+| [S2] | `stat: content held here`, `stat: reference not held` (`unheldReference`) |
+| [S3] | `stat: malformed reference` (`malformedReference`) |
+| [D1] | `read: bad options arrive through the iterator` |
+| [D2] | `read: bad options arrive through the iterator`, `read: options are checked before the reference` (`malformedReference`) |
+| [D3] | `read: ranges`, `read: reference not held` (`unheldReference`) |
+| [D4] | `read: ranges` |
+| [D5] | `read: yielded chunks are final` |
+| [D6] | `read: signal already aborted`, `read: reference not held` (`unheldReference`), `read: damaged content` (`damage`) |
+| [D7] | `read: two at once`, `read: a consumer that stops early`. Its last clause — stopping releases what the read held — is only observed as "later reads still work". |
+| [D8] | `read: single-machine options on held content`. That `from: 'here'` never fetches and that `waitMs` bounds a wait are not checked: they need a second machine and a measurement of real time. A store that spans machines needs its own tests for them. |
+| [L1] | `lifetime: kept through reclamation inside the holding period`, `lifetime: kept while a committed row references it` (`lifetime`) |
+| [L2] | `lifetime: unreferenced content is reclaimed`, `lifetime: reclaimed after the last reference is removed` (`lifetime`) |
+| [L3] | Not checked — the suite reaches rows only through `addReference`, which is defined as a commit. That an uncommitted row keeps nothing alive is the module's to test, including behind the isolation wrapper, where it does not see the row until commit. |
+| [T1] | `transaction: a rollback does not undo a put` (`transaction`), as far as one open transaction goes. |
+| [U1] | `stat: reference not held`, `read: reference not held` (`unheldReference`). That a module accepts such a reference **in a row** is not checked: that is a property of the module's tables, not of the store. |
+
 ## The holding period
 
 The holding period is the longest a host may take between a `put` resolving and the commit of the row that holds the reference. A store counts only committed rows [L3], so a transaction that stays open longer than the period may have its content reclaimed before the row commits. The commit still succeeds — the engine does not check — and the reference then reads as not on this machine, like any reference whose content this machine lacks [U1]. A host that needs longer calls `put` again before committing, which starts the period again [P6] and stores nothing new [P4]. A module should state a holding period comfortably longer than its longest expected transaction.

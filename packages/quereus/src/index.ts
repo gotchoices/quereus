@@ -87,6 +87,12 @@ export type {
 	CommittedReadConformanceResult,
 } from './vtab/test-support/committed-read-conformance.js';
 export { runCommittedReadConformance } from './vtab/test-support/committed-read-conformance.js';
+export type {
+	ContentStoreConformanceOptions,
+	ContentStoreConformanceResult,
+	ContentStoreUnderTest,
+} from './vtab/test-support/content-store-conformance.js';
+export { runContentStoreConformance } from './vtab/test-support/content-store-conformance.js';
 export type { CommitStall, CommitStallHandle } from './vtab/test-support/commit-stall.js';
 export { installCommitStall, settleMacrotasks } from './vtab/test-support/commit-stall.js';
 export type { ConnectionLifecycleCheck } from './vtab/test-support/connection-lifecycle-check.js';
