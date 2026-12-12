@@ -78,7 +78,9 @@ export type ReferenceStoreFault =
 	/** [D1] Checks a read's options before returning an iterator, so the call throws. */
 	| 'throws-synchronously'
 	/** [P5] Does not call the source iterator's `return` when a put fails or aborts. */
-	| 'leaks-source-on-abort';
+	| 'leaks-source-on-abort'
+	/** [D6] Consults a read's `signal` only before the first chunk, never between chunks. */
+	| 'ignores-read-signal';
 
 export interface ReferenceContentStoreOptions {
 	/** Bytes per chunk a read yields. Default 4096. */
@@ -189,7 +191,9 @@ class ReferenceContentStore implements ContentStore {
 		const chunkBytes = this.backing.readChunkBytes;
 		const shared = this.backing.fault === 'reuses-read-buffer' ? new Uint8Array(chunkBytes) : undefined;
 		for (let at = start; at < end; at += chunkBytes) {
-			throwIfAborted(options?.signal);
+			// [D6]: between chunks, not only before the first one — otherwise a long read cannot
+			// be cancelled. 'ignores-read-signal' is the version that checks only once above.
+			if (this.backing.fault !== 'ignores-read-signal') throwIfAborted(options?.signal);
 			const stop = Math.min(at + chunkBytes, end);
 			if (shared === undefined) {
 				yield entry.bytes.slice(at, stop);

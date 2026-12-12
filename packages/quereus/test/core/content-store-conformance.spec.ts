@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
-import { runContentStoreConformance } from '../../src/vtab/test-support/content-store-conformance.js';
+import { runContentStoreConformance, type ContentStoreUnderTest } from '../../src/vtab/test-support/content-store-conformance.js';
 import { createReferenceContentStore, type ReferenceStoreFault } from '../vtab/_reference-content-store.js';
 
 /**
@@ -31,7 +31,7 @@ describe('content-store conformance suite', () => {
 		{ name: 'transaction: a rollback does not undo a put', hook: 'transaction' },
 	];
 
-	const TOTAL_CASES = 29;
+	const TOTAL_CASES = 30;
 
 	it('passes the reference store with every hook supplied', async () => {
 		const db = new Database();
@@ -81,6 +81,7 @@ describe('content-store conformance suite', () => {
 		{ fault: 'never-reclaims', caseName: 'lifetime: unreferenced content is reclaimed' },
 		{ fault: 'throws-synchronously', caseName: 'read: bad options arrive through the iterator' },
 		{ fault: 'leaks-source-on-abort', caseName: 'put: abort stops and releases the source' },
+		{ fault: 'ignores-read-signal', caseName: 'read: the signal aborts mid-read' },
 	];
 
 	for (const { fault, caseName } of FAULTS) {
@@ -101,6 +102,44 @@ describe('content-store conformance suite', () => {
 			expect(reported, `a failure line for '${caseName}', among:\n${lines.join('\n')}`).to.be.a('string');
 		});
 	}
+
+	/**
+	 * The suite copies every chunk it keeps, so that a store which reuses its read buffer fails
+	 * the ONE case about [D5] rather than every case that compares bytes. `Buffer.prototype.slice`
+	 * returns a view, not a copy, so a copy written as `chunk.slice()` silently stops copying for
+	 * the commonest Node store shape — chunks that are `Buffer`s over a reused frame. This pins
+	 * the failure down to that one case.
+	 */
+	it('blames only the D5 case for a store that reuses a Buffer frame across chunks', async () => {
+		const createStore = (): ContentStoreUnderTest => {
+			const subject = createReferenceContentStore();
+			const inner = subject.store;
+			const frame = Buffer.alloc(1 << 16);
+			return {
+				...subject,
+				store: {
+					put: (source, options) => inner.put(source, options),
+					stat: (ref, options) => inner.stat(ref, options),
+					read: (ref, options) => (async function* () {
+						for await (const chunk of inner.read(ref, options)) {
+							frame.set(chunk, 0);
+							yield frame.subarray(0, chunk.length) as Uint8Array;
+						}
+					})(),
+				},
+			};
+		};
+
+		let message = '';
+		try {
+			await runContentStoreConformance({ largeContentBytes: 65536, createStore });
+		} catch (e) {
+			message = e instanceof Error ? e.message : String(e);
+		}
+		const failed = message.split('\n').slice(1);
+		expect(failed, message).to.have.lengthOf(1);
+		expect(failed[0]).to.contain('] read: yielded chunks are final:');
+	});
 
 	it('refuses a largeContentBytes that is not an integer of at least 4096', async () => {
 		for (const bad of [4095, 0, -1, 8192.5]) {

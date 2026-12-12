@@ -128,6 +128,18 @@ function generateContent(seed: number, size: number): Uint8Array {
 	return bytes;
 }
 
+/**
+ * A private copy of a chunk a store yielded.
+ *
+ * Not `chunk.slice()`: on Node a store that yields `Buffer` chunks — the shape `fs.read` hands
+ * back — gets `Buffer.prototype.slice`, which returns a VIEW of the same memory, not a copy. A
+ * store that both yields `Buffer`s and reuses its read buffer would then fail every reading
+ * case with a byte mismatch instead of the one case that is about [D5].
+ */
+function copyOf(chunk: Uint8Array): Uint8Array {
+	return new Uint8Array(chunk);
+}
+
 function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
 	const bytes = new Uint8Array(total);
 	let at = 0;
@@ -426,7 +438,7 @@ async function drainRead(
 		if (step.value.length === 0) {
 			fail(codes, `${what}: yielded an empty chunk after ${total} bytes; a read yields no empty chunk [D4]`);
 		}
-		chunks.push(step.value.slice());
+		chunks.push(copyOf(step.value));
 		total += step.value.length;
 	}
 	return concatChunks(chunks, total);
@@ -443,7 +455,15 @@ function readAll(
 	return drainRead(startRead(store, ref, options, what), codes, what);
 }
 
-/** A read that must end with a particular failure, having yielded nothing past the fault. */
+/**
+ * A read that must end with a particular failure, having yielded nothing past the fault.
+ *
+ * NOTE: like every assertion here, a failure abandons the iterator without calling its
+ * `return()`, so a failing run can leave one read's resources held per failed case until
+ * `dispose` runs. Acceptable while `dispose` is the documented teardown; if a store is ever
+ * observed exhausting handles during a failing run, wrap each case's iterators and return them
+ * in `runCase`'s teardown.
+ */
 async function expectReadFails(
 	store: ContentStore,
 	ref: string,
@@ -462,7 +482,7 @@ async function expectReadFails(
 		for (;;) {
 			const step = await iterator.next();
 			if (step.done) { ended = true; break; }
-			chunks.push(step.value.slice());
+			chunks.push(copyOf(step.value));
 			total += step.value.length;
 		}
 	} catch (e) {
@@ -541,7 +561,7 @@ async function putEmptyContent(c: CaseContext): Promise<undefined> {
 	const fromEmptyChunks = await c.store.put(emptySource(3));
 	expectEqual(fromNothing.size, 0, 'P3', 'put of a source with no chunks reported a non-zero size');
 	expectEqual(fromEmptyChunks.size, 0, 'P3', 'put of a source of only empty chunks reported a non-zero size');
-	expectEqual(fromEmptyChunks.ref, fromNothing.ref, 'P3', 'put of no chunks and put of only empty chunks gave different references for the same zero bytes');
+	expectEqual(fromEmptyChunks.ref, fromNothing.ref, 'P3, P4', 'put of no chunks and put of only empty chunks gave different references for the same zero bytes');
 	const stat = await c.store.stat(fromNothing.ref);
 	expectEqual(stat.locality, 'here', 'P3', 'stat of zero-byte content just stored');
 	expectEqual(stat.size, 0, 'P3', 'stat of zero-byte content reported the wrong size');
@@ -840,7 +860,7 @@ async function readTwoAtOnce(c: CaseContext): Promise<undefined> {
 			if (leg.done) continue;
 			const step = await iterators[index].next();
 			if (step.done) { leg.done = true; continue; }
-			leg.chunks.push(step.value.slice());
+			leg.chunks.push(copyOf(step.value));
 			leg.total += step.value.length;
 		}
 	}
@@ -892,6 +912,36 @@ async function readSignalAlreadyAborted(c: CaseContext): Promise<undefined> {
 	return undefined;
 }
 
+/**
+ * [D6]'s abort clause mid-stream, which is the clause that makes a long read cancellable at
+ * all: a store that consults `signal` only before its first chunk streams the rest regardless.
+ *
+ * The obligation is vacuous for a store that answers the whole content in one chunk — there is
+ * then no moment between chunks to abort in — so the case asserts nothing in that case rather
+ * than insisting on a chunk size the contract leaves to the store [D4].
+ */
+async function readSignalAbortsMidRead(c: CaseContext): Promise<undefined> {
+	const content = generateContent(c.seed, c.largeContentBytes);
+	const ref = await putAll(c.store, content);
+	const controller = new AbortController();
+	const what = 'a read whose signal aborts after its first chunk';
+	const iterator = startRead(c.store, ref, { signal: controller.signal }, what);
+
+	const first = await iterator.next();
+	if (first.done) fail('D6', `a read of ${content.length} bytes yielded nothing on its first next()`);
+	if (first.value.length >= content.length) return undefined;
+
+	controller.abort();
+	await expectRejects(
+		nextOf(iterator),
+		isAbortError,
+		'D6',
+		`the next() after ${what}`,
+		'an error for which isAbortError is true — a read consults its signal between chunks, not only before the first one',
+	);
+	return undefined;
+}
+
 async function readSingleMachineOptions(c: CaseContext): Promise<undefined> {
 	const content = generateContent(c.seed, 12345);
 	const ref = await putAll(c.store, content);
@@ -937,10 +987,22 @@ async function readDamagedContent(c: CaseContext): Promise<string | undefined> {
 	const at = Math.floor(content.length / 2) + 7;
 	await damage(ref, at);
 
-	for (const attempt of ['a whole read of damaged content', 'a second whole read of the same damaged content']) {
+	// The second read only has to keep refusing. A store that quarantines content the moment a
+	// read finds it corrupt answers ContentUnavailableError from then on, and [D6] names no
+	// obligation for the content to stay corrupt rather than become absent — so insisting on a
+	// second ContentCorruptError would reject a conformant store.
+	const attempts: readonly { what: string; accept: (e: unknown) => boolean; expectation: string }[] = [
+		{ what: 'a whole read of damaged content', accept: isCorrupt, expectation: 'a ContentCorruptError' },
+		{
+			what: 'a second whole read of the same damaged content',
+			accept: e => isCorrupt(e) || isUnavailable(e),
+			expectation: 'a ContentCorruptError, or a ContentUnavailableError if the store quarantined the content',
+		},
+	];
+	for (const { what: attempt, accept, expectation } of attempts) {
 		const { yielded } = await expectReadFails(
-			c.store, ref, undefined, isCorrupt, 'D6', attempt,
-			'a ContentCorruptError',
+			c.store, ref, undefined, accept, 'D6', attempt,
+			expectation,
 		);
 		if (yielded.length > at) {
 			fail('D6', `${attempt} yielded ${yielded.length} bytes, past the damaged byte at ${at}; a read yields nothing past the fault`);
@@ -1129,6 +1191,7 @@ const CASES: readonly ConformanceCase[] = [
 	{ name: 'read: two at once', codes: 'D7', run: readTwoAtOnce },
 	{ name: 'read: a consumer that stops early', codes: 'D7', run: readConsumerStopsEarly },
 	{ name: 'read: signal already aborted', codes: 'D6', run: readSignalAlreadyAborted },
+	{ name: 'read: the signal aborts mid-read', codes: 'D6', run: readSignalAbortsMidRead },
 	{ name: 'read: single-machine options on held content', codes: 'D8', run: readSingleMachineOptions },
 	{ name: 'read: reference not held', codes: 'D6, U1', run: readReferenceNotHeld },
 	{ name: 'read: damaged content', codes: 'D6', run: readDamagedContent },

@@ -181,8 +181,8 @@ Beyond `store`, every field of the object `createStore` returns is optional, and
 | [P1] | `put: buffer-reusing source round-trips` |
 | [P2] | Not checked — working-memory use is not observable from outside the store. The buffer-reusing source of [P1] catches the commonest violation, a store that keeps chunk objects. |
 | [P3] | `put: buffer-reusing source round-trips`, `put: empty content`, `read: after a restart` (`reopen`) |
-| [P4] | `put: equal bytes give equal references`, `put: different bytes give different references`, `put: two at once of the same bytes` |
-| [P5] | `put: source failure is passed on`, `put: abort stops and releases the source`, `put: signal already aborted`. Its last clause — a failed `put` leaves nothing readable — is not checked: nobody was given a reference to probe. |
+| [P4] | `put: equal bytes give equal references`, `put: different bytes give different references`, `put: two at once of the same bytes`, `put: empty content` (no chunks and only-empty chunks are the same zero bytes) |
+| [P5] | `put: source failure is passed on`, `put: abort stops and releases the source`, `put: signal already aborted`. Its last clause — a failed `put` leaves nothing readable — is not checked: nobody was given a reference to probe. That the source iterator's `return` runs is checked only for an abort, where the source is still live: a store written as `for await (const chunk of source)` does not call `return` when the source's own `next` throws, since the iterator completed itself, and the suite does not insist it does. |
 | [P6] | `lifetime: a repeated put starts the holding period again`, `lifetime: content can be stored again after it was reclaimed` (`lifetime`) |
 | [S1] | Not checked — whether `stat` read content bytes is not observable on every platform. |
 | [S2] | `stat: content held here`, `stat: reference not held` (`unheldReference`) |
@@ -192,7 +192,7 @@ Beyond `store`, every field of the object `createStore` returns is optional, and
 | [D3] | `read: ranges`, `read: reference not held` (`unheldReference`) |
 | [D4] | `read: ranges` |
 | [D5] | `read: yielded chunks are final` |
-| [D6] | `read: signal already aborted`, `read: reference not held` (`unheldReference`), `read: damaged content` (`damage`) |
+| [D6] | `read: signal already aborted`, `read: the signal aborts mid-read`, `read: reference not held` (`unheldReference`), `read: damaged content` (`damage`). The mid-read case is vacuous for a store that answers the whole content in one chunk, since there is then no moment between chunks to abort in. A second read of damaged content may end with `ContentUnavailableError` instead of `ContentCorruptError`: a store may quarantine content a read found corrupt. |
 | [D7] | `read: two at once`, `read: a consumer that stops early`. Its last clause — stopping releases what the read held — is only observed as "later reads still work". |
 | [D8] | `read: single-machine options on held content`. That `from: 'here'` never fetches and that `waitMs` bounds a wait are not checked: they need a second machine and a measurement of real time. A store that spans machines needs its own tests for them. |
 | [L1] | `lifetime: kept through reclamation inside the holding period`, `lifetime: kept while a committed row references it` (`lifetime`) |
