@@ -4,6 +4,7 @@ import type { RuntimeContext } from './types.js';
 import type { RowDescriptor, RowGetter, TableDescriptor, TableGetter } from '../planner/nodes/plan-node.js';
 import { RowContextMap, descriptorEntries, type ContextInstaller } from './context-helpers.js';
 import { FORK_STRICT, CONTEXT_STRICT } from './strict-flags.js';
+import { sqlValueIdentical } from '../util/comparison.js';
 
 /**
  * Strict test harnesses for the runtime context.
@@ -171,6 +172,13 @@ class StrictRowContextMap extends RowContextMap {
 	 * newer row object that agrees on the shared column. A read resolves the same
 	 * value through either context, so it is not observably wrong — only a *differing*
 	 * value at the resolved column is a silent wrong-row worth failing on.
+	 *
+	 * "Agrees" is SQL value identity ({@link sqlValueIdentical}), not JS `===`: the
+	 * shared column can carry a NaN (`sum()` over plus/minus Infinity mints one from
+	 * pure SQL) or a blob, and `===` is false for NaN-vs-NaN and is reference equality
+	 * for two byte-equal `Uint8Array`s — either would report a re-carried-unchanged
+	 * attribute as a wrong-row. This path is test-mode only, so the comparison does not
+	 * have to be cheap.
 	 */
 	readonly assertNoShadow = (attributeId: number, columnName: string | undefined, rctx: RuntimeContext): void => {
 		const winnerDesc = this.winnerByAttr[attributeId];
@@ -193,11 +201,7 @@ class StrictRowContextMap extends RowContextMap {
 			// `desc` is a strictly-newer live context for this attr. If it resolves the
 			// same value the read is not observably wrong regardless of which wins — only
 			// a differing value is the silent wrong-row this harness exists to catch.
-			// NOTE: `===` is reference equality for blobs (Uint8Array), so two distinct
-			// blob objects with identical bytes at a shared column would false-positive
-			// here (test-mode only, never observed in the suite). If it ever trips, swap
-			// this shared-column check for a value-aware SQL comparison (compareSqlValues).
-			if (row[col] === winnerVal) continue;
+			if (sqlValueIdentical(row[col], winnerVal)) continue;
 			throw contextShadowError(attributeId, columnName, winnerDesc, desc, this.installer, rctx);
 		}
 	};
