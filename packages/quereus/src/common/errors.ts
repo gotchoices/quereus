@@ -1,5 +1,6 @@
 import { StatusCode } from './types.js';
 import { ConflictResolution } from './constants.js';
+import type { ContentLocality } from '../vtab/content-store.js';
 
 /**
  * Base class for Quereus specific errors
@@ -158,6 +159,29 @@ export class ContentCorruptError extends QuereusError {
 		this.name = 'ContentCorruptError';
 		this.ref = ref;
 		Object.setPrototypeOf(this, ContentCorruptError.prototype);
+	}
+}
+
+/**
+ * The content a reference names is not held on this machine and was not fetched: the result
+ * of reading content that is on another machine, only partly here, or unknown to this
+ * machine. The content may arrive later. It is not a conflict, so retrying the transaction
+ * does not help, and it is not proof that the content does not exist.
+ *
+ * Carries StatusCode.UNAVAILABLE. Raised by the store, through the iterator a `read`
+ * returns — see docs/module-content-store.md § Errors.
+ */
+export class ContentUnavailableError extends QuereusError {
+	readonly ref: string;
+	/** What this machine knew about the content when the read gave up. Never 'here'. */
+	readonly locality: Exclude<ContentLocality, 'here'>;
+
+	constructor(ref: string, locality: Exclude<ContentLocality, 'here'>, message?: string, cause?: Error) {
+		super(message ?? `Content '${ref}' is not available on this machine (${locality})`, StatusCode.UNAVAILABLE, cause);
+		this.name = 'ContentUnavailableError';
+		this.ref = ref;
+		this.locality = locality;
+		Object.setPrototypeOf(this, ContentUnavailableError.prototype);
 	}
 }
 

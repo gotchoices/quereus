@@ -73,7 +73,10 @@ export interface ContentStore {
 	put(source: AsyncIterable<Uint8Array>, options?: ContentPutOptions): Promise<ContentPutResult>;
 	/** What this machine knows about the content, without reading it. */
 	stat(ref: string, options?: ContentStatOptions): Promise<ContentStat>;
-	/** The bytes from `offset` for `length`, in order. Every failure arrives through the iterator. */
+	/**
+	 * The bytes from `offset` for `length`, in order. Every failure arrives through the iterator.
+	 * Bytes this machine does not hold, and did not fetch, end the read with `ContentUnavailableError`.
+	 */
 	read(ref: string, options?: ContentReadOptions): AsyncIterable<Uint8Array>;
 }
 

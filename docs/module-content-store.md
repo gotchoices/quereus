@@ -30,6 +30,7 @@ Nothing in the planner or the executor changes. A reference column is indexed, k
 | `VirtualTableModule.getContentStore?` | `vtab/module.ts` | The optional module method. Presence is the capability. |
 | `Table.getContentStore()` | `core/table-handle.ts` | How a host reaches a table's store. |
 | `ContentCorruptError` | `common/errors.ts` | The bytes do not match their reference. |
+| `ContentUnavailableError` | `common/errors.ts` | The content is not held on this machine and was not fetched. |
 
 ```typescript
 interface ContentStore {
@@ -140,7 +141,7 @@ Normative. The bracketed codes are cited by the conformance suite's failure mess
 - **[D3]** A `length` of 0 yields nothing and completes without consulting the content.
 - **[D4]** Otherwise it yields exactly the bytes `clipContentRange` selects, in order, in chunks of the store's choosing, none of them empty. An `offset` at or past the size yields nothing and completes.
 - **[D5]** A chunk once yielded is final: the store never writes to it again. The consumer treats it as read-only, since it may be a view of memory the store keeps.
-- **[D6]** On a fault it ends with a typed error and yields nothing past the fault: `ContentCorruptError` when stored bytes fail the store's integrity check, the not-on-this-machine error when the bytes are not here and were not fetched, an abort error when `signal` aborts.
+- **[D6]** On a fault it ends with a typed error and yields nothing past the fault: `ContentCorruptError` when stored bytes fail the store's integrity check, `ContentUnavailableError` when the bytes are not here and were not fetched, an abort error when `signal` aborts.
 - **[D7]** There is no handle. Any number of reads of the same content may run at once. A read ends when its consumer stops, and stopping releases whatever the read held.
 - **[D8]** `from: 'here'` never fetches from another machine, and `waitMs` bounds how long a read waits for bytes this machine lacks. A store on one machine checks `probe`, `from` and `waitMs` and otherwise ignores them, and answers only `'here'` or `'unknown'`.
 
@@ -156,7 +157,7 @@ Normative. The bracketed codes are cited by the conformance suite's failure mess
 
 ### References the store does not hold
 
-- **[U1]** A module accepts, in a row, a well-formed reference whose content it does not hold. This is the state of a row replicated ahead of its bytes, and of a reference `put` to a different store. Reading it reports not on this machine. The engine does not try to detect it.
+- **[U1]** A module accepts, in a row, a well-formed reference whose content it does not hold. This is the state of a row replicated ahead of its bytes, and of a reference `put` to a different store. Reading it ends with `ContentUnavailableError`. The engine does not try to detect it.
 
 ## The holding period
 
@@ -175,13 +176,13 @@ So the host asks the **store of the stored table the reference was written to**,
 | What happened | What a store raises |
 | --- | --- |
 | The stored bytes fail the store's integrity check | `ContentCorruptError` (`StatusCode.CORRUPT`, carries `ref`) — see [errors.md](errors.md) |
+| The content is not on this machine and was not fetched | `ContentUnavailableError` (`StatusCode.UNAVAILABLE`, carries `ref` and `locality`) — see [errors.md](errors.md) |
 | The text is not a reference at all | `new QuereusError(message, StatusCode.MISMATCH)` — the same code a reference type's `validate` produces when such text is written to a row |
 | A read's options are out of range | `MisuseError`, from `resolveContentReadRange`, delivered through the read's iterator [D1] |
 | The caller's `signal` aborted | An error for which `isAbortError` is true |
 
 ## Current limitations
 
-- **There is no error class yet for content that is not on this machine.** Which status code it should carry is still open, so this document names the state but no class; `stat` already reports it as a `locality` other than `'here'`.
 - **No built-in module provides a store.** The capability exists for storage modules outside this repository to implement; neither the memory module nor `@quereus/store` does today.
 - **The engine names no standard reference type and fixes no grammar.** A reference from one module's store means nothing to another's.
 - **There are no SQL functions over references** — no `content_size(ref)` or `content_locality(ref)`. A host calls `stat`. See *Rejected alternatives*.

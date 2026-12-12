@@ -148,6 +148,7 @@ export enum StatusCode {
 	WARNING = 28,
 	SYNTAX = 29,
 	UNSUPPORTED = 30,
+	UNAVAILABLE = 31,
 }
 
 /**
