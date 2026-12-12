@@ -3290,8 +3290,7 @@ export class SchemaManager {
 		// is checked there.
 		if (stmt.maintained === undefined) {
 			assertContentStoreForReferenceColumns(
-				moduleInfo.module, moduleName, targetSchemaName, tableName,
-				baseTableSchema.columns, `create table '${tableName}'`,
+				baseTableSchema, baseTableSchema.columns, `create table '${tableName}'`,
 			);
 		}
 

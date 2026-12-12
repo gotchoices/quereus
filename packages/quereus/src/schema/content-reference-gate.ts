@@ -1,10 +1,9 @@
 import { QuereusError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
 import type { LogicalType } from '../types/logical-type.js';
-import type { AnyVirtualTableModule } from '../vtab/module.js';
-import { columnTypeSubject } from './table.js';
+import { columnTypeSubject, requireVtabModule, type TableSchema } from './table.js';
 
-/** What the check needs of a column. {@link import('./column.js').ColumnSchema} satisfies it. */
+/** What the check needs of a column. A `ColumnSchema` (schema/column.ts) satisfies it. */
 export interface TypedColumn {
 	readonly name: string;
 	readonly logicalType: LogicalType;
@@ -12,10 +11,16 @@ export interface TypedColumn {
 
 /**
  * Refuses `operation` when `columns` holds a column of a reference type
- * ({@link LogicalType.contentReference}) and `module` provides no content store. Without this,
- * a table accepts references to content it can never store or read, and the row and the content
- * it names drift apart with nothing to notice (docs/module-content-store.md § Where a reference
- * column may be declared).
+ * ({@link LogicalType.contentReference}) and `table`'s module provides no content store. Without
+ * this, a table accepts references to content it can never store or read, and the row and the
+ * content it names drift apart with nothing to notice (docs/module-content-store.md § Where a
+ * reference column may be declared).
+ *
+ * `columns` is passed rather than read off `table` because the three ALTER sites check a column
+ * the table does not carry yet (or does not carry with that type). The table supplies the module
+ * and the names the message quotes, so no caller can pair one table's module with another's name.
+ * Safe to call before the table is registered — `SchemaManager.createTable` does, with the schema
+ * it is about to create.
  *
  * Presence of the method is read BY VALUE, never with `in`: the isolation wrapper declares each
  * mirrored hook as a class field, which the build emits as an own property valued `undefined`
@@ -30,22 +35,18 @@ export interface TypedColumn {
  * catalog import, so a catalog written before the type was marked a reference type still opens.
  */
 export function assertContentStoreForReferenceColumns(
-	module: AnyVirtualTableModule,
-	moduleName: string,
-	schemaName: string,
-	tableName: string,
+	table: TableSchema,
 	columns: ReadonlyArray<TypedColumn>,
 	operation: string,
 ): void {
-	if (typeof module.getContentStore === 'function') return;
-
 	const referenceColumn = columns.find(column => column.logicalType.contentReference === true);
 	if (!referenceColumn) return;
+	if (typeof requireVtabModule(table).getContentStore === 'function') return;
 
 	throw new QuereusError(
-		`Cannot ${operation}: ${columnTypeSubject(referenceColumn.name, schemaName, tableName)} has type `
+		`Cannot ${operation}: ${columnTypeSubject(referenceColumn.name, table.schemaName, table.name)} has type `
 			+ `'${referenceColumn.logicalType.name}', which references content kept outside the row, and module `
-			+ `'${moduleName}' provides no content store`,
+			+ `'${table.vtabModuleName}' provides no content store`,
 		StatusCode.UNSUPPORTED,
 	);
 }

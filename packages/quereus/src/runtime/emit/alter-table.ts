@@ -784,8 +784,7 @@ async function runAddColumn(
 	// rule CREATE TABLE enforces, so a reference column cannot be added to a table that could
 	// not have declared one. Pre-module, so a refusal touches no storage.
 	assertContentStoreForReferenceColumns(
-		module, tableSchema.vtabModuleName, tableSchema.schemaName, tableSchema.name,
-		[{ name: columnDef.name, logicalType: newColumnLogicalType }],
+		tableSchema, [{ name: columnDef.name, logicalType: newColumnLogicalType }],
 		`add column '${columnDef.name}' to table '${tableSchema.name}'`,
 	);
 
@@ -1662,8 +1661,7 @@ async function runAlterColumn(
 		// Retyping INTO a reference type needs a module that keeps the content the references
 		// name. The NEW type is what is checked, so retyping AWAY from one always passes.
 		assertContentStoreForReferenceColumns(
-			requireVtabModule(tableSchema), tableSchema.vtabModuleName, tableSchema.schemaName, tableSchema.name,
-			[{ name: action.columnName, logicalType: newLogicalType }],
+			tableSchema, [{ name: action.columnName, logicalType: newLogicalType }],
 			`set data type of column '${action.columnName}' in table '${tableSchema.name}'`,
 		);
 	}
@@ -2391,10 +2389,16 @@ async function runDropMaintained(
 	// its reference columns stop being copies of a checked source table's and become references
 	// this table is answerable for. Without this check, `create materialized view … ; alter table
 	// … drop maintained` would be a way around the CREATE TABLE rule.
-	assertContentStoreForReferenceColumns(
-		requireVtabModule(live), live.vtabModuleName, live.schemaName, live.name,
-		live.columns, `drop maintained on '${live.name}'`,
-	);
+	//
+	// NOTE: one-way door for the one table that reaches here already holding such a column — an
+	// ordinary table whose reference column came from the unchecked catalog-import path (see
+	// docs/module-content-store.md § Where a reference column may be declared), made derived by
+	// `alter table … set maintained` and now refused the detach that would restore the state it
+	// was already in. Verified on a reopened memory-backed table, 2026-12-12. Refusing is the safe
+	// direction and the table is reachable only through that legacy history, so it stands; if such
+	// a table ever has to be detachable, the fix is to record on the derivation that the table was
+	// ordinary before the attach, and skip this check for that case.
+	assertContentStoreForReferenceColumns(live, live.columns, `drop maintained on '${live.name}'`);
 	await assertDetachKeepsNotNullTrue(rctx.db, live);
 	const plain = detachMaintainedDerivation(rctx.db, live);
 	// Retire the durable backing store the attach materialized, migrating its

@@ -146,7 +146,9 @@ export interface LogicalType {
 	 * Values of this type are references to content that the table's storage module keeps outside
 	 * the row (see `ContentStore`, docs/module-content-store.md). The value itself stays an ordinary
 	 * text value: stored, compared, indexed and replicated as text. Requires a physicalType of TEXT.
-	 * Nothing in planning or execution reads this flag.
+	 * Nothing in planning or row execution reads this flag; the only reader is the DDL check that
+	 * refuses such a column on a table whose module has no content store
+	 * (`schema/content-reference-gate.ts`).
 	 */
 	contentReference?: true;
 
