@@ -752,16 +752,16 @@ describe('Grammar-Based SQL Fuzzing', function () {
 							// the two executions, and a cross join's emission order follows its drive order.
 							// So the two runs are compared as MULTISETS — same rows, in any order.
 							//
-							// NOTE: the generator also emits `limit` without `order by`, for which even the
-							// multiset is unspecified — WHICH rows survive the limit depends on emission
-							// order. It does not bite at the seeds tried; if it ever reports a spurious
-							// multiset difference, skip the comparison for a generated SQL containing
-							// `limit` but no `order by` rather than weakening the comparison further.
+							// Under a `limit` even the multiset is unspecified: WHICH rows survive depends on
+							// emission order, both with no `order by` and with one whose key ties — the
+							// generated keys often do (seed 341820728: `order by (c_blob1 in (select c_real1
+							// …) and t2.c_text0)` is 0 on every row). Only the row count is compared then.
 							const s1 = r1.map(r => JSON.stringify(r)).sort();
 							const s2 = r2.map(r => JSON.stringify(r)).sort();
 							if (s1.length !== s2.length) {
 								throw new Error(`Determinism violation: row count ${s1.length} vs ${s2.length}\nSQL: ${sql}`);
 							}
+							if (/\blimit\b/i.test(sql)) continue;
 							for (let i = 0; i < s1.length; i++) {
 								if (s1[i] !== s2[i]) {
 									throw new Error(
