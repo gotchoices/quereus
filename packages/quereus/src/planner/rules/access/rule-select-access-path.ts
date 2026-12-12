@@ -525,14 +525,14 @@ export function selectPhysicalNode(
 /**
  * Record on an IndexSeek leaf which planner-level constraints its `FilterInfo` is
  * enforcing, plus whether its emission order is load-bearing. Descends through the
- * collation-residual `Filter` the seek arms may wrap it in (the `COARSER_SAFE` arm's
- * `finishSeek`), rebuilding on the way back out.
+ * collation-residual `Filter` the seek arms may wrap it in ({@link withCoverResidual}, on a
+ * `COARSER_SAFE` cover), rebuilding on the way back out.
  *
  * A non-seek leaf (SeqScan after a collation decline, EmptyResult, IndexScan — which
  * carries `orderingLoadBearing` from its own construction) is returned unchanged.
  *
  * NOTE: `FilterNode` is the only wrapper descended through, matching the one wrapper the
- * seek arms actually produce (`finishSeek`'s collation residual). If a future arm wraps
+ * seek arms actually produce ({@link withCoverResidual}'s collation residual). If a future arm wraps
  * its seek in anything else, the stamp is skipped silently rather than failing loudly and
  * the seek looks like it enforces nothing — add that node type here when such an arm lands.
  */
@@ -1001,7 +1001,7 @@ function selectPhysicalNodeFromPlan(
 			);
 
 			log('Using index prefix-range seek on %s (prefix=%d cols)', physicalIndexName, prefixEqCols.length);
-			return withCoverResidual(tableRef, makeIndexSeek(
+			const prefixRangeSeek = makeIndexSeek(
 				tableRef,
 				fi,
 				physicalIndexName,
@@ -1010,7 +1010,8 @@ function selectPhysicalNodeFromPlan(
 				providesOrdering,
 				accessPlan.cost,
 				advertisement,
-			), cover);
+			);
+			return withCoverResidual(tableRef, prefixRangeSeek, cover);
 		}
 	}
 

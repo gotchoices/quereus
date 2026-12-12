@@ -543,17 +543,26 @@ describe('Isolated Store Module', () => {
 			await db.exec('BEGIN');
 			await db.exec(`insert into pe values ('alice', 3), ('Alice', 5), ('ALICE', 6), ('bob', 9)`);
 
-			const sql = "select k, g from pe where k = 'ALICE' collate binary and g > 1";
-			const props = await asyncIterableToArray(
-				db.eval(`select json_group_array(properties) as props from query_plan(?)`, [sql]),
-			);
-			const text = typeof props[0].props === 'string' ? props[0].props : JSON.stringify(props[0].props);
-			expect(text).to.match(/plan=7;prefixLen=1/);
+			/** The merged `(k, g)` rows of `sql`, after pinning that it really prefix-range seeks. */
+			const seekRows = async (sql: string) => {
+				const props = await asyncIterableToArray(
+					db.eval(`select json_group_array(properties) as props from query_plan(?)`, [sql]),
+				);
+				const text = typeof props[0].props === 'string' ? props[0].props : JSON.stringify(props[0].props);
+				expect(text, sql).to.match(/plan=7;prefixLen=1/);
+				return (await asyncIterableToArray(db.eval(sql))).map(r => [r.k, r.g]);
+			};
 
 			// The NOCASE group for 'ALICE' spans both halves of the merge; the engine's
 			// residual then keeps only the byte-equal rows, in the walk's `g` order.
-			const rows = await asyncIterableToArray(db.eval(sql));
-			expect(rows.map(r => [r.k, r.g])).to.deep.equal([['ALICE', 2], ['ALICE', 4], ['ALICE', 6]]);
+			expect(await seekRows("select k, g from pe where k = 'ALICE' collate binary and g > 1"))
+				.to.deep.equal([['ALICE', 2], ['ALICE', 4], ['ALICE', 6]]);
+
+			// The collation-matched twin seeks with NO residual above it, so the wrapper's own
+			// match on the staged rows is the sole enforcer of the prefix on that half of the
+			// merge: a BINARY match there would silently drop 'alice' and 'Alice'.
+			expect(await seekRows("select k, g from pe where k = 'ALICE' and g > 1"))
+				.to.deep.equal([['ALICE', 2], ['alice', 3], ['ALICE', 4], ['Alice', 5], ['ALICE', 6]]);
 
 			await db.exec('ROLLBACK');
 		});

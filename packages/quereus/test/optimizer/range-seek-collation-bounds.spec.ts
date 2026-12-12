@@ -35,6 +35,11 @@ class FlaglessBoundsMemoryModule extends MemoryTableModule {
  * arm allows a seek when the predicate's effective collation equals the index
  * collation. These tests assert BOTH that the seek is actually chosen (plan) AND
  * that it returns exactly the rows a sequential scan would (a twin un-indexed table).
+ *
+ * The last describe covers `feat-prefix-range-seek-judges-prefix-equalities-as-equalities`:
+ * the rule judges a prefix-range seek's PREFIX equalities by the equality rule rather than
+ * the range rule, so a coarser-safe or collation-matched prefix keeps the seek instead of
+ * declining the whole plan to a scan.
  */
 describe('memory range/prefix seek honours index collation (memory-range-seek-collation-bounds)', () => {
 	let db: Database;
