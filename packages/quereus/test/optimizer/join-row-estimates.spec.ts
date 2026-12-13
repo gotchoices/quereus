@@ -21,6 +21,9 @@ import { PlanNodeType } from '../../src/planner/nodes/plan-node-type.js';
 import { FilterNode } from '../../src/planner/nodes/filter.js';
 import { TableReferenceNode } from '../../src/planner/nodes/reference.js';
 import { joinPhysicalRows, estimateJoinRows } from '../../src/planner/nodes/join-utils.js';
+import { analyzeJoinKeyCoverage } from '../../src/planner/util/key-utils.js';
+import type { RelationType } from '../../src/common/datatype.js';
+import { INTEGER_TYPE } from '../../src/types/builtin-types.js';
 import { physicalSourceRows } from '../../src/planner/util/row-estimates.js';
 import type { PhysicalProperties, RelationalPlanNode } from '../../src/planner/nodes/plan-node.js';
 
@@ -128,6 +131,56 @@ describe('joinPhysicalRows (unit)', () => {
 		// An empty covered side is a real answer, not a missing one — `?? heuristic`
 		// would silently replace it with the min-1 inner-join floor.
 		expect(joinPhysicalRows('inner', 0, 200, 20)).to.equal(0);
+	});
+});
+
+describe('analyzeJoinKeyCoverage: the semi-join cap (unit)', () => {
+	/** A one-integer-column relation, keyed on that column or not. */
+	const rel = (keyed: boolean): RelationType => ({
+		typeClass: 'relation',
+		columns: [{ name: 'k', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true } }],
+		isSet: false,
+		isReadOnly: true,
+		keys: keyed ? [[{ index: 0, desc: false }]] : [],
+		rowConstraints: [],
+	});
+
+	const semiCoverage = (probeKeyed: boolean, probeRows: number, keyRows: number) =>
+		analyzeJoinKeyCoverage(
+			'semi', undefined, undefined, rel(probeKeyed), rel(false),
+			[{ left: 0, right: 0 }], probeRows, keyRows, 1,
+		);
+
+	it('caps a semi join at the key side only when the probe column is unique', () => {
+		// Each surviving probe row carries a distinct key value and each must appear in
+		// the key side, so 3 keys bound the output at 3 — not the 150 the half-the-probe
+		// heuristic reports, which is what planned every join above it for a full scan.
+		const capped = semiCoverage(true, 301, 3);
+		expect(capped.leftKeyCovered, 'the probe column is reported covered').to.equal(true);
+		expect(capped.estimatedRows).to.equal(3);
+		expect(joinPhysicalRows('semi', capped.estimatedRows, 301, 3)).to.equal(3);
+
+		// Without probe-side uniqueness many probe rows can share one key value, so the
+		// key count bounds nothing — this half is what keeps the cap off the shapes where
+		// applying it would UNDER-estimate.
+		const uncapped = semiCoverage(false, 301, 3);
+		expect(uncapped.leftKeyCovered).to.equal(false);
+		expect(uncapped.estimatedRows).to.be.undefined;
+		expect(joinPhysicalRows('semi', uncapped.estimatedRows, 301, 3))
+			.to.equal(estimateJoinRows(301, 3, 'semi'));
+
+		// Clamped against the heuristic, never substituted for it: a key side larger than
+		// half the probe side leaves the heuristic in charge, so the number can only move
+		// DOWN against what this join reported before the cap existed.
+		expect(semiCoverage(true, 10, 1000).estimatedRows).to.equal(estimateJoinRows(10, 1000, 'semi'));
+
+		// ANTI emits the rows NOT found in the key side — an empty key side yields every
+		// probe row, so the key count is no bound at all and no cap is proven.
+		const anti = analyzeJoinKeyCoverage(
+			'anti', undefined, undefined, rel(true), rel(false),
+			[{ left: 0, right: 0 }], 301, 3, 1,
+		);
+		expect(anti.estimatedRows).to.be.undefined;
 	});
 });
 

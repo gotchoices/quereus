@@ -10,6 +10,7 @@
  */
 
 import { quereusError } from '../common/errors.js';
+import { normalizeCollationName } from '../util/comparison.js';
 import { StatusCode } from '../common/types.js';
 import type { TableSchema } from '../schema/table.js';
 import type { BestAccessPlanResult } from './best-access-plan.js';
@@ -122,6 +123,42 @@ export const PRIMARY_PHYSICAL_INDEX_NAME = 'primary';
 /** True when `name` is one of the two spellings the engine uses for the primary key. */
 export function isPrimaryIndexName(name: string): boolean {
 	return name === PRIMARY_INDEX_NAME || name === PRIMARY_PHYSICAL_INDEX_NAME;
+}
+
+/**
+ * True when a walk of `seek` emits in the same order as a walk of `walk` — the
+ * question an emission-order consumer actually has, which `name` does not answer:
+ * a module may name each access plan uniquely (so two plans over one index in one
+ * statement do not overwrite each other in its plan registry), so one index arrives
+ * under several spellings and a name comparison declines every one of them.
+ *
+ * Three arms, in order:
+ *   1. same `name` — the historical answer, so every plan accepted before this
+ *      helper existed stays accepted unchanged;
+ *   2. both `role: 'primary'` — the documented authority on {@link IndexDescriptor}:
+ *      a descriptor with `role: 'primary'` IS the table's primary key however it is
+ *      spelled, so two of them describe the same key columns in the same order;
+ *   3. both single-column with the same key column — same `columnIndex`, same `desc`,
+ *      and the same collation. Collation must be compared here: `PhysicalProperties.ordering`
+ *      is collation-blind (`{column, desc}` only), so two indexes on one column under
+ *      different collations emit in DIFFERENT orders while advertising the same
+ *      `ordering`, and an order claim made from this predicate would be wrong.
+ *
+ * Deliberately says nothing about multi-column agreement beyond arm 2: a caller that
+ * needs a composite claim must argue it for the shape it has.
+ */
+export function imposesSameOrder(walk: IndexDescriptor, seek: IndexDescriptor): boolean {
+	if (walk.name === seek.name) return true;
+	if (walk.role === 'primary' && seek.role === 'primary') return true;
+	if (walk.keyColumns.length !== 1 || seek.keyColumns.length !== 1) return false;
+	return sameKeyColumnOrder(walk.keyColumns[0], seek.keyColumns[0]);
+}
+
+/** Whether two key columns impose the same order: same column, same direction, same comparator. */
+function sameKeyColumnOrder(a: IndexKeyColumn, b: IndexKeyColumn): boolean {
+	return a.columnIndex === b.columnIndex
+		&& (a.desc === true) === (b.desc === true)
+		&& normalizeCollationName(a.collation ?? 'BINARY') === normalizeCollationName(b.collation ?? 'BINARY');
 }
 
 /**

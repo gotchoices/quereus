@@ -581,6 +581,11 @@ describe('key-set-seek plan shape', () => {
 			await db.exec('create table entry (id integer primary key, txn_id integer, account_id integer, amount integer)');
 			await db.exec('create index idx_entry_account on entry(account_id)');
 			await db.exec('create index idx_entry_txn on entry(txn_id)');
+			// `tag` is read only by the row-estimate case below. It is SMALLER than half
+			// of `entry` and joined on a SECONDARY index, which is what makes the
+			// semi join's estimate decide between seeking it and draining it.
+			await db.exec('create table tag (id integer primary key, entry_id integer, label text)');
+			await db.exec('create index idx_tag_entry on tag(entry_id)');
 			// These tests pin plan SHAPE, so the cost model needs real sizes: never
 			// analyzed, a table's row count is unknown and join selection prefers a
 			// scan-based join over the index-nested-loop asserted below; analyzed
@@ -590,8 +595,10 @@ describe('key-set-seek plan shape', () => {
 			await db.exec(`insert into txn select value, 'd' from generate_series(1, 2000)`);
 			await db.exec(`insert into entry
 				select value, value % 2000 + 1, value % 100, value from generate_series(1, 1000)`);
+			await db.exec(`insert into tag select value, value, 'l' from generate_series(1, 300)`);
 			await db.exec('analyze txn');
 			await db.exec('analyze entry');
+			await db.exec('analyze tag');
 		});
 
 		const semiHashJoins = (plan: PlanNode): BloomJoinNode[] =>
@@ -613,6 +620,26 @@ describe('key-set-seek plan shape', () => {
 				.to.have.lengthOf(1);
 			expect(collectNodes(plan, isIndexSeek).length, 'txn and the key source both seek')
 				.to.be.at.least(2);
+		});
+
+		it('seeks the table joined ABOVE a key-list semi join instead of walking it', () => {
+			// The key source is a runtime list, so its row estimate is advisory (10 here,
+			// the pre-fold estimate `json_each` gave) rather than the 3 members it will
+			// actually produce. The semi join's OWN estimate is what every join above it
+			// is planned from: estimated at half of `entry` (500) the join above drains
+			// all 300 `tag` rows into a hash join; capped by the key side — `e.id` is
+			// unique, so the output cannot exceed the key count — it seeks instead.
+			const sql = `select e.id, g.label
+				from entry e join tag g on g.entry_id = e.id
+				where e.id in (select cast(value as integer) from json_each('[11,22,33]'))`;
+			const plan = db.getPlan(sql);
+			expect(collectNodes(plan, isKeySetSemiJoin), 'exactly one KeySetSemiJoin').to.have.lengthOf(1);
+			// Same assertion idiom as the sibling case: the only IndexScan left is the
+			// seek target's own walk leaf. A second one is `tag` being walked.
+			expect(collectNodes(plan, (n): n is IndexScanNode => n instanceof IndexScanNode),
+				'no table is walked but the seek target itself').to.have.lengthOf(1);
+			expect(semiHashJoins(plan), 'no hash SEMI join is left').to.have.lengthOf(0);
+			expect(collectNodes(plan, isIndexSeek).length, '`tag` is reached by seek').to.be.at.least(1);
 		});
 
 		it('declines when the semi condition spans BOTH join branches', () => {
@@ -649,6 +676,21 @@ describe('key-set-seek plan shape', () => {
 		it('holds when the seek index is the walk index (primary key IN)', () => {
 			const node = plannedNode('select pk from big where pk in (select id from small)');
 			expect(seekPreservesTargetOrder(node.target, node.pushdown)).to.equal(true);
+		});
+
+		it('holds when the seek index is the walk index under a per-plan alias', () => {
+			// A module may name each access plan uniquely so two plans over one index in
+			// one statement do not collide in its plan registry, so the same primary key
+			// arrives as `_primary_` on the walk and `_primary_4` on the seek. The
+			// predicate must read what the descriptors DESCRIBE, not how they are spelled.
+			const node = plannedNode('select pk from big where pk in (select id from small)');
+			const index = node.pushdown.accessPath.index;
+			expect(index.role, 'the seek descriptor is the primary key').to.equal('primary');
+			const aliased: KeySetPushdown = {
+				...node.pushdown,
+				accessPath: { ...node.pushdown.accessPath, index: { ...index, name: '_primary_4' } },
+			};
+			expect(seekPreservesTargetOrder(node.target, aliased)).to.equal(true);
 		});
 
 		it('fails when the seek index differs from the walk index', () => {

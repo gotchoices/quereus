@@ -7,6 +7,7 @@ import { ColumnReferenceNode, ParameterReferenceNode } from '../nodes/reference.
 import { LiteralNode } from '../nodes/scalar.js';
 import { isAtMostOneRow, isUnique, isUniqueDeterminant, keysOf, type KeyRel } from './fd-utils.js';
 import { changesRowPopulation } from './row-population.js';
+import { estimateJoinRows } from '../nodes/join-utils.js';
 
 /**
  * Project unique keys through a projection mapping.
@@ -334,6 +335,11 @@ export function combineJoinKeys(
  * (combined left/right indices, with right's indices already shifted by
  * `leftColumnCount`). Empty when no key survives. Callers translate each
  * preserved key into the FD `key → (all_other_join_cols)` via `superkeyToFd`.
+ *
+ * `estimatedRows` is a PROVEN cap or `undefined` — never a heuristic guess, which is
+ * why `joinPhysicalRows` may prefer it outright. For a semi join the two `*KeyCovered`
+ * flags describe the PROBE side alone (`leftKeyCovered`), since the join has no right
+ * output columns whose key could survive.
  */
 export interface JoinKeyCoverageResult {
 	leftKeyCovered: boolean;
@@ -343,12 +349,49 @@ export interface JoinKeyCoverageResult {
 }
 
 /**
+ * The proven output cap for a SEMI join, or undefined when none is provable.
+ *
+ * When the probe-side join column is UNIQUE, each surviving probe row carries a
+ * distinct key value and each surviving key value must appear in the key side, so
+ * the output cannot exceed the key side's row count. Duplicate and NULL keys on the
+ * key side only shrink it further, which makes `keyRows` a sound upper bound.
+ *
+ * The result is clamped against the heuristic rather than replacing it, so the number
+ * can only move DOWN against what this join reported before the cap existed.
+ *
+ * `anti` is excluded deliberately: an anti join emits the rows NOT found in the key
+ * side, which the key side's size does not bound at all (an empty key side yields
+ * every probe row).
+ *
+ * A key side measured at 0 rows yields a cap of 0, and that is kept: `undefined` is
+ * this file's only spelling of "unknown", and a numeric 0 is a measurement (an
+ * ANALYZEd empty table). A never-analyzed table reports `undefined` and the clamp
+ * simply does not apply.
+ */
+function semiJoinRowCap(
+	joinType: JoinType,
+	probeKeyCovered: boolean,
+	probeRows: number | undefined,
+	keyRows: number | undefined,
+): number | undefined {
+	if (joinType !== 'semi' || !probeKeyCovered) return undefined;
+	if (typeof probeRows !== 'number' || typeof keyRows !== 'number') return undefined;
+	const heuristic = estimateJoinRows(probeRows, keyRows, 'semi');
+	if (heuristic === undefined) return undefined;
+	return Math.min(Math.floor(keyRows), heuristic);
+}
+
+/**
  * Shared key-coverage analysis for all join node types.
  *
  * Checks whether equi-join pairs cover a unique key on either side (via logical
  * `RelationType.keys` or the FD closure of the side's physical properties). When
  * a key is covered, the other side's unique keys are preserved and
  * estimatedRows is capped at the non-covered side's row count.
+ *
+ * A SEMI join reports no preserved RIGHT key (its right columns are not in the
+ * output) but still proves a cap when its probe column is unique — see
+ * {@link semiJoinRowCap}. An ANTI join proves none.
  *
  * @param joinType       The join type (inner, left, semi, etc.)
  * @param leftPhys       Physical properties of the left child
@@ -401,11 +444,17 @@ export function analyzeJoinKeyCoverage(
 		// Left's keys survive (output is the left shape). Preserved-key list mirrors
 		// left's keys; the propagateJoinFds layer materializes them as FDs. A ≤1-row
 		// left side carries its empty key here, so the semi/anti output stays ≤1-row.
+		//
+		// The right side's columns are not in the output, so there is no right key to
+		// preserve and `rightKeyCovered` says nothing about this join's shape; the
+		// probe-side read is reported honestly rather than hardcoded false, because it
+		// is what proves the cap below.
+		const probeKeyCovered = leftRel ? isUnique(equiPairs.map(p => p.left), leftRel) : false;
 		return {
-			leftKeyCovered: false,
+			leftKeyCovered: probeKeyCovered,
 			rightKeyCovered: false,
 			preservedKeys: leftKeys.map(k => k.slice()),
-			estimatedRows: undefined,
+			estimatedRows: semiJoinRowCap(joinType, probeKeyCovered, leftRows, rightRows),
 		};
 	}
 

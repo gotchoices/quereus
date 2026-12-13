@@ -495,11 +495,12 @@ export function propagateJoinInds(
  *
  * `analyzeJoinKeyCoverage` only produces a number in the cases where it can
  * *prove* a cap — an equi-predicate covering a unique key on one side bounds the
- * output at the other side's row count. Everywhere else (no key coverage, full
- * outer, semi/anti) it returns `undefined`, which used to leave the join — and
- * therefore every node above it — with no cardinality at all. Fall back to the
- * same heuristic the logical `estimatedRows` getter uses, applied to the
- * cardinalities actually arriving at this node.
+ * output at the other side's row count, and a semi join over a unique probe column
+ * is bounded by its key side. Everywhere else (no key coverage, full outer, anti)
+ * it returns `undefined`, which used to leave the join — and therefore every node
+ * above it — with no cardinality at all. Fall back to the same heuristic the
+ * logical `estimatedRows` getter uses, applied to the cardinalities actually
+ * arriving at this node.
  *
  * `leftRows` / `rightRows` must be the PHYSICAL child counts (see
  * `physicalSourceRows`): after the Retrieve→access-node conversion the logical

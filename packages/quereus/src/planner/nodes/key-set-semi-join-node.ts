@@ -5,11 +5,12 @@ import type { Scope } from '../scopes/scope.js';
 import { StatusCode } from '../../common/types.js';
 import { quereusError } from '../../common/errors.js';
 import { hashJoinCost } from '../cost/index.js';
-import { estimateJoinRows } from './join-utils.js';
+import { joinPhysicalRows } from './join-utils.js';
+import { analyzeJoinKeyCoverage } from '../util/key-utils.js';
 import { physicalSourceRows } from '../util/row-estimates.js';
 import { formatExpression } from '../../util/plan-formatter.js';
 import { SeqScanNode, IndexScanNode, IndexSeekNode } from './table-access-nodes.js';
-import type { AccessPath } from '../../vtab/index-descriptor.js';
+import { imposesSameOrder, type AccessPath } from '../../vtab/index-descriptor.js';
 
 /**
  * Admissible target leaves: a plain sequential scan, an ordering-only index
@@ -45,11 +46,21 @@ export const RUNTIME_SET_MAX_KEYS = 1000;
  * `plan=5` multi-seek whose engine-wide contract is that rows come back in the
  * *scanned structure's own key order*, never seek-argument order (pinned by
  * `test/vtab/multiseek-key-order.spec.ts`, honoured by both backends). When the
- * seek index IS the walk index, the seek branch therefore emits a subsequence
- * of the scan branch's stream — and a subsequence of an ordered stream is still
- * ordered (a subsequence of a monotonic stream is still monotonic, strictness
- * included: dropping rows cannot create a tie). So under that condition both
- * branches satisfy the leaf's advertised order and the node may claim it.
+ * seek index IMPOSES THE WALK INDEX'S ORDER, the seek branch therefore emits a
+ * stream order-equivalent to a subsequence of the scan branch's — and a
+ * subsequence of an ordered stream is still ordered (a subsequence of a monotonic
+ * stream is still monotonic, strictness included: dropping rows cannot create a
+ * tie). So under that condition both branches satisfy the leaf's advertised order
+ * and the node may claim it.
+ *
+ * Same order, not the same index: the argument needs only that the two walks agree
+ * on emission order, which {@link imposesSameOrder} decides. The index NAME cannot
+ * be that test — a module may name each access plan uniquely so that two plans over
+ * one index in one statement do not collide in its plan registry, and the same index
+ * then arrives as `_primary_` on the walk and `_primary_4` on the seek. A name
+ * comparison declines every seek such a module offers, abandoning the whole rewrite
+ * (`rule-key-set-seek` logs `decline: merge join propagates the probe order and the
+ * seek cannot reproduce it`) and walking the target end to end.
  *
  * Restricted to a single-column index: for a composite index the seek is a
  * leading-column *prefix* multi-seek, one window per key.
@@ -72,8 +83,13 @@ export function seekPreservesTargetOrder(
 	if (!(target instanceof IndexScanNode)) return false;
 	const walk = target.filterInfo.accessPath;
 	if (walk?.kind !== 'index' || walk.plan !== 'scan') return false;
-	// The load-bearing clause: the seek index is the walk index.
-	if (walk.index.name !== pushdown.accessPath.index.name) return false;
+	// The load-bearing clause: the seek index imposes the walk index's order.
+	if (!imposesSameOrder(walk.index, pushdown.accessPath.index)) return false;
+	// Single-column only (see the composite note above). This also keeps
+	// `imposesSameOrder`'s role-based arm honest: two descriptors both claiming
+	// `role: 'primary'` agree on the order of a COMPOSITE key too, and a composite
+	// walk advertises a multi-entry `providesOrdering` that fails the length check
+	// below — so a module that misdescribes one cannot reach the subsequence claim.
 	const keyColumns = pushdown.accessPath.index.keyColumns;
 	if (keyColumns.length !== 1) return false;
 	// The advertised order must actually describe the index's key order — this
@@ -222,7 +238,35 @@ export class KeySetSemiJoinNode extends PlanNode implements BinaryRelationalNode
 	}
 
 	get estimatedRows(): number | undefined {
-		return estimateJoinRows(this.left.estimatedRows, this.keySource.estimatedRows, 'semi');
+		return this.semiRows(undefined, undefined, this.left.estimatedRows, this.keySource.estimatedRows);
+	}
+
+	/**
+	 * The row count for a semi join of `target` against `keySource`, derived the same
+	 * way the hash/merge semi joins this node replaces derive theirs: a proven cap from
+	 * `analyzeJoinKeyCoverage` when the target's join column is unique (then the output
+	 * cannot exceed the key side), else the shared heuristic. Both the logical getter
+	 * and the `computePhysical` stamp route through here so the two readings cannot
+	 * drift — a node estimated at half the target while the joins above it were
+	 * planned from a 3-row key list is exactly the disagreement this prevents.
+	 */
+	private semiRows(
+		targetPhysical: PhysicalProperties | undefined,
+		keyPhysical: PhysicalProperties | undefined,
+		targetRows: number | undefined,
+		keyRows: number | undefined,
+	): number | undefined {
+		const pairs = [{
+			left: this.target.getAttributeIndex().get(this.targetAttrId) ?? -1,
+			right: this.keySource.getAttributeIndex().get(this.keyAttrId) ?? -1,
+		}];
+		const coverage = analyzeJoinKeyCoverage(
+			'semi', targetPhysical, keyPhysical,
+			this.target.getType(), this.keySource.getType(),
+			pairs, targetRows, keyRows,
+			this.target.getAttributes().length,
+		);
+		return joinPhysicalRows('semi', coverage.estimatedRows, targetRows, keyRows);
 	}
 
 	computePhysical(childrenPhysical: PhysicalProperties[]): Partial<PhysicalProperties> {
@@ -251,13 +295,14 @@ export class KeySetSemiJoinNode extends PlanNode implements BinaryRelationalNode
 		// Dropping capabilities loses optimizations, never correctness.
 		return {
 			...this.claimedOrder(targetPhysical),
-			// Same formula as the logical getter, over the PHYSICAL child counts —
+			// Same derivation as the logical getter, over the PHYSICAL child counts —
 			// the logical getters read `undefined` through the physical access node
 			// this semi-join targets.
-			estimatedRows: estimateJoinRows(
+			estimatedRows: this.semiRows(
+				targetPhysical,
+				childrenPhysical[1],
 				physicalSourceRows(targetPhysical, this.left),
 				physicalSourceRows(childrenPhysical[1], this.keySource),
-				'semi',
 			),
 			fds: targetPhysical?.fds,
 			equivClasses: targetPhysical?.equivClasses,
