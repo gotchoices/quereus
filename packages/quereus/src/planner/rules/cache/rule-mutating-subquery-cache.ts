@@ -39,19 +39,13 @@ export function ruleMutatingSubqueryCache(node: PlanNode, context: OptContext): 
 	const joinNode = node as JoinCapable;
 	const rightSide = joinNode.getRightSource();
 
-	// NOTE: this rule once ran a private walk that descended `getRelations()` as well
-	// as `getChildren()` ("preserved for compatibility"); for a relational node the
-	// two lists overlap, so every subtree below the join was re-walked twice per
-	// level — 32x per level on a stack of nested views, 32 s to plan one keyed read.
-	// Do not re-add that descent: every node whose `getRelations()` is not a subset of
-	// its `getChildren()` hides only a `TableReferenceNode` (Insert / Delete / Update
-	// / DmlExecutor / ConstraintCheck / AddConstraint / AlterTable, per OPT-009), a
-	// bare table reference carries no side effects, and each of those nodes but
-	// `ConstraintCheckNode` declares `readonly: false` on itself, so the walk stops
-	// there before any descent matters. `rule-predicate-pushdown.ts` records the same
-	// survey for the adjacent question. `subtreeHasSideEffects` rather than the
-	// constant-time `hasSideEffects`, to keep its defensive belt against a node that
-	// fails to forward `readonly` through its own `computePhysical` override.
+	// NOTE: `subtreeHasSideEffects` rather than the constant-time `hasSideEffects`,
+	// for its defensive belt against a node that fails to forward `readonly`
+	// through its own `computePhysical` override. It walks `getChildren()`
+	// only — see its doc comment for why that is sound and why widening it to
+	// `getRelations()` (which this rule's deleted private walk did) costs 2^depth
+	// visits. The pure-side sibling `ruleNestedLoopRightCache` declines on the same
+	// predicate, so the two rules partition one answer.
 	const hasSideEffects = PlanNodeCharacteristics.subtreeHasSideEffects(rightSide);
 	if (!hasSideEffects) {
 		log('Right side does not contain operations with side effects, skipping');

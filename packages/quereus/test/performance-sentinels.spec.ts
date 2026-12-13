@@ -188,9 +188,10 @@ describe('Performance sentinels', function () {
 	// below, read through a key filter. A plain equi-join spine does NOT trigger it, and
 	// neither does the same read without `where id = 1` (no surviving logical JoinNode).
 	//
-	// Measured on this machine: 5 levels planned in 32_073 ms before the fix (344 M node
-	// visits, ~32x per level) and 55 ms after, with byte-identical `query_plan` output.
-	// 2 s is ~36x headroom over the fixed cost and the pre-fix cost trips it decisively.
+	// Measured on this machine by restoring the deleted walk: 5 levels planned in
+	// 30_284 ms before the fix versus 52 ms after — the doubling is 2x per level, so
+	// 2^5 = 32x the visits at this depth — with the same 113-node plan either way.
+	// 2 s is ~38x headroom over the fixed cost and the pre-fix cost trips it by 15x.
 	describe('Side-effect audit over a stack of nested views', function () {
 		this.timeout(60_000);
 
@@ -207,8 +208,17 @@ describe('Performance sentinels', function () {
 				}
 
 				const start = performance.now();
-				db.getPlan(`select * from lvl${VIEW_DEPTH} where id = 1`);
+				const plan = db.getPlan(`select * from lvl${VIEW_DEPTH} where id = 1`);
 				const elapsed = performance.now() - start;
+
+				// Without a surviving logical JoinNode the rule never runs and the
+				// timing below would pass vacuously, so pin the shape too.
+				let logicalJoins = 0;
+				plan.visit((node: PlanNode) => {
+					if (node.nodeType === PlanNodeType.Join) logicalJoins++;
+				});
+				expect(logicalJoins, 'a logical JoinNode survives for the rule to gate on')
+					.to.be.greaterThan(0);
 
 				expect(elapsed).to.be.below(2000,
 					`planning a keyed read of a ${VIEW_DEPTH}-deep view stack took ${elapsed.toFixed(1)} ms`);

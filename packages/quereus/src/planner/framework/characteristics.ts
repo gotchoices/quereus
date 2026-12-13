@@ -45,6 +45,20 @@ export class PlanNodeCharacteristics {
 	 * explicitly ("refuse if any subtree I am about to move / drop / dedup
 	 * carries a write") — and as a defensive belt against a node that fails to
 	 * forward the property through its own `computePhysical` override.
+	 *
+	 * The walk descends `getChildren()` only, and that is sound: the sole nodes
+	 * whose `getRelations()` is not a subset of their `getChildren()` are
+	 * `Insert` / `Delete` / `Update` / `DmlExecutor` / `ConstraintCheck` /
+	 * `AddConstraint` / `AlterTable`, each hiding exactly one write-target
+	 * `TableReferenceNode` (which carries no side effect of its own), and all but
+	 * `ConstraintCheckNode` declare `readonly: false` on themselves — so the walk
+	 * already answers `true` at such a node, before the hidden relation could
+	 * matter. Do NOT widen the walk to `getRelations()`: for a relational node the
+	 * two lists overlap, so the subtree below a join gets visited twice per level
+	 * — 2^depth visits, which cost 30 s to plan one keyed read of a five-deep view
+	 * stack (sentinel: `test/performance-sentinels.spec.ts`, "Side-effect audit
+	 * over a stack of nested views"). Re-verify this survey, don't widen the walk,
+	 * if a node ever hides a write-bearing relational input behind `getRelations()`.
 	 */
 	static subtreeHasSideEffects(node: PlanNode): boolean {
 		// Iterative worklist (not recursion) so a deep plan cannot overflow the

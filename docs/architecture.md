@@ -252,7 +252,7 @@ Quereus employs a multi-faceted testing strategy:
 
 3.  **Performance Sentinels (`test/performance-sentinels.spec.ts`)**
 	*   Micro-benchmarks with generous thresholds to catch severe performance regressions.
-	*   Currently includes sentinels for: parser throughput (simple, wide-SELECT, nested-expression), query execution (full table scan), and self-join (nested-loop baseline).
+	*   Two kinds: throughput floors (parser — simple, wide-SELECT, nested-expression; execution — full table scan, self-join nested-loop baseline), and **planner-complexity sentinels**, which assert a plan-analysis walk stayed linear rather than exponential (`Correlation detection over a deep join spine`, `Side-effect audit over a stack of nested views`). The second kind is the regression net for the two-accessor walk trap in [Optimizer Visited Tracking § Analysis walks need their own dedup](optimizer-visited-tracking.md#analysis-walks-need-their-own-dedup) — a new walk over `getChildren()` + `getRelations()` should get one.
 	*   Thresholds are intentionally generous to avoid flakiness while still catching order-of-magnitude regressions.
 
 4.  **Unit Tests (`test/*.spec.ts`)**

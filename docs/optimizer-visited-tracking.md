@@ -136,6 +136,16 @@ descent changes the answer on nodes where the two lists differ. Do not cache the
 calls either: plan nodes are rebuilt during optimization, and answers like "which attributes
 are defined here" depend on where the walk started.
 
+Pruning to `getChildren()` alone is admissible only for a walk that can *prove* its answer
+is invariant over the hidden relations, and the proof has to be written down at the walk.
+`PlanNodeCharacteristics.subtreeHasSideEffects` is the one worked example: the nodes whose
+`getRelations()` is not a subset of their `getChildren()` are all DML/DDL, each hiding one
+write-target `TableReferenceNode` and all but `ConstraintCheckNode` already reporting
+`readonly: false` themselves, so no write can hide where that walk does not look (survey in
+its doc comment; sentinel `Side-effect audit over a stack of nested views`). Without such a
+survey, prune and the walk can return a wrong answer; descend both lists without a `seen`
+set and it costs 2^depth. Every walk over the two accessors has to do one or the other.
+
 `planner/cache/correlation-detector.ts` is the worked example: each of its three walkers
 takes a `seen` set, and each top-level entry point mints a fresh one per walk, since the
 walks answer different questions. Its sentinel is the `Correlation detection over a deep

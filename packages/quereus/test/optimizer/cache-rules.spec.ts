@@ -207,6 +207,30 @@ describe('Cache rules', () => {
 	});
 
 	describe('Mutating subquery cache', () => {
+		// The rule's own contract: a write on the right of a *logical* join runs once
+		// over the whole join, not once per outer row. A cross join keeps the logical
+		// JoinNode the rule gates on (an equi-join lowers to a hash join, which
+		// materializes its build side and makes the rule decline). Without the
+		// injected CacheNode the right side re-runs per outer row, so `dst` would
+		// take each row twice — and the second insert would hit the primary key.
+		it('a write on a nested-loop join right side executes once, not per outer row', async () => {
+			await db.exec("CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER) USING memory");
+			await db.exec("INSERT INTO src VALUES (1, 100), (2, 200)");
+			await db.exec("CREATE TABLE dst (id INTEGER PRIMARY KEY, v INTEGER) USING memory");
+
+			const sql = "SELECT s.id, w.id AS w FROM src s CROSS JOIN (INSERT INTO dst SELECT id, v FROM src RETURNING id) w";
+			expect(await queryPlanOps(sql)).to.include('CACHE');
+
+			const joined = await allRows<{ id: number; w: number }>(sql);
+			expect(joined).to.have.lengthOf(4); // 2 outer rows x 2 replayed right rows
+
+			const written = await allRows<{ id: number; v: number }>("SELECT id, v FROM dst ORDER BY id");
+			expect(written).to.deep.equal([
+				{ id: 1, v: 100 },
+				{ id: 2, v: 200 }
+			]);
+		});
+
 		it('join with INSERT on right side produces correct results', async () => {
 			await db.exec("CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER) USING memory");
 			await db.exec("INSERT INTO src VALUES (1, 100), (2, 200)");
