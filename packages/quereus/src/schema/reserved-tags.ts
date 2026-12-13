@@ -75,6 +75,8 @@ export const DECOMP_ROLE_VALUES = ['primary-storage', 'auxiliary-access'] as con
 export const DECOMP_PRESENCE_VALUES = ['mandatory', 'optional'] as const;
 /** Closed value set for `quereus.lens.decomp.keykind.<id>`. */
 export const DECOMP_KEYKIND_VALUES = ['surrogate', 'logical-tuple'] as const;
+/** Closed value set for `quereus.lens.decomp.keyderivation.<id>`. */
+export const DECOMP_KEYDERIVATION_VALUES = ['insert-time', 'row-derived'] as const;
 
 /**
  * The per-logical-column writable-intent signal (docs/lens.md § Computed and
@@ -382,6 +384,12 @@ const RESERVED_TAG_SPECS: ReservedTagSpec[] = [
 		description: 'Shared-key kind of decomposition <id>: surrogate (its value comes from the anchor key column\'s declared DEFAULT) or logical-tuple (the supplied logical PK).',
 	},
 	{
+		key: { template: 'quereus.lens.decomp.keyderivation.<id>' },
+		sites: siteSet('physical-table'),
+		valueSchema: { enum: DECOMP_KEYDERIVATION_VALUES },
+		description: 'Where decomposition <id>\'s surrogate key comes from on a non-insert write: insert-time (the default seeds new rows only; the stored key never moves) or row-derived (the default is a function of the row, so changing a column it reads re-derives the key).',
+	},
+	{
 		key: { template: 'quereus.lens.decomp.key.<id>' },
 		sites: siteSet('physical-table'),
 		valueSchema: 'csv-of-identifiers',
@@ -676,7 +684,7 @@ function unknownReservedTag(key: string, site: TagSite): TagDiagnostic {
 		key,
 		site,
 		message: `Unknown reserved tag ${formatValue(key)} on ${siteLabel(site)}: no such key in the reserved 'quereus.*' namespace`,
-		suggestion: `Recognized keys: quereus.{id, previous_name}, quereus.expose_implicit_index, quereus.engine_managed, quereus.sync.replicate, quereus.sync.evict, quereus.lens.ack.<code>, quereus.lens.access.<col>, quereus.lens.writable, quereus.lens.policy.{error-on, require-ack}, quereus.lens.decomp.{logical,role,anchor,member,presence,keykind,key}.<id>, quereus.lens.decomp.{col,pivot}.<id>.<...>`,
+		suggestion: `Recognized keys: quereus.{id, previous_name}, quereus.expose_implicit_index, quereus.engine_managed, quereus.sync.replicate, quereus.sync.evict, quereus.lens.ack.<code>, quereus.lens.access.<col>, quereus.lens.writable, quereus.lens.policy.{error-on, require-ack}, quereus.lens.decomp.{logical,role,anchor,member,presence,keykind,keyderivation,key}.<id>, quereus.lens.decomp.{col,pivot}.<id>.<...>`,
 	};
 }
 

@@ -26,6 +26,7 @@ import type * as AST from '../src/parser/ast.js';
 import type {
 	MappingAdvertisement,
 	LogicalColumnMapping,
+	SharedKey,
 } from '../src/vtab/mapping-advertisement.js';
 import type { LensSlot } from '../src/schema/lens.js';
 import type { InclusionDependency } from '../src/planner/nodes/plan-node.js';
@@ -283,6 +284,136 @@ describe('lens advertisement: validation errors (atomic, before catalog mutation
 		} finally {
 			await db.close();
 		}
+	});
+
+	/**
+	 * The canonical row-derived anchor default: the surrogate IS a lookup of the parent's
+	 * hidden id by a column of the logical row, so changing that column ought to move the
+	 * row (the write-path half is a separate ticket; this one only declares + validates).
+	 */
+	const ROW_DERIVED_DEFAULT = 'select h.rowId from P h where h.value = new.user_id';
+	/** The documented per-row allocator — legitimate, but 'insert-time', not row-derived. */
+	const ALLOCATOR_DEFAULT = 'coalesce((select max(sid) from E_core), 0) + mutation_ordinal()';
+
+	interface RowDerivedProbe {
+		/** SQL for the anchor key column's DEFAULT (without the enclosing parens). */
+		anchorDefault?: string;
+		derivation?: SharedKey['derivation'];
+		/** Bends the otherwise well-formed advertisement for one refusal arm. */
+		mutate?: (ad: MappingAdvertisement) => MappingAdvertisement;
+		/** Creates a well-formed whole-row relation `E_whole` beside the members. */
+		wholeRow?: boolean;
+		/** Lifts CREATE TABLE's own determinism gate, so the deploy gate is what is tested. */
+		nondeterministicSchema?: boolean;
+	}
+
+	/**
+	 * Deploys a Lamina-shaped extension-table fixture — logical `E` stored as anchor
+	 * `E_core` plus mandatory member `E_ext`, stitched by the surrogate `sid` / `e_sid` —
+	 * and returns the deploy error message, or undefined when it deployed.
+	 */
+	async function deployRowDerived(probe: RowDerivedProbe): Promise<string | undefined> {
+		const db = new Database();
+		try {
+			if (probe.nondeterministicSchema) await db.exec('pragma nondeterministic_schema = true');
+			const mod = new AdvertisingModule();
+			const ad: MappingAdvertisement = {
+				id: 'E_core',
+				logicalTable: 'E',
+				role: 'primary-storage',
+				storage: {
+					anchorRelationId: 'E_core',
+					members: [
+						{ relationId: 'E_core', relation: { schema: 'main', table: 'E_core' }, presence: 'mandatory', columns: [colMap('user_id', 'user_id'), colMap('note', 'note')] },
+						{ relationId: 'E_ext', relation: { schema: 'main', table: 'E_ext' }, presence: 'mandatory', columns: [colMap('extra', 'extra')] },
+					],
+					sharedKey: {
+						kind: 'surrogate',
+						keyColumnsByRelation: keyMap(['E_core', ['sid']], ['E_ext', ['e_sid']]),
+						...(probe.derivation ? { derivation: probe.derivation } : {}),
+					},
+				},
+			};
+			mod.ads = [probe.mutate ? probe.mutate(ad) : ad];
+			db.registerModule('admod', mod);
+			await db.exec('create table P (rowId integer primary key, value integer) using admod');
+			await db.exec(`create table E_core (sid integer primary key default (${probe.anchorDefault ?? ROW_DERIVED_DEFAULT}), user_id integer, note text) using admod`);
+			await db.exec('create table E_ext (e_sid integer primary key, extra text) using admod');
+			if (probe.wholeRow) {
+				await db.exec('create table E_whole (user_id integer primary key, note text, extra text) using admod');
+			}
+			await db.exec('declare logical schema x { table E { user_id integer primary key, note text, extra text } }');
+			try {
+				await db.exec('apply schema x');
+			} catch (e) {
+				return e instanceof Error ? e.message : String(e);
+			}
+			return undefined;
+		} finally {
+			await db.close();
+		}
+	}
+
+	/** Replaces the advertisement's shared key wholesale. */
+	function withSharedKey(ad: MappingAdvertisement, sharedKey: SharedKey): MappingAdvertisement {
+		return { ...ad, storage: { ...ad.storage!, sharedKey } };
+	}
+
+	it('a row-derived surrogate declaration is validated at deploy time', async () => {
+		// Refusal: a logical-tuple key IS the supplied logical PK; nothing derives it.
+		expect(await deployRowDerived({
+			derivation: 'row-derived',
+			mutate: ad => withSharedKey(ad, { kind: 'logical-tuple', keyColumnsByRelation: ad.storage!.sharedKey.keyColumnsByRelation, derivation: 'row-derived' }),
+		})).to.match(/derivation 'row-derived', which only a 'surrogate' key may claim/i);
+
+		// Refusal: the move has no composite form (arity agrees here, so this is the
+		// single-column arm, not the arity arm).
+		expect(await deployRowDerived({
+			derivation: 'row-derived',
+			mutate: ad => withSharedKey(ad, {
+				kind: 'surrogate',
+				keyColumnsByRelation: keyMap(['E_core', ['sid', 'user_id']], ['E_ext', ['e_sid', 'extra']]),
+				derivation: 'row-derived',
+			}),
+		})).to.match(/requires a single-column shared key, but member '\w+' has 2 key column/i);
+
+		// Refusal: a whole-row relation is written as ordinary DML and never fans out, so
+		// the derivation could never fire. `E_whole` is well-formed, so this is the only arm.
+		expect(await deployRowDerived({
+			derivation: 'row-derived',
+			wholeRow: true,
+			mutate: ad => ({ ...ad, storage: { ...ad.storage!, rowRelation: { schema: 'main', table: 'E_whole' } } }),
+		})).to.match(/names whole-row relation 'E_whole'.*never fans out/i);
+
+		// Refusal: the documented allocator reads nothing of the row.
+		expect(await deployRowDerived({ derivation: 'row-derived', anchorDefault: ALLOCATOR_DEFAULT }))
+			.to.match(/reads no logical column, so it is not a function of the row/i);
+
+		// Refusal: a name that is no logical column at all can never be projected.
+		expect(await deployRowDerived({
+			derivation: 'row-derived',
+			anchorDefault: 'select h.rowId from P h where h.value = new.nonexistent',
+		})).to.match(/reads 'nonexistent', which is not a column of logical table 'E'/i);
+
+		// Refusal: a non-deterministic key would land somewhere different on every update.
+		// Checked whatever `nondeterministic_schema` says — which is why the probe sets it.
+		expect(await deployRowDerived({
+			derivation: 'row-derived',
+			nondeterministicSchema: true,
+			anchorDefault: '(select h.rowId from P h where h.value = new.user_id) + random()',
+		})).to.match(/calls non-deterministic 'random'.*whatever 'nondeterministic_schema' says/i);
+
+		// Refusal: mutation_ordinal() allocates per inserted row and throws outside an
+		// insert-default / mutation-context evaluation, which is where a re-derivation runs.
+		expect(await deployRowDerived({
+			derivation: 'row-derived',
+			anchorDefault: '(select h.rowId from P h where h.value = new.user_id) + mutation_ordinal()',
+		})).to.match(/calls mutation_ordinal\(\)/i);
+
+		// Accept: the well-formed row-derived declaration, and an explicit 'insert-time'
+		// (which must behave exactly as absent — today's rule).
+		expect(await deployRowDerived({ derivation: 'row-derived' })).to.equal(undefined);
+		expect(await deployRowDerived({ derivation: 'insert-time', anchorDefault: ALLOCATOR_DEFAULT })).to.equal(undefined);
 	});
 });
 

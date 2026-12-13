@@ -745,7 +745,8 @@ export function containsNonDeterministicCall(
 /**
  * True when `expr` makes a plain function call `isDeterministic` rejects — the
  * function-only half of {@link containsNonDeterministicCall}, which
- * {@link checkTrusted} needs without the subquery half.
+ * {@link checkTrusted} needs without the subquery half. See
+ * {@link findRejectedFunctionCall} for the call itself.
  *
  * A window function's inner call is skipped: window calls resolve against their own
  * registry (`resolveWindowFunction`), not `findFunction`, so probing one would read
@@ -760,6 +761,21 @@ function callsRejectedFunction(
 	expr: AST.Expression,
 	isDeterministic: (fnName: string, argc: number) => boolean,
 ): boolean {
+	return findRejectedFunctionCall(expr, isDeterministic) !== undefined;
+}
+
+/**
+ * The first plain function call in `expr` that `isDeterministic` rejects, or undefined
+ * when there is none — {@link callsRejectedFunction} with the offending node, for a
+ * caller whose refusal names the function (the row-derived-surrogate declaration gate in
+ * `schema/lens-compiler.ts`). Subqueries are walked into but are not themselves an
+ * offence, which is what separates this from {@link containsNonDeterministicCall}: a
+ * declaration whose whole point is a lookup subquery cannot use that one.
+ */
+export function findRejectedFunctionCall(
+	expr: AST.Expression,
+	isDeterministic: (fnName: string, argc: number) => boolean,
+): AST.FunctionExpr | undefined {
 	const windowCalls = new Set<AST.AstNode>();
 	for (const node of walkAstNodes(expr)) {
 		if (node.type === 'windowFunction') {
@@ -768,7 +784,7 @@ function callsRejectedFunction(
 		}
 		if (node.type !== 'function' || windowCalls.has(node)) continue;
 		const fn = node as AST.FunctionExpr;
-		if (!isDeterministic(fn.name, fn.args?.length ?? 0)) return true;
+		if (!isDeterministic(fn.name, fn.args?.length ?? 0)) return fn;
 	}
-	return false;
+	return undefined;
 }

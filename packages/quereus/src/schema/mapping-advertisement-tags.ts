@@ -36,6 +36,9 @@ import { StatusCode } from '../common/types.js';
  *   `quereus.lens.decomp.keykind.<id>`     = surrogate | logical-tuple
  *     (a surrogate's value comes from the anchor key column's declared `default`;
  *      no generator tag — the engine chooses no ID policy)
+ *   `quereus.lens.decomp.keyderivation.<id>` = insert-time | row-derived (default: insert-time)
+ *     (only meaningful on a `surrogate` key: whether that `default` is a function of
+ *      the logical row — see `docs/lens-default-mapper.md`)
  * - member-scoped (declared on the member table they describe):
  *   `quereus.lens.decomp.member.<id>`      = this table's member relationId (default: table name)
  *   `quereus.lens.decomp.presence.<id>`    = mandatory | optional (default: mandatory)
@@ -91,6 +94,7 @@ interface DecompAccumulator {
 	role?: string;
 	anchor?: string;
 	keykind?: string;
+	keyderivation?: string;
 	/** Keyed by member relationId. */
 	members: Map<string, MemberAccumulator>;
 }
@@ -125,6 +129,7 @@ function ingestTag(
 		case 'role': setScoped(decomps, rest, 'role', value, key); return;
 		case 'anchor': setScoped(decomps, rest, 'anchor', value, key); return;
 		case 'keykind': setScoped(decomps, rest, 'keykind', value, key); return;
+		case 'keyderivation': setScoped(decomps, rest, 'keyderivation', value, key); return;
 	}
 
 	// Member-scoped facets. `member`/`presence`/`key` carry `<id>`; `col`/`pivot`
@@ -165,7 +170,7 @@ function ingestTag(
 function setScoped(
 	decomps: Map<string, DecompAccumulator>,
 	id: string,
-	field: 'logicalTable' | 'role' | 'anchor' | 'keykind',
+	field: 'logicalTable' | 'role' | 'anchor' | 'keykind' | 'keyderivation',
 	value: string,
 	key: string,
 ): void {
@@ -211,6 +216,9 @@ function assembleAdvertisement(
 	const role = required(acc.role, id, 'role') as MappingAdvertisement['role'];
 	const anchorRelationId = required(acc.anchor, id, 'anchor');
 	const keykind = required(acc.keykind, id, 'keykind') as SharedKey['kind'];
+	// Optional (absent ⇒ insert-time, today's behaviour); the registry's closed value
+	// set already rejected anything but the two legal spellings.
+	const keyderivation = acc.keyderivation as SharedKey['derivation'] | undefined;
 
 	const keyColumnsByRelation = new Map<string, readonly string[]>();
 	const members: DecompositionMember[] = [];
@@ -237,7 +245,11 @@ function assembleAdvertisement(
 		return a.relationId < b.relationId ? -1 : a.relationId > b.relationId ? 1 : 0;
 	});
 
-	const sharedKey: SharedKey = { kind: keykind, keyColumnsByRelation };
+	const sharedKey: SharedKey = {
+		kind: keykind,
+		keyColumnsByRelation,
+		...(keyderivation ? { derivation: keyderivation } : {}),
+	};
 	const storage: StorageShape = { anchorRelationId, members, sharedKey };
 
 	// The advertisement id IS the existence anchor's relationId (the IND contract,

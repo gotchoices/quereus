@@ -21,6 +21,9 @@ import type { AnyVirtualTableModule } from '../vtab/module.js';
 import type { InclusionDependency } from '../planner/nodes/plan-node.js';
 import { addInd, MAX_INDS_PER_NODE } from '../planner/util/fd-utils.js';
 import { captureKeyEquality } from '../planner/mutation/capture-correlation.js';
+import { writeRowColumns } from '../planner/mutation/write-row-columns.js';
+import { findRejectedFunctionCall } from '../planner/analysis/check-extraction.js';
+import { permissiveDeterminismProbe, findNestedWrite } from './declaration-calls.js';
 import { spineCloneAst } from '../util/ast-spine-clone.js';
 import { rejectCreateTableBodyWrites } from '../planner/building/reject-stored-body-writes.js';
 
@@ -2044,6 +2047,8 @@ function validatePrimaryAdvertisement(
 		}
 	}
 
+	validateKeyDerivation(ad, storage, memberTables, logicalTable, db, errors);
+
 	// keyColumnsByRelation covers every member and each named column exists.
 	for (const member of storage.members) {
 		const keyCols = sharedKey.keyColumnsByRelation.get(member.relationId);
@@ -2195,6 +2200,146 @@ function resolveColumnIndices(table: TableSchema, names: readonly string[]): num
  * keys as it does for any name-matched lens (`classifyKeyConstraint`), so a logical key
  * the relation does not declare is enforced at commit with the usual advisory.
  */
+/**
+ * Validates a `derivation: 'row-derived'` claim on the shared key — the declaration that
+ * the surrogate's value is a **function of the logical row**, so a write through the lens
+ * that changes a column the anchor key column's `default` reads re-derives the key and
+ * moves the row (`docs/lens-default-mapper.md` § The module mapping advertisement).
+ *
+ * Absent / `'insert-time'` is today's rule (the default seeds new rows and the stored key
+ * never moves) and needs no validation. A `'row-derived'` claim is checked here, at
+ * deploy, so a malformed one aborts atomically before any catalog mutation rather than
+ * surfacing as a surprising relocation on some later UPDATE.
+ *
+ * Arms whose fault another arm of {@link validatePrimaryAdvertisement} already reports —
+ * a missing anchor relation, a key column that does not exist, a surrogate with no
+ * DEFAULT — return quietly instead of double-reporting.
+ */
+function validateKeyDerivation(
+	ad: MappingAdvertisement,
+	storage: StorageShape,
+	memberTables: ReadonlyMap<string, TableSchema>,
+	logicalTable: TableSchema,
+	db: Database,
+	errors: string[],
+): void {
+	const sharedKey = storage.sharedKey;
+	if (sharedKey.derivation !== 'row-derived') return;
+	const sited = `advertisement '${ad.id}' declares shared-key derivation 'row-derived'`;
+
+	if (sharedKey.kind !== 'surrogate') {
+		errors.push(`${sited}, which only a 'surrogate' key may claim; a 'logical-tuple' key IS the supplied logical primary key and derives nothing`);
+		return;
+	}
+
+	// The move has no composite form: the re-derivation evaluates one default into one key
+	// column, and every other decomposition fan-out path defers the composite shape too.
+	// Refuse the claim rather than silently re-deriving the first column only.
+	for (const member of storage.members) {
+		const keyCols = sharedKey.keyColumnsByRelation.get(member.relationId);
+		if (keyCols !== undefined && keyCols.length !== 1) {
+			errors.push(`${sited}, which requires a single-column shared key, but member '${member.relationId}' has ${keyCols.length} key column(s)`);
+			return;
+		}
+	}
+
+	// A decomposition naming a whole-row relation is written as ordinary DML on that
+	// relation and never reaches the member fan-out, so the claim would be dead.
+	// NOTE: accepted tradeoff — a dead write-path declaration is refused rather than
+	// accepted and documented as inert, because deploy is the one moment someone is
+	// looking at it; revisit if a module ever needs both set for unrelated reasons.
+	// NOTE: an *override* on the logical table makes the claim equally inert (an
+	// override's writes never reach the fan-out either), and is deliberately NOT refused:
+	// an override may be added or dropped after deploy while the advertisement is
+	// validated once, so the claim's legality would otherwise depend on the lifetime of a
+	// separate declaration.
+	if (storage.rowRelation) {
+		errors.push(`${sited} but also names whole-row relation '${storage.rowRelation.table}'; such a lens is written as ordinary DML on that relation and never fans out to the members, so the derivation could never fire`);
+		return;
+	}
+
+	const anchorKeys = sharedKey.keyColumnsByRelation.get(storage.anchorRelationId) ?? [];
+	const anchorTable = memberTables.get(storage.anchorRelationId);
+	if (!anchorTable || anchorKeys.length !== 1) return; // reported by the arms above
+	const keyColName = anchorKeys[0];
+	const keyCol = anchorTable.columns.find(c => c.name.toLowerCase() === keyColName.toLowerCase());
+	if (!keyCol) return; // reported by the key-column-existence arm
+	const defaultExpr = keyCol.defaultValue;
+	if (defaultExpr === null) return; // reported by the surrogate-needs-a-DEFAULT arm
+	const where = `${sited}, but the DEFAULT of anchor '${storage.anchorRelationId}' key column '${keyColName}'`;
+
+	validateRowDerivedDefault(defaultExpr, where, keyColName, anchorTable, logicalTable, db, errors);
+}
+
+/**
+ * The checks a row-derived surrogate's anchor `default` expression itself must pass, once
+ * {@link validateKeyDerivation} has established that the claim's shape is coherent.
+ */
+function validateRowDerivedDefault(
+	defaultExpr: AST.Expression,
+	where: string,
+	keyColName: string,
+	anchorTable: TableSchema,
+	logicalTable: TableSchema,
+	db: Database,
+	errors: string[],
+): void {
+	// The claim's substance first, because it is the mistake a module author actually makes:
+	// the default must read the row, and every name it reads must be a declared logical
+	// column. A member need not back the name — the capture the write path builds projects
+	// it off the get body, which projects every logical column — but a name that is no
+	// logical column at all can never be projected.
+	const refs = writeRowColumns(defaultExpr);
+	if (refs.size === 0) {
+		const allocator = `coalesce((select max(${keyColName}) from ${anchorTable.name}), 0) + mutation_ordinal()`;
+		errors.push(`${where} reads no logical column, so it is not a function of the row; a per-row allocator (e.g. \`default (${allocator})\`) is 'insert-time', not 'row-derived'`);
+		return;
+	}
+	let unknownRef = false;
+	for (const ref of refs) {
+		if (!logicalTable.columnIndexMap.has(ref)) {
+			unknownRef = true;
+			errors.push(`${where} reads '${ref}', which is not a column of logical table '${logicalTable.name}'; a row-derived key may only read the logical row`);
+		}
+	}
+	if (unknownRef) return;
+
+	// A write in the default would re-drive on every re-derivation, not just per insert.
+	// `createTable` already refuses this for a user-authored basis table; a module-supplied
+	// schema (`createBackingTable`) reaches the catalog without that gate, so re-check here.
+	const nestedWrite = findNestedWrite(defaultExpr);
+	if (nestedWrite) {
+		errors.push(`${where} contains a nested ${nestedWrite.type.toUpperCase()} on '${nestedWrite.table.name}'; a row-derived key is re-evaluated on every write that moves the row, which would repeat that write`);
+		return;
+	}
+
+	// A non-deterministic default would move the row somewhere different on every update,
+	// and `mutation_ordinal()` is valid only during insert-default / mutation-context
+	// evaluation — it throws outside one, which is where a re-derivation evaluates. Both
+	// are properties of the declaration, not of a statement, so unlike the INSERT path's
+	// `validateDeterministicDefault` neither is lifted by `nondeterministic_schema`.
+	// NOTE: determinism is judged as of deploy — a UDF the default calls could be
+	// re-registered as non-deterministic afterwards. That class is tracked generally by
+	// `bug-function-reregistration-leaves-stale-optimizer-facts`, not here.
+	const rejected = findRejectedFunctionCall(defaultExpr, permissiveDeterminismProbe(db.schemaManager));
+	if (rejected) {
+		errors.push(`${where} calls non-deterministic '${rejected.name}'; a row-derived key must re-derive to the same value for the same row, and this holds whatever 'nondeterministic_schema' says`);
+		return;
+	}
+	if (findMutationOrdinalCall(defaultExpr)) {
+		errors.push(`${where} calls mutation_ordinal(), which allocates per inserted row rather than deriving from the row's data and is only valid during INSERT default / mutation-context evaluation; this holds whatever 'nondeterministic_schema' says`);
+	}
+}
+
+/**
+ * The first `mutation_ordinal()` call anywhere in a declared default, if any. Spelled as a
+ * determinism probe that rejects exactly that one name, so it reuses the same walk (window
+ * calls skipped, subqueries descended into) rather than hand-rolling a second one.
+ */
+function findMutationOrdinalCall(expr: AST.Expression): AST.FunctionExpr | undefined {
+	return findRejectedFunctionCall(expr, name => name.toLowerCase() !== 'mutation_ordinal');
+}
+
 function validateRowRelation(
 	storage: StorageShape,
 	memberTables: ReadonlyMap<string, TableSchema>,

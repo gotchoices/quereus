@@ -133,6 +133,10 @@ describe('Reserved tag registry', () => {
 			expect(check({ 'quereus.lens.decomp.presence.d1': 'optional' }, 'physical-table')).to.have.length(0);
 			expect(check({ 'quereus.lens.decomp.keykind.d1': 'surrogate' }, 'physical-table')).to.have.length(0);
 			expect(check({ 'quereus.lens.decomp.keykind.d1': 'logical-tuple' }, 'physical-table')).to.have.length(0);
+			// `keyderivation.<id>` must match its own spec and not `key.<id>` (whose
+			// csv-of-identifiers schema would reject a hyphenated value outright).
+			expect(check({ 'quereus.lens.decomp.keyderivation.d1': 'insert-time' }, 'physical-table')).to.have.length(0);
+			expect(check({ 'quereus.lens.decomp.keyderivation.d1': 'row-derived' }, 'physical-table')).to.have.length(0);
 		});
 	});
 
@@ -480,8 +484,8 @@ describe('Reserved tag registry', () => {
 			// 2 rename hints (quereus.id / quereus.previous_name) + 1 quereus.expose_implicit_index
 			// + 1 quereus.engine_managed + 1 quereus.sync.replicate + 1 quereus.sync.evict
 			// + 2 quereus.lens.{ack,access} + 1 quereus.lens.writable + 2 quereus.lens.policy.*
-			// + 9 quereus.lens.decomp.* = 20.
-			expect(RESERVED_TAGS).to.have.length(20);
+			// + 10 quereus.lens.decomp.* = 21.
+			expect(RESERVED_TAGS).to.have.length(21);
 			const keys = RESERVED_TAGS.map(s => (typeof s.key === 'string' ? s.key : s.key.template));
 			expect(keys).to.include('quereus.id');
 			expect(keys).to.include('quereus.previous_name');
@@ -493,6 +497,7 @@ describe('Reserved tag registry', () => {
 			expect(keys).to.include('quereus.lens.policy.error-on');
 			expect(keys).to.include('quereus.lens.policy.require-ack');
 			expect(keys).to.include('quereus.lens.decomp.role.<id>');
+			expect(keys).to.include('quereus.lens.decomp.keyderivation.<id>');
 			expect(keys).to.include('quereus.lens.decomp.col.<id_dot_column>');
 			// The whole quereus.update.* family is gone (routing keys first, then default_for).
 			expect(keys).to.not.include('quereus.update.default_for.<column>');

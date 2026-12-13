@@ -177,6 +177,32 @@ export interface SharedKey {
 	 * differently across relations). Keyed by member `relationId`.
 	 */
 	readonly keyColumnsByRelation: ReadonlyMap<string, readonly string[]>;
+	/**
+	 * Where a `surrogate` key's value comes from on a write that is not an insert.
+	 * Absent / `'insert-time'`: the anchor key column's `default` is an insert-time
+	 * value source only — a write through the lens that changes a column the default
+	 * reads lands in place and leaves the stored surrogate as it was (today's rule).
+	 * `'row-derived'`: the default is a function of the logical row, so a write
+	 * through the lens that changes a column it reads re-derives the key and moves
+	 * the row's member rows to it.
+	 *
+	 * Two legitimate declarations read a supplied logical column and are
+	 * indistinguishable from the engine's side — a key that *is* a function of the row
+	 * (`default (select h."rowId" from users__col_id h where h."value" = new."user_id")`)
+	 * and an allocator that merely *seeds* off it
+	 * (`default (coalesce((select max(rid) from anchor), 0) + new.seq)`). Re-deriving the
+	 * second on UPDATE would mint a fresh key and relocate the row, so "the default reads
+	 * `new.<col>`" is not a sound trigger; only the module that laid the storage out knows
+	 * which it wrote. Validated at deploy (`validatePrimaryAdvertisement` in
+	 * `schema/lens-compiler.ts`) — see `docs/lens-default-mapper.md` § The module mapping
+	 * advertisement. Tag form: `quereus.lens.decomp.keyderivation.<id>`.
+	 *
+	 * Read only from the logical table's single `primary-storage` advertisement; like
+	 * {@link StorageShape.rowRelation}, the field on an `auxiliary-access` advertisement is
+	 * neither validated nor used — that role describes a read-path structure, so nothing
+	 * there can carry a write-path contract.
+	 */
+	readonly derivation?: 'insert-time' | 'row-derived';
 }
 
 /**
