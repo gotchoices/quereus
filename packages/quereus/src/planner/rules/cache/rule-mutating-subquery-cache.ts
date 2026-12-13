@@ -39,8 +39,20 @@ export function ruleMutatingSubqueryCache(node: PlanNode, context: OptContext): 
 	const joinNode = node as JoinCapable;
 	const rightSide = joinNode.getRightSource();
 
-	// Check if right side contains operations with side effects
-	const hasSideEffects = containsOperationsWithSideEffects(rightSide);
+	// NOTE: this rule once ran a private walk that descended `getRelations()` as well
+	// as `getChildren()` ("preserved for compatibility"); for a relational node the
+	// two lists overlap, so every subtree below the join was re-walked twice per
+	// level — 32x per level on a stack of nested views, 32 s to plan one keyed read.
+	// Do not re-add that descent: every node whose `getRelations()` is not a subset of
+	// its `getChildren()` hides only a `TableReferenceNode` (Insert / Delete / Update
+	// / DmlExecutor / ConstraintCheck / AddConstraint / AlterTable, per OPT-009), a
+	// bare table reference carries no side effects, and each of those nodes but
+	// `ConstraintCheckNode` declares `readonly: false` on itself, so the walk stops
+	// there before any descent matters. `rule-predicate-pushdown.ts` records the same
+	// survey for the adjacent question. `subtreeHasSideEffects` rather than the
+	// constant-time `hasSideEffects`, to keep its defensive belt against a node that
+	// fails to forward `readonly` through its own `computePhysical` override.
+	const hasSideEffects = PlanNodeCharacteristics.subtreeHasSideEffects(rightSide);
 	if (!hasSideEffects) {
 		log('Right side does not contain operations with side effects, skipping');
 		return null;
@@ -92,31 +104,4 @@ export function ruleMutatingSubqueryCache(node: PlanNode, context: OptContext): 
 
 	log('Successfully injected cache for operations with side effects (threshold: %d)', threshold);
 	return result;
-}
-
-/**
- * Recursively check if a plan tree contains operations with side effects
- * Uses characteristics-based analysis instead of hard-coded node type checks
- */
-function containsOperationsWithSideEffects(node: PlanNode): boolean {
-	// Check this node's characteristics
-	if (PlanNodeCharacteristics.hasSideEffects(node)) {
-		return true;
-	}
-
-	// Recursively check all children
-	for (const child of node.getChildren()) {
-		if (containsOperationsWithSideEffects(child)) {
-			return true;
-		}
-	}
-
-	// Check relational children if available (preserved for compatibility)
-	for (const relation of node.getRelations()) {
-		if (containsOperationsWithSideEffects(relation)) {
-			return true;
-		}
-	}
-
-	return false;
 }

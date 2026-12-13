@@ -175,6 +175,49 @@ describe('Performance sentinels', function () {
 		});
 	});
 
+	// ------------------------- Side-effect audit over a stack of nested views
+	// Regression sentinel for bug-mutating-subquery-cache-check-walks-each-subtree-twice,
+	// the second instance of the class the sentinel above guards. `ruleMutatingSubqueryCache`
+	// asked whether a join's right side carries a write with a private recursive walk that
+	// descended `getChildren()` AND `getRelations()` — overlapping lists for a relational
+	// node — so every subtree below the join was re-walked twice per level, with no
+	// early exit on a read-only plan (the worst case).
+	//
+	// The shape needs each view level to both double the subtree and leave a logical
+	// `JoinNode` standing after optimization: a left join to an aggregate over the level
+	// below, read through a key filter. A plain equi-join spine does NOT trigger it, and
+	// neither does the same read without `where id = 1` (no surviving logical JoinNode).
+	//
+	// Measured on this machine: 5 levels planned in 32_073 ms before the fix (344 M node
+	// visits, ~32x per level) and 55 ms after, with byte-identical `query_plan` output.
+	// 2 s is ~36x headroom over the fixed cost and the pre-fix cost trips it decisively.
+	describe('Side-effect audit over a stack of nested views', function () {
+		this.timeout(60_000);
+
+		it('plans a keyed read of a 5-deep view stack in linear, not exponential, time', async () => {
+			const VIEW_DEPTH = 5;
+			const db = new Database();
+			try {
+				await db.exec('create table base_t (id integer primary key, p integer null, v integer) using memory');
+				await db.exec('create view lvl0 as select id as id, p as p, v as v from base_t');
+				for (let i = 1; i <= VIEW_DEPTH; i++) {
+					await db.exec(`create view lvl${i} as
+						select b.id as id, b.p as p, coalesce(o.n, 0) as n, o.v as v
+							from base_t b left join (select l.p as p, count(*) as n, max(l.v) as v from lvl${i - 1} l where l.p is not null group by l.p) o on o.p = b.id`);
+				}
+
+				const start = performance.now();
+				db.getPlan(`select * from lvl${VIEW_DEPTH} where id = 1`);
+				const elapsed = performance.now() - start;
+
+				expect(elapsed).to.be.below(2000,
+					`planning a keyed read of a ${VIEW_DEPTH}-deep view stack took ${elapsed.toFixed(1)} ms`);
+			} finally {
+				await db.close();
+			}
+		});
+	});
+
 	// --------------------------------------------------------- End-to-end query
 	describe('End-to-end query execution', () => {
 		let db: Database;
