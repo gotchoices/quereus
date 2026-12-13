@@ -462,6 +462,12 @@ export function raiseUnenforceableLogicalParentFk(
  */
 export function buildLensBasisFkGate(schemaManager: SchemaManager): Set<string> {
 	const gate = new Set<string>();
+	// NOTE: the refs are needed before the relations, so there is no cheap single-spine
+	// early exit for a multi-source slot any more — every slot pays `findLogicalParentFkRefs`
+	// (itself a scan over every schema's slots), as every single-source slot already did.
+	// Once per gate invalidation (lens deploy, basis-table catalog change, schema
+	// attach/detach), never per write. If lens slot counts grow enough for a deploy to feel
+	// it, index the refs once per build instead of rediscovering them per slot.
 	for (const schema of schemaManager._getAllSchemas()) {
 		for (const parentSlot of schema.getAllLensSlots()) {
 			const { refs, unenforceable } = findLogicalParentFkRefs(parentSlot, schemaManager);
@@ -525,10 +531,19 @@ export function matchingBasisFksForLensRef(
  *    one application — the logical action).
  * So in the canonical single-equivalent-basis-FK case the children are mutated by
  * *exactly one* path: never both (no double-mutation), never neither (no dropped
- * enforcement). "The lens action" is the walker on the single-source spine and the
- * logical-row seam's phase 3 on a multi-table parent; both read the same
- * {@link matchingBasisFksForLensRef} agreement test, which is what makes the two halves
- * complements on either seam.
+ * enforcement).
+ *
+ * "The lens action" is the walker on the single-source spine, which reads this same
+ * {@link matchingBasisFksForLensRef} test, so there the two halves are exact complements.
+ * On a **multi-table parent** the lens action is the logical-row seam's phase 3, which does
+ * **not** take the `L === B` elision: that arm assumes the basis write the physical walker
+ * rides actually happens, and a join delete routed to the FK-child side alone dissolves the
+ * logical row without writing the relation that owns the referenced key. So there both
+ * paths run on `L === B` — the basis one during the member write, the logical one after,
+ * matching no row by then because its WHERE names the OLD key the basis action already
+ * cleared — still exactly one *effective* application, and never a dropped one. The
+ * `L !== B` arm is unchanged, and is why this suppression keys on every basis relation a
+ * parent slot reads.
  *
  * **Pathological multi-match residual** (sound, non-minimal): if two basis FKs cover the
  * identical columns with *mixed* actions, the walker fires when *any* match diverges and

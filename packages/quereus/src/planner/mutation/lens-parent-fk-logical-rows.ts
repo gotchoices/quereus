@@ -10,12 +10,10 @@ import {
 	findLogicalParentFkRefs,
 	isPropagatingFkAction,
 	isRestrictFkAction,
-	matchingBasisFksForLensRef,
 	raiseUnenforceableLogicalParentFk,
 	type LensFkAction,
 	type LogicalParentFkRef,
 } from '../../schema/lens-fk-discovery.js';
-import { resolveSlotBasisRelations } from '../../schema/lens-column-owners.js';
 import { resolveSlotBasisSource } from '../../schema/lens-prover.js';
 import { buildSelectStmt } from '../building/select.js';
 import { containsNonDeterministicCall, deterministicCallProbe } from '../analysis/check-extraction.js';
@@ -180,9 +178,11 @@ function refuseUnsafePropagatingUpdate(
  * move, which is cheaper to decide here than by comparing values at runtime, and is the
  * common case.
  *
- * A propagating key is dropped when an **agreeing** equivalent basis FK already does the
- * work ({@link basisActionAgrees}); an UPDATE whose propagating action cannot be aimed is
- * refused ({@link refuseUnsafePropagatingUpdate}).
+ * An UPDATE whose propagating action cannot be aimed is refused
+ * ({@link refuseUnsafePropagatingUpdate}).
+ *
+ * No key is dropped because an *agreeing* equivalent basis FK would do the same work — the
+ * elision the single-source walker applies per basis row. See the comment in the loop.
  */
 function enforcedKeys(
 	refs: readonly LogicalParentFkRef[],
@@ -195,7 +195,16 @@ function enforcedKeys(
 	for (const ref of refs) {
 		const action = phaseActionFor(ref, operation);
 		if (action === undefined) continue;
-		if (action !== 'restrict' && basisActionAgrees(ref, parentSlot, action, operation, schemaManager)) continue;
+		// NOT elided when an AGREEING equivalent basis FK exists, unlike the single-source
+		// walker: that elision assumes the basis write the physical walker rides actually
+		// happens, and on a multi-table parent it need not. A join delete routed to the
+		// FK-child side alone (`chooseDeleteSides`) dissolves the logical row without
+		// writing the member relation that owns the referenced key, so an elided logical
+		// action plus a basis action that never fires leaves the child orphaned. Letting
+		// both run instead costs nothing observable: the logical action's WHERE names the
+		// OLD key, which an agreeing basis action has already cleared or moved, so where
+		// the basis did act the logical statement matches no row (every propagating action
+		// is idempotent under its own OLD-key predicate).
 		if (operation === 'delete' || !assignments) {
 			keys.push({ ref, action, newImage: false });
 			continue;
@@ -215,40 +224,6 @@ function enforcedKeys(
 		keys.push({ ref, action, newImage: unsafe === undefined });
 	}
 	return keys;
-}
-
-/**
- * Whether an equivalent basis FK on the member relation that owns the whole referenced key
- * already propagates `action` — in which case the logical action is dropped here, because
- * the physical walker fires over that basis write and the logical view reflects it.
- *
- * Read per **owning member relation**: `matchingBasisFksForLensRef` is relation-qualified
- * (`mappedFkBasisPairs` admits a referenced column only from the relation that owns it), so
- * at most one of the parent's relations can answer, and a key spread across members answers
- * nowhere — correctly, since a basis FK references one table and so can never be
- * structurally equivalent to such a key.
- *
- * The condition is the one `executeLensFkActionsForParentSlot` applies per basis row on the
- * single-source spine, and the exact complement of
- * `basisFksOverriddenByDivergentLensFk`'s suppression — see the complement invariant
- * recorded on that function. Both halves reading the one `matchingBasisFksForLensRef` test
- * is what makes them complements on this seam too.
- */
-function basisActionAgrees(
-	ref: LogicalParentFkRef,
-	parentSlot: LensSlot,
-	action: LensFkAction,
-	operation: 'delete' | 'update',
-	schemaManager: SchemaManager,
-): boolean {
-	for (const rel of resolveSlotBasisRelations(parentSlot, schemaManager)) {
-		const basisParent = schemaManager.getSchema(rel.schema)?.getTable(rel.table);
-		if (!basisParent) continue;
-		const matches = matchingBasisFksForLensRef(ref, parentSlot, basisParent, schemaManager);
-		if (matches.length === 0) continue;
-		if (matches.every(m => (operation === 'delete' ? m.onDelete : m.onUpdate) === action)) return true;
-	}
-	return false;
 }
 
 /**

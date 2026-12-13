@@ -3019,6 +3019,67 @@ describe('lens enforcement: parent-side FK propagating actions on a multi-table 
 		}
 	});
 
+	it('a basis action on a SIBLING member relation that spells the key column the same is not suppressed', async () => {
+		const db = new Database();
+		try {
+			// The logical `parent.px` is owned by `main.PA` (the body reads `a.px`), but the
+			// sibling member `main.PB` spells its own key column `px` too. The basis
+			// `main.C.pid -> main.PB.px on delete cascade` is therefore a DIFFERENT relationship
+			// and must keep acting: treating it as equivalent to the logical key would suppress it
+			// (its action diverges from the logical SET NULL) and drop the enforcement it owns.
+			// Correct outcome: the basis cascade deletes the child, and the logical SET NULL finds
+			// no row left to null. The negative direction of the owning-relation gate in
+			// `mappedFkBasisPairs`; a null `pid` on row 10 instead would mean the gate matched the
+			// sibling column by name.
+			await db.exec('pragma foreign_keys = true');
+			await db.exec('create table PA (px integer primary key)');
+			await db.exec('create table PB (px integer primary key, py integer)');
+			await db.exec('create table C (id integer primary key, pid integer null references PB(px) on delete cascade)');
+			await db.exec('declare logical schema lb { table parent (px integer primary key, py integer null) } declare lens for lb over main { view parent as select a.px, b.py from main.PA a join main.PB b on a.px = b.px }');
+			await db.exec('apply schema lb');
+			await db.exec('declare logical schema la { table child (id integer primary key, pid integer null, constraint fk_pid foreign key (pid) references lb.parent(px) on delete set null) } declare lens for la over main { view child as select id, pid from main.C }');
+			await db.exec('apply schema la');
+			await db.exec('insert into main.PA values (1), (2)');
+			await db.exec('insert into main.PB values (1, 10), (2, 20)');
+			await db.exec('insert into main.C values (100, 1), (101, 2)');
+
+			await db.exec('delete from lb.parent where px = 1');
+			expect(await rows(db, 'select id, pid from la.child order by id'), 'the sibling-relation basis cascade acted, unsuppressed').to.deep.equal([{ id: 101, pid: 2 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('an AGREEING basis action does not elide the logical one when the owning member relation is not written', async () => {
+		const db = new Database();
+		try {
+			// `main.PB references main.PA`, so `chooseDeleteSides` routes the join delete to the
+			// FK-child side (`main.PB`) alone: the logical row dissolves without `main.PA` ever
+			// being written. The basis `main.C.pid -> main.PA.px on delete cascade` AGREES with
+			// the logical `on delete cascade`, so eliding the logical action on that agreement
+			// would leave the child pointing at a logical row that no longer exists: the physical
+			// walker it would defer to never fires, its parent row still being there.
+			await db.exec('pragma foreign_keys = true');
+			await db.exec('create table PA (px integer primary key)');
+			await db.exec('create table PB (px integer primary key references PA(px), py integer)');
+			await db.exec('create table C (id integer primary key, pid integer null references PA(px) on delete cascade)');
+			await db.exec('declare logical schema lb { table parent (px integer primary key, py integer null) } declare lens for lb over main { view parent as select a.px, b.py from main.PA a join main.PB b on a.px = b.px }');
+			await db.exec('apply schema lb');
+			await db.exec('declare logical schema la { table child (id integer primary key, pid integer null, constraint fk_pid foreign key (pid) references lb.parent on delete cascade) } declare lens for la over main { view child as select id, pid from main.C }');
+			await db.exec('apply schema la');
+			await db.exec('insert into main.PA values (1), (2)');
+			await db.exec('insert into main.PB values (1, 10), (2, 20)');
+			await db.exec('insert into main.C values (100, 1), (101, 2)');
+
+			await db.exec('delete from lb.parent where px = 1');
+			expect(await rows(db, 'select px from lb.parent order by px'), 'the logical row dissolved').to.deep.equal([{ px: 2 }]);
+			expect(await rows(db, 'select px from main.PA order by px'), 'the key-owning member was never written').to.deep.equal([{ px: 1 }, { px: 2 }]);
+			expect(await rows(db, 'select id, pid from la.child order by id'), 'the logical cascade still fired').to.deep.equal([{ id: 101, pid: 2 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
 	it('a cascade the child\'s own rule rejects undoes the whole statement, member writes included', async () => {
 		const db = new Database();
 		try {

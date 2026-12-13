@@ -720,8 +720,10 @@ async function executeSingleFKAction(
  * logical-FK-referenced parent slot — so non-lens DML pays one `Set.has`, not a scan
  * over the lens slots. On a gate hit the reverse-map slot scan below is the
  * confirmation: it walks every lens slot whose single basis spine is `basisParentTable`
- * (a multi-source / decomposition parent resolves to no single spine and never matches,
- * consistent with the gate's omission).
+ * (a multi-source / decomposition parent resolves to no single spine and never matches —
+ * it is enforced at the logical-row seam instead, so the gate's wider membership, which
+ * counts every basis relation a parent slot reads, only over-reports here: the scan runs
+ * and finds no slot).
  */
 export async function executeLensForeignKeyActions(
 	db: Database,
