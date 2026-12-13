@@ -22,6 +22,9 @@ if-nothing: A delete or update through such a lens keeps orphaning referencing r
 reversible: yes — enforcement can be narrowed or swapped for a deploy refusal later; no stored data or format depends on it.
 confidence: low — turns on whether composite-key and join-parent foreign keys matter enough now to pay for B over the smaller A.
 checked: 2026-12-09
+decision: B
+decision-note: A foreign key's delete and update actions should be enforced, even when the referenced table is stored across several basis tables.
+decided: Nathan Allan, 2026-12-12
 ----
 Blocked category: the architecture contradicts itself. docs/lens-constraints.md § *Which member op a constraint rides* says parent-side foreign-key obligations are enforced "single-source-spine only — a multi-source or decomposition parent … routes nothing", and two tests pin that as a documented no-op; § *Foreign key* of the same document (and docs/sql-constraints.md § 7.6, *When a foreign key cannot be enforced*) says "a logical FK that cannot be checked is never skipped". Unblocked by choosing one of the options above; each option's section below is written so the stage it routes to can start from it.
 
