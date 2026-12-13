@@ -7,6 +7,8 @@ files:
   - docs/lens-default-mapper.md  # the UPDATE and Current limitations sections
 tradeoffs: It needs the statement-wide delete-before-insert ordering the fan-out's Current limitations already defers onto absent snapshot-consistent multi-member execution, it makes a column DEFAULT behave like a generated column only when the write arrives through the lens, and no module is known to need it — the one that asked now takes such writes as ordinary DML on a whole-row relation instead.
 ----
+Promoted from `backlog/` to `plan/` by Nathan Allan, 2026-12-12: Lamina's `debt-lens-reparent-of-extension-row-must-re-key` waits on it, and it is to be planned now rather than left declined. The plan stage weighs the objections under *Why it is not being built now* against that and settles the items under *What would have to be settled first*.
+
 Filed from Lamina's board (`debt-lens-reparent-of-extension-row-must-re-key`), originally measured on the published `@quereus/quereus` 5.9.0, then re-planned here and split: the plan-time failure that made the write unplannable at all is `not-null-default-built-only-where-replace-can-substitute`, which lands the write **in place**. This ticket is the remaining capability — moving the row — which was considered and declined for now.
 
 ## What is asked for
