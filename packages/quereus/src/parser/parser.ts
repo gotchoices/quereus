@@ -2232,41 +2232,27 @@ export class Parser {
 
 	/**
 	 * Non-consuming lookahead for a trailing `with defaults` clause — `WITH`
-	 * followed by the contextual `DEFAULTS` keyword (an IDENTIFIER lexeme, since
-	 * DEFAULTS is not reserved). Used by the VALUES trailing-clause path to decide
-	 * whether to wrap `VALUES …` as `SELECT * FROM (VALUES …)` so the select spine's
-	 * {@link parseDefaultsClause} can consume the clause — exactly how a trailing
-	 * ORDER BY / LIMIT on VALUES already wraps. A trailing `WITH TAGS` (DDL-level)
-	 * never matches, so it stays with the outer DDL parser.
+	 * followed by the contextual `DEFAULTS`. Used by the VALUES trailing-clause path
+	 * to decide whether to wrap `VALUES …` as `SELECT * FROM (VALUES …)` so the select
+	 * spine's {@link parseDefaultsClause} can consume the clause — exactly how a
+	 * trailing ORDER BY / LIMIT on VALUES already wraps. A trailing `WITH TAGS`
+	 * (DDL-level) never matches, so it stays with the outer DDL parser.
 	 */
 	private checkWithDefaults(): boolean {
-		if (!this.check(TokenType.WITH)) return false;
-		const next = this.tokens[this.current + 1];
-		return next !== undefined
-			&& next.type === TokenType.IDENTIFIER
-			&& next.lexeme.toUpperCase() === 'DEFAULTS';
+		return this.check(TokenType.WITH) && this.peekKeywordAt(1, 'DEFAULTS');
 	}
 
 	/**
 	 * Non-consuming lookahead for a result column's `with column tags` clause —
-	 * `WITH` followed by the contextual `COLUMN` and `TAGS`. Modelled on
-	 * {@link checkWithDefaults}: neither word is in the lexer's `KEYWORDS` map, so
-	 * both arrive as IDENTIFIER lexemes (the unused `TokenType.COLUMN` member is
-	 * never produced). Consuming nothing is what lets {@link columnList} offer the
-	 * clause without any cursor rewind, and leaves a statement- or DDL-level
-	 * `WITH TAGS` / `WITH DEFAULTS` / `WITH SCHEMA` untouched for the outer parser.
+	 * `WITH` followed by the contextual `COLUMN` and `TAGS`. Consuming nothing is what
+	 * lets {@link columnList} offer the clause without any cursor rewind, and leaves a
+	 * statement- or DDL-level `WITH TAGS` / `WITH DEFAULTS` / `WITH SCHEMA` untouched
+	 * for the outer parser.
 	 */
 	private checkWithColumnTags(): boolean {
-		if (!this.check(TokenType.WITH)) return false;
-		return this.checkIdentifierLexemeAt(1, 'COLUMN') && this.checkIdentifierLexemeAt(2, 'TAGS');
-	}
-
-	/** True iff the token `offset` ahead is an IDENTIFIER spelling `lexeme` (compared case-insensitively). */
-	private checkIdentifierLexemeAt(offset: number, lexeme: string): boolean {
-		const token = this.tokens[this.current + offset];
-		return token !== undefined
-			&& token.type === TokenType.IDENTIFIER
-			&& token.lexeme.toUpperCase() === lexeme;
+		return this.check(TokenType.WITH)
+			&& this.peekKeywordAt(1, 'COLUMN')
+			&& this.peekKeywordAt(2, 'TAGS');
 	}
 
 	private advance(): Token {
@@ -4901,25 +4887,24 @@ export class Parser {
 	// --- Helper method to peek keywords case-insensitively ---
 	private peekKeyword(keyword: string): boolean {
 		if (this.isAtEnd()) return false;
-		const token = this.peek();
+		return this.peekKeywordAt(0, keyword);
+	}
 
-		// The keyword lookup string should be uppercase to match TokenType enum keys (e.g., TokenType.SELECT)
+	/**
+	 * {@link peekKeyword} at a lookahead offset: true iff the token `offset` ahead
+	 * spells `keyword`, as either that word's own reserved TokenType or a generic
+	 * IDENTIFIER lexeme (compared case-insensitively). Accepting *both* spellings is
+	 * what makes a multi-token contextual clause — `with defaults`, `with column tags`
+	 * — survive one of its words later being promoted into the lexer's `KEYWORDS` map:
+	 * matching only IDENTIFIER would silently stop recognizing the clause.
+	 */
+	private peekKeywordAt(offset: number, keyword: string): boolean {
+		const token = this.tokens[this.current + offset];
+		if (token === undefined) return false;
 		const keywordKey = keyword.toUpperCase();
 		const expectedTokenType = TokenType[keywordKey as keyof typeof TokenType];
-
-		// Check if the current token's type is the expected specific keyword TokenType.
-		// This assumes the lexer has already correctly typed true keywords.
-		if (expectedTokenType !== undefined && token.type === expectedTokenType) {
-			return true;
-		}
-
-		// Fallback: if the token is a generic IDENTIFIER, check if its lexeme matches the keyword.
-		// This handles contextual keywords like FIRST, LAST that aren't reserved keywords.
-		if (token.type === TokenType.IDENTIFIER && token.lexeme.toUpperCase() === keywordKey) {
-			return true;
-		}
-
-		return false;
+		return (expectedTokenType !== undefined && token.type === expectedTokenType)
+			|| (token.type === TokenType.IDENTIFIER && token.lexeme.toUpperCase() === keywordKey);
 	}
 
 	// --- Helper method to match keywords case-insensitively ---

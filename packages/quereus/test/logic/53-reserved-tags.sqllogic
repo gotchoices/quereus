@@ -250,3 +250,41 @@ insert into dml_v with tags (audit = true) values (7, 'via view');
 
 select id from dml_tags order by id;
 → [{"id": 1}, {"id": 3}, {"id": 7}]
+
+-- ===================================
+-- 8. Result-column tags (`select … with column tags (…)`) validate at the
+--    `result-column` site, where NO reserved key is legal
+-- ===================================
+-- The invariant under test is that every tag-authoring surface gates the
+-- `quereus.*` namespace, so a key written where it carries no meaning fails loudly
+-- instead of sitting inert. The assertions pin the site *label* as well as the
+-- failure: a TagSite with no `siteLabel` entry renders the literal word
+-- "undefined" into this message rather than failing anywhere a type would catch.
+
+create table rc_tags (id integer primary key, a integer);
+
+-- run
+
+insert into rc_tags values (1, 10);
+
+-- run
+
+-- A free-form key is carried untouched and changes nothing about the answer.
+select a with column tags (unit = 'm') from rc_tags;
+→ [{"a": 10}]
+
+-- A reserved key is a mis-site error, named by output column and by site.
+select a with column tags ("quereus.id" = 'x') from rc_tags;
+-- error: result column 'a': Reserved tag 'quereus.id' is not allowed on a select result column
+
+-- Unknown reserved keys fail the same way at this site.
+select a with column tags ("quereus.bogus" = 1) from rc_tags;
+-- error: unknown reserved tag
+
+-- A view body is planned by `create view` itself (arity check + DML rejection), so
+-- the mis-site is refused by the authoring statement, not deferred to first read.
+create view rc_tags_v as select a with column tags ("quereus.id" = 'x') from rc_tags;
+-- error: is not allowed on a select result column
+
+select count(*) as n from schema() where name = 'rc_tags_v';
+→ [{"n": 0}]

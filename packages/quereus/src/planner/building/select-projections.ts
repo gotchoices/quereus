@@ -140,9 +140,10 @@ function collectInnerAggregates(
  * so a `quereus.*` key here always fails loudly and a free-form key always
  * passes — which is the point: the repo's invariant is that *every* tag-authoring
  * surface validates the reserved namespace so a typo cannot be silently inert
- * (docs/schema-rename-detection.md § Build-time paths). On a view body this fires
- * when the body is first planned rather than at `create view`, the same laziness
- * the `view-ddl` site already documents.
+ * (docs/schema-rename-detection.md § Build-time paths). A view / materialized-view
+ * body is planned by its own `create` statement (arity check + DML rejection, see
+ * `building/create-view.ts`), so this runs there too — it is not the lazy `view-ddl`
+ * site, which only checks a view's *own* `with tags` on the write path.
  */
 function validateResultColumnTags(columns: readonly AST.ResultColumn[]): void {
 	for (const column of columns) {
