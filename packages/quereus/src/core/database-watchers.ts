@@ -304,7 +304,7 @@ export class WatcherManager {
 	/** Dispose every active subscription watching a table under `schemaName`. */
 	private invalidateForSchema(schemaName: string): void {
 		for (const entry of [...this.active.values()]) {
-			if (![...entry.tables].some(fqName => baseKeyIsInSchema(fqName, schemaName))) continue;
+			if (!watchesSchema(entry, schemaName)) continue;
 			warnLog('Invalidating subscription %s due to removal of schema %s', entry.id, schemaName);
 			this.disposeActive(entry);
 		}
@@ -320,6 +320,14 @@ export class WatcherManager {
 		// process, not crypto-grade entropy.
 		return Math.random().toString(36).slice(2, 10);
 	}
+}
+
+/** Whether any table `entry` watches lives in `schemaName`. */
+function watchesSchema(entry: ActiveSubscription, schemaName: string): boolean {
+	for (const fqName of entry.tables) {
+		if (baseKeyIsInSchema(fqName, schemaName)) return true;
+	}
+	return false;
 }
 
 /**

@@ -80,7 +80,13 @@ function getRegistry(schemaManager: SchemaManager): PerManagerRegistry {
 		if (
 			event.type === 'assertion_added' ||
 			event.type === 'assertion_removed' ||
-			event.type === 'assertion_modified'
+			event.type === 'assertion_modified' ||
+			// Removing a schema drops its assertions without firing one `assertion_removed`
+			// per assertion, and an assertion's target table may live in ANOTHER schema — so
+			// its hoisted facts outlive it, cached under a table record the removal does not
+			// touch. Those facts are premises: the optimizer keeps folding on a predicate
+			// nothing enforces any more, and rows that now violate it disappear from results.
+			event.type === 'schema_removed'
 		) {
 			newReg.generation++;
 		}

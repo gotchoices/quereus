@@ -20,3 +20,18 @@ export function splitBaseKey(base: string): [schema: string, table: string] {
 export function baseKeyIsInSchema(base: string, schemaName: string): boolean {
 	return splitBaseKey(base)[0] === schemaName.toLowerCase();
 }
+
+/**
+ * Every key of `keys` that belongs to `schemaName`, as a snapshot. Callers sweep a map
+ * they are about to delete from, so the snapshot is the point — it is what lets them
+ * delete while iterating. Spells out {@link baseKeyIsInSchema}'s test rather than
+ * calling it, so `schemaName` is lowercased once instead of once per key.
+ */
+export function baseKeysInSchema(keys: Iterable<string>, schemaName: string): string[] {
+	const lower = schemaName.toLowerCase();
+	const out: string[] = [];
+	for (const key of keys) {
+		if (splitBaseKey(key)[0] === lower) out.push(key);
+	}
+	return out;
+}

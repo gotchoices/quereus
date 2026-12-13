@@ -33,7 +33,7 @@ import { createLogger } from '../common/logger.js';
 import { quoteIdentifier } from '../emit/ast-stringify.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import type { SchemaChangeEvent } from '../schema/change-events.js';
-import { baseKeyIsInSchema, splitBaseKey } from '../util/qualified-name.js';
+import { baseKeysInSchema, splitBaseKey } from '../util/qualified-name.js';
 import type { Database } from './database.js';
 
 const log = createLogger('core:auto-analyze');
@@ -280,9 +280,7 @@ export class AutoAnalyzeManager {
 
 	/** Forget every tracked table under `schemaName`, cancelling each armed refresh. */
 	private dropSchemaEntries(schemaName: string): void {
-		for (const key of [...this.entries.keys()]) {
-			if (baseKeyIsInSchema(key, schemaName)) this.dropEntry(key);
-		}
+		for (const key of baseKeysInSchema(this.entries.keys(), schemaName)) this.dropEntry(key);
 	}
 
 	/**

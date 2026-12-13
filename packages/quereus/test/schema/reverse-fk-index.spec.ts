@@ -89,7 +89,7 @@ describe('SchemaManager reverse FK index', () => {
 		expect(refs('main', 'P')[0].childTable.name).to.equal('C2');
 	});
 
-	it('resets on schema detach (removeSchema), which fires no change event', async () => {
+	it('resets on schema detach (removeSchema), which fires no per-table event', async () => {
 		// Parent + child both live in the attached schema, so the FK keys under
 		// `aux.p` (referencedSchema = the child's schema). Detaching aux must drop
 		// the entry even though no table_* event fires — proven by the reset wired

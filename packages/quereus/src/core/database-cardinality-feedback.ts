@@ -45,7 +45,7 @@ import type { SchemaChangeEvent } from '../schema/change-events.js';
 import type { TableSchema } from '../schema/table.js';
 import type { Database } from './database.js';
 import type { ModuleRowCount } from '../vtab/module.js';
-import { baseKeyIsInSchema } from '../util/qualified-name.js';
+import { baseKeysInSchema } from '../util/qualified-name.js';
 
 const log = createLogger('core:cardinality-feedback');
 const debugLog = log.extend('debug');
@@ -569,9 +569,7 @@ export class CardinalityFeedbackManager implements ObservedRowCounts, ObservedKe
 
 	/** Forget every observed table under `schemaName`. */
 	private dropSchemaEntries(schemaName: string): void {
-		for (const key of [...this.entries.keys()]) {
-			if (baseKeyIsInSchema(key, schemaName)) this.entries.delete(key);
-		}
+		for (const key of baseKeysInSchema(this.entries.keys(), schemaName)) this.entries.delete(key);
 	}
 
 	/**

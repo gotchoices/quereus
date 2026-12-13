@@ -31,7 +31,7 @@ import { injectKeyFilterVariants, selectResidualVariant, type KeyedResidual } fr
 import { DeltaExecutor, type DeltaApplyInput, type DeltaExecutorContext, type DeltaSubscription } from '../runtime/delta-executor.js';
 import type { Database } from './database.js';
 import type { SchemaChangeEvent } from '../schema/change-events.js';
-import { baseKeyIsInSchema, splitBaseKey } from '../util/qualified-name.js';
+import { baseKeysInSchema, splitBaseKey } from '../util/qualified-name.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 
 const log = createLogger('core:assertions');
@@ -223,9 +223,7 @@ export class AssertionEvaluator {
 
 	/** Release and forget every cached plan for an assertion under `schemaName`. */
 	private dropSchemaPlans(schemaName: string): void {
-		for (const key of [...this.cache.keys()]) {
-			if (baseKeyIsInSchema(key, schemaName)) this.dropCached(key);
-		}
+		for (const key of baseKeysInSchema(this.cache.keys(), schemaName)) this.dropCached(key);
 	}
 
 	/** Release a cached plan's subscription and capture demand, then forget it. */

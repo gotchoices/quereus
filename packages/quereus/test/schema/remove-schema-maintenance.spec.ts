@@ -3,8 +3,9 @@ import { Database } from '../../src/core/database.js';
 import { MemoryTableModule } from '../../src/vtab/memory/module.js';
 
 /**
- * `SchemaManager.removeSchema` (DETACH) fires no change event, so the row-time
- * maintenance state of the tables it removes must be released directly. A plan left
+ * `SchemaManager.removeSchema` (DETACH) fires no per-table event — only one whole-schema
+ * `schema_removed`, after this release — so the row-time maintenance state of the tables it
+ * removes must be released directly. A plan left
  * behind stays indexed under its source table and runs on the next write to it, against
  * a backing table that is no longer in the catalog.
  */

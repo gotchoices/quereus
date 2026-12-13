@@ -477,9 +477,11 @@ export class MaterializedViewManager {
 
 	/**
 	 * Apply what a `table_removed` / `view_removed` for each object of a just-removed schema
-	 * would have: `SchemaManager.removeSchema` (DETACH) fires no change events, so the
-	 * listener in {@link subscribeToSchemaChanges} never sees them. Call after the schema is
-	 * gone from the catalog, so a rebuilt validator resolves its parent as absent.
+	 * would have: `SchemaManager.removeSchema` (DETACH) fires no PER-OBJECT event — only one
+	 * whole-schema `schema_removed`, which this manager deliberately does not listen for
+	 * (`removeSchema` calls here directly, before any listener runs) — so the listener in
+	 * {@link subscribeToSchemaChanges} never sees them. Call after the schema is gone from the
+	 * catalog, so a rebuilt validator resolves its parent as absent.
 	 *
 	 *  - The schema's own maintained tables lose their row-time plans. A plan left indexed
 	 *    under its source would run on the next write to that source, against a backing
