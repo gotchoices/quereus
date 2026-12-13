@@ -8,6 +8,7 @@ import type { MutableViewLike } from './single-source.js';
 import type { MutationRequest } from './propagate.js';
 import {
 	findLogicalParentFkRefs,
+	isRestrictFkAction,
 	raiseUnenforceableLogicalParentFk,
 	type LogicalParentFkRef,
 } from '../../schema/lens-fk-discovery.js';
@@ -67,11 +68,6 @@ export interface LensParentFkWork {
 	readonly keys: readonly LensParentFkKey[];
 }
 
-/** NO ACTION normalizes to `restrict` in the catalog, so this one predicate covers both. */
-function isRestrictAction(action: AST.ForeignKeyAction): boolean {
-	return action === 'restrict';
-}
-
 /** The FK's action for the written operation. */
 function actionFor(ref: LogicalParentFkRef, operation: 'delete' | 'update'): AST.ForeignKeyAction {
 	return operation === 'delete' ? ref.fk.onDelete : ref.fk.onUpdate;
@@ -122,7 +118,7 @@ function enforcedKeys(
 	assignments: Map<string, AST.Expression> | undefined,
 	schemaManager: SchemaManager,
 ): EnforcedKey[] {
-	const restrictRefs = refs.filter(ref => isRestrictAction(actionFor(ref, operation)));
+	const restrictRefs = refs.filter(ref => isRestrictFkAction(actionFor(ref, operation)));
 	if (operation === 'delete' || !assignments) {
 		return restrictRefs.map(ref => ({ ref, newImage: false }));
 	}
@@ -287,7 +283,7 @@ export function buildLensParentFkLogicalRowWork(
 	if (!ctx.db.options.getBooleanOption('foreign_keys')) return undefined;
 
 	const { refs, unenforceable } = findLogicalParentFkRefs(slot, sm);
-	raiseUnenforceableLogicalParentFk(unenforceable, req.op, isRestrictAction);
+	raiseUnenforceableLogicalParentFk(unenforceable, req.op, isRestrictFkAction);
 
 	const assignments = req.op === 'update' ? assignedValues(req.stmt) : undefined;
 	const keys = enforcedKeys(refs, req.op, assignments, sm);

@@ -14,6 +14,7 @@ import type { LensSlot } from '../schema/lens.js';
 import { resolveSlotBasisSource } from '../schema/lens-prover.js';
 import {
 	findLogicalParentFkRefs,
+	isRestrictFkAction,
 	logicalToBasisColumnMap,
 	matchingBasisFksForLensRef,
 	basisFksOverriddenByDivergentLensFk,
@@ -761,10 +762,6 @@ function isPropagatingAction(action: ForeignKeyAction): action is LensFkAction {
 	return action === 'cascade' || action === 'setNull' || action === 'setDefault';
 }
 
-function isRestrictAction(action: ForeignKeyAction): boolean {
-	return action === 'restrict';
-}
-
 /**
  * Resolves a logical parent FK ref's referenced OLD (and, for UPDATE, NEW) values off the
  * basis parent write row — the extraction + skip logic shared by the lens cascade walker
@@ -1032,7 +1029,7 @@ async function assertLensRestrictsForParentSlot(
 	const { refs, unenforceable } = findLogicalParentFkRefs(parentSlot, sm);
 	// A RESTRICT key whose columns do not line up cannot be probed — raise rather than
 	// skip, which would silently let the parent write through.
-	raiseUnenforceableLogicalParentFk(unenforceable, operation, isRestrictAction);
+	raiseUnenforceableLogicalParentFk(unenforceable, operation, isRestrictFkAction);
 	if (refs.length === 0) return;
 
 	// Maps each logical parent referenced column → its basis column, so the OLD referenced
@@ -1043,7 +1040,7 @@ async function assertLensRestrictsForParentSlot(
 		const { fk } = ref;
 		// Only RESTRICT is enforced here — the non-RESTRICT actions are *propagated* by the
 		// cascade walker (executeLensForeignKeyActions), not rejected.
-		if (!isRestrictAction(operation === 'delete' ? fk.onDelete : fk.onUpdate)) continue;
+		if (!isRestrictFkAction(operation === 'delete' ? fk.onDelete : fk.onUpdate)) continue;
 
 		const values = resolveLensFkParentReferencedValues(db, ref, parentSlot, parentMap, basisParentTable, operation, oldRow, newRow);
 		if (!values) continue;

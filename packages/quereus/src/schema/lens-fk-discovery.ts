@@ -382,6 +382,17 @@ export function findLogicalParentFkRefs(
 }
 
 /**
+ * NO ACTION normalizes to `restrict` in the catalog, so this one predicate covers both.
+ * The `enforces` argument every RESTRICT-enforcing site passes to
+ * {@link raiseUnenforceableLogicalParentFk} — shared so the three sites (the deferred
+ * collector, the runtime basis-row pre-check, the multi-table-parent logical-row seam)
+ * cannot drift from one another.
+ */
+export function isRestrictFkAction(action: ForeignKeyConstraintSchema['onDelete']): boolean {
+	return action === 'restrict';
+}
+
+/**
  * Raises the arity message of the first `unenforceable` key whose op-action is one
  * `enforces` selects — the parent-side counterpart of the physical sites, which raise
  * through `resolveReferencedColumnsForEnforcement` after their own action filter.

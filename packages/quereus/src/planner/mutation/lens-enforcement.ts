@@ -15,6 +15,7 @@ import {
 	mappedFkBasisPairs,
 	matchingBasisFks,
 	findLogicalParentFkRefs,
+	isRestrictFkAction,
 	raiseUnenforceableLogicalParentFk,
 } from '../../schema/lens-fk-discovery.js';
 import { transformScopedExpr, transformExpr, type ScopeContext } from './scope-transform.js';
@@ -1325,7 +1326,7 @@ export function collectLensParentSideForeignKeyConstraints(
 	// column names resolved. A RESTRICT key whose columns do not line up fails the
 	// statement here, as the physical `buildParentSideFKChecks` does.
 	const { refs, unenforceable } = findLogicalParentFkRefs(parentSlot, schemaManager);
-	raiseUnenforceableLogicalParentFk(unenforceable, operation === RowOpFlag.DELETE ? 'delete' : 'update', action => action === 'restrict');
+	raiseUnenforceableLogicalParentFk(unenforceable, operation === RowOpFlag.DELETE ? 'delete' : 'update', isRestrictFkAction);
 	for (const { childSlot, fk, childLogicalColumns, parentLogicalColumns } of refs) {
 		// Action gate — mirror buildParentSideFKChecks exactly: only RESTRICT
 		// synthesizes a parent-side check (cascades are propagated by the runtime

@@ -84,3 +84,11 @@ for the wrong reason.
 
 Whatever `withOverrides`-style shape this ticket lands should be usable from tests, and
 this call site converted along with the eight production ones.
+
+## Additional instance: `ViewMutationNode` has grown the same shape
+
+Found during the review of `bug-lens-parent-fk-restrict-at-the-logical-row`, which added an eighth constructor parameter (`parentFkWork`) to `ViewMutationNode` (`packages/quereus/src/planner/nodes/view-mutation-node.ts`). The class now takes 8 positional parameters, the last 6 optional, and its `withChildren` re-lists all 8 in order to re-mint the node after a child rewrite — the same hazard this ticket describes for the access leaves: a parameter the clone forgets compiles clean and silently resets to `undefined`.
+
+Two further symptoms visible at the one construction site in `planner/building/view-mutation-builder.ts`: the call now reads `new ViewMutationNode(ctx.scope, children, returning, undefined, returningTiming, identityCapture, undefined, parentFkWork)` — two gap-filling `undefined`s whose meaning is positional only — and every new side input has to be appended last purely so no existing cursor arithmetic in `withChildren` / the emitter's param threading moves, which fixes the field order to the order fields were added rather than to anything meaningful.
+
+The scope note above deliberately keeps other plan nodes out, and that still holds for *this* ticket's refactor. Recorded here because it is the second independent instance of the class, so whatever shape lands (`withOverrides`, an options object) is worth designing so `ViewMutationNode` can adopt it rather than being re-litigated from scratch.

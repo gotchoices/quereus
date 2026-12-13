@@ -35,7 +35,7 @@ function keyMoved(
 	// "did it move?" is unanswerable and the key is enforced unconditionally.
 	if (!key.newOffsets) return true;
 	return key.newOffsets.some((offset, i) =>
-		referencedKeyValueChanged(oldValues[i], row[offset] as SqlValue, matches[i].keyEquality, resolveCollation));
+		referencedKeyValueChanged(oldValues[i], row[offset], matches[i].keyEquality, resolveCollation));
 }
 
 /**
@@ -70,7 +70,7 @@ export async function assertLensParentFkRestrictsAtLogicalRows(
 		// on the two columns' declared type and collation.
 		const matches = lensFkColumnMatches(key.ref, key.parentSlot);
 		for (const row of rows) {
-			const oldValues = key.oldOffsets.map(offset => row[offset] as SqlValue);
+			const oldValues = key.oldOffsets.map(offset => row[offset]);
 			// MATCH SIMPLE: a NULL referenced value participates in no FK match.
 			if (oldValues.some(value => value === null || value === undefined)) continue;
 			if (work.operation === 'update' && !keyMoved(key, matches, row, oldValues, resolveCollation)) continue;
