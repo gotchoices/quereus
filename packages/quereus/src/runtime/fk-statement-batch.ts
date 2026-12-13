@@ -150,7 +150,11 @@ export function createFkActionBatch(
 // NOTE: lens-routed writes keep per-row actions (the lens walker and the divergent-key
 // suppression decide per row), so a bulk delete through a lens view still pays one child
 // statement per row per key. If that shows up as slow, batch `executeLensForeignKeyActions`
-// the same way.
+// the same way. The multi-table-parent logical-row seam
+// (`runtime/lens-parent-fk-logical-rows.ts`) is unbatched for the same reason and is the
+// easier of the two to fix: its whole affected set is already materialized as one captured
+// row array, so each key collapses into one child statement over the captured keys without
+// any new plumbing.
 export function getBatchableFkActions(
 	db: Database,
 	tableSchema: TableSchema,

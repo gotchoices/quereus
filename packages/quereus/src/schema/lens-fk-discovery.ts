@@ -4,6 +4,7 @@ import type { ForeignKeyConstraintSchema, TableSchema } from './table.js';
 import { resolveReferencedColumns, foreignKeyArityMismatchMessage, foreignKeyMissingParentMessage } from './table.js';
 import type { SchemaManager } from './manager.js';
 import { resolveSlotBasisSource, type LensDiagnostic } from './lens-prover.js';
+import { basisRelationIs, basisRelationKey, makeOwningRelationResolver, resolveSlotBasisRelations } from './lens-column-owners.js';
 import { QuereusError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
 
@@ -169,6 +170,15 @@ export function pairKey(childCol: number, parentCol: number): string {
  * shared by the RESTRICT redundancy detector and the cascade elision: every logical
  * FK child column maps with no transform to a `basisChild` column, and every logical
  * referenced column maps with no transform to a `basisParent` column.
+ *
+ * The **parent** side is resolved relation-qualified: a referenced column counts only
+ * when the relation that owns it ({@link makeOwningRelationResolver}) IS `basisParent`.
+ * The column map alone reads compiled-body column *names*, and every `logical-tuple`
+ * decomposition member carries the shared key column under the same spelling, so a
+ * sibling member's column would otherwise match. A multi-table parent therefore yields
+ * pairs exactly when its whole referenced key lives on `basisParent`, and `undefined`
+ * when the key is spread across member relations — where no basis FK can be structurally
+ * equivalent anyway, since a basis FK references one table.
  */
 export function mappedFkBasisPairs(
 	slot: LensSlot,
@@ -177,9 +187,11 @@ export function mappedFkBasisPairs(
 	logicalParentColumns: readonly string[],
 	basisChild: TableSchema,
 	basisParent: TableSchema,
+	schemaManager: SchemaManager,
 ): Set<string> | undefined {
 	const childMap = logicalToBasisColumnMap(slot);
 	const parentMap = logicalToBasisColumnMap(parentSlot);
+	const parentOwner = makeOwningRelationResolver(parentSlot, schemaManager);
 	const pairs = new Set<string>();
 	for (let i = 0; i < fk.columns.length; i++) {
 		const childLogical = slot.logicalTable.columns[fk.columns[i]]?.name;
@@ -189,7 +201,11 @@ export function mappedFkBasisPairs(
 		const childBasisCol = basisChild.columnIndexMap.get(childBasisName.toLowerCase());
 		if (childBasisCol === undefined) return undefined;
 
-		const parentBasisName = parentMap.get(logicalParentColumns[i].toLowerCase());
+		const parentLogical = logicalParentColumns[i];
+		// The owning-relation gate: a same-named column on a sibling member relation is
+		// NOT this one (see the doc comment above).
+		if (!basisRelationIs(parentOwner(parentLogical), basisParent)) return undefined;
+		const parentBasisName = parentMap.get(parentLogical.toLowerCase());
 		if (parentBasisName === undefined) return undefined; // parent col not a plain projection
 		const parentBasisCol = basisParent.columnIndexMap.get(parentBasisName.toLowerCase());
 		if (parentBasisCol === undefined) return undefined;
@@ -267,7 +283,7 @@ function matchingBasisFksCore(
 ): ForeignKeyConstraintSchema[] {
 	const basisChild = resolveSlotBasisSource(childSlot, schemaManager);
 	if (!basisChild) return [];
-	const mappedPairs = mappedFkBasisPairs(childSlot, fk, parentSlot, parentLogicalColumns, basisChild, basisParent);
+	const mappedPairs = mappedFkBasisPairs(childSlot, fk, parentSlot, parentLogicalColumns, basisChild, basisParent, schemaManager);
 	if (!mappedPairs) return [];
 	return matchingBasisFks(basisChild, basisParent, mappedPairs);
 }
@@ -392,6 +408,19 @@ export function isRestrictFkAction(action: ForeignKeyConstraintSchema['onDelete'
 	return action === 'restrict';
 }
 
+/** A parent-side action the enforcing site **propagates** to the children rather than rejecting. */
+export type LensFkAction = Extract<ForeignKeyConstraintSchema['onDelete'], 'cascade' | 'setNull' | 'setDefault'>;
+
+/**
+ * The exact complement of {@link isRestrictFkAction} over `ForeignKeyAction` (NO ACTION
+ * having normalized to `restrict`), and the `enforces` argument every propagating site
+ * passes to {@link raiseUnenforceableLogicalParentFk}. Shared so the single-source
+ * cascade walker and the multi-table-parent logical-row seam cannot drift.
+ */
+export function isPropagatingFkAction(action: ForeignKeyConstraintSchema['onDelete']): action is LensFkAction {
+	return action === 'cascade' || action === 'setNull' || action === 'setDefault';
+}
+
 /**
  * Raises the arity message of the first `unenforceable` key whose op-action is one
  * `enforces` selects — the parent-side counterpart of the physical sites, which raise
@@ -416,13 +445,14 @@ export function raiseUnenforceableLogicalParentFk(
  * perform per write, run once and cached on {@link SchemaManager}.
  *
  * Keyed by the **basis parent** `schema.table` — the value each basis write
- * carries. A parent slot with no single basis spine resolves to `undefined`
- * (multi-source / decomposition) and contributes no key; at runtime that same
- * slot is skipped (`if (!basis) continue`), so the gate's omission is
- * **consistent** with the full scan — no under-report. A slot referenced by no
- * logical FK — well-formed or `unenforceable` — also contributes no key; there is
- * nothing for the three paths to find. An `unenforceable` key does count: the
- * runtime paths must reach it to raise.
+ * carries. A parent slot contributes **every** basis relation its body reads
+ * ({@link resolveSlotBasisRelations}): the single spine for a single-source slot, and
+ * each member relation of a multi-table parent, whose members can each carry a basis
+ * FK the divergent-action suppression has to find (docs/lens-constraints.md §
+ * Parent-side actions on a multi-table parent). A slot referenced by no logical FK —
+ * well-formed or `unenforceable` — contributes no key; there is nothing for the three
+ * paths to find. An `unenforceable` key does count: the runtime paths must reach it to
+ * raise.
  *
  * Conservatism is automatic: building from the live catalog, the gate can only
  * **over-report** (a stray key ⇒ an unnecessary scan that finds nothing ⇒ same
@@ -434,11 +464,11 @@ export function buildLensBasisFkGate(schemaManager: SchemaManager): Set<string> 
 	const gate = new Set<string>();
 	for (const schema of schemaManager._getAllSchemas()) {
 		for (const parentSlot of schema.getAllLensSlots()) {
-			const basis = resolveSlotBasisSource(parentSlot, schemaManager);   // undefined ⇒ multi-source/absent ⇒ skip
-			if (!basis) continue;
 			const { refs, unenforceable } = findLogicalParentFkRefs(parentSlot, schemaManager);
 			if (refs.length === 0 && unenforceable.length === 0) continue;
-			gate.add(`${basis.schemaName.toLowerCase()}.${basis.name.toLowerCase()}`);
+			for (const rel of resolveSlotBasisRelations(parentSlot, schemaManager)) {
+				gate.add(basisRelationKey(rel.schema, rel.table));
+			}
 		}
 	}
 	return gate;
@@ -466,10 +496,19 @@ export function matchingBasisFksForLensRef(
  * divergent **non-RESTRICT** logical FK over the same equivalent columns for `operation`
  * — i.e. the basis FKs whose physical action / RESTRICT check must be **suppressed**
  * because the logical action governs (`lens-parent-side-fk-divergent-basis-action`).
- * Reverse-maps `basisParent` → parent slot(s) (mirroring `executeLensForeignKeyActions`),
- * discovers referencing logical FKs ({@link findLogicalParentFkRefs}), and for each
- * logical ref whose op-action is non-RESTRICT, adds every structurally-equivalent basis
- * FK ({@link matchingBasisFksForLensRef}) whose op-action **differs**.
+ * Reverse-maps `basisParent` → parent slot(s), discovers referencing logical FKs
+ * ({@link findLogicalParentFkRefs}), and for each logical ref whose op-action is
+ * non-RESTRICT, adds every structurally-equivalent basis FK
+ * ({@link matchingBasisFksForLensRef}) whose op-action **differs**.
+ *
+ * The reverse map is over **every** basis relation a parent slot reads
+ * ({@link resolveSlotBasisRelations}), not just the single spine
+ * `executeLensForeignKeyActions` keys on. A multi-table parent's member relation can
+ * carry the equivalent basis FK, and its logical action now fires — at the logical-row
+ * seam (`runtime/lens-parent-fk-logical-rows.ts`) rather than in the walker — so the
+ * divergent basis action must be suppressed there too. Structural equivalence is itself
+ * read per owning member relation ({@link mappedFkBasisPairs}), so a key spread across
+ * members matches nothing and suppresses nothing.
  *
  * The returned FK objects are the same references the enforcement sites iterate over
  * (`TableSchema.foreignKeys`), so `overridden.has(fk)` is a direct identity lookup.
@@ -480,13 +519,16 @@ export function matchingBasisFksForLensRef(
  *
  * **Complement invariant** (the load-bearing correctness argument): for one equivalent
  * basis FK `m` with logical op-action `L` (non-RESTRICT) and basis op-action `B`:
- *  - `L === B` ⇒ the lens walker elides AND `m ∉ overridden` (basis acts; exactly one
+ *  - `L === B` ⇒ the lens action elides AND `m ∉ overridden` (basis acts; exactly one
  *    application of the action).
- *  - `L !== B` ⇒ the lens walker fires AND `m ∈ overridden` (basis suppressed; exactly
+ *  - `L !== B` ⇒ the lens action fires AND `m ∈ overridden` (basis suppressed; exactly
  *    one application — the logical action).
  * So in the canonical single-equivalent-basis-FK case the children are mutated by
  * *exactly one* path: never both (no double-mutation), never neither (no dropped
- * enforcement).
+ * enforcement). "The lens action" is the walker on the single-source spine and the
+ * logical-row seam's phase 3 on a multi-table parent; both read the same
+ * {@link matchingBasisFksForLensRef} agreement test, which is what makes the two halves
+ * complements on either seam.
  *
  * **Pathological multi-match residual** (sound, non-minimal): if two basis FKs cover the
  * identical columns with *mixed* actions, the walker fires when *any* match diverges and
@@ -505,14 +547,14 @@ export function basisFksOverriddenByDivergentLensFk(
 	if (!schemaManager.basisTableBacksLogicalParentFk(basisParent.schemaName, basisParent.name)) return new Set();
 
 	const overridden = new Set<ForeignKeyConstraintSchema>();
-	const basisNameLower = basisParent.name.toLowerCase();
-	const basisSchemaLower = basisParent.schemaName.toLowerCase();
+	const basisKey = basisRelationKey(basisParent.schemaName, basisParent.name);
 	for (const schema of schemaManager._getAllSchemas()) {
 		for (const parentSlot of schema.getAllLensSlots()) {
-			const basis = resolveSlotBasisSource(parentSlot, schemaManager);
-			if (!basis) continue;
-			if (basis.name.toLowerCase() !== basisNameLower) continue;
-			if (basis.schemaName.toLowerCase() !== basisSchemaLower) continue;
+			// Every basis relation the slot reads, not just its single spine: a multi-table
+			// parent's member relation can carry the equivalent basis FK, and the logical
+			// action that overrides it now fires (the logical-row seam's phase 3).
+			if (!resolveSlotBasisRelations(parentSlot, schemaManager)
+				.some(rel => basisRelationKey(rel.schema, rel.table) === basisKey)) continue;
 			// `unenforceable` keys are ignored: their columns do not line up, so no basis FK
 			// is structurally equivalent to one, and the lens-routed write's own parent-side
 			// sites raise for them.

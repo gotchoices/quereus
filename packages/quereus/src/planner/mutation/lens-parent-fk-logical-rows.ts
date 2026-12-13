@@ -8,20 +8,25 @@ import type { MutableViewLike } from './single-source.js';
 import type { MutationRequest } from './propagate.js';
 import {
 	findLogicalParentFkRefs,
+	isPropagatingFkAction,
 	isRestrictFkAction,
+	matchingBasisFksForLensRef,
 	raiseUnenforceableLogicalParentFk,
+	type LensFkAction,
 	type LogicalParentFkRef,
 } from '../../schema/lens-fk-discovery.js';
+import { resolveSlotBasisRelations } from '../../schema/lens-column-owners.js';
 import { resolveSlotBasisSource } from '../../schema/lens-prover.js';
 import { buildSelectStmt } from '../building/select.js';
 import { containsNonDeterministicCall, deterministicCallProbe } from '../analysis/check-extraction.js';
 import { walkAstNodes } from '../analysis/predicate-shape.js';
+import { raiseMutationDiagnostic } from './mutation-diagnostic.js';
 import { QuereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
 
 /**
  * Parent-side logical FK enforcement for a **multi-table parent**, plan-time half
- * (docs/lens-constraints.md § Parent-side actions on a multi-table parent, phases 1-2).
+ * (docs/lens-constraints.md § Parent-side actions on a multi-table parent).
  *
  * A multi-table parent is a lens-backed logical table whose body reads more than one
  * basis table — a hand-written join body, or a decomposition that names no whole-row
@@ -31,8 +36,9 @@ import { StatusCode } from '../../common/types.js';
  * whole referenced key and all skip it. The key is enforced instead at a statement-level
  * seam on the view mutation: this module discovers the work and builds the pre-write
  * **capture** of the referenced columns of every affected logical row;
- * `runtime/lens-parent-fk-logical-rows.ts` runs the RESTRICT probe over the captured
- * rows before any basis write.
+ * `runtime/lens-parent-fk-logical-rows.ts` runs the RESTRICT probe over the captured rows
+ * before any basis write (phase 2) and propagates the CASCADE / SET NULL / SET DEFAULT
+ * actions over the same rows after every basis write (phase 3).
  *
  * The predicate selecting this seam is exactly `resolveSlotBasisSource(slot) ===
  * undefined` — the same question every single-source site asks — so the two seams
@@ -45,13 +51,20 @@ export interface LensParentFkKey {
 	readonly ref: LogicalParentFkRef;
 	/** The written logical parent's slot — the `FkColumnMatch` source the runtime builds from. */
 	readonly parentSlot: LensSlot;
+	/**
+	 * The key's op-action, which also says which phase owns it: `'restrict'` ⇒ the
+	 * pre-write probe, the propagating actions ⇒ the post-write driver.
+	 */
+	readonly action: 'restrict' | LensFkAction;
 	/** Capture-row offsets of this key's OLD referenced values, aligned with `ref.parentLogicalColumns`. */
 	readonly oldOffsets: readonly number[];
 	/**
 	 * Capture-row offsets of the key's NEW image, aligned with `ref.parentLogicalColumns`
 	 * — an unassigned column's offset is its OLD offset. Absent means "enforce
-	 * unconditionally": a DELETE (nothing to compare), or an UPDATE whose assigned value
-	 * is not safely re-evaluable at capture time.
+	 * unconditionally": a DELETE (nothing to compare), or a RESTRICT UPDATE whose assigned
+	 * value is not safely re-evaluable at capture time. A propagating UPDATE key always
+	 * carries one — the plan refuses the statement otherwise
+	 * ({@link refuseUnsafePropagatingUpdate}).
 	 */
 	readonly newOffsets?: readonly number[];
 }
@@ -62,7 +75,9 @@ export interface LensParentFkWork {
 	/**
 	 * The pre-write capture: one row per affected logical row, holding the referenced
 	 * logical columns of every enforced key (and, for an UPDATE, their NEW images).
-	 * Materialized by the emitter before any basis write.
+	 * Materialized by the emitter before any basis write, and read by BOTH phases — the
+	 * post-write actions run over the pre-write image, which is the only place the
+	 * about-to-disappear referenced key still exists.
 	 */
 	readonly source: RelationalPlanNode;
 	readonly keys: readonly LensParentFkKey[];
@@ -71,6 +86,21 @@ export interface LensParentFkWork {
 /** The FK's action for the written operation. */
 function actionFor(ref: LogicalParentFkRef, operation: 'delete' | 'update'): AST.ForeignKeyAction {
 	return operation === 'delete' ? ref.fk.onDelete : ref.fk.onUpdate;
+}
+
+/**
+ * The key's action as the phase that owns it, or `undefined` for an action no phase of this
+ * seam handles. Every `ForeignKeyAction` is one or the other today (NO ACTION normalizes to
+ * `restrict`); the `undefined` arm is what keeps a future action from being silently
+ * swallowed into the RESTRICT phase.
+ */
+function phaseActionFor(
+	ref: LogicalParentFkRef,
+	operation: 'delete' | 'update',
+): 'restrict' | LensFkAction | undefined {
+	const raw = actionFor(ref, operation);
+	if (isPropagatingFkAction(raw)) return raw;
+	return isRestrictFkAction(raw) ? 'restrict' : undefined;
 }
 
 /**
@@ -100,43 +130,125 @@ function assignedValues(stmt: AST.UpdateStmt): Map<string, AST.Expression> {
 /** One enforced key, before its capture offsets are known. */
 interface EnforcedKey {
 	readonly ref: LogicalParentFkRef;
+	readonly action: 'restrict' | LensFkAction;
 	/** Whether the capture carries a NEW image for this key (so the key-move short-circuit applies). */
 	readonly newImage: boolean;
 }
 
 /**
- * The RESTRICT keys this statement must enforce, after the op-specific short-circuits.
+ * Refuses an UPDATE whose propagating action cannot be realized, because a referenced
+ * column is assigned a value the capture cannot re-evaluate to what the member write will
+ * store (non-deterministic, or subquery-bearing).
  *
- * A DELETE enforces every RESTRICT key. An UPDATE enforces only the keys at least one of
+ * Two things the propagating actions need and cannot get from such a key: a CASCADE writes
+ * the captured NEW value into the child, so a value that disagrees with the member write's
+ * would point the child at a parent key that does not exist; and every propagating action
+ * needs the before/after pair to decide whether the key moved at all, so with no NEW image
+ * SET NULL / SET DEFAULT would fire on a row whose key never changed and clear a child that
+ * still has its parent. A RESTRICT key tolerates the same gap by probing unconditionally
+ * (over-rejecting, which is safe); a propagating key cannot — over-acting is a wrong write,
+ * not a conservative refusal. So the statement fails loudly, per docs/lens-constraints.md
+ * § Foreign key, *A logical FK that cannot be checked is never skipped*.
+ *
+ * NOTE: the child's own deferred child-side existence check would also catch a CASCADE that
+ * wrote a non-existent key, at commit. That is a second line of defence, not the reason this
+ * refusal is at plan time: it does not fire for SET NULL / SET DEFAULT (both leave the child
+ * referencing something valid), and a commit-time abort cannot say which key or column was
+ * unrealizable.
+ */
+function refuseUnsafePropagatingUpdate(
+	ref: LogicalParentFkRef,
+	column: string,
+	parentSlot: LensSlot,
+): never {
+	const table = parentSlot.logicalTable;
+	raiseMutationDiagnostic({
+		reason: 'lens-parent-fk-unrealizable-action',
+		table: table.name,
+		column,
+		message: `cannot update logical table '${table.schemaName}.${table.name}': foreign key '${ref.fk.name ?? '<anonymous>'}' on '${ref.childSlot.logicalTable.name}' references it with a propagating ON UPDATE action, but the assigned value of referenced column '${column}' is non-deterministic or contains a subquery — it cannot be re-evaluated to the value the basis writes will store, so the action cannot be aimed at the referencing rows`,
+		suggestion: `Assign '${column}' a deterministic, subquery-free value, or compute the value first and pass it as a literal or parameter.`,
+	});
+}
+
+/**
+ * The keys this statement must act on, after the op-specific short-circuits — RESTRICT for
+ * the pre-write probe, CASCADE / SET NULL / SET DEFAULT for the post-write driver.
+ *
+ * A DELETE enforces every such key. An UPDATE enforces only the keys at least one of
  * whose referenced columns the statement assigns — a key no assignment touches cannot
  * move, which is cheaper to decide here than by comparing values at runtime, and is the
  * common case.
+ *
+ * A propagating key is dropped when an **agreeing** equivalent basis FK already does the
+ * work ({@link basisActionAgrees}); an UPDATE whose propagating action cannot be aimed is
+ * refused ({@link refuseUnsafePropagatingUpdate}).
  */
 function enforcedKeys(
 	refs: readonly LogicalParentFkRef[],
+	parentSlot: LensSlot,
 	operation: 'delete' | 'update',
 	assignments: Map<string, AST.Expression> | undefined,
 	schemaManager: SchemaManager,
 ): EnforcedKey[] {
-	const restrictRefs = refs.filter(ref => isRestrictFkAction(actionFor(ref, operation)));
-	if (operation === 'delete' || !assignments) {
-		return restrictRefs.map(ref => ({ ref, newImage: false }));
-	}
 	const keys: EnforcedKey[] = [];
-	for (const ref of restrictRefs) {
+	for (const ref of refs) {
+		const action = phaseActionFor(ref, operation);
+		if (action === undefined) continue;
+		if (action !== 'restrict' && basisActionAgrees(ref, parentSlot, action, operation, schemaManager)) continue;
+		if (operation === 'delete' || !assignments) {
+			keys.push({ ref, action, newImage: false });
+			continue;
+		}
 		const assigned = ref.parentLogicalColumns
-			.map(column => assignments.get(column.toLowerCase()))
-			.filter((value): value is AST.Expression => value !== undefined);
+			.map(column => ({ column, value: assignments.get(column.toLowerCase()) }))
+			.filter((e): e is { column: string; value: AST.Expression } => e.value !== undefined);
 		if (assigned.length === 0) continue; // the key cannot move ⇒ no work at all
-		// NOTE: an assigned value we cannot safely re-evaluate leaves the key with no NEW
-		// image, so the probe runs for every captured row — over-rejecting a rewrite that
-		// happened to re-assert the same key. The alternative (trusting a re-evaluation
-		// that can disagree with what the member write stored) would let a real orphan
-		// through, which the "any uncertainty enforces" bias of
-		// docs/lens-constraints.md rules out.
-		keys.push({ ref, newImage: assigned.every(value => valueSafelyReEvaluable(value, schemaManager)) });
+		const unsafe = assigned.find(e => !valueSafelyReEvaluable(e.value, schemaManager));
+		if (unsafe && action !== 'restrict') refuseUnsafePropagatingUpdate(ref, unsafe.column, parentSlot);
+		// NOTE: on a RESTRICT key an assigned value we cannot safely re-evaluate leaves the
+		// key with no NEW image, so the probe runs for every captured row — over-rejecting a
+		// rewrite that happened to re-assert the same key. The alternative (trusting a
+		// re-evaluation that can disagree with what the member write stored) would let a real
+		// orphan through, which the "any uncertainty enforces" bias of
+		// docs/lens-constraints.md rules out. A propagating key has already refused above.
+		keys.push({ ref, action, newImage: unsafe === undefined });
 	}
 	return keys;
+}
+
+/**
+ * Whether an equivalent basis FK on the member relation that owns the whole referenced key
+ * already propagates `action` — in which case the logical action is dropped here, because
+ * the physical walker fires over that basis write and the logical view reflects it.
+ *
+ * Read per **owning member relation**: `matchingBasisFksForLensRef` is relation-qualified
+ * (`mappedFkBasisPairs` admits a referenced column only from the relation that owns it), so
+ * at most one of the parent's relations can answer, and a key spread across members answers
+ * nowhere — correctly, since a basis FK references one table and so can never be
+ * structurally equivalent to such a key.
+ *
+ * The condition is the one `executeLensFkActionsForParentSlot` applies per basis row on the
+ * single-source spine, and the exact complement of
+ * `basisFksOverriddenByDivergentLensFk`'s suppression — see the complement invariant
+ * recorded on that function. Both halves reading the one `matchingBasisFksForLensRef` test
+ * is what makes them complements on this seam too.
+ */
+function basisActionAgrees(
+	ref: LogicalParentFkRef,
+	parentSlot: LensSlot,
+	action: LensFkAction,
+	operation: 'delete' | 'update',
+	schemaManager: SchemaManager,
+): boolean {
+	for (const rel of resolveSlotBasisRelations(parentSlot, schemaManager)) {
+		const basisParent = schemaManager.getSchema(rel.schema)?.getTable(rel.table);
+		if (!basisParent) continue;
+		const matches = matchingBasisFksForLensRef(ref, parentSlot, basisParent, schemaManager);
+		if (matches.length === 0) continue;
+		if (matches.every(m => (operation === 'delete' ? m.onDelete : m.onUpdate) === action)) return true;
+	}
+	return false;
 }
 
 /**
@@ -250,13 +362,16 @@ function buildCaptureSource(
  *
  * Returns `undefined` for an INSERT (it cannot orphan a child), for a non-lens target,
  * for a single-source parent (the basis-row seams own it), with `foreign_keys` off, and
- * when no referencing RESTRICT key survives the op-specific short-circuits.
+ * when no referencing RESTRICT or propagating key survives the op-specific
+ * short-circuits and the agreeing-basis elision.
  *
- * Raises — never skips — when a referencing RESTRICT key's columns do not line up with
- * the parent key they resolve to (docs/lens-constraints.md § Foreign key, *A logical FK
- * that cannot be checked is never skipped*). The raise is unconditional on whether any
- * *well-formed* key is left to enforce, so a mis-arity key fails the statement instead of
- * disappearing along with the rest of the work.
+ * Raises — never skips — when a referencing key's columns do not line up with the parent
+ * key they resolve to (docs/lens-constraints.md § Foreign key, *A logical FK that cannot
+ * be checked is never skipped*). Both action filters run, so a mis-arity CASCADE key fails
+ * the statement rather than leaving orphans behind an action that never fired, exactly as a
+ * mis-arity RESTRICT key fails it rather than letting the write through. Each raise is
+ * unconditional on whether any *well-formed* key is left to enforce, so a mis-arity key
+ * cannot disappear along with the rest of the work.
  */
 export function buildLensParentFkLogicalRowWork(
 	ctx: PlanningContext,
@@ -284,9 +399,10 @@ export function buildLensParentFkLogicalRowWork(
 
 	const { refs, unenforceable } = findLogicalParentFkRefs(slot, sm);
 	raiseUnenforceableLogicalParentFk(unenforceable, req.op, isRestrictFkAction);
+	raiseUnenforceableLogicalParentFk(unenforceable, req.op, isPropagatingFkAction);
 
 	const assignments = req.op === 'update' ? assignedValues(req.stmt) : undefined;
-	const keys = enforcedKeys(refs, req.op, assignments, sm);
+	const keys = enforcedKeys(refs, slot, req.op, assignments, sm);
 	if (keys.length === 0) return undefined;
 
 	const { columns, oldOffsets, newOffsets } = buildCaptureProjection(keys, slot, assignments);
@@ -294,9 +410,10 @@ export function buildLensParentFkLogicalRowWork(
 	return {
 		operation: req.op,
 		source,
-		keys: keys.map(({ ref, newImage }) => ({
+		keys: keys.map(({ ref, action, newImage }) => ({
 			ref,
 			parentSlot: slot,
+			action,
 			oldOffsets: ref.parentLogicalColumns.map(column => oldOffsets.get(column.toLowerCase())!),
 			// An unassigned referenced column cannot have moved, so its NEW image IS its OLD value.
 			newOffsets: newImage

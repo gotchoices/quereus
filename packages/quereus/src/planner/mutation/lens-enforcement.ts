@@ -18,6 +18,7 @@ import {
 	isRestrictFkAction,
 	raiseUnenforceableLogicalParentFk,
 } from '../../schema/lens-fk-discovery.js';
+import { makeOwningRelationResolver } from '../../schema/lens-column-owners.js';
 import { transformScopedExpr, transformExpr, type ScopeContext } from './scope-transform.js';
 import { captureKeyEquality, keyColumnInfo } from './capture-correlation.js';
 import { raiseMutationDiagnostic } from './mutation-diagnostic.js';
@@ -85,110 +86,6 @@ const log = createLogger('planner:lens-enforcement');
 
 /** Marker tag stamped on a routed basis-term constraint so its lens origin is visible. */
 export const LENS_BOUNDARY_ATTACHED_TAG = 'quereus.lens.boundary.attached';
-
-/**
- * Resolves, per logical column of a slot, the **basis relation that owns it** — the
- * member relation when the body is the synthesized member join, else the relation
- * the slot's own body reads the column from. The per-op decomposition gate
- * (`constraintsForOp` in `view-mutation-builder`) needs this to route a
- * lens-synthesized constraint onto the exact member op that owns each referenced
- * write-row column, instead of any sibling member op that merely shares the basis
- * column NAME (the bug this metadata fixes: two members both spelling their value
- * column `val`).
- *
- * Sourced from `slot.decomposition.members` (each member's `relation` + the
- * `logicalColumn`s it backs) only when the body IS the synthesized member join;
- * else from {@link resolveSlotBasisSource} (the single basis relation answers for
- * every column); else, for a user-written join body, from
- * {@link joinBodyColumnOwners}. Member attribution is deliberately NOT taken from
- * `slot.advertisement`, which a hand-authored override's slot also carries: that
- * describes how the table is stored, not what the override's body reads, so
- * attributing an override's columns to members would name relations no basis write
- * of the statement targets — and the per-op gate would then drop every rule
- * (docs/lens-constraints.md § Which member op a constraint rides).
- *
- * Returns `undefined` for a column it cannot attribute (an EAV-pivot logical column,
- * a computed join-body column, an opaque slot) — the caller then omits the relation
- * metadata for that constraint, so the gate falls back to its bare-name path.
- */
-function makeOwningRelationResolver(
-	slot: LensSlot,
-	schemaManager: SchemaManager | undefined,
-): (logicalColumn: string) => BasisRelationRef | undefined {
-	const members = slot.decomposition?.members;
-	if (members && members.length > 0) {
-		const byLogical = new Map<string, BasisRelationRef>();
-		for (const m of members) {
-			for (const cm of m.columns) byLogical.set(cm.logicalColumn.toLowerCase(), m.relation);
-		}
-		return (logicalColumn) => byLogical.get(logicalColumn.toLowerCase());
-	}
-	if (!schemaManager) return () => undefined;
-	const basis = resolveSlotBasisSource(slot, schemaManager);
-	if (basis) {
-		const ref: BasisRelationRef = { schema: basis.schemaName, table: basis.name };
-		return () => ref;
-	}
-	const byLogical = joinBodyColumnOwners(slot, schemaManager);
-	return (logicalColumn) => byLogical.get(logicalColumn.toLowerCase());
-}
-
-/**
- * Attributes each logical column of a join body to the basis table its body output
- * reads, keyed by lowercased logical name. A body output that is a column reference
- * resolves through the body's FROM: a qualified ref (`k.mail`) by its qualifier (the
- * source's alias, else its table name), a bare ref by the one source whose table has
- * that column. A computed output, a ref no source (or more than one source) answers,
- * and a ref to a non-basis source (a CTE, a subquery, a function) are left out.
- *
- * Reads only the catalog. A compiled body names every basis table schema-qualified
- * (`lens-compiler.ts` § `qualifyBasisSources`), so an unqualified FROM name is a CTE
- * and is not resolved as a basis table — the same rule {@link resolveSlotBasisSource}
- * applies to a single-source body.
- *
- * NOTE: a self-join body's two aliases attribute to the same relation, so the
- * relation-identity gate rides a rule over one alias's column on both sides (each
- * evaluating it against its own row); if self-join lens bodies with rules appear,
- * carry the alias through the attribution and gate on it.
- */
-function joinBodyColumnOwners(slot: LensSlot, schemaManager: SchemaManager): Map<string, BasisRelationRef> {
-	const owners = new Map<string, BasisRelationRef>();
-	const sources = joinBodyBasisSources(slot.compiledBody.from, schemaManager);
-	if (sources.length === 0) return owners;
-	slot.columnProvenance.forEach((p, outputIndex) => {
-		const rc = slot.compiledBody.columns[outputIndex];
-		if (!rc || rc.type !== 'column' || rc.expr.type !== 'column') return;
-		const ref = rc.expr as AST.ColumnExpr;
-		const name = ref.name.toLowerCase();
-		const candidates = ref.table
-			? sources.filter(s => s.qualifier === ref.table!.toLowerCase()
-				&& (ref.schema === undefined || ref.schema.toLowerCase() === s.table.schemaName.toLowerCase()))
-			: sources.filter(s => s.table.columnIndexMap.has(name));
-		if (candidates.length !== 1) return;
-		owners.set(p.logicalColumn.toLowerCase(), { schema: candidates[0].table.schemaName, table: candidates[0].table.name });
-	});
-	return owners;
-}
-
-/** The schema-qualified basis tables a body's FROM reads, each with the qualifier that names it. */
-function joinBodyBasisSources(
-	from: ReadonlyArray<AST.FromClause> | undefined,
-	schemaManager: SchemaManager,
-): Array<{ qualifier: string; table: TableSchema }> {
-	const out: Array<{ qualifier: string; table: TableSchema }> = [];
-	const walk = (node: AST.FromClause): void => {
-		if (node.type === 'join') {
-			walk(node.left);
-			walk(node.right);
-			return;
-		}
-		if (node.type !== 'table' || node.table.schema === undefined) return;
-		const table = schemaManager.getSchema(node.table.schema)?.getTable(node.table.name);
-		if (table) out.push({ qualifier: (node.alias ?? node.table.name).toLowerCase(), table });
-	};
-	for (const f of from ?? []) walk(f);
-	return out;
-}
 
 /**
  * Builds one relation-qualified write-row entry per `(owning relation, basis column)`
@@ -998,8 +895,9 @@ function basisFksSubsuming(
 	basisChild: TableSchema,
 	basisParent: TableSchema,
 	projectionToCheck: 'parent' | 'child',
+	schemaManager: SchemaManager,
 ): ForeignKeyConstraintSchema[] {
-	const mappedPairs = mappedFkBasisPairs(childSlot, fk, parentSlot, logicalParentColumns, basisChild, basisParent);
+	const mappedPairs = mappedFkBasisPairs(childSlot, fk, parentSlot, logicalParentColumns, basisChild, basisParent, schemaManager);
 	if (!mappedPairs) return [];
 	const projSlot = projectionToCheck === 'parent' ? parentSlot : childSlot;
 	if (!isNonRowReducingProjection(projSlot.compiledBody)) return [];
@@ -1048,7 +946,7 @@ function lensForeignKeyRedundant(
 	// Conditions (1)+(2)+(3) via the shared core: the child-side check scans the
 	// *parent*, so the parent projection must be non-row-reducing (`'parent'`).
 	// Child-side FK enforcement is action-agnostic, so the first match suffices.
-	return basisFksSubsuming(slot, fk, parentSlot, logicalParentColumns, basisChild, basisParent, 'parent')[0];
+	return basisFksSubsuming(slot, fk, parentSlot, logicalParentColumns, basisChild, basisParent, 'parent', schemaManager)[0];
 }
 
 /**
@@ -1095,7 +993,7 @@ function lensParentSideForeignKeyRedundant(
 ): ForeignKeyConstraintSchema | undefined {
 	const basisChild = resolveSlotBasisSource(childSlot, schemaManager);
 	if (!basisChild) return undefined;
-	const matches = basisFksSubsuming(childSlot, fk, parentSlot, logicalParentColumns, basisChild, basisParent, 'child');
+	const matches = basisFksSubsuming(childSlot, fk, parentSlot, logicalParentColumns, basisChild, basisParent, 'child', schemaManager);
 	if (matches.length === 0) return undefined;
 	// Action match: the basis parent-side check fires only for a `restrict` basis FK.
 	// If ANY matching basis FK would cascade / null instead of reject, the basis write

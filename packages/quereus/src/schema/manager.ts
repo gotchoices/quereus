@@ -374,8 +374,9 @@ export class SchemaManager {
 	private restrictReachableMemo: Map<string, boolean> | null = null;
 
 	/**
-	 * Lens basis-FK gate: the set of basis `schema.table` keys (lowercased) that
-	 * back ≥1 logical parent slot referenced by ≥1 logical FK — the logical-FK
+	 * Lens basis-FK gate: the set of basis `schema.table` keys (lowercased) read by
+	 * ≥1 logical parent slot referenced by ≥1 logical FK — every member relation of a
+	 * multi-table parent, not only a single-source slot's spine. The logical-FK
 	 * analogue of {@link reverseFkIndex}. `null` ⇒ rebuild from the live catalog on
 	 * next access. A pure derived cache (built by {@link buildLensBasisFkGate}),
 	 * nulled on every event that can change the underlying slot scan: lens deploy
@@ -1733,11 +1734,16 @@ export class SchemaManager {
 	}
 
 	/**
-	 * O(1) gate for the three basis-keyed lens FK paths: does `schemaName.tableName`
-	 * (case-insensitive) back ≥1 logical parent slot referenced by ≥1 logical FK?
-	 * When `false`, `executeLensForeignKeyActions`,
-	 * `assertLensRestrictsForParentMutation`, and `basisFksOverriddenByDivergentLensFk`
-	 * early-return — the reverse-map slot scan they would run finds nothing. Lazily
+	 * O(1) gate for the three basis-keyed lens FK paths: is `schemaName.tableName`
+	 * (case-insensitive) one of the basis relations of ≥1 logical parent slot referenced
+	 * by ≥1 logical FK? "One of" rather than "the single spine of": a multi-table
+	 * parent's member relations each count, since a member can carry the basis FK the
+	 * divergent-action suppression must find. When `false`,
+	 * `executeLensForeignKeyActions`, `assertLensRestrictsForParentMutation`, and
+	 * `basisFksOverriddenByDivergentLensFk` early-return — the reverse-map slot scan they
+	 * would run finds nothing. (The first two key on the single spine, so a
+	 * member-relation hit over-reports for them: the scan runs and finds no slot. The
+	 * gate's contract is never to under-report.) Lazily
 	 * (re)builds {@link lensFkGate} on the first access after any invalidation, then
 	 * does a single `Set.has`. See {@link buildLensBasisFkGate} for the build, and the
 	 * {@link lensFkGate} doc-comment for the never-under-report soundness invariant.

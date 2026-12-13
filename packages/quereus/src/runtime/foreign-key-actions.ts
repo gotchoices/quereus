@@ -2,7 +2,6 @@ import type { Database } from '../core/database.js';
 import type { TableSchema, ForeignKeyConstraintSchema } from '../schema/table.js';
 import { resolveReferencedColumnsForEnforcement } from '../schema/table.js';
 import { propagatedOperation, restrictReachable } from '../schema/fk-propagation.js';
-import type { ForeignKeyAction } from '../parser/ast.js';
 import type { Row, SqlValue } from '../common/types.js';
 import { QuereusError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
@@ -14,11 +13,13 @@ import type { LensSlot } from '../schema/lens.js';
 import { resolveSlotBasisSource } from '../schema/lens-prover.js';
 import {
 	findLogicalParentFkRefs,
+	isPropagatingFkAction,
 	isRestrictFkAction,
 	logicalToBasisColumnMap,
 	matchingBasisFksForLensRef,
 	basisFksOverriddenByDivergentLensFk,
 	raiseUnenforceableLogicalParentFk,
+	type LensFkAction,
 	type LogicalParentFkRef,
 } from '../schema/lens-fk-discovery.js';
 import {
@@ -755,13 +756,6 @@ export async function executeLensForeignKeyActions(
 	}
 }
 
-/** A non-RESTRICT parent-side action propagated by the lens cascade walker. */
-type LensFkAction = Extract<ForeignKeyAction, 'cascade' | 'setNull' | 'setDefault'>;
-
-function isPropagatingAction(action: ForeignKeyAction): action is LensFkAction {
-	return action === 'cascade' || action === 'setNull' || action === 'setDefault';
-}
-
 /**
  * Resolves a logical parent FK ref's referenced OLD (and, for UPDATE, NEW) values off the
  * basis parent write row — the extraction + skip logic shared by the lens cascade walker
@@ -833,7 +827,7 @@ async function executeLensFkActionsForParentSlot(
 	const { refs, unenforceable } = findLogicalParentFkRefs(parentSlot, sm);
 	// A propagating key whose columns do not line up cannot be aimed at the child rows —
 	// raise rather than skip, which would leave orphans behind a CASCADE.
-	raiseUnenforceableLogicalParentFk(unenforceable, operation, isPropagatingAction);
+	raiseUnenforceableLogicalParentFk(unenforceable, operation, isPropagatingFkAction);
 	if (refs.length === 0) return;
 
 	// Maps each logical parent referenced column → its basis column, so the OLD/NEW
@@ -843,7 +837,7 @@ async function executeLensFkActionsForParentSlot(
 	for (const ref of refs) {
 		const { fk } = ref;
 		const rawAction = operation === 'delete' ? fk.onDelete : fk.onUpdate;
-		if (!isPropagatingAction(rawAction)) continue;
+		if (!isPropagatingFkAction(rawAction)) continue;
 		const action: LensFkAction = rawAction;
 
 		// Action-aware elision (compose with the physical walker): elide the lens cascade
@@ -882,8 +876,15 @@ async function executeLensFkActionsForParentSlot(
  * `defaultValue` AST (stringified), or NULL when none. Because the target is the
  * registered logical view, the DML re-enters the lens write path and its own
  * constraints + nested cascades fire.
+ *
+ * Exported so the multi-table-parent logical-row seam
+ * (`runtime/lens-parent-fk-logical-rows.ts`) issues the identical DML — only where the
+ * OLD / NEW key values came from differs (a captured logical row rather than a basis
+ * write row). A nested logical cascade therefore behaves the same on either seam: the
+ * child *view* is the target, so a child that is itself a multi-table parent re-enters
+ * the logical-row seam with a fresh capture.
  */
-async function issueLensFkAction(
+export async function issueLensFkAction(
 	db: Database,
 	ref: LogicalParentFkRef,
 	matches: readonly FkColumnMatch[],
