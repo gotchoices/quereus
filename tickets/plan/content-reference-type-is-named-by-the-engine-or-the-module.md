@@ -17,6 +17,8 @@ if-nothing: No deadline. The contract ships as option A either way; only the mem
 reversible: yes — a standard type name or format can be added later, and types that modules registered keep working.
 confidence: high — A adds nothing beyond the planned contract and leaves both B and C open for later.
 checked: 2026-12-11
+decision: B
+decided: Nathan Allan, 2026-12-13
 ----
 
 Blocked category: the specification is silent on a design question. It unblocks when a maintainer picks A, B or C. Under A nothing remains to do and this ticket closes. Under B or C it goes to `plan/`, and the plan then has `prereq: content-store-contract-and-table-routing`.
