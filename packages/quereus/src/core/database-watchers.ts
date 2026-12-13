@@ -34,7 +34,7 @@ import type {
 } from '../planner/analysis/change-scope.js';
 import type { Database } from './database.js';
 import type { SchemaChangeEvent } from '../schema/change-events.js';
-import { splitBaseKey } from '../util/qualified-name.js';
+import { baseKeyIsInSchema, splitBaseKey } from '../util/qualified-name.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 
 const log = createLogger('core:watchers');
@@ -107,6 +107,12 @@ export class WatcherManager {
 			if (event.type === 'table_removed' || event.type === 'table_modified') {
 				const fqName = `${event.schemaName}.${event.objectName}`.toLowerCase();
 				this.invalidateForTable(fqName);
+			} else if (event.type === 'schema_removed') {
+				// Removing a schema fires no per-table event, and `ActiveSubscription.tables`
+				// holds plain `schema.table` strings with no identity guard — so without this
+				// arm a subscription outlives its table and fires for the same-named table of
+				// a schema re-added under that name.
+				this.invalidateForSchema(event.schemaName);
 			}
 		});
 	}
@@ -291,6 +297,15 @@ export class WatcherManager {
 		const toDispose = this.subscriptionsForTable(fqName);
 		for (const entry of toDispose) {
 			warnLog('Invalidating subscription %s due to schema change on %s', entry.id, fqName);
+			this.disposeActive(entry);
+		}
+	}
+
+	/** Dispose every active subscription watching a table under `schemaName`. */
+	private invalidateForSchema(schemaName: string): void {
+		for (const entry of [...this.active.values()]) {
+			if (![...entry.tables].some(fqName => baseKeyIsInSchema(fqName, schemaName))) continue;
+			warnLog('Invalidating subscription %s due to removal of schema %s', entry.id, schemaName);
 			this.disposeActive(entry);
 		}
 	}

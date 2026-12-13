@@ -492,6 +492,10 @@ What that means in practice:
   persisted are still there after a reopen, but the drift accumulated before the
   restart is not — a table that drifted while the process was down looks fresh until
   it drifts again.
+- **Removing a schema forgets its tables' drift.** A host that detaches a schema
+  cancels any refresh armed for its tables and discards their accumulated drift, so a
+  schema re-attached under the same name starts clean rather than inheriting the
+  previous attachment's counters.
 - **A hand-typed `ANALYZE` does not reset the drift counter.** Only an automatic
   refresh does. Analyzing an already-stale table by hand can therefore cost one
   redundant background rescan, after which the counter is back in step.

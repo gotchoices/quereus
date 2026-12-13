@@ -31,7 +31,7 @@ import { injectKeyFilterVariants, selectResidualVariant, type KeyedResidual } fr
 import { DeltaExecutor, type DeltaApplyInput, type DeltaExecutorContext, type DeltaSubscription } from '../runtime/delta-executor.js';
 import type { Database } from './database.js';
 import type { SchemaChangeEvent } from '../schema/change-events.js';
-import { splitBaseKey } from '../util/qualified-name.js';
+import { baseKeyIsInSchema, splitBaseKey } from '../util/qualified-name.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 
 const log = createLogger('core:assertions');
@@ -198,18 +198,42 @@ export class AssertionEvaluator {
 			if (event.type === 'table_added' || event.type === 'table_removed' || event.type === 'table_modified') {
 				this.schemaGeneration++;
 				log('Schema generation bumped to %d due to %s on %s', this.schemaGeneration, event.type, event.objectName);
+			} else if (event.type === 'schema_removed') {
+				// A removed schema's assertions leave the catalog without a per-assertion event,
+				// so `getOrCompilePlan` never re-consults their cache entries and never releases
+				// them: the compiled plan, its DeltaExecutor subscription and its capture-spec
+				// demand would stay live, and `executor.runAll()` would walk the dead
+				// subscription on every commit that has any surviving assertion. Not a
+				// wrong-result path — a stale plan reads the departed `VirtualTable`, so it
+				// cannot mis-enforce against a re-added schema's table — but a leak.
+				this.dropSchemaPlans(event.schemaName);
+				// Removing a schema fires no table event either, so bump the generation here so
+				// an assertion elsewhere whose plan referenced the removed schema recompiles
+				// rather than waiting for an unrelated table event.
+				this.schemaGeneration++;
+				log('Schema generation bumped to %d due to removal of schema %s', this.schemaGeneration, event.schemaName);
 			}
 		});
 	}
 
 	/** Remove an assertion from the plan cache (called on DROP ASSERTION) */
 	invalidateAssertion(schemaName: string, name: string): void {
-		const key = assertionCacheKey({ name, schemaName });
-		const cached = this.cache.get(key);
-		if (cached) {
-			this.releaseCached(cached);
-			this.cache.delete(key);
+		this.dropCached(assertionCacheKey({ name, schemaName }));
+	}
+
+	/** Release and forget every cached plan for an assertion under `schemaName`. */
+	private dropSchemaPlans(schemaName: string): void {
+		for (const key of [...this.cache.keys()]) {
+			if (baseKeyIsInSchema(key, schemaName)) this.dropCached(key);
 		}
+	}
+
+	/** Release a cached plan's subscription and capture demand, then forget it. */
+	private dropCached(key: string): void {
+		const cached = this.cache.get(key);
+		if (!cached) return;
+		this.releaseCached(cached);
+		this.cache.delete(key);
 	}
 
 	/** Unsubscribe from schema changes and clear cached plans */

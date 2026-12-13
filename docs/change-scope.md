@@ -465,7 +465,12 @@ If a table or column the scope mentions is later dropped or altered
 (any `'table_removed'` or `'table_modified'` schema change), the
 subscription is **disposed**: capture-spec demand is released, the
 kernel forgets it, and further commits won't fire it. A warning is
-logged with the `Subscription.id`. To continue watching, build a fresh
+logged with the `Subscription.id`. Removing the *schema* a watched
+table lives in (`SchemaManager.removeSchema`, the host-side detach,
+which announces `'schema_removed'`) disposes the subscription the same
+way — subscriptions hold flat `schema.table` names, so one left alive
+would fire for the same-named table of a schema re-attached under that
+name. To continue watching, build a fresh
 `ChangeScope` against the new schema and re-subscribe. This is
 intentional v1 simplicity — auto-rebind is deferred.
 

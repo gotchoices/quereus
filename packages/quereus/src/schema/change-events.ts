@@ -136,6 +136,22 @@ export type ModuleRemovedEvent = SchemaNameEvent<'module_removed'>;
 export type CollationAddedEvent = SchemaNameEvent<'collation_added'>;
 export type CollationRemovedEvent = SchemaNameEvent<'collation_removed'>;
 
+// ── Schema events (name-only payload) ───────────────────────────
+
+/**
+ * Emitted after `SchemaManager.removeSchema` has emptied a schema and deleted it from
+ * the catalog — the host-side "detach". Carries no object payload: the schema's tables,
+ * views, functions and assertions are already gone by the time listeners run, so a
+ * listener holding per-table state matches on the key's schema segment instead
+ * (`baseKeyIsInSchema` in `util/qualified-name.ts`).
+ *
+ * `objectName` is the removed schema's own name, because the object being removed IS
+ * the schema. That keeps the union's "every event carries schemaName and objectName"
+ * contract (docs/schema.md § Schema Change Events) true, which is what lets the
+ * notifier's dispatch log and the registered-object check stay as they are.
+ */
+export type SchemaRemovedEvent = SchemaNameEvent<'schema_removed'>;
+
 // ── Discriminated union ────────────────────────────────────────────
 
 export type SchemaChangeEvent =
@@ -160,7 +176,8 @@ export type SchemaChangeEvent =
 	| ModuleAddedEvent
 	| ModuleRemovedEvent
 	| CollationAddedEvent
-	| CollationRemovedEvent;
+	| CollationRemovedEvent
+	| SchemaRemovedEvent;
 
 /**
  * Function that handles schema change events.

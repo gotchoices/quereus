@@ -521,6 +521,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 				this.enqueuePersist(() => this.removeMaterializedViewDDL(schemaName, objectName));
 				return;
 			}
+			// NOTE: `schema_removed` falls through here deliberately and must keep doing so.
+			// Removing a schema is a host-side DETACH, not a drop: the schema's persisted
+			// catalog entries and view DDL have to survive it so the same store reopens with
+			// its tables and views intact. Do not add a forget path for that event.
 			default:
 				return;
 		}

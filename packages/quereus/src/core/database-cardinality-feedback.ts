@@ -45,6 +45,7 @@ import type { SchemaChangeEvent } from '../schema/change-events.js';
 import type { TableSchema } from '../schema/table.js';
 import type { Database } from './database.js';
 import type { ModuleRowCount } from '../vtab/module.js';
+import { baseKeyIsInSchema } from '../util/qualified-name.js';
 
 const log = createLogger('core:cardinality-feedback');
 const debugLog = log.extend('debug');
@@ -551,12 +552,26 @@ export class CardinalityFeedbackManager implements ObservedRowCounts, ObservedKe
 		const notifier = this.ctx.schemaManager.getChangeNotifier();
 		this.unsubscribeSchemaChanges = notifier.addListener((event: SchemaChangeEvent) => {
 			// Keyed by `oldObject`, not the event's name: a rename reports the NEW name.
-			// `DETACH` fires no per-table events; its tables' entries never match again
-			// and age out under the LRU cap.
 			if (event.type === 'table_modified' || event.type === 'table_removed') {
 				this.entries.delete(tableKey(event.oldObject));
+			} else if (event.type === 'schema_removed') {
+				// Removing a schema fires no per-table events, so sweep by key instead. This
+				// was never a wrong result: every read is guarded by object identity
+				// (`entry.schema === table`), so a schema re-added under the same name gets a
+				// fresh `TableSchema` that no stale entry can match, and the entry would be
+				// replaced on the next record or age out under the LRU cap. Swept anyway so a
+				// host that attaches and detaches in a loop does not carry dead entries that
+				// evict live ones from that cap.
+				this.dropSchemaEntries(event.schemaName);
 			}
 		});
+	}
+
+	/** Forget every observed table under `schemaName`. */
+	private dropSchemaEntries(schemaName: string): void {
+		for (const key of [...this.entries.keys()]) {
+			if (baseKeyIsInSchema(key, schemaName)) this.entries.delete(key);
+		}
 	}
 
 	/**

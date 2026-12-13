@@ -797,21 +797,27 @@ export class SchemaManager {
 			schema.clearAssertions();
 			schema.clearLensSlots();
 			this.schemas.delete(lowerName);
-			// DETACH fires no change event, yet a cross-schema FK may have keyed
-			// under (or referenced from) this schema; reset directly. The schema's lens
-			// slots (cleared above) also leave the gate stale — a basis re-attach after a
-			// stale-but-non-null gate could under-report — so reset it too.
+			// A cross-schema FK may have keyed under (or referenced from) this schema; reset
+			// directly rather than through the `schema_removed` event fired below, because
+			// these are our own derived caches and must be clear before any listener runs.
+			// The schema's lens slots (cleared above) also leave the gate stale — a basis
+			// re-attach after a stale-but-non-null gate could under-report — so reset it too.
 			this.invalidateReverseFkIndex();
 			this.invalidateLensFkGate();
 			// Same reason, maintained tables: release the removed ones' row-time plans (left
 			// indexed under their sources, they would run on the next source write) and mark
 			// stale any maintained table elsewhere that read this schema. After the delete, so
-			// rebuilt validators see this schema's tables as absent.
-			// NOTE: other schema-event listeners (watcher, auto-analyze, cardinality feedback,
-			// assertion evaluator) keep per-table state that DETACH also skips; none shown to
-			// misbehave. If one does, add a `schema_removed` change event every listener
-			// handles rather than another direct reset here.
+			// rebuilt validators see this schema's tables as absent. Kept a direct call rather
+			// than moved onto `schema_removed` below: it must run before listeners see the
+			// event, and it is the only reset that needs the maintenance index, not a name test.
 			this.db.releaseSchemaMaintenance(lowerName);
+			// The other listeners that key per-table state by `schema.table` string (watcher,
+			// auto-analyze, cardinality feedback, assertion evaluator) cannot find their keys
+			// from the now-empty schema, so announce the removal and let each sweep its own
+			// map by the key's schema segment. Fired last, so every listener sees the schema
+			// and its tables already absent (`_findTable` answering `undefined`) and
+			// maintenance already released.
+			this.changeNotifier.notifyChange({ type: 'schema_removed', schemaName: lowerName, objectName: lowerName });
 			log(`Removed schema '%s'`, name);
 			return true;
 		}

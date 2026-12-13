@@ -33,7 +33,7 @@ import { createLogger } from '../common/logger.js';
 import { quoteIdentifier } from '../emit/ast-stringify.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import type { SchemaChangeEvent } from '../schema/change-events.js';
-import { splitBaseKey } from '../util/qualified-name.js';
+import { baseKeyIsInSchema, splitBaseKey } from '../util/qualified-name.js';
 import type { Database } from './database.js';
 
 const log = createLogger('core:auto-analyze');
@@ -257,22 +257,32 @@ export class AutoAnalyzeManager {
 			// adding one to save a single redundant scan is not worth re-coupling to the
 			// channel the refresh itself fires.
 			//
-			// NOTE: `DETACH` removes a whole schema WITHOUT firing per-table events
-			// (`SchemaManager.removeSchema`), so entries for a detached schema's tables
-			// outlive it. Harmless today — each is a handful of numbers, and
-			// `knownRowCountOrDrop` evicts one the next time it is consulted — but if a
-			// host ever attaches and detaches schemas in a loop, drop entries whose
-			// schema segment matches the detached name.
+			// `schema_removed` is the whole-schema arm: removing a schema fires no per-table
+			// event, so without it every entry for that schema's tables outlives the schema
+			// with its debounce timer still armed — and a schema re-added under the same name
+			// takes those entries over, so the refresh scans the new schema's table while the
+			// one that drifted never gets its refresh.
 			//
-			// NOTE: a rename fires no `table_removed` either, so the old name's entry outlives
+			// NOTE: a rename fires no `table_removed`, so the old name's entry outlives
 			// it the same way. That includes one `<table>__rekey_<ms>` entry per primary-key
-			// rebuild, whose row copy commits while the shadow table still exists. Equally
-			// harmless; if rebuilds ever run in a loop, drop the old name's entry on rename.
+			// rebuild, whose row copy commits while the shadow table still exists. Harmless
+			// today — each is a handful of numbers, and `knownRowCountOrDrop` evicts one the
+			// next time it is consulted; if rebuilds ever run in a loop, drop the old name's
+			// entry on rename.
 			if (event.type === 'table_removed') {
 				const key = `${event.schemaName}.${event.objectName}`.toLowerCase();
 				this.dropEntry(key);
+			} else if (event.type === 'schema_removed') {
+				this.dropSchemaEntries(event.schemaName);
 			}
 		});
+	}
+
+	/** Forget every tracked table under `schemaName`, cancelling each armed refresh. */
+	private dropSchemaEntries(schemaName: string): void {
+		for (const key of [...this.entries.keys()]) {
+			if (baseKeyIsInSchema(key, schemaName)) this.dropEntry(key);
+		}
 	}
 
 	/**
