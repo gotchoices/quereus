@@ -7,6 +7,7 @@ import { quereusError } from '../../common/errors.js';
 import { hashJoinCost } from '../cost/index.js';
 import { joinPhysicalRows } from './join-utils.js';
 import { analyzeJoinKeyCoverage } from '../util/key-utils.js';
+import { isValueDiscriminatingEqualityOfTypes } from '../analysis/comparison-collation.js';
 import { physicalSourceRows } from '../util/row-estimates.js';
 import { formatExpression } from '../../util/plan-formatter.js';
 import { SeqScanNode, IndexScanNode, IndexSeekNode } from './table-access-nodes.js';
@@ -244,10 +245,10 @@ export class KeySetSemiJoinNode extends PlanNode implements BinaryRelationalNode
 	/**
 	 * The row count for a semi join of `target` against `keySource`, derived the same
 	 * way the hash/merge semi joins this node replaces derive theirs: a proven cap from
-	 * `analyzeJoinKeyCoverage` when the target's join column is unique (then the output
-	 * cannot exceed the key side), else the shared heuristic. Both the logical getter
-	 * and the `computePhysical` stamp route through here so the two readings cannot
-	 * drift — a node estimated at half the target while the joins above it were
+	 * `analyzeJoinKeyCoverage` when the target's join column is unique and the comparison
+	 * is value-discriminating ({@link coveragePairs}) — then the output cannot exceed the
+	 * key side — else the shared heuristic. Both the logical getter and the
+	 * `computePhysical` stamp route through here so the two readings cannot drift — a node estimated at half the target while the joins above it were
 	 * planned from a 3-row key list is exactly the disagreement this prevents.
 	 */
 	private semiRows(
@@ -256,17 +257,40 @@ export class KeySetSemiJoinNode extends PlanNode implements BinaryRelationalNode
 		targetRows: number | undefined,
 		keyRows: number | undefined,
 	): number | undefined {
-		const pairs = [{
-			left: this.target.getAttributeIndex().get(this.targetAttrId) ?? -1,
-			right: this.keySource.getAttributeIndex().get(this.keyAttrId) ?? -1,
-		}];
 		const coverage = analyzeJoinKeyCoverage(
 			'semi', targetPhysical, keyPhysical,
 			this.target.getType(), this.keySource.getType(),
-			pairs, targetRows, keyRows,
+			this.coveragePairs(), targetRows, keyRows,
 			this.target.getAttributes().length,
 		);
 		return joinPhysicalRows('semi', coverage.estimatedRows, targetRows, keyRows);
+	}
+
+	/**
+	 * The equi-pair `analyzeJoinKeyCoverage` may mint key coverage from: this node's
+	 * single join pair when its comparison is value-discriminating, else none.
+	 *
+	 * This is `valueFactPairs`' gate — which every other caller of that analysis applies
+	 * to its `EquiJoinPair`s — restated for a node that stores join keys as attribute ids
+	 * and so has no pair object carrying the flag. It is load-bearing, not defensive: a
+	 * NOCASE comparison matches value-DIFFERENT target rows, so a target column unique
+	 * under a FINER collation stops bounding the output at the key count ('a' and 'A' are
+	 * two distinct primary-key rows and both survive against a single key 'A'), and the
+	 * cap would claim an upper bound the node demonstrably exceeds.
+	 *
+	 * Returning no pair does not lose the ≤1-row case: `isUnique([], rel)` IS the
+	 * at-most-one-row predicate, so a provably single-row target still caps — correctly,
+	 * since its output is one row whatever the comparison collation is.
+	 */
+	private coveragePairs(): ReadonlyArray<{ left: number; right: number }> {
+		const left = this.target.getAttributeIndex().get(this.targetAttrId) ?? -1;
+		const right = this.keySource.getAttributeIndex().get(this.keyAttrId) ?? -1;
+		if (left < 0 || right < 0) return [];
+		const valueEqual = isValueDiscriminatingEqualityOfTypes(
+			this.target.getAttributes()[left].type,
+			this.keySource.getAttributes()[right].type,
+		);
+		return valueEqual ? [{ left, right }] : [];
 	}
 
 	computePhysical(childrenPhysical: PhysicalProperties[]): Partial<PhysicalProperties> {

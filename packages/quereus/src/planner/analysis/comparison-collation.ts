@@ -380,7 +380,12 @@ export function isComparisonOperator(op: string): boolean {
  * operand resolves under, not its rank.
  */
 export function operandCollation(node: ScalarPlanNode): string {
-	return normalizeCollationName(node.getType().collationName ?? 'BINARY');
+	return typeCollation(node.getType());
+}
+
+/** {@link operandCollation} for a caller holding the operand's type rather than its node. */
+function typeCollation(type: ScalarType): string {
+	return normalizeCollationName(type.collationName ?? 'BINARY');
 }
 
 /**
@@ -392,14 +397,6 @@ export function operandCollation(node: ScalarPlanNode): string {
  */
 function isNonTextualLogicalType(lt: LogicalType | undefined): boolean {
 	return !logicalTypeCanHoldText(lt);
-}
-
-/**
- * True when the operand's static type can never produce a text value at
- * runtime.
- */
-function isStaticallyNonTextual(node: ScalarPlanNode): boolean {
-	return isNonTextualLogicalType(node.getType().logicalType);
 }
 
 /**
@@ -527,10 +524,19 @@ export function hashKeyCollationName(
  * `default_collation`), which the lattice would also resolve to.
  */
 export function isValueDiscriminatingEquality(left: ScalarPlanNode, right: ScalarPlanNode): boolean {
-	if (operandCollation(left) === 'BINARY' && operandCollation(right) === 'BINARY') return true;
+	return isValueDiscriminatingEqualityOfTypes(left.getType(), right.getType());
+}
+
+/**
+ * {@link isValueDiscriminatingEquality} over the two operand TYPES, for a caller that
+ * holds attribute types rather than scalar nodes — a physical join storing its join keys
+ * as attribute ids has no `ScalarPlanNode` for either side of the comparison.
+ */
+export function isValueDiscriminatingEqualityOfTypes(left: ScalarType, right: ScalarType): boolean {
+	if (typeCollation(left) === 'BINARY' && typeCollation(right) === 'BINARY') return true;
 	// A non-BINARY collation is in play; it is inert only when text values can
 	// never meet at runtime.
-	return isStaticallyNonTextual(left) && isStaticallyNonTextual(right);
+	return isNonTextualLogicalType(left.logicalType) && isNonTextualLogicalType(right.logicalType);
 }
 
 /**

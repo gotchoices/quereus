@@ -347,6 +347,35 @@ describe('key-set-seek plan shape', () => {
 			expect(keySetNodes(sql)).to.have.lengthOf(0);
 			expect(collectNodes(db.getPlan(sql), isHashJoin)).to.have.lengthOf(1);
 		});
+
+		it('does not cap the row estimate at the key count when the comparison is NOCASE', async () => {
+			// The semi-join cap is sound only for a VALUE-DISCRIMINATING comparison: it
+			// argues that a unique probe column gives every surviving row a distinct key,
+			// so the key count bounds the output. Under NOCASE that fails — `x1` and `X1`
+			// are two distinct primary-key rows and BOTH survive against the single key
+			// `X1` — so a cap of 3 would be an upper bound the node demonstrably exceeds.
+			// `nt.name` is unique on BINARY bytes while `idx_name_ci` covers the NOCASE
+			// join, which is the combination that reaches the node at all.
+			await db.exec('create table nt (name text primary key, pad integer)');
+			await db.exec('create index idx_name_ci on nt(name collate nocase)');
+			const values: string[] = [];
+			// 400 rows: below that the module does not claim the runtime set at 1000 keys
+			// and the rewrite never fires, so there is no estimate to assert on.
+			for (let i = 0; i < 200; i++) values.push(`('x${i}',${i}), ('X${i}',${i})`);
+			await db.exec(`insert into nt (name, pad) values ${values.join(', ')}`);
+			await db.exec(`insert into nsrc (id, s) values (1, 'X1'), (2, 'X2'), (3, 'X3')`);
+			await db.exec('analyze nt');
+			await db.exec('analyze nsrc');
+
+			const sql = 'select name from nt where name in (select s from nsrc)';
+			const nodes = keySetNodes(sql);
+			expect(nodes, 'the rewrite still fires').to.have.lengthOf(1);
+			const rows: unknown[] = [];
+			for await (const r of db.eval(sql)) rows.push(r);
+			expect(rows, 'both case variants of each key survive').to.have.lengthOf(6);
+			expect(nodes[0].physical.estimatedRows, 'no cap below the rows actually emitted')
+				.to.be.at.least(rows.length);
+		});
 	});
 
 	describe('merge semi join arm (IN on the target primary key)', () => {
@@ -691,6 +720,20 @@ describe('key-set-seek plan shape', () => {
 				accessPath: { ...node.pushdown.accessPath, index: { ...index, name: '_primary_4' } },
 			};
 			expect(seekPreservesTargetOrder(node.target, aliased)).to.equal(true);
+		});
+
+		it('fails when the seek walks the same index BACKWARDS', () => {
+			// `reverse` is the one structural record of scan direction, so a reversed seek
+			// over the walk's own index emits in the OPPOSITE order — the same name, role
+			// and key column notwithstanding. Claiming the walk's ordering there would
+			// hand an order-sensitive consumer above a stream running the other way.
+			const node = plannedNode('select pk from big where pk in (select id from small)');
+			const index = node.pushdown.accessPath.index;
+			const reversed: KeySetPushdown = {
+				...node.pushdown,
+				accessPath: { ...node.pushdown.accessPath, index: { ...index, reverse: true } },
+			};
+			expect(seekPreservesTargetOrder(node.target, reversed)).to.equal(false);
 		});
 
 		it('fails when the seek index differs from the walk index', () => {

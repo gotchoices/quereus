@@ -132,9 +132,13 @@ export function isPrimaryIndexName(name: string): boolean {
  * statement do not overwrite each other in its plan registry), so one index arrives
  * under several spellings and a name comparison declines every one of them.
  *
+ * Scan DIRECTION is a precondition on all three arms below: `reverse` is the one
+ * structural record of it ({@link IndexDescriptor.reverse}), so two descriptors that
+ * disagree on it emit in OPPOSITE orders whatever their key columns agree about.
+ *
  * Three arms, in order:
- *   1. same `name` — the historical answer, so every plan accepted before this
- *      helper existed stays accepted unchanged;
+ *   1. same `name` — the historical answer, so every forward-walk plan accepted
+ *      before this helper existed stays accepted unchanged;
  *   2. both `role: 'primary'` — the documented authority on {@link IndexDescriptor}:
  *      a descriptor with `role: 'primary'` IS the table's primary key however it is
  *      spelled, so two of them describe the same key columns in the same order;
@@ -148,6 +152,7 @@ export function isPrimaryIndexName(name: string): boolean {
  * needs a composite claim must argue it for the shape it has.
  */
 export function imposesSameOrder(walk: IndexDescriptor, seek: IndexDescriptor): boolean {
+	if ((walk.reverse === true) !== (seek.reverse === true)) return false;
 	if (walk.name === seek.name) return true;
 	if (walk.role === 'primary' && seek.role === 'primary') return true;
 	if (walk.keyColumns.length !== 1 || seek.keyColumns.length !== 1) return false;

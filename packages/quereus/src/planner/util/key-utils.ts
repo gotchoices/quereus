@@ -356,6 +356,10 @@ export interface JoinKeyCoverageResult {
  * the output cannot exceed the key side's row count. Duplicate and NULL keys on the
  * key side only shrink it further, which makes `keyRows` a sound upper bound.
  *
+ * "Distinct" means distinct under the JOIN's comparison, which is why the pair must be
+ * value-discriminating (see `equiPairs`): under NOCASE a probe column unique on finer
+ * bytes bounds nothing, and the cap would claim a bound the join exceeds.
+ *
  * The result is clamped against the heuristic rather than replacing it, so the number
  * can only move DOWN against what this join reported before the cap existed.
  *
@@ -398,7 +402,11 @@ function semiJoinRowCap(
  * @param rightPhys      Physical properties of the right child
  * @param leftType       Logical type of the left child (for logical keys + colCount)
  * @param rightType      Logical type of the right child (for logical keys + colCount)
- * @param equiPairs      Equi-join column index pairs (left index, right index)
+ * @param equiPairs      Equi-join column index pairs (left index, right index). Must be
+ *                       VALUE-DISCRIMINATING only (`valueFactPairs`, or the type-level
+ *                       gate a node storing attribute ids applies): key coverage and the
+ *                       caps derived from it are value-level claims, and a NOCASE
+ *                       equality matches value-different rows.
  * @param leftRows       Estimated rows from the left child — pass the PHYSICAL
  *                       count (`physicalSourceRows`), not the logical getter: a
  *                       physical access node declares no `estimatedRows` getter,
