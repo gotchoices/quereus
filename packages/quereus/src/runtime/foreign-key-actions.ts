@@ -35,8 +35,12 @@ const log = createLogger('runtime:fk-actions');
  * column against the logical parent column it references — the pair the lens
  * child-side check compares. A column that does not resolve falls back to the bare
  * logical name and a bare parameter under value identity.
+ *
+ * Exported for the multi-table-parent logical-row seam
+ * (`runtime/lens-parent-fk-logical-rows.ts`), which builds the matches once per key per
+ * execution rather than off a basis write row.
  */
-function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkColumnMatch[] {
+export function lensFkColumnMatches(ref: LogicalParentFkRef, parentSlot: LensSlot): FkColumnMatch[] {
 	const childTable = ref.childSlot.logicalTable;
 	const parentTable = parentSlot.logicalTable;
 	return ref.fk.columns.map((childIdx, i) => {
@@ -968,6 +972,11 @@ async function issueLensFkAction(
  * the lens slots. On a gate hit the reverse-map slot scan below confirms; the
  * single-source-spine boundary is identical to the cascade walker's
  * ({@link executeLensForeignKeyActions}).
+ *
+ * A parent with no single basis spine (a join body, or a decomposition naming no
+ * whole-row relation) never matches that scan, and is enforced instead at the
+ * statement-level logical-row seam — `runtime/lens-parent-fk-logical-rows.ts`,
+ * docs/lens-constraints.md § Parent-side actions on a multi-table parent.
  */
 export async function assertLensRestrictsForParentMutation(
 	db: Database,
@@ -1048,8 +1057,12 @@ async function assertLensRestrictsForParentSlot(
  * {@link issueLensFkAction} reads) for a row still referencing the OLD parent values, and
  * throws a RESTRICT {@link QuereusError} (message parallel to the physical pre-check's,
  * matcher-compatible with `/constraint|foreign|fk/i`) when one survives.
+ *
+ * Exported so the multi-table-parent logical-row seam
+ * (`runtime/lens-parent-fk-logical-rows.ts`) issues the identical probe and reports the
+ * identical message — only where the OLD key values came from differs.
  */
-async function assertNoLensChildReferences(
+export async function assertNoLensChildReferences(
 	db: Database,
 	ref: LogicalParentFkRef,
 	matches: readonly FkColumnMatch[],

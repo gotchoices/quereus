@@ -11,6 +11,7 @@ import type { RowDescriptor, TableDescriptor } from '../../planner/nodes/plan-no
 import { ConflictResolution } from '../../common/constants.js';
 import { constraintErrorForAction } from '../../common/errors.js';
 import { isTruthy } from '../../util/comparison.js';
+import { assertLensParentFkRestrictsAtLogicalRows } from '../lens-parent-fk-logical-rows.js';
 
 
 /**
@@ -34,6 +35,18 @@ let fanOutSavepointCounter = 0;
  * masks that (the failed statement rolls its implicit transaction back), but inside
  * `begin … commit` — or a user savepoint — the commit would store half of the
  * statement.
+ *
+ * Also opened for a single-base-op mutation that carries `parentFkWork` (the
+ * multi-table-parent logical-row seam), which a multi-table parent reaches whenever the
+ * fan-out collapses to one op — a join delete `chooseDeleteSides` routes to the FK-child
+ * side alone. That seam's work runs OUTSIDE the one base op's own `__stmt_atomic_N`
+ * savepoint, so only this wrapper can hold it and the base op in one unit. Today the
+ * RESTRICT pre-phase raises before any write, so the wrapper changes no outcome on its
+ * own; it is what makes the seam's phase-3 post-write actions
+ * (docs/lens-constraints.md § Parent-side actions on a multi-table parent) atomic with
+ * the base op, and it costs nothing to hold now. Nothing is traded away by wrapping: the
+ * `insert or fail` reason the one-base-op exemption records below is INSERT-only, and
+ * this seam rides only DELETE / UPDATE.
  *
  * Rolls back on EVERY error, `FailConflictError` included. The fan-out runs op-major,
  * not row-major — `drainBaseOps` lets base op 1 write every row before op 2 starts — so
@@ -135,6 +148,15 @@ async function runInFanOutSavepoint(
  * `__vmupd_keys`), so they are materialized primary → nested[0] → nested[1] → … and torn
  * down in REVERSE in a `finally` (so a throw mid-statement leaks no context entry).
  *
+ * **Parent-side logical FK over a multi-table parent.** When `plan.parentFkWork` is
+ * present the mutation targets a lens-backed logical parent whose body reads more than
+ * one basis table, so no basis write row carries its whole referenced key
+ * (docs/lens-constraints.md § Parent-side actions on a multi-table parent). Before every
+ * branch below — ahead of the `'pre'` RETURNING re-query as well as the base ops — this
+ * materializes the capture of each affected logical row's referenced key and rejects a
+ * surviving RESTRICT reference. The rows stay local (no base op reads them, so nothing is
+ * stashed in `rctx.tableContexts`).
+ *
  * Without a `returning` clause every base op is a side-effect statement that
  * yields nothing and this node yields nothing; the block emitter treats it like a
  * Sink for result selection.
@@ -145,7 +167,8 @@ async function runInFanOutSavepoint(
  * savepoint (see {@link runInFanOutSavepoint}). A single base op is left unwrapped:
  * that op's own statement savepoint already gives the statement atomicity, and
  * wrapping it would change `insert or fail` through a single-source view from
- * "earlier rows stay" to "nothing stays".
+ * "earlier rows stay" to "nothing stays". The one exception is a single base op
+ * carrying `parentFkWork`, whose pre-phase runs outside that op's savepoint.
  */
 export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): Instruction {
 	const baseOpInstructions = plan.baseOps.map(op => emitCallFromPlan(op, ctx));
@@ -178,11 +201,17 @@ export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): 
 	// entry), so the materialization order is load-bearing.
 	const nestedCaptures = plan.nestedCaptures ?? [];
 
+	// The multi-table-parent parent-side logical FK seam: the pre-write capture of each
+	// affected logical row's referenced key, materialized at the top of `runBody` and
+	// probed against the logical children before any base op fires.
+	const parentFkWork = plan.parentFkWork;
+
 	// Params follow the same order `ViewMutationNode.getChildren` threads them in:
 	// base-op callbacks, then the optional RETURNING re-query, then the optional
 	// identity-capture source, then the nested-capture sources (in list order), then the
-	// envelope source + optional surrogate seed — so the scheduler resolves every
-	// sub-program before `run`.
+	// envelope source + optional surrogate seed + row checks, then the optional
+	// parent-FK capture source last — so the scheduler resolves every sub-program before
+	// `run`.
 	const params: Instruction[] = [...baseOpInstructions];
 	let cursor = baseOpCount;
 	let returningIdx = -1;
@@ -208,6 +237,8 @@ export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): 
 		rowCheckIdxs.push(cursor++);
 		params.push(emitCallFromPlan(check.expression, ctx));
 	}
+	let parentFkIdx = -1;
+	if (parentFkWork) { parentFkIdx = cursor++; params.push(emitCallFromPlan(parentFkWork.source, ctx)); }
 
 	async function drainBaseOps(rctx: RuntimeContext, baseCbs: RuntimeValue[]): Promise<void> {
 		for (const cb of baseCbs) {
@@ -315,7 +346,10 @@ export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): 
 	 * function. Collect before returning, as every branch does today.
 	 */
 	async function run(rctx: RuntimeContext, ...args: RuntimeValue[]): Promise<RuntimeValue> {
-		if (baseOpCount <= 1) return runCaptures(rctx, args);
+		// The parent-FK pre-phase runs outside any base op's own statement savepoint, so a
+		// mutation carrying it is wrapped even when it lowers to a single base op — see
+		// {@link runInFanOutSavepoint}.
+		if (baseOpCount <= 1 && !parentFkWork) return runCaptures(rctx, args);
 		return runInFanOutSavepoint(rctx, () => runCaptures(rctx, args));
 	}
 
@@ -368,7 +402,31 @@ export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): 
 		}
 	}
 
+	/**
+	 * Materialize the parent-FK capture and run the RESTRICT pre-phase, returning the
+	 * captured rows (empty when the node carries no such work).
+	 *
+	 * The rows are the OLD — and, for an UPDATE, NEW — referenced key image of every
+	 * affected logical row, read off the logical view before any basis write. Phase 3 of
+	 * docs/lens-constraints.md § Parent-side actions on a multi-table parent propagates
+	 * the non-RESTRICT actions from this same set AFTER the base ops, which is why the
+	 * rows are returned rather than discarded inside.
+	 */
+	async function runParentFkPrePhase(rctx: RuntimeContext, args: RuntimeValue[]): Promise<Row[]> {
+		if (!parentFkWork || parentFkIdx < 0) return [];
+		const rows = await collectRows((args[parentFkIdx] as SubProgram)(rctx));
+		if (rows.length === 0) return rows;
+		await assertLensParentFkRestrictsAtLogicalRows(rctx.db, parentFkWork, rows);
+		return rows;
+	}
+
 	async function runBody(rctx: RuntimeContext, args: RuntimeValue[], baseCbs: RuntimeValue[]): Promise<RuntimeValue> {
+		// (0) Parent-side logical FK over a multi-table parent: capture the affected
+		// logical rows and reject a RESTRICT violation BEFORE every branch below — so it
+		// precedes the `'pre'` RETURNING re-query as well as the base ops, and observes
+		// the pre-write (so pre-cascade) child state.
+		await runParentFkPrePhase(rctx, args);
+
 		// (1) Multi-source RETURNING via a separate re-query of the view.
 		if (returningIdx >= 0) {
 			const returningCb = args[returningIdx] as SubProgram;
@@ -422,10 +480,11 @@ export function emitViewMutation(plan: ViewMutationNode, ctx: EmissionContext): 
 
 	const retNote = plan.returning ? ` +returning(${returningTiming}${capture ? '+capture' : ''})` : relationalBaseIdx >= 0 ? ' +returning' : '';
 	const nestedNote = nestedCaptures.length > 0 ? ` +nested(${nestedCaptures.length})` : '';
+	const parentFkNote = parentFkWork ? ` +parentfk(${parentFkWork.keys.length})` : '';
 	return {
 		params,
 		run: asRun(run),
-		note: `viewMutation(${baseOpCount} base op${baseOpCount === 1 ? '' : 's'}${envelope ? ' +envelope' : ''}${retNote}${nestedNote})`,
+		note: `viewMutation(${baseOpCount} base op${baseOpCount === 1 ? '' : 's'}${envelope ? ' +envelope' : ''}${retNote}${nestedNote}${parentFkNote})`,
 	};
 }
 

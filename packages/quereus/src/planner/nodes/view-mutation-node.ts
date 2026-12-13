@@ -7,6 +7,7 @@ import { INTEGER_TYPE } from '../../types/builtin-types.js';
 import { QuereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
 import { physicalSourceRows } from '../util/row-estimates.js';
+import type { LensParentFkWork } from '../mutation/lens-parent-fk-logical-rows.js';
 
 /** When a separate {@link ViewMutationNode.returning} relation is captured. */
 export type ReturningTiming = 'pre' | 'post';
@@ -229,6 +230,20 @@ export class ViewMutationNode extends PlanNode {
 		 * primary is handled cleanly too.
 		 */
 		public readonly nestedCaptures?: readonly IdentityCapture[],
+		/**
+		 * Parent-side logical FK work for a **multi-table parent** — a lens-backed logical
+		 * table whose body reads more than one basis table, so no basis write row carries
+		 * its whole referenced key (docs/lens-constraints.md § Parent-side actions on a
+		 * multi-table parent). Its `source` is the pre-write capture of the referenced
+		 * columns of every affected logical row, materialized by the emitter **before** the
+		 * base ops and probed against the logical children by
+		 * `runtime/lens-parent-fk-logical-rows.ts`.
+		 *
+		 * DELETE/UPDATE-only, so mutually exclusive with {@link envelope} (INSERT-only) the
+		 * way {@link IdentityCapture} is. Set only for a multi-table parent: a single-source
+		 * parent keeps the basis-row seam, so the two never both fire.
+		 */
+		public readonly parentFkWork?: LensParentFkWork,
 	) {
 		// Self-cost only: every base op (and the returning re-query / capture /
 		// envelope children) is in getChildren(), so their subtree costs flow in via
@@ -284,14 +299,17 @@ export class ViewMutationNode extends PlanNode {
 	getChildren(): readonly PlanNode[] {
 		// Order: base ops, then the optional RETURNING re-query, then the optional
 		// primary identity-capture source, then the nested-capture sources (in list
-		// order), then the envelope children. `withChildren` slices back in this same
-		// order, and the emitter threads its params identically.
+		// order), then the envelope children, then the optional parent-FK capture
+		// source LAST — appended there so no existing cursor arithmetic moves.
+		// `withChildren` slices back in this same order, and the emitter threads its
+		// params identically.
 		return [
 			...this.baseOps,
 			...(this.returning ? [this.returning] : []),
 			...(this.identityCapture ? [this.identityCapture.source] : []),
 			...(this.nestedCaptures ?? []).map(c => c.source),
 			...this.envelopeChildren(),
+			...(this.parentFkWork ? [this.parentFkWork.source] : []),
 		];
 	}
 
@@ -309,6 +327,8 @@ export class ViewMutationNode extends PlanNode {
 		// input materialized into context (after the primary capture), never a forwarded
 		// relation. (Holds for the both-sides void update too: its base ops are
 		// Sink-topped, so the node stays void and no capture source is forwarded.)
+		// The parent-FK capture source is excluded on the same grounds — the emitter
+		// materializes it and probes the logical children with it; nothing forwards it.
 		const rels = this.baseOps.filter(isRelationalNode);
 		if (this.returning) rels.push(this.returning);
 		return rels;
@@ -373,6 +393,13 @@ export class ViewMutationNode extends PlanNode {
 			};
 		}
 
+		// Sliced back LAST, matching getChildren's trailing position.
+		let newParentFkWork = this.parentFkWork;
+		if (this.parentFkWork) {
+			newParentFkWork = { ...this.parentFkWork, source: newChildren[cursor] as RelationalPlanNode };
+			cursor += 1;
+		}
+
 		const unchanged = newChildren.length === this.getChildren().length
 			&& newBaseOps.every((child, i) => child === this.baseOps[i])
 			&& newReturning === this.returning
@@ -380,11 +407,12 @@ export class ViewMutationNode extends PlanNode {
 			&& (!this.nestedCaptures || this.nestedCaptures.every((c, i) => newNestedCaptures![i].source === c.source))
 			&& (!this.envelope || (newEnvelope!.source === this.envelope.source
 				&& newEnvelope!.keyDefault === this.envelope.keyDefault
-				&& (!this.envelope.rowChecks || this.envelope.rowChecks.every((c, i) => newEnvelope!.rowChecks![i].expression === c.expression))));
+				&& (!this.envelope.rowChecks || this.envelope.rowChecks.every((c, i) => newEnvelope!.rowChecks![i].expression === c.expression))))
+			&& (!this.parentFkWork || newParentFkWork!.source === this.parentFkWork.source);
 		if (unchanged) {
 			return this;
 		}
-		return new ViewMutationNode(this.scope, newBaseOps, newReturning, newEnvelope, this.returningTiming, newCapture, newNestedCaptures);
+		return new ViewMutationNode(this.scope, newBaseOps, newReturning, newEnvelope, this.returningTiming, newCapture, newNestedCaptures, newParentFkWork);
 	}
 
 	/**
@@ -431,7 +459,8 @@ export class ViewMutationNode extends PlanNode {
 			? ` +capture(${this.identityCapture ? 1 : 0}+${nestedCount})`
 			: this.identityCapture ? ' +capture' : '';
 		const ret = this.resultRelation() ? ` returning${this.returning ? `(${this.returningTiming})` : ''}` : '';
-		return `VIEW MUTATION (${this.baseOps.length} base op${this.baseOps.length === 1 ? '' : 's'}${env}${cap}${ret})`;
+		const pfk = this.parentFkWork ? ` +parentfk(${this.parentFkWork.keys.length})` : '';
+		return `VIEW MUTATION (${this.baseOps.length} base op${this.baseOps.length === 1 ? '' : 's'}${env}${cap}${pfk}${ret})`;
 	}
 
 	override getLogicalAttributes(): Record<string, unknown> {
@@ -440,6 +469,7 @@ export class ViewMutationNode extends PlanNode {
 			envelope: this.envelope ? (this.envelope.keyDefault ? 'default' : 'shared') : undefined,
 			identityCapture: this.identityCapture ? 'identity' : undefined,
 			nestedCaptures: this.nestedCaptures && this.nestedCaptures.length > 0 ? this.nestedCaptures.length : undefined,
+			parentFkWork: this.parentFkWork ? `${this.parentFkWork.operation}:${this.parentFkWork.keys.length}` : undefined,
 			returning: this.resultRelation() ? (this.returning ? `requery(${this.returningTiming})` : 'base-op') : undefined,
 		};
 	}

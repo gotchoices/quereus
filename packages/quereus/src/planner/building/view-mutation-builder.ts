@@ -27,6 +27,7 @@ import {
 	type LensLogicalRowAddress,
 	type LensRowLocalLogicalCheck,
 } from '../mutation/lens-enforcement.js';
+import { buildLensParentFkLogicalRowWork } from '../mutation/lens-parent-fk-logical-rows.js';
 import type { LensSlot } from '../../schema/lens.js';
 import type { StorageShape, BasisRelationRef } from '../../vtab/mapping-advertisement.js';
 import { cloneExpr, transformExpr, transformAliasScopedExpr } from '../mutation/scope-transform.js';
@@ -408,7 +409,15 @@ export function buildViewMutation(ctxIn: PlanningContext, viewIn: MutableViewLik
 	const identityCapture = selfCapture
 		? { source: selfCapture.source, descriptor: selfCapture.descriptor }
 		: keyCapture ? { source: keyCapture.source, descriptor: keyCapture.descriptor } : undefined;
-	return new ViewMutationNode(ctx.scope, children, returning, undefined, returningTiming, identityCapture);
+	// Parent-side logical FK enforcement for a MULTI-TABLE parent — a lens-backed logical
+	// table whose body reads more than one basis table, so no basis write row carries its
+	// whole referenced key and every single-source seam above skipped it
+	// (`lensParentSideForeignKeyConstraints` returns [] for such a slot, by design). Built
+	// LAST, after every base op exists, so each existing refusal — the anchor-scope gate,
+	// the member fan-out conflict gate, the mutual-FK delete gate — still fires first.
+	// docs/lens-constraints.md § Parent-side actions on a multi-table parent.
+	const parentFkWork = buildLensParentFkLogicalRowWork(ctx, view, req);
+	return new ViewMutationNode(ctx.scope, children, returning, undefined, returningTiming, identityCapture, undefined, parentFkWork);
 }
 
 /**
@@ -581,6 +590,10 @@ function lensForeignKeyConstraints(ctx: PlanningContext, view: MutableViewLike):
  * DELETE vs UPDATE form). Pragma-gated symmetrically with {@link lensForeignKeyConstraints}
  * — the lens enforces parent-side FKs under the same switch as the physical
  * `buildParentSideFKChecks`.
+ *
+ * Single-source parents only: a MULTI-TABLE parent gets `[]` here and is instead enforced
+ * by {@link buildLensParentFkLogicalRowWork}, whose seam sits on the view mutation rather
+ * than on a base op.
  */
 function lensParentSideForeignKeyConstraints(
 	ctx: PlanningContext,

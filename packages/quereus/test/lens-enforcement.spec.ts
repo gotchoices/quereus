@@ -42,6 +42,18 @@ import { PlanNodeType } from '../src/planner/nodes/plan-node-type.js';
 import type { DmlExecutorNode } from '../src/planner/nodes/dml-executor-node.js';
 import { isRelationalNode, type PlanNode } from '../src/planner/nodes/plan-node.js';
 import type * as AST from '../src/parser/ast.js';
+import { MemoryTableModule } from '../src/vtab/memory/module.js';
+import type { Database as DatabaseType } from '../src/core/database.js';
+import type { Schema } from '../src/schema/schema.js';
+import type { MappingAdvertisement } from '../src/vtab/mapping-advertisement.js';
+
+/** A memory module that advertises whatever decomposition a test assigns. */
+class AdvertisingModule extends MemoryTableModule {
+	ads: MappingAdvertisement[] = [];
+	override getMappingAdvertisements(_db: DatabaseType, _basis: Schema): readonly MappingAdvertisement[] {
+		return this.ads;
+	}
+}
 
 async function expectThrows(fn: () => Promise<unknown>, matcher?: RegExp): Promise<void> {
 	let threw = false;
@@ -1867,12 +1879,14 @@ describe('lens enforcement: parent-side FK RESTRICT at the write boundary', () =
 		}
 	});
 
-	it('a multi-source parent is a documented no-op — the collector emits nothing and a delete/update does not throw a planner error', async () => {
+	it('a multi-source parent is enforced at the statement-level seam, not by the deferred collector', async () => {
 		const db = new Database();
 		try {
 			// `parent` maps to a two-table inner join (basis FK pb→pa makes the join delete
-			// unambiguous). Its OLD.* is not one basis row, so the parent-side collector emits
-			// nothing — the documented single-source-spine boundary.
+			// unambiguous). Its OLD.* is not one basis row, so the DEFERRED collector still
+			// emits nothing — but the key is no longer unenforced: a statement-level seam on
+			// the view mutation captures the affected logical rows and runs RESTRICT over
+			// them (docs/lens-constraints.md § Parent-side actions on a multi-table parent).
 			await db.exec('declare schema y { table pa (id integer primary key, a text); table pb (id integer primary key references pa(id), b text); table child (id integer primary key, pid integer null) }');
 			await db.exec('apply schema y');
 			await db.exec('declare logical schema x { table parent (id integer primary key, a text, b text); table child (id integer primary key, pid integer null, constraint fk_pid foreign key (pid) references parent(id)) }');
@@ -1880,17 +1894,21 @@ describe('lens enforcement: parent-side FK RESTRICT at the write boundary', () =
 			await db.exec('apply schema x');
 
 			// The cross-slot collector finds the child FK referencing `parent`, but the
-			// multi-source parent has no single basis spine ⇒ [] for both ops.
+			// multi-source parent has no single basis spine ⇒ [] for both ops. The collector
+			// stays single-spine so the two seams cannot both fire on one write.
 			expect(collectLensParentSideForeignKeyConstraints(slot(db, 'parent'), db.schemaManager, RowOpFlag.DELETE), 'multi-source parent ⇒ no DELETE constraint').to.deep.equal([]);
 			expect(collectLensParentSideForeignKeyConstraints(slot(db, 'parent'), db.schemaManager, RowOpFlag.UPDATE), 'multi-source parent ⇒ no UPDATE constraint').to.deep.equal([]);
 
-			// Seed the basis directly, reference it from a child, and assert delete/update
-			// through the multi-source parent does not throw a planner error.
+			// Seed the basis directly and reference it from a child. The delete of the
+			// referenced row is now rejected (by the statement-level seam, not by anything
+			// riding a base op); an unreferenced row still deletes. The full branch matrix
+			// lives in the dedicated suite below.
 			await db.exec(`insert into y.pa (id, a) values (1, 'a1'), (2, 'a2')`);
 			await db.exec(`insert into y.pb (id, b) values (1, 'b1'), (2, 'b2')`);
 			await db.exec('insert into x.child (id, pid) values (10, 1)');
-			await db.exec(`update x.parent set a = 'A1' where id = 1`); // does not throw
-			await db.exec('delete from x.parent where id = 2'); // does not throw
+			await expectThrows(() => db.exec('delete from x.parent where id = 1'), /constraint|foreign|restrict/i);
+			await db.exec('delete from x.parent where id = 2');
+			expect(await rows(db, 'select id from x.parent order by id'), 'the referenced row survives; the unreferenced one is gone').to.deep.equal([{ id: 1 }]);
 		} finally {
 			await db.close();
 		}
@@ -1953,6 +1971,217 @@ describe('lens enforcement: parent-side FK RESTRICT at the write boundary', () =
 			// Parent side: deleting the now-referenced parent ABORTs.
 			await expectThrows(() => db.exec('delete from x.parent where id = 1'), /constraint|foreign|fk_/i);
 			expect(await rows(db, 'select count(*) as n from x.parent where id = 1')).to.deep.equal([{ n: 1 }]);
+		} finally {
+			await db.close();
+		}
+	});
+});
+
+/**
+ * Parent-side logical FK RESTRICT on a **multi-table parent** — a lens-backed logical
+ * table whose body reads more than one basis table, so no basis write row carries its
+ * whole referenced key (docs/lens-constraints.md § Parent-side actions on a multi-table
+ * parent, phases 1-2; ticket `bug-lens-parent-fk-restrict-at-the-logical-row`).
+ *
+ * Every single-source seam skips such a parent by construction — the deferred
+ * `NOT EXISTS` collector, the runtime RESTRICT pre-check and the cascade walker all ask
+ * `resolveSlotBasisSource` for the one basis table the write row belongs to and get
+ * `undefined`. Before this seam a delete or key-update through such a parent silently
+ * orphaned referencing logical rows. Here the key is enforced at a statement-level seam
+ * on the view mutation: a pre-write capture of the affected logical rows' referenced
+ * columns, read off the LOGICAL view (so a key spread over several member relations needs
+ * nothing extra), probed against the logical child before any basis write.
+ */
+describe('lens enforcement: parent-side FK RESTRICT on a multi-table parent', () => {
+	/**
+	 * The ticket's reproduction: logical `lb.parent` is a two-basis-table join and
+	 * logical `la.child` declares the referencing key. `basisFk` adds `PB.px → PA.px`,
+	 * which makes the join delete unambiguous and lowers it to exactly ONE base op (the
+	 * FK-child side alone) — the shape the fan-out savepoint rule has to cover.
+	 */
+	async function deployJoinParent(db: Database, fkTail: string, basisFk = false): Promise<void> {
+		await db.exec('pragma foreign_keys = true');
+		await db.exec('create table PA (px integer primary key)');
+		await db.exec(`create table PB (px integer primary key${basisFk ? ' references PA(px)' : ''}, py integer)`);
+		await db.exec('create table C (id integer primary key, pid integer null)');
+		await db.exec('declare logical schema lb { table parent (px integer primary key, py integer null) } declare lens for lb over main { view parent as select a.px, b.py from main.PA a join main.PB b on a.px = b.px }');
+		await db.exec('apply schema lb');
+		await db.exec(`declare logical schema la { table child (id integer primary key, pid integer null, constraint fk_pid foreign key (pid) references lb.parent ${fkTail}) } declare lens for la over main { view child as select id, pid from main.C }`);
+		await db.exec('apply schema la');
+		await db.exec('insert into main.PA values (1), (2)');
+		await db.exec('insert into main.PB values (1, 1), (2, 2)');
+	}
+
+	it('the core gap — deleting a referenced row of a join-bodied parent ABORTs and writes nothing; an unreferenced row deletes', async () => {
+		const db = new Database();
+		try {
+			await deployJoinParent(db, 'on delete restrict');
+			await db.exec('insert into la.child values (10, 1)');
+			await expectThrows(() => db.exec('delete from lb.parent where px = 1'), /violates RESTRICT/i);
+			// Nothing of the rejected statement landed, on either member table.
+			expect(await rows(db, 'select px from main.PA order by px'), 'anchor member intact').to.deep.equal([{ px: 1 }, { px: 2 }]);
+			expect(await rows(db, 'select px from main.PB order by px'), 'other member intact').to.deep.equal([{ px: 1 }, { px: 2 }]);
+			expect(await rows(db, 'select id, pid from la.child'), 'the child still points at a live logical row').to.deep.equal([{ id: 10, pid: 1 }]);
+			// The unreferenced logical row still deletes.
+			await db.exec('delete from lb.parent where px = 2');
+			expect(await rows(db, 'select px from lb.parent order by px')).to.deep.equal([{ px: 1 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('a decomposition parent naming no whole-row relation enforces delete and key-update, including a key spread one column per member', async () => {
+		const db = new Database();
+		try {
+			const mod = new AdvertisingModule();
+			// Anchor `main.P_core (px)` plus optional member `main.P_y (py)`, shared key `px`.
+			// `(px, py)` therefore spans BOTH member relations, so no basis FK can be
+			// structurally equivalent to the logical key and the capture's logical-column
+			// projection is what makes the key readable at all.
+			mod.ads = [{
+				id: 'P_core',
+				logicalTable: 'parent',
+				role: 'primary-storage',
+				storage: {
+					anchorRelationId: 'P_core',
+					members: [
+						{ relationId: 'P_core', relation: { schema: 'main', table: 'P_core' }, presence: 'mandatory', columns: [{ logicalColumn: 'px', basisExpr: { type: 'column', name: 'px' } }] },
+						{ relationId: 'P_y', relation: { schema: 'main', table: 'P_y' }, presence: 'optional', columns: [{ logicalColumn: 'py', basisExpr: { type: 'column', name: 'py' } }] },
+					],
+					sharedKey: {
+						kind: 'logical-tuple',
+						keyColumnsByRelation: new Map<string, readonly string[]>([['P_core', ['px']], ['P_y', ['px']]]),
+					},
+				},
+			}];
+			db.registerModule('admod', mod);
+			await db.exec('pragma foreign_keys = true');
+			await db.exec('create table P_core (px integer primary key) using admod');
+			await db.exec('create table P_y (px integer primary key, py integer) using admod');
+			await db.exec('create table C (id integer primary key, cx integer null, cy integer null, pid integer null)');
+			await db.exec('declare logical schema lb { table parent (px integer primary key, py integer null, unique (px, py)) }');
+			await db.exec('apply schema lb');
+			await db.exec('declare logical schema la { table child (id integer primary key, cx integer null, cy integer null, pid integer null, constraint fk_cxy foreign key (cx, cy) references lb.parent(px, py) on delete restrict on update restrict, constraint fk_pid foreign key (pid) references lb.parent(px) on delete restrict) } declare lens for la over main { view child as select id, cx, cy, pid from main.C }');
+			await db.exec('apply schema la');
+			await db.exec('insert into lb.parent (px, py) values (1, 5), (2, 6)');
+
+			// Control: the child side already worked on a multi-table parent.
+			await expectThrows(() => db.exec('insert into la.child (id, cx, cy) values (12, 777, 888)'), /lens:fk:fk_cxy/i);
+
+			// The composite key spread one column per member rejects the parent delete.
+			await db.exec('insert into la.child (id, cx, cy) values (10, 1, 5)');
+			await expectThrows(() => db.exec('delete from lb.parent where px = 1'), /violates RESTRICT/i);
+			// The single-column key on the anchor rejects it too.
+			await db.exec('insert into la.child (id, pid) values (11, 2)');
+			await expectThrows(() => db.exec('delete from lb.parent where px = 2'), /violates RESTRICT/i);
+			expect(await rows(db, 'select px, py from lb.parent order by px'), 'both logical rows survive').to.deep.equal([{ px: 1, py: 5 }, { px: 2, py: 6 }]);
+
+			// The UPDATE arm on the decomposition spine (`decomposeDecompositionUpdate`,
+			// not the join decomposer): moving `py` — a referenced column living on the
+			// OPTIONAL member — moves the composite key, so the referenced row's update
+			// ABORTs while an unreferenced row's goes through.
+			await expectThrows(() => db.exec('update lb.parent set py = 55 where px = 1'), /violates RESTRICT/i);
+			await db.exec('update lb.parent set py = 66 where px = 2');
+			expect(await rows(db, 'select px, py from lb.parent order by px')).to.deep.equal([{ px: 1, py: 5 }, { px: 2, py: 66 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('a rejected delete inside a transaction leaves every member table intact, even when the fan-out is ONE base op', async () => {
+		const db = new Database();
+		try {
+			// `PB.px → PA.px` makes the join delete unambiguous, so it lowers to a single
+			// base op against PB — the shape that would otherwise be exempt from the
+			// fan-out savepoint. This pins the statement-atomicity contract across the
+			// seam: a rejection inside `begin … commit` stores no part of the statement.
+			await deployJoinParent(db, 'on delete restrict', true);
+			await db.exec('insert into la.child values (10, 1)');
+			await db.exec('begin');
+			await expectThrows(() => db.exec('delete from lb.parent where px = 1'), /violates RESTRICT/i);
+			await db.exec('commit');
+			expect(await rows(db, 'select px from main.PA order by px'), 'anchor member intact after commit').to.deep.equal([{ px: 1 }, { px: 2 }]);
+			expect(await rows(db, 'select px from main.PB order by px'), 'FK-child member intact after commit').to.deep.equal([{ px: 1 }, { px: 2 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('an UPDATE assigning no referenced column builds no capture and succeeds while a child references the row', async () => {
+		const db = new Database();
+		try {
+			await deployJoinParent(db, 'on delete restrict on update restrict');
+			await db.exec('insert into la.child values (10, 1)');
+			// `py` is not part of the referenced key, so the key cannot move: the plan-time
+			// short-circuit emits no work at all and no probe runs.
+			await db.exec('update lb.parent set py = 99 where px = 1');
+			expect(await rows(db, 'select px, py from lb.parent where px = 1')).to.deep.equal([{ px: 1, py: 99 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('an UPDATE that re-keys a referenced row ABORTs', async () => {
+		const db = new Database();
+		try {
+			await deployJoinParent(db, 'on delete restrict on update restrict');
+			await db.exec('insert into la.child values (10, 1)');
+			await expectThrows(() => db.exec('update lb.parent set px = 7 where px = 1'), /violates RESTRICT/i);
+			expect(await rows(db, 'select px from main.PA order by px'), 'the re-key rolled back').to.deep.equal([{ px: 1 }, { px: 2 }]);
+			// Re-keying an UNreferenced row is accepted — the probe finds no child.
+			await db.exec('update lb.parent set px = 7 where px = 2');
+			expect(await rows(db, 'select px from main.PA order by px')).to.deep.equal([{ px: 1 }, { px: 7 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('an UPDATE that rewrites the referenced key to the same value does NOT abort (the cast + key-equality short-circuit)', async () => {
+		const db = new Database();
+		try {
+			await deployJoinParent(db, 'on delete restrict on update restrict');
+			await db.exec('insert into la.child values (10, 1)');
+			// Same value: OLD and NEW compare equal, so the key did not move.
+			await db.exec('update lb.parent set px = px where px = 1');
+			// Same value in the WRONG domain: the NEW image is cast to the parent column's
+			// declared type, so `'1'` is compared as the integer 1 rather than as text.
+			await db.exec(`update lb.parent set px = '1' where px = 1`);
+			expect(await rows(db, 'select px, py from lb.parent where px = 1')).to.deep.equal([{ px: 1, py: 1 }]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('a RESTRICT key whose columns no longer line up fails the statement rather than being skipped', async () => {
+		const db = new Database();
+		try {
+			// The child declares a bare `references lb.parent`, so its one column resolves
+			// against the parent's primary key. Re-deploying the parent over a WIDER primary
+			// key leaves the key unenforceable — which must raise, not silently let the
+			// parent write through.
+			await deployJoinParent(db, 'on delete restrict');
+			await db.exec('insert into la.child values (10, 1)');
+			await db.exec('create table PA2 (px integer, pz integer, primary key (px, pz))');
+			await db.exec('insert into main.PA2 values (1, 1), (2, 2)');
+			await db.exec('declare logical schema lb { table parent (px integer, pz integer, py integer null, primary key (px, pz)) } declare lens for lb over main { view parent as select a.px, a.pz, b.py from main.PA2 a join main.PB b on a.px = b.px }');
+			await db.exec('apply schema lb');
+			await expectThrows(() => db.exec('delete from lb.parent where px = 1'), /1 column\(s\) reference the primary key of 'lb\.parent', which has 2 column\(s\)/);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('the foreign_keys pragma gates the seam — off ⇒ deleting a referenced row of a multi-table parent is accepted', async () => {
+		const db = new Database();
+		try {
+			await deployJoinParent(db, 'on delete restrict');
+			await db.exec('insert into la.child values (10, 1)');
+			await db.exec('pragma foreign_keys = false');
+			// No work is built at plan time ⇒ the referenced logical row deletes (orphaning
+			// the child), matching the physical parent-side FK gate and the single-source
+			// lens gate above.
+			await db.exec('delete from lb.parent where px = 1');
+			expect(await rows(db, 'select px from lb.parent order by px')).to.deep.equal([{ px: 2 }]);
 		} finally {
 			await db.close();
 		}

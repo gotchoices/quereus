@@ -1295,9 +1295,15 @@ function buildParentSideUpdateGuard(parentBasisColumns: readonly string[], notEx
  * a lens RESTRICT). Any uncertainty defaults to double-enforce.
  *
  * Gated by the caller on the `foreign_keys` pragma (mirroring the child-side). Returns
- * `[]` for a multi-source / decomposition parent (its `OLD.*` is not one basis row — a
- * documented single-source-spine boundary, decided here via {@link resolveSlotBasisSource}),
- * for a non-referenced parent, and for an un-proved slot.
+ * `[]` for a multi-source / decomposition parent (its `OLD.*` is not one basis row,
+ * decided here via {@link resolveSlotBasisSource}), for a non-referenced parent, and for
+ * an un-proved slot.
+ *
+ * The multi-table-parent `[]` is a **seam split, not a gap**: such a parent's RESTRICT
+ * keys are enforced at the statement-level logical-row seam instead
+ * (`planner/mutation/lens-parent-fk-logical-rows.ts`, docs/lens-constraints.md
+ * § Parent-side actions on a multi-table parent). This collector must stay single-spine
+ * so the two never both fire on one write.
  */
 export function collectLensParentSideForeignKeyConstraints(
 	parentSlot: LensSlot,
