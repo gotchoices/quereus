@@ -334,6 +334,21 @@ describe('Emit: statement round-trips', () => {
 			roundTripStmt("create view v as select a + 1 as b with inverse (a = new.b - 1) from t with defaults (c = 1) with tags (k = 'x')");
 		});
 
+		// A result column's own tags are spelled `with column tags`; the bare `with tags`
+		// at that position stays the enclosing view's (a view's tags persist as rendered
+		// DDL and reparse on reopen, so moving that reading would relocate the stored tags
+		// of existing databases). Both clauses on one statement must land on their own
+		// owners — this case is what pins that split.
+		it('result-column tags and a view-level WITH TAGS land on their own owners', () => {
+			const sql = "create view v as select a as b with inverse (a = new.b) with column tags (unit = 'm') from t with defaults (c = 1) with tags (k = 'x')";
+			roundTripStmt(sql);
+			const stmt = parse(sql) as CreateViewStmt;
+			expect(stmt.tags).to.deep.equal({ k: 'x' });
+			const body = stmt.select;
+			if (body.type !== 'select') throw new Error('Expected select body');
+			expect(firstExprColumn(body).tags).to.deep.equal({ unit: 'm' });
+		});
+
 		it('compound legs', () => {
 			roundTripStmt('select a + 1 as b with inverse (a = new.b - 1) from t union select c + 1 as b with inverse (c = new.b - 1) from u');
 		});

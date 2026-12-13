@@ -547,7 +547,11 @@ export function expressionToIdentityString(expr: AST.Expression): string {
 
 /**
  * Convert a result column (SELECT column list / RETURNING) to string:
- * `*` / `t.*` / `expr [as alias] [with inverse (col = expr, …)]`.
+ * `*` / `t.*` / `expr [as alias] [with inverse (col = expr, …)] [with column tags (k = v, …)]`.
+ *
+ * The two trailing clauses are emitted in this canonical order whatever order they
+ * were authored in (the parser accepts either). An empty tag record renders nothing,
+ * matching every other tag surface.
  */
 function resultColumnToString(col: AST.ResultColumn): string {
 	if (col.type === 'all') {
@@ -558,6 +562,9 @@ function resultColumnToString(col: AST.ResultColumn): string {
 	if (col.inverse && col.inverse.length > 0) {
 		const assignments = col.inverse.map(a => `${quoteIdentifier(a.column)} = ${expressionToString(a.expr)}`);
 		colStr += ` with inverse (${assignments.join(', ')})`;
+	}
+	if (col.tags && Object.keys(col.tags).length > 0) {
+		colStr += ` with column tags ${tagsBodyToString(col.tags)}`;
 	}
 	return colStr;
 }

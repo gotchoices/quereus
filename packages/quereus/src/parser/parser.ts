@@ -909,7 +909,7 @@ export class Parser {
 			// Handle wildcard: * or table.*
 			if (this.match(TokenType.ASTERISK)) {
 				columns.push({ type: 'all' });
-				this.rejectInverseClauseOnStar();
+				this.rejectResultColumnClausesOnStar();
 			}
 			// Handle table.* syntax
 			else if (this.checkIdentifierLike(CONTEXTUAL_KEYWORDS) && this.checkNext(1, TokenType.DOT) &&
@@ -918,7 +918,7 @@ export class Parser {
 				this.advance(); // consume DOT
 				this.advance(); // consume ASTERISK
 				columns.push({ type: 'all', table });
-				this.rejectInverseClauseOnStar();
+				this.rejectResultColumnClausesOnStar();
 			}
 			// Handle regular column expression
 			else {
@@ -947,11 +947,11 @@ export class Parser {
 					alias = this.getIdentifierValue(aliasToken);
 				}
 
-				// Optional trailing `with inverse (col = expr, …)` — authored
-				// write-back expressions (docs/vu-inverses.md § Authored inverses)
-				const inverse = this.parseInverseClause();
+				// Optional trailing result-column clauses — `with inverse (col = expr, …)`
+				// and `with column tags (key = literal, …)`, in either order.
+				const { inverse, tags } = this.parseResultColumnClauses();
 
-				columns.push({ type: 'column', expr, alias, inverse });
+				columns.push({ type: 'column', expr, alias, inverse, tags });
 			}
 		} while (this.match(TokenType.COMMA));
 
@@ -2247,6 +2247,28 @@ export class Parser {
 			&& next.lexeme.toUpperCase() === 'DEFAULTS';
 	}
 
+	/**
+	 * Non-consuming lookahead for a result column's `with column tags` clause —
+	 * `WITH` followed by the contextual `COLUMN` and `TAGS`. Modelled on
+	 * {@link checkWithDefaults}: neither word is in the lexer's `KEYWORDS` map, so
+	 * both arrive as IDENTIFIER lexemes (the unused `TokenType.COLUMN` member is
+	 * never produced). Consuming nothing is what lets {@link columnList} offer the
+	 * clause without any cursor rewind, and leaves a statement- or DDL-level
+	 * `WITH TAGS` / `WITH DEFAULTS` / `WITH SCHEMA` untouched for the outer parser.
+	 */
+	private checkWithColumnTags(): boolean {
+		if (!this.check(TokenType.WITH)) return false;
+		return this.checkIdentifierLexemeAt(1, 'COLUMN') && this.checkIdentifierLexemeAt(2, 'TAGS');
+	}
+
+	/** True iff the token `offset` ahead is an IDENTIFIER spelling `lexeme` (compared case-insensitively). */
+	private checkIdentifierLexemeAt(offset: number, lexeme: string): boolean {
+		const token = this.tokens[this.current + offset];
+		return token !== undefined
+			&& token.type === TokenType.IDENTIFIER
+			&& token.lexeme.toUpperCase() === lexeme;
+	}
+
 	private advance(): Token {
 		if (!this.isAtEnd()) this.current++;
 		const tok = this.previous();
@@ -3016,14 +3038,72 @@ export class Parser {
 	}
 
 	/**
-	 * A `*` / `t.*` result column cannot carry WITH INVERSE (it names no single
-	 * expression to invert). Name the clause in the diagnostic rather than letting
-	 * the leftover WITH garble into a downstream CTE/clause error. A trailing
-	 * `with schema` / `with tags` is untouched — parseInverseClause commits only
-	 * on WITH followed by INVERSE.
+	 * Parse a result column's optional trailing clauses — `with inverse (col = expr, …)`
+	 * (authored write-back expressions, docs/vu-inverses.md § Authored inverses) and
+	 * `with column tags (key = literal, …)` (informational per-column metadata,
+	 * docs/sql-select.md § Result-column tags). Both are optional, may stand on one
+	 * column in **either authored order**, and each may appear at most once; a repeat
+	 * names the clause in the error. Any other `WITH` ends the loop untouched for the
+	 * outer parser — {@link parseInverseClause} rewinds a non-INVERSE `WITH` and
+	 * {@link checkWithColumnTags} consumes nothing — which is what keeps a
+	 * statement-trailing `with schema` / `with defaults` and a DDL-level `with tags`
+	 * parsing as they do today.
+	 *
+	 * NOTE: the tag clause is spelled `with column tags`, not the bare `with tags`,
+	 * because the bare spelling at this position is already taken: on a FROM-less view
+	 * body (`create view v as select 1 as a with tags (…)`) the column list is parsed
+	 * first, so a bare result-column clause would capture the view's own trailing
+	 * clause — and a view's tags are persisted as rendered DDL and reparsed on reopen,
+	 * so that would silently relocate the stored tags of an existing database's views.
+	 * The cost is a generic diagnostic for the wrong spelling: `select a as b with tags
+	 * (u = 'm') from t` reports a leftover-`WITH` error (today, a CTE-list complaint),
+	 * because this parse must leave a bare `with tags` for a possible DDL owner.
+	 * Improving that would mean threading a "this body may take trailing tags" flag
+	 * from five DDL body sites through the select spine and clearing it for nested
+	 * selects; revisit if users report confusion.
 	 */
-	private rejectInverseClauseOnStar(): void {
+	private parseResultColumnClauses(): {
+		inverse?: AST.ResultColumnInverse[];
+		tags?: Record<string, SqlValue>;
+	} {
+		let inverse: AST.ResultColumnInverse[] | undefined;
+		let tags: Record<string, SqlValue> | undefined;
+		for (;;) {
+			const withToken = this.peek();
+			if (this.checkWithColumnTags()) {
+				if (tags !== undefined) {
+					throw this.error(withToken, 'Duplicate WITH COLUMN TAGS clause on a result column.');
+				}
+				this.advance(); // WITH
+				this.advance(); // COLUMN
+				this.advance(); // TAGS
+				tags = this.parseTags();
+				continue;
+			}
+			const parsedInverse = this.parseInverseClause();
+			if (parsedInverse) {
+				if (inverse !== undefined) {
+					throw this.error(withToken, 'Duplicate WITH INVERSE clause on a result column.');
+				}
+				inverse = parsedInverse;
+				continue;
+			}
+			return { inverse, tags };
+		}
+	}
+
+	/**
+	 * A `*` / `t.*` result column names no single output column, so it carries neither
+	 * WITH INVERSE (no single expression to invert) nor WITH COLUMN TAGS (no single
+	 * column to describe). Name the clause in the diagnostic rather than letting the
+	 * leftover WITH garble into a downstream CTE/clause error. A trailing
+	 * `with schema` / `with tags` is untouched — neither check commits to it.
+	 */
+	private rejectResultColumnClausesOnStar(): void {
 		const withToken = this.peek();
+		if (this.checkWithColumnTags()) {
+			throw this.error(withToken, "WITH COLUMN TAGS cannot apply to a '*' result column.");
+		}
 		if (this.parseInverseClause()) {
 			throw this.error(withToken, "WITH INVERSE cannot apply to a '*' result column.");
 		}

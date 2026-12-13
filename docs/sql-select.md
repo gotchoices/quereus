@@ -136,14 +136,14 @@ select [distinct | all] select_expr [, select_expr ...]
 [ with defaults (column = expr [, ...]) ]
 
 select_expr:
-  { * | table.* | expr [ [as] alias ] [ with inverse (column = expr [, ...]) ] }
+  { * | table.* | expr [ [as] alias ] [ with inverse (column = expr [, ...]) ] [ with column tags (key = literal [, ...]) ] }
 ```
 
 **Options:**
 - `with clause`: Common Table Expressions (CTEs) for temporary named result sets
 - `distinct`: Removes duplicate rows from the result set
 - `all`: Includes all rows (default behavior)
-- `select_expr`: Column expressions to be returned; `*` for all columns. A result column may carry a trailing `with inverse (...)` clause — a core-`select` extension supplying authored write-back expressions for updatable-view write-through (see [Result-column inverses](#result-column-inverses-with-inverse) below)
+- `select_expr`: Column expressions to be returned; `*` for all columns. A result column may carry two trailing core-`select` extensions, in either order: `with inverse (...)` supplying authored write-back expressions for updatable-view write-through (see [Result-column inverses](#result-column-inverses-with-inverse) below), and `with column tags (...)` attaching informational metadata to that one output column (see [Result-column tags](#result-column-tags-with-column-tags) below)
 - Output columns follow the written select-list order, with each `*` / `table.*` expanded in place — `select v, * from t` returns `v` followed by every column of `t` (including `v` again, disambiguated), not the star's columns first. This holds for grouped queries too (see [§3.3 GROUP BY Clause](#33-group-by-clause)).
 - `from`: Tables, views, or subqueries to retrieve data from
 - `where`: Filters rows based on a condition
@@ -314,6 +314,36 @@ from people;
 
 See [vu-inverses.md § Authored inverses](vu-inverses.md#authored-inverses-with-inverse)
 for the law treatment (PutGet / GetPut) and the per-shape consumption.
+
+### Result-column tags (WITH COLUMN TAGS)
+
+A result column may carry a trailing `with column tags (key = literal, ...)` clause — **informational metadata describing that one output column**, with the same shape and the same meaning as the `with tags (...)` a table column already carries. It lets a view say in its own body what a computed column holds, so the description cannot drift from the column it describes:
+
+```sql
+create view FenceLayout as
+  select post_spacing with column tags (unit = 'm'),
+         run_length * 3.28084 as run_length_ft with column tags (unit = 'ft')
+  from Fences;
+```
+
+- The engine **never interprets** a tag. A free-form key is carried verbatim. A reserved `quereus.*` key is validated against the registry at the `result-column` site — where **no** reserved key is legal — so a mis-sited reserved key fails loudly instead of sitting silently inert (see [schema-rename-detection.md § Build-time paths](schema-rename-detection.md#reserved-tag-validation-on-the-declarative-path)). Validation is eager and position-independent, but on a view body it fires when the body is first **planned**, not at `create view` — the same laziness the `view-ddl` site has.
+- Because the clause lives on the **core select**, it parses at every relation site — view bodies, CTE bodies, subqueries in `from`, lens bodies, and a DML `returning` list — and is inert everywhere: nothing in the planner reads it.
+- Both result-column clauses may stand on one column, in **either authored order**, each at most once (a repeat is a parse error naming the clause). The emitter renders them in one canonical order, `with inverse` then `with column tags`, whatever order they were written in.
+- `*` and `t.*` **reject** the clause (a star names no single output column), with a diagnostic naming it.
+- An empty list `with column tags ()` is accepted and equivalent to no clause; the emitter omits it, as it does every other empty tag list.
+- The tags live in the body AST and its rendering only. `schema()` / `column_info` / `view_info` do **not** report them as column metadata.
+- A result-column tag rides a schema rename: the rename walkers rewrite a view body in place and the stored text is re-rendered from that AST, so the clause stays on the column it was written on (see [sql-alter-rename.md](sql-alter-rename.md)).
+
+**Why `with column tags` and not the bare `with tags`.** The bare spelling is already taken at that position. A view's own trailing `with tags (...)` is parsed immediately after its body, and when the body has no `from` — `create view v as select 1 as a with tags (p = 't')` — that is the very position a result-column clause would occupy, with the body's column list parsed first. A bare result-column clause would therefore capture the view's own tags. That is not a matter of taste: a view's tags are **persisted as rendered DDL and reparsed when the database is reopened**, so moving the reading would silently relocate the stored view tags of every existing database. Each clause keeps its own spelling, and both may stand on one statement:
+
+```sql
+create view v as select 1 as a with column tags (unit = 'm') with tags (purpose = 'test');
+--                                ^ the column's                ^ the view's
+```
+
+A view-level tag on a `from`-less body is still written exactly where it is written today — trailing, or via `alter view v set tags (...)`. The cost of the split is a poor diagnostic for the wrong spelling: `select a as b with tags (u = 'm') from t` reports a confusing leftover-`WITH` error, because the result-column parse must leave a bare `with tags` for a possible DDL owner.
+
+> **NOTE (accepted tradeoff):** a result-column tag is part of the body text, so editing one changes a view's rendered body and a materialized view's `bodyHash` — the declarative differ then recreates the view / rebuilds the materialized view. That is the price of the body being the view's single source of truth; a named table constraint avoids it only because it has a separate `set tags` diff channel, and a result-column tag has none by design. Revisit if materialized-view rebuilds on tag-only edits become a real cost.
 
 ### Insert defaults (WITH DEFAULTS)
 

@@ -61,7 +61,13 @@ export type TagSite =
 	| 'physical-table'      // tags on a physical (basis / declared) TableSchema
 	| 'physical-column'     // tags on a physical declared column (differ)
 	| 'physical-index'      // tags on a physical declared index (differ)
-	| 'physical-constraint';// tags on a physical declared named constraint (differ)
+	| 'physical-constraint' // tags on a physical declared named constraint (differ)
+	// A select result column's `with column tags (…)` position — informational
+	// metadata on one projected output column, authored in the body itself
+	// (docs/sql-select.md § Result-column tags). No ReservedTagSpec is sited here,
+	// so every `quereus.*` key on a result column is a loud mis-site error while a
+	// free-form key passes untouched.
+	| 'result-column';
 
 /** Closed value set for `quereus.lens.decomp.role.<id>` (docs/lens-default-mapper.md). */
 export const DECOMP_ROLE_VALUES = ['primary-storage', 'auxiliary-access'] as const;
@@ -714,7 +720,14 @@ function siteLabel(site: TagSite): string {
 		case 'physical-column': return 'a physical column';
 		case 'physical-index': return 'a physical index';
 		case 'physical-constraint': return 'a physical constraint';
+		case 'result-column': return 'a select result column';
 	}
+	// A TagSite added without a label here used to render `undefined` into a
+	// user-facing message — the switch is exhaustive but `noImplicitReturns` is off
+	// repo-wide, so nothing caught the omission. Narrowing to `never` turns it into a
+	// compile error while keeping this module's "never throws" guarantee.
+	const unlabelled: never = site;
+	return String(unlabelled);
 }
 
 /** Render a tag key/value for a message: quote strings, stringify the rest. */

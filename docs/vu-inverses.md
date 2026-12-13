@@ -31,6 +31,9 @@ The invertibility registry composes inverses it can *infer* (`±k`, identity, pa
 
 ```
 result_column := expr [ as alias ] [ with inverse ( column = expr { , column = expr } ) ]
+                                   [ with column tags ( key = literal { , key = literal } ) ]
+                 -- the two trailing clauses may stand together, in either order;
+                 -- `with column tags` is informational (docs/sql-select.md)
 ```
 
 ```sql

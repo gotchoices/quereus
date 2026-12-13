@@ -2402,3 +2402,23 @@ insert into qq_c67 values (4, -1);
 drop assertion qa_c67;
 drop table qq_c67;
 drop table w_c67;
+
+-- ===================================
+-- 68. A result column's `with column tags` survives the body rewrite
+-- ===================================
+-- The rename walkers mutate a view's body AST in place and the stored text is
+-- re-rendered from that AST, so a result column object — its tags included — is
+-- never rebuilt. Assert AFTER the rename: at create time `sql` still holds the
+-- authored text, while the rename is what re-renders it. A future rewrite that
+-- rebuilt the column field-by-field would drop the clause silently.
+
+create table t_c68 (id integer primary key, a integer);
+create view v_c68 as select a with column tags (unit = 'm') from t_c68;
+
+alter table t_c68 rename column a to b;
+
+select sql from schema() where type = 'view' and name = 'v_c68';
+→ [{"sql":"select b with column tags (unit = 'm') from t_c68"}]
+
+drop view v_c68;
+drop table t_c68;

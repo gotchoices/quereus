@@ -12,6 +12,8 @@ import { type RelationalPlanNode } from '../nodes/plan-node.js';
 import type { Scope } from '../scopes/scope.js';
 import { CapabilityDetectors } from '../framework/characteristics.js';
 import { validateAuthoredInverses, resultColumnOutputName } from '../analysis/authored-inverse.js';
+import { validateReservedTags } from '../../schema/reserved-tags.js';
+import { raiseReservedTagDiagnostics } from '../../schema/reserved-tags-policy.js';
 
 /**
  * Checks if an expression contains aggregate functions
@@ -133,6 +135,26 @@ function collectInnerAggregates(
 }
 
 /**
+ * Eager reserved-key validation of every result column's `with column tags (…)`
+ * clause, at the `result-column` tag site. No reserved-tag spec is sited there,
+ * so a `quereus.*` key here always fails loudly and a free-form key always
+ * passes — which is the point: the repo's invariant is that *every* tag-authoring
+ * surface validates the reserved namespace so a typo cannot be silently inert
+ * (docs/schema-rename-detection.md § Build-time paths). On a view body this fires
+ * when the body is first planned rather than at `create view`, the same laziness
+ * the `view-ddl` site already documents.
+ */
+function validateResultColumnTags(columns: readonly AST.ResultColumn[]): void {
+	for (const column of columns) {
+		if (column.type !== 'column' || !column.tags) continue;
+		raiseReservedTagDiagnostics(validateReservedTags(column.tags, 'result-column'), {
+			messagePrefix: `result column '${resultColumnOutputName(column)}': `,
+			loc: { line: column.expr.loc?.start.line, column: column.expr.loc?.start.column },
+		});
+	}
+}
+
+/**
  * Analyzes SELECT columns and categorizes them into different types.
  *
  * `source` is the select's planned FROM relation (post-WHERE) — the namespace
@@ -166,6 +188,7 @@ export function analyzeSelectColumns(
 	// Eager, position-independent validation of any `with inverse` clauses; the
 	// returned per-column metadata rides the Projection into the lineage walk.
 	const authoredInverses = validateAuthoredInverses(columns, source);
+	validateResultColumnTags(columns);
 
 	for (const column of columns) {
 		if (column.type === 'all') {

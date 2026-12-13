@@ -19,6 +19,7 @@ import { parse } from '../src/parser/index.js';
 import { astToString } from '../src/emit/ast-stringify.js';
 import { ConflictResolution } from '../src/common/constants.js';
 import type * as AST from '../src/parser/ast.js';
+import type { SqlValue } from '../src/common/types.js';
 import { assertAstEquivalent, astEquivalent } from './emit-roundtrip-comparator.js';
 import { safeJsonStringify } from '../src/util/serialization.js';
 import type { RowOp } from '../src/common/types.js';
@@ -153,6 +154,23 @@ const inverseClauseArb: fc.Arbitrary<AST.ResultColumnInverse[]> = fc.uniqueArray
 	fc.tuple(identArb, fc.oneof(simpleExprArb, newQualifiedRefArb))
 		.map(([column, expr]): AST.ResultColumnInverse => ({ column, expr })),
 	{ minLength: 1, maxLength: 3, selector: a => a.column },
+);
+
+/**
+ * `with column tags (key = literal, …)` record on an expression result column
+ * (`ResultColumnExpr.tags`) — 1–2 distinct keys (an empty record is absent to the
+ * emitter, so it is not a round-trip subject) over the SqlValue shapes
+ * `parseTagValue` accepts and `tagValueToString` renders.
+ */
+const columnTagsArb: fc.Arbitrary<Record<string, SqlValue>> = fc.dictionary(
+	identArb,
+	fc.oneof(
+		fc.stringMatching(/^[a-zA-Z0-9 _.,!?-]{0,20}$/),
+		fc.integer({ min: 0, max: 1_000_000 }),
+		fc.boolean(),
+		fc.constant(null),
+	),
+	{ minKeys: 1, maxKeys: 2 },
 );
 
 /**
@@ -419,12 +437,14 @@ const simpleSelectArb: fc.Arbitrary<AST.SelectStmt> = fc.tuple(
 }));
 
 /**
- * `select <col> [as alias] [with inverse (…)], … from t` — drives
- * `ResultColumnExpr.inverse` directly across 1–3 result columns, each
- * independently aliased and/or carrying the clause, so alias⨯inverse
- * coexistence and the comma boundary between a clause and the next result
- * column are probed structurally (the net for stealth field-drops in
- * `resultColumnToString`).
+ * `select <col> [as alias] [with inverse (…)] [with column tags (…)], … from t` —
+ * drives `ResultColumnExpr.inverse` and `.tags` directly across 1–3 result
+ * columns, each independently aliased and/or carrying either clause, so
+ * alias⨯inverse⨯tags coexistence and the comma boundary between a clause and the
+ * next result column are probed structurally (the net for stealth field-drops in
+ * `resultColumnToString`). The emitter has one canonical clause order, so the
+ * arbitrary does not model the authored order — that is pinned by a named case in
+ * `emit-roundtrip.spec.ts`.
  */
 const selectWithInverseArb: fc.Arbitrary<AST.SelectStmt> = fc.tuple(
 	fc.array(
@@ -432,17 +452,19 @@ const selectWithInverseArb: fc.Arbitrary<AST.SelectStmt> = fc.tuple(
 			identArb,
 			fc.option(identArb, { nil: undefined }),
 			fc.option(inverseClauseArb, { nil: undefined }),
+			fc.option(columnTagsArb, { nil: undefined }),
 		),
 		{ minLength: 1, maxLength: 3 },
 	),
 	identArb,
 ).map(([cols, table]): AST.SelectStmt => ({
 	type: 'select',
-	columns: cols.map(([name, alias, inverse]): AST.ResultColumn => ({
+	columns: cols.map(([name, alias, inverse, tags]): AST.ResultColumn => ({
 		type: 'column',
 		expr: { type: 'column', name },
 		...(alias ? { alias } : {}),
 		...(inverse ? { inverse } : {}),
+		...(tags ? { tags } : {}),
 	})),
 	from: [{ type: 'table', table: { type: 'identifier', name: table } }],
 }));
@@ -1234,7 +1256,7 @@ describe('AST round-trip property: QueryExpr at every accepting site', () => {
 		fc.assert(fc.property(cteSelectArb, checkRoundTrip), { numRuns: 100 });
 	});
 
-	it('ResultColumnExpr.inverse (alias ⨯ clause ⨯ multi-column) round-trips structurally', () => {
+	it('ResultColumnExpr.inverse ⨯ .tags (alias ⨯ clauses ⨯ multi-column) round-trips structurally', () => {
 		fc.assert(fc.property(selectWithInverseArb, checkRoundTrip), { numRuns: 200 });
 	});
 });

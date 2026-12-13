@@ -603,6 +603,17 @@ export type ResultColumnExpr = {
 	alias?: string,
 	/** Optional `with inverse (col = expr, …)` clause — authored write-back expressions for view write-through. */
 	inverse?: ReadonlyArray<ResultColumnInverse>,
+	/**
+	 * Optional `with column tags (key = literal, …)` clause — informational metadata
+	 * describing this one output column. Same shape and same meaning as
+	 * {@link ColumnDef.tags}: the engine never interprets a free-form key, and a
+	 * `quereus.*` key is validated (and, since no reserved spec is sited here,
+	 * rejected) at the `result-column` tag site. Spelled `with column tags` rather
+	 * than the bare `with tags` because at this position the bare form is already the
+	 * enclosing view's own trailing clause — see docs/sql-select.md
+	 * § Result-column tags.
+	 */
+	tags?: Record<string, SqlValue>,
 }
 
 // Result column in SELECT

@@ -361,7 +361,7 @@ function composeColumns(
 			else for (const ic of innerColumns) out.push({ type: 'column', expr: cloneExpr(ic.expr), alias: ic.name });
 			continue;
 		}
-		out.push({ type: 'column', expr: sub(rc.expr), alias: rc.alias ?? inferredName(rc.expr), inverse: cloneInverse(rc.inverse) });
+		out.push({ type: 'column', expr: sub(rc.expr), alias: rc.alias ?? inferredName(rc.expr), inverse: cloneInverse(rc.inverse), tags: cloneTags(rc.tags) });
 	}
 	return out;
 }
@@ -406,10 +406,10 @@ function cloneTableFrom(from: AST.FromClause[] | undefined): AST.FromClause[] {
 }
 
 /** Structural clone of one projection column (used for the passthrough star case). The
- *  `with inverse` clause is deep-cloned too, severing all sharing with the source AST — the
+ *  `with inverse` and `with column tags` clauses are cloned too, severing all sharing with the source AST — the
  *  invariant the scope-transform clones uphold (in-place rewriters mutate the produced tree). */
 function cloneResultColumn(rc: AST.ResultColumn): AST.ResultColumn {
-	return rc.type === 'all' ? { ...rc } : { ...rc, expr: cloneExpr(rc.expr), inverse: cloneInverse(rc.inverse) };
+	return rc.type === 'all' ? { ...rc } : { ...rc, expr: cloneExpr(rc.expr), inverse: cloneInverse(rc.inverse), tags: cloneTags(rc.tags) };
 }
 
 /** Deep-clone a result column's `with inverse (col = expr, …)` list, severing expr sharing. */
@@ -417,6 +417,11 @@ function cloneInverse(
 	inverse: ReadonlyArray<AST.ResultColumnInverse> | undefined,
 ): AST.ResultColumnInverse[] | undefined {
 	return inverse?.map(a => ({ ...a, expr: cloneExpr(a.expr) }));
+}
+
+/** Clone a result column's `with column tags (…)` record — the values are literals, so one level severs all sharing. */
+function cloneTags(tags: AST.ResultColumnExpr['tags']): AST.ResultColumnExpr['tags'] {
+	return tags && { ...tags };
 }
 
 /**

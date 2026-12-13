@@ -161,6 +161,7 @@ describe('traverseAst', () => {
 				expr: { descend: 'select sentinel() as x' },
 				alias: names,
 				inverse: { descend: 'select a + 1 as b with inverse (a = sentinel()) from t' },
+				tags,
 			}),
 			ResultColumnInverse: ledger<AST.ResultColumnInverse>({
 				column: names,

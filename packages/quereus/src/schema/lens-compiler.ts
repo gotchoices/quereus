@@ -1463,11 +1463,16 @@ function compileOverrideBody(
 	};
 
 	// Coverage map: lowercased output-column name -> the expression producing it,
-	// plus the override column's `with inverse` clause when authored — carried per
-	// covered column into the composed body so the write path consumes it there
-	// (docs/vu-inverses.md § Authored inverses; a gap-filled column never
-	// has one).
-	const coverage = new Map<string, { expr: AST.Expression; inverse?: ReadonlyArray<AST.ResultColumnInverse> }>();
+	// plus the override column's `with inverse` and `with column tags` clauses when
+	// authored — carried per covered column into the composed body so the write path
+	// consumes the inverse there (docs/vu-inverses.md § Authored inverses) and the
+	// tags survive into what a deployed lens stores and renders back
+	// (docs/sql-select.md § Result-column tags). A gap-filled column has neither.
+	const coverage = new Map<string, {
+		expr: AST.Expression;
+		inverse?: ReadonlyArray<AST.ResultColumnInverse>;
+		tags?: AST.ResultColumnExpr['tags'];
+	}>();
 	let hasStar = false;
 	let starTable: string | undefined;
 	for (const col of select.columns) {
@@ -1486,7 +1491,7 @@ function compileOverrideBody(
 				StatusCode.ERROR,
 			);
 		}
-		coverage.set(outName.toLowerCase(), { expr: col.expr, inverse: col.inverse });
+		coverage.set(outName.toLowerCase(), { expr: col.expr, inverse: col.inverse, tags: col.tags });
 	}
 
 	// `*` covers every FROM-source column not already explicitly covered.
@@ -1507,7 +1512,7 @@ function compileOverrideBody(
 		const key = col.name.toLowerCase();
 		const covered = coverage.get(key);
 		if (covered !== undefined) {
-			composed.push({ type: 'column', expr: covered.expr, alias: col.name, inverse: covered.inverse });
+			composed.push({ type: 'column', expr: covered.expr, alias: col.name, inverse: covered.inverse, tags: covered.tags });
 			provenance.push({ logicalColumn: col.name, source: 'override' });
 		} else {
 			// Advertisement-driven gap-fill (richer than name-match): resolve the
