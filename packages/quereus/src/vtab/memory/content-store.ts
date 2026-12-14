@@ -13,6 +13,7 @@
  */
 
 import { ContentUnavailableError, MisuseError, QuereusError, throwIfAborted } from '../../common/errors.js';
+import { createLogger } from '../../common/logger.js';
 import { StatusCode } from '../../common/types.js';
 import { toBase64Url } from '../../util/hash.js';
 import { Sha256, sha256 } from '../../util/sha256.js';
@@ -29,6 +30,8 @@ import {
 import type { Layer } from './layer/interface.js';
 import type { ScanPlan } from './layer/scan-plan.js';
 import { scanLayer } from './layer/scan-layer.js';
+
+const log = createLogger('vtab:memory:content-store');
 
 /**
  * The prefix every reference of this store carries. It is this store's own: a reference from
@@ -138,6 +141,19 @@ class BlockWriter {
 	}
 }
 
+/**
+ * Closes a failed `put`'s source. A `return()` that rejects is logged rather than rethrown: [P5]
+ * makes the source's own failure — or the abort that stopped it — what the caller must see, and
+ * rethrowing from here would replace it with the secondary one.
+ */
+async function releaseSource(iterator: AsyncIterator<Uint8Array>): Promise<void> {
+	try {
+		await iterator.return?.();
+	} catch (closeError) {
+		log('releasing the source of a failed put threw: %O', closeError);
+	}
+}
+
 function requirePositiveInteger(value: number | undefined, field: string): void {
 	if (value === undefined) return;
 	if (!Number.isSafeInteger(value) || value <= 0) {
@@ -205,7 +221,7 @@ export class MemoryContentStore implements ContentStore {
 		} catch (e) {
 			// [P5]: release the source and record nothing, so nothing is readable under any
 			// reference — the entry below is the only thing that makes content readable.
-			await iterator.return?.();
+			await releaseSource(iterator);
 			throw e;
 		}
 
@@ -338,7 +354,10 @@ export class MemoryContentStore implements ContentStore {
 	 * committed state for every table at once and takes no lock. If it awaited between two
 	 * tables, a coordinated commit of `insert into B … ; delete from A` could publish A's delete
 	 * and not yet B's insert in the gap, and content a committed row still held would be
-	 * reclaimed.
+	 * reclaimed. The synchronous return types are what hold that: making this method `async`
+	 * breaks `live.has` at its caller, and making {@link sweep} `async` leaves a floating promise
+	 * in `void`-returning {@link sweepIfDue}, which `@typescript-eslint/no-floating-promises`
+	 * refuses.
 	 *
 	 * NOTE: O(committed rows × reference columns), and it runs to completion without yielding.
 	 * If a memory table with a reference column ever grows large enough for a sweep to show up

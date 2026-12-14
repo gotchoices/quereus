@@ -1,16 +1,18 @@
 /**
  * The memory module's content store (`src/vtab/memory/content-store.ts`).
  *
- * The conformance suite IS the contract, so most of the checking here is one call. The four
- * tests beside it cover what the suite cannot reach: that the module nobody configured has a
- * store at all, that only COMMITTED rows keep content alive ([L3], which the suite's
- * `addReference` hook is defined as a commit and so cannot test), and that the live set is a
- * union over every table of the module instance.
+ * The conformance suite IS the contract, so most of the checking here is one call. The tests
+ * beside it cover what the suite cannot reach: that the module nobody configured has a store at
+ * all, that only COMMITTED rows keep content alive ([L3], which the suite's `addReference` hook
+ * is defined as a commit and so cannot test), that the live set is a union over every table of
+ * the module instance, and the one option with state behind it — `maxTotalBytes`, whose budget
+ * only comes back if a sweep returns it.
  */
 
 import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
-import { ContentUnavailableError } from '../../src/common/errors.js';
+import { ContentUnavailableError, type QuereusError } from '../../src/common/errors.js';
+import { StatusCode } from '../../src/common/types.js';
 import { MemoryTableModule } from '../../src/vtab/memory/module.js';
 import { memoryContentReference, type MemoryContentStore } from '../../src/vtab/memory/content-store.js';
 import { runContentStoreConformance, type ContentStoreUnderTest } from '../../src/vtab/test-support/content-store-conformance.js';
@@ -163,6 +165,9 @@ describe('the memory module\'s content store', () => {
 			const content = bytesOfLength(5000);
 			const { ref, size } = await store.put(wholeContent(content));
 			expect(size).to.equal(content.length);
+			// The exported helper is a host's way to name content before putting it, so it has to
+			// derive what `put` derives; nothing else checks the two agree.
+			expect(ref).to.equal(memoryContentReference(content));
 			await db.exec('insert into Attachment (Id, Name, Content) values (?, ?, ?)', [1, 'photo.jpg', ref]);
 
 			const row = await db.get('select Content from Attachment where Id = ?', [1]);
@@ -171,6 +176,29 @@ describe('the memory module\'s content store', () => {
 			const chunks: number[] = [];
 			for await (const chunk of store.read(String(row!.Content))) chunks.push(...chunk);
 			expect(chunks).to.deep.equal(Array.from(content));
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('passes on a source failure even when releasing the source fails too', async () => {
+		const db = new Database();
+		const module = new MemoryTableModule(undefined, { holdingPeriodMs: HOLDING_PERIOD_MS, now: () => 1_000_000 });
+		db.registerModule(MODULE_NAME, module);
+		try {
+			await db.exec(`create table Held (Content contentref primary key) using ${MODULE_NAME}`);
+			const store = module.getContentStore(db, 'main', 'Held')!;
+			// [P5] is about what the caller sees: the source's own failure, not the secondary one
+			// from closing it. An async generator can reject from `return()` — a `finally` that
+			// throws is enough — so the two really can arrive together.
+			const source: AsyncIterable<Uint8Array> = {
+				[Symbol.asyncIterator]: () => ({
+					next: () => Promise.reject(new Error('the source failed')),
+					return: () => Promise.reject(new Error('closing the source failed')),
+				}),
+			};
+			const err = await store.put(source).then(() => undefined, (e: unknown) => e as Error);
+			expect(err?.message).to.equal('the source failed');
 		} finally {
 			await db.close();
 		}
@@ -195,6 +223,38 @@ describe('the memory module\'s content store', () => {
 			expireHolding();
 			await store.reclaim();
 			await expectStillHeld(store, committed.ref, content, 'of content a committed row references');
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('refuses a put past maxTotalBytes, and accepts one once a sweep has made room', async () => {
+		let clock = 1_000_000;
+		const db = new Database();
+		const module = new MemoryTableModule(undefined, {
+			holdingPeriodMs: HOLDING_PERIOD_MS,
+			now: () => clock,
+			maxTotalBytes: 4000,
+		});
+		db.registerModule(MODULE_NAME, module);
+		try {
+			await db.exec(`create table Held (Content contentref primary key) using ${MODULE_NAME}`);
+			const store = module.getContentStore(db, 'main', 'Held')!;
+
+			const first = await store.put(wholeContent(bytesOfLength(3000)));
+			const err = await store.put(wholeContent(bytesOfLength(3000, 1))).then(
+				() => undefined,
+				(e: unknown) => e as QuereusError,
+			);
+			expect(err?.code, 'a put past the limit').to.equal(StatusCode.FULL);
+
+			// The limit is charged against what the store still HOLDS, so reclaiming the first
+			// content has to give the budget back — the one thing `totalBytes` is for.
+			clock += HOLDING_PERIOD_MS + 1;
+			await store.reclaim();
+			await expectReclaimed(store, first.ref, 'of the content that filled the store');
+			const second = await store.put(wholeContent(bytesOfLength(3000, 1)));
+			expect((await store.stat(second.ref)).locality).to.equal('here');
 		} finally {
 			await db.close();
 		}
