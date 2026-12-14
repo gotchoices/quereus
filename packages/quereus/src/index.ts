@@ -410,6 +410,10 @@ export { logicalTypeCanHoldText, pkKeyCollationName } from './planner/analysis/c
 // reorder-equal JSON values ({a:1,b:2} vs {b:2,a:1}) encode to identical bytes.
 export { canonicalJsonString } from './util/json-canonical.js';
 
+// Content hashing — SHA-256 with no platform dependency, so a module built outside this
+// repository derives content references the same way the in-tree stores do.
+export { Sha256, sha256 } from './util/sha256.js';
+
 // Plugin helper for static loading (React Native, etc.)
 export { registerPlugin } from './util/plugin-helper.js';
 export type { PluginFunction } from './util/plugin-helper.js';
