@@ -256,7 +256,7 @@ console.log(random.random_bytes instanceof Uint8Array); // true
 
 > **Stability: Experimental** — see [Stability Tiers](stability.md#tiers).
 
-A `blob` column holds its bytes inside the row, so every read or write of that row loads the whole value. For content too large to hold in memory, or that should be fetched on demand, use a **reference column** instead: the row holds a short text reference, and the table's storage module keeps the bytes outside the row in a content store. This needs a storage module that provides one — no built-in module does today — and a column declared with that module's reference type. Declaring such a column on a table whose module has no content store is refused: `create table`, `add column`, `alter column … set data type` and `drop maintained` each report that the module keeps no content for the references the column would hold.
+A `blob` column holds its bytes inside the row, so every read or write of that row loads the whole value. For content too large to hold in memory, or that should be fetched on demand, use a **reference column** instead: the row holds a short text reference, and the table's storage module keeps the bytes outside the row in a content store. The built-in memory module provides one, so the code below works on a plain `Database`; a persistent or replicated table needs a storage module that provides one too. Declaring such a column on a table whose module has no content store is refused: `create table`, `add column`, `alter column … set data type` and `drop maintained` each report that the module keeps no content for the references the column would hold.
 
 ```typescript
 const store = db.getTable(undefined, 'Attachment')!.getContentStore()!;
@@ -267,7 +267,7 @@ const row = await db.get('select Content from Attachment where Id = ?', [id]);
 for await (const bytes of store.read(row.Content, { offset: 0, length: 65536 })) { /* … */ }
 ```
 
-The bytes are stored before the statement that references them, and the reference stays live for as long as a committed row holds it. See [Content References and Content Stores](module-content-store.md) for the whole contract.
+The bytes are stored before the statement that references them, and the reference stays live for as long as a committed row holds it. On the memory module the store is shared by every table of the module instance and the content is gone with the process — see [Content References and Content Stores](module-content-store.md) for that store and for the whole contract.
 
 ## Working with Large Integers
 

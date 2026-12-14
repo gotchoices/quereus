@@ -38,6 +38,10 @@ export { VirtualTable } from './vtab/table.js';
 export type { UpdateArgs } from './vtab/table.js';
 export type { VirtualTableConnection } from './vtab/connection.js';
 export { MemoryTableModule } from './vtab/memory/module.js';
+// The memory module's own content store: how to configure it, and how to derive the reference
+// it would give some bytes (docs/module-content-store.md § The memory module's store).
+export { memoryContentReference } from './vtab/memory/content-store.js';
+export type { MemoryContentStore, MemoryContentStoreOptions } from './vtab/memory/content-store.js';
 export type { IndexInfo, IndexConstraint, IndexConstraintUsage, IndexOrderBy } from './vtab/index-info.js';
 export { IndexScanFlags } from './vtab/index-info.js';
 export type { FilterInfo } from './vtab/filter-info.js';

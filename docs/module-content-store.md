@@ -137,7 +137,7 @@ A table a user declares, and can write to, may have a column of a reference type
 
 ```
 Cannot create table 'Attachment': column 'Content' of table 'main.Attachment' has type 'contentref',
-which references content kept outside the row, and module 'memory' provides no content store
+which references content kept outside the row, and module 'store' provides no content store
 ```
 
 Four statements are checked, each before it changes anything, so a refusal leaves no storage behind and no column half-altered: `create table`, `alter table … add column`, `alter table … alter column … set data type` (the new type is what is checked, so retyping *away* from a reference type always passes), and `alter table … drop maintained`. Each raises `StatusCode.UNSUPPORTED`, the code the engine already uses when a module lacks an optional ability. The remedy is a module with a store, or a different column type.
@@ -234,6 +234,18 @@ Beyond `store`, every field of the object `createStore` returns is optional, and
 | [T1] | `transaction: a rollback does not undo a put` (`transaction`), as far as one open transaction goes. |
 | [U1] | `stat: reference not held`, `read: reference not held` (`unheldReference`). That a module accepts such a reference **in a row** is not checked: that is a property of the module's tables, not of the store. |
 
+## The memory module's store
+
+The memory module (`src/vtab/memory/content-store.ts`) provides a store, so a reference column can be declared, stored to and read back on a plain `Database` with no plugin loaded. **It is for tests and small in-memory use**: the content sits in JavaScript memory and is gone with the process.
+
+**One store per module instance.** `getContentStore` answers the same object for every table the instance holds, and `undefined` for a name it does not hold, so all of an instance's tables share one heap of content. `insert into B select Content from A` therefore copies no bytes between two of its tables, and content stays live while a committed row of *any* of them holds the reference. Each `Database` constructs its own instance, so by default a store is per database; a second `MemoryTableModule` is a second, separate store.
+
+**References are `mem1-` followed by 43 characters** — the content's SHA-256 digest in unpadded base64url (`util/sha256.ts`, `util/hash.ts`). A pure function of the bytes, so [P4] holds by construction and a repeated `put` of the same content stores nothing new. The prefix is this store's own: a reference from another store is refused as malformed rather than reported as content this machine does not hold. **Columns are declared `contentref`**, the engine's built-in type; this store registers none of its own, so one schema runs against a plugin's store in production and the memory store in a test.
+
+**The holding period is ten minutes** by default, and configurable along with the clock it is measured against, the block size and a byte limit (`MemoryContentStoreOptions`). A reclamation sweep runs at the start of a `put` when one is due, and whenever a host calls the store's own `reclaim()` — **never on a timer**, which would keep a Node process alive and behave differently on each platform. A sweep asks which references are live by scanning the committed rows of the instance's tables, so a rollback, a rolled-back savepoint, a `drop table` and an `alter` that adds a reference column are all correct with no code of their own. Two consequences: content no committed row references is reclaimed within *two* holding periods of its `put` rather than exactly one, which is what [L2] allows; and a process that stores content once, never stores again and never calls `reclaim()` keeps it until it exits.
+
+**No integrity check and no restart.** Bytes in JavaScript memory cannot change but for a bug, and verifying on read would mean re-hashing the whole content every time, so there is no `ContentCorruptError` here and no `damage` hook; nothing survives the process, so there is no `reopen` hook either. The conformance run skips exactly `read: damaged content` and `read: after a restart` for those two reasons, and passes every other case.
+
 ## The holding period
 
 The holding period is the longest a host may take between a `put` resolving and the commit of the row that holds the reference. A store counts only committed rows [L3], so a transaction that stays open longer than the period may have its content reclaimed before the row commits. The commit still succeeds — the engine does not check — and the reference then reads as not on this machine, like any reference whose content this machine lacks [U1]. A host that needs longer calls `put` again before committing, which starts the period again [P6] and stores nothing new [P4]. A module should state a holding period comfortably longer than its longest expected transaction.
@@ -258,7 +270,10 @@ So the host asks the **store of the stored table the reference was written to**,
 
 ## Current limitations
 
-- **No built-in module provides a store.** The capability exists for storage modules outside this repository to implement; neither the memory module nor `@quereus/store` does today.
+- **Only the memory module provides a store** (see the section above). `@quereus/store` does not: a persistent table keeps a reference column's value inline in its row JSON like any other text, so content put to the memory store is not persisted with the row that names it.
+- **Nothing sends references separately on the wire.** Sync replicates the reference text as an ordinary column value and never fetches the content behind it, so a peer receiving such a row holds a reference whose content is not on its machine [U1].
+- **No two stores share a reference format**, so a reference means nothing outside the store it came from — the `mem1-` prefix above is deliberately the memory store's own.
+- **The surface stays Experimental** ([stability.md](stability.md#tiers)). Beta asks for a surface that is complete, tested and used in earnest; there is one in-tree store, no persistent one, nothing on the wire, and no real use yet.
 - **The engine names a standard reference type but fixes no reference format.** `contentref` makes a schema portable; the bytes behind a reference stay each store's own, so a reference from one module's store means nothing to another's, and the standard type's `validate` cannot refuse text that is not a reference — a read does ([S3], [D2]).
 - **There are no SQL functions over references** — no `content_size(ref)` or `content_locality(ref)`. A host calls `stat`. See *Rejected alternatives*.
 

@@ -8,6 +8,7 @@ import type { VirtualTableModule, SchemaChangeInfo, IssuerRowSources } from '../
 import { columnNeverNullOnRead } from '../capabilities.js';
 import { MemoryTableManager } from './layer/manager.js';
 import type { BackingHost, BackingScanRequest, MaintenanceOp, BackingRowChange } from '../backing-host.js';
+import { MemoryContentStore, type MemoryContentStoreOptions } from './content-store.js';
 import type { VirtualTableConnection } from '../connection.js';
 import { MemoryVirtualTableConnection } from './connection.js';
 import type { MemoryTableConnection } from './layer/connection.js';
@@ -514,7 +515,13 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	 */
 	private readonly catalogSubscriptions = new WeakSet<Database>();
 
-	constructor(eventEmitter?: VTableEventEmitter) {
+	/** Created on the first {@link getContentStore} call, so an instance nobody asks allocates nothing. */
+	private contentStore?: MemoryContentStore;
+
+	constructor(
+		eventEmitter?: VTableEventEmitter,
+		private readonly contentStoreOptions?: MemoryContentStoreOptions,
+	) {
 		this.eventEmitter = eventEmitter;
 	}
 
@@ -632,6 +639,31 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	getBackingHost(_db: Database, schemaName: string, tableName: string): BackingHost | undefined {
 		const manager = this.tables.get(`${schemaName}.${tableName}`.toLowerCase());
 		return manager ? new MemoryBackingHost(manager) : undefined;
+	}
+
+	/**
+	 * Content-store capability (see `vtab/content-store.ts`): the store that keeps this table's
+	 * referenced content outside its rows, or undefined when the table is unknown to this module.
+	 *
+	 * **The same store object for every table the instance holds.** All of an instance's tables
+	 * share one heap of content, which is what the contract's "the store belongs to the table"
+	 * rule is really about — two tables on two networks have two stores, two tables in one
+	 * process do not. Three consequences, all of them wanted: `insert into B select Content from
+	 * A` copies no bytes between two tables of the instance; content stays live while a committed
+	 * row of ANY of them holds its reference; and a second `MemoryTableModule` is a second,
+	 * separate store, which is what keeps an isolation wrapper's private overlay module out of
+	 * the picture — its uncommitted rows live in its own instance's tables and can never keep
+	 * this instance's content alive.
+	 *
+	 * Each `Database` constructs its own instance (`core/database.ts`), so by default a store is
+	 * per database. A host that registers one instance with two databases gets one store across
+	 * both; since {@link tables} is keyed by `<schema>.<table>` alone, those databases already
+	 * share table identity, so that introduces nothing new.
+	 */
+	getContentStore(_db: Database, schemaName: string, tableName: string): MemoryContentStore | undefined {
+		if (!this.tables.has(`${schemaName}.${tableName}`.toLowerCase())) return undefined;
+		this.contentStore ??= new MemoryContentStore(this.contentStoreOptions, () => this.tables.values());
+		return this.contentStore;
 	}
 
 	/**
