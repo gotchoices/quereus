@@ -88,3 +88,49 @@ export function captureKeyEquality(left: AST.Expression, right: AST.Expression, 
 	};
 	return { type: 'binary', operator: 'OR', left: eq, right: bothNull };
 }
+
+/**
+ * The complement of {@link captureKeyEquality} for two spellings of one key value — "these
+ * two are DISTINCT", with NULL treated as an ordinary self-equal value, so the pair of
+ * predicates partitions every row:
+ *
+ * ```
+ * left <> right                                   -- key column never NULL on read
+ * (left is not null and right is not null and left <> right)
+ *   or (left is null and right is not null)
+ *   or (left is not null and right is null)       -- key column can hold NULL
+ * ```
+ *
+ * The three-term disjunction is written out rather than negating the equality because
+ * neither shorter spelling exists here:
+ *  - `not (left = right or (left is null and right is null))` yields UNKNOWN — and so
+ *    **drops** the row — when exactly one side is NULL, which is precisely the case that
+ *    must land in the distinct partition;
+ *  - the parser accepts only `IS [NOT] NULL/TRUE/FALSE`, not a general `a IS b`
+ *    (`isPredicate` in `parser/parser.ts` backtracks on anything else), so there is no
+ *    `a is not b` to emit.
+ *
+ * Same nullability gate as the sibling, for the same reason: a column never NULL on read
+ * keeps the plain `<>`, and constant folding (`planner/analysis/scalar-simplify.ts`)
+ * reduces the disjunction to it whenever either operand is verified NOT NULL as the query
+ * is planned. A caller comparing a **computed** key (a re-derived surrogate, which is NULL
+ * when its formula resolves nothing) passes `true`: that NULL is a real outcome, not a
+ * storage property a column declaration can rule out.
+ *
+ * Operands are cloned into each emitted position, so a caller may pass the same node it
+ * uses elsewhere without sharing AST subtrees.
+ */
+export function captureKeyDistinct(left: AST.Expression, right: AST.Expression, nullable: boolean): AST.Expression {
+	const ne = (): AST.Expression => ({ type: 'binary', operator: '<>', left: cloneExpr(left), right: cloneExpr(right) });
+	if (!nullable) return ne();
+	const isNull = (operand: AST.Expression): AST.Expression =>
+		({ type: 'unary', operator: 'IS NULL', expr: cloneExpr(operand) } as AST.UnaryExpr);
+	const isNotNull = (operand: AST.Expression): AST.Expression =>
+		({ type: 'unary', operator: 'IS NOT NULL', expr: cloneExpr(operand) } as AST.UnaryExpr);
+	const and = (l: AST.Expression, r: AST.Expression): AST.Expression => ({ type: 'binary', operator: 'AND', left: l, right: r });
+	const or = (l: AST.Expression, r: AST.Expression): AST.Expression => ({ type: 'binary', operator: 'OR', left: l, right: r });
+	return or(
+		or(and(and(isNotNull(left), isNotNull(right)), ne()), and(isNull(left), isNotNull(right))),
+		and(isNotNull(left), isNull(right)),
+	);
+}

@@ -6,6 +6,7 @@ import type { Scope } from '../scopes/scope.js';
 import { FilterNode } from '../nodes/filter.js';
 import { ProjectNode, type Projection } from '../nodes/project-node.js';
 import { buildTableReference } from '../building/table.js';
+import { schemaAuthoredContext } from '../building/schema-authored-context.js';
 import type { StorageShape, DecompositionMember } from '../../vtab/mapping-advertisement.js';
 import { withNullability, type ScalarType } from '../../common/datatype.js';
 import type { TableSchema } from '../../schema/table.js';
@@ -13,7 +14,7 @@ import type { ColumnSchema } from '../../schema/column.js';
 import type { SqlValue } from '../../common/types.js';
 import type { BaseOp, MutableViewLike, MutationRequest } from './propagate.js';
 import { combineAnd, SELF_ALIAS } from './single-source.js';
-import { transformExpr, cloneExpr } from './scope-transform.js';
+import { transformExpr, cloneExpr, mapQueryExprUniform } from './scope-transform.js';
 import { buildExpression } from '../building/expression.js';
 import { columnSchemaToScalarType } from '../type-utils.js';
 import { createRuntimeExpressionEvaluator } from '../analysis/const-evaluator.js';
@@ -22,6 +23,7 @@ import { permissiveDeterminismProbe } from '../../schema/declaration-calls.js';
 import { analyzeBodyLineage, type BackwardColumn } from './backward-body.js';
 import { keyColumnName, capturedValueSubquery, type MultiSourceKeyCapture } from './multi-source.js';
 import { captureKeyEquality, keyColumnInfo } from './capture-correlation.js';
+import { analyzeRekey, buildRekeyMoveInsertOps, registerRekeyCapture, rekeyPartition } from './decomposition-rekey.js';
 import { raiseMutationDiagnostic, type MutationDiagnostic } from './mutation-diagnostic.js';
 
 /**
@@ -87,6 +89,15 @@ import { raiseMutationDiagnostic, type MutationDiagnostic } from './mutation-dia
  *   as the columnar arbitrary case: the captured value substitutes the get-body projection over the
  *   anchor scan, the matched UPDATE reads it back by the entity column, and a non-null-filtered
  *   materialize INSERT reads it back by the anchor key (`on conflict (entity, attr) do nothing`).
+ *   An UPDATE through a decomposition whose advertisement declares `sharedKey.derivation:
+ *   'row-derived'` additionally **re-keys**: assigning a logical column the anchor key
+ *   column's `default` reads re-derives the key for the post-update row, and a row whose
+ *   re-derived key differs from its stored one is deleted at the old key and re-inserted at
+ *   the new one through ordinary member inserts. The whole lowering — the plan-time gate,
+ *   the two partition predicates, and the move's inserts — is `decomposition-rekey.ts`;
+ *   `decomposeUpdate` orchestrates it and reuses this module's own delete fan-out for the
+ *   move's deletes. A statement that assigns no such column lowers to exactly the base-op
+ *   list it lowered to before, and DELETE / INSERT are untouched.
  * - **INSERT** fans out to one insert per member, **anchor first** (FK-order root).
  *   It rides the shared-surrogate mutation envelope `view-mutation-shared-surrogate-insert`
  *   ships (`ViewMutationNode.envelope` + `EnvelopeScanNode`): the user source is
@@ -197,7 +208,7 @@ export function analyzeDecomposition(ctx: PlanningContext, view: MutableViewLike
 }
 
 /** How one logical column is backed, decided off the threaded backward lineage (+ advertisement for the deferred shapes). */
-type ColumnRoute =
+export type ColumnRoute =
 	/** An identity base column on a join member — the value-writable / insertable case. */
 	| { readonly kind: 'member'; readonly member: DecompositionMember; readonly baseColumn: string; readonly nullExtended: boolean }
 	/** A `member.columns` mapping the lineage did not resolve to an identity base column (a computed / non-invertible mapping) — read-only. */
@@ -237,7 +248,7 @@ function rejectAuthoredDecompositionWrite(view: MutableViewLike, shape: DecompSh
  * mirrors the retired advertisement scan: identity base column → member-mapping →
  * EAV pivot → unbacked.
  */
-function classifyColumn(view: MutableViewLike, shape: DecompShape, name: string): ColumnRoute {
+export function classifyColumn(view: MutableViewLike, shape: DecompShape, name: string): ColumnRoute {
 	const col = shape.columns.find(c => c.name === name);
 	// An identity base column on a join member, routed by the plan-node lineage.
 	if (col?.baseColumn !== undefined && col.baseTableId !== undefined && col.inverse === undefined) {
@@ -650,7 +661,7 @@ function requireKeyIndex(view: MutableViewLike, member: DecompositionMember, key
 }
 
 /** Reject a not-null base column with no declared default that no envelope value covers. */
-function assertNoMissingNotNull(view: MutableViewLike, schema: TableSchema, columns: readonly DecompInsertColumn[]): void {
+export function assertNoMissingNotNull(view: MutableViewLike, schema: TableSchema, columns: readonly DecompInsertColumn[]): void {
 	const covered = new Set(columns.map(c => c.baseColumn.toLowerCase()));
 	for (const col of schema.columns) {
 		if (col.generated || !col.notNull || col.defaultValue !== null) continue;
@@ -664,7 +675,7 @@ function assertNoMissingNotNull(view: MutableViewLike, schema: TableSchema, colu
 	}
 }
 
-function columnByName(view: MutableViewLike, schema: TableSchema, name: string): ColumnSchema {
+export function columnByName(view: MutableViewLike, schema: TableSchema, name: string): ColumnSchema {
 	const col = schema.columns.find(c => c.name.toLowerCase() === name.toLowerCase());
 	if (!col) {
 		raiseMutationDiagnostic({
@@ -706,17 +717,39 @@ function declaredColumnNames(view: MutableViewLike): Map<string, string> {
  */
 function decomposeDelete(ctx: PlanningContext, view: MutableViewLike, shape: DecompShape, stmt: AST.DeleteStmt): BaseOp[] {
 	rejectReturning(view, stmt.returning);
-	const pred = anchorPredicate(view, shape, stmt.where);
+	return fanOutDeleteOps(ctx, view, shape, anchorPredicate(view, shape, stmt.where), stmt);
+}
 
+/**
+ * The whole-logical-row delete fan-out over `pred`: every non-anchor member first (each
+ * reading the still-intact anchor), the anchor last. Shared by {@link decomposeDelete} and
+ * by the re-key move's delete group, which removes a moving row at its OLD key before the
+ * move inserts recreate it at the new one (`decomposition-rekey.ts`).
+ */
+function fanOutDeleteOps(
+	ctx: PlanningContext,
+	view: MutableViewLike,
+	shape: DecompShape,
+	pred: AST.Expression | undefined,
+	origin: StatementOrigin,
+): BaseOp[] {
 	const ops: BaseOp[] = [];
-	// Non-anchor members first (each reads the still-intact anchor), anchor last.
 	for (const member of shape.storage.members) {
 		if (member.relationId === shape.anchor.relationId) continue;
-		ops.push(memberDeleteOp(ctx, view, shape, member, pred, stmt));
+		ops.push(memberDeleteOp(ctx, view, shape, member, pred, origin));
 	}
-	ops.push(anchorDeleteOp(ctx, view, shape, pred, stmt));
+	ops.push(anchorDeleteOp(ctx, view, shape, pred, origin));
 	return ops;
 }
+
+/**
+ * What a synthesized base op copies off the statement that caused it: the mutation-context
+ * values, the schema search path, and the source location. Narrowed to that subset so the
+ * delete builders serve an **UPDATE**'s re-key move-deletes as readily as a DELETE's own
+ * fan-out — neither builder reads anything else off the statement, and an `AST.UpdateStmt`
+ * satisfies it structurally.
+ */
+type StatementOrigin = Pick<AST.DeleteStmt, 'contextValues' | 'schemaPath' | 'loc'>;
 
 /**
  * One member's delete. No predicate ⇒ an unconditional `delete from <member>`
@@ -733,7 +766,7 @@ function memberDeleteOp(
 	shape: DecompShape,
 	member: DecompositionMember,
 	pred: AST.Expression | undefined,
-	stmt: AST.DeleteStmt,
+	origin: StatementOrigin,
 ): BaseOp {
 	let where: AST.Expression | undefined;
 	let targetAlias: string | undefined;
@@ -750,9 +783,9 @@ function memberDeleteOp(
 		table: memberIdentifier(member),
 		alias: targetAlias,
 		where,
-		contextValues: stmt.contextValues,
-		schemaPath: stmt.schemaPath,
-		loc: stmt.loc,
+		contextValues: origin.contextValues,
+		schemaPath: origin.schemaPath,
+		loc: origin.loc,
 	};
 	return { table: resolveMemberTable(ctx, member), op: 'delete', statement };
 }
@@ -763,15 +796,15 @@ function anchorDeleteOp(
 	view: MutableViewLike,
 	shape: DecompShape,
 	pred: AST.Expression | undefined,
-	stmt: AST.DeleteStmt,
+	origin: StatementOrigin,
 ): BaseOp {
 	const statement: AST.DeleteStmt = {
 		type: 'delete',
 		table: memberIdentifier(shape.anchor),
 		where: pred ? stripAnchorQualifier(pred, shape) : undefined,
-		contextValues: stmt.contextValues,
-		schemaPath: stmt.schemaPath,
-		loc: stmt.loc,
+		contextValues: origin.contextValues,
+		schemaPath: origin.schemaPath,
+		loc: origin.loc,
 	};
 	return { table: resolveMemberTable(ctx, shape.anchor), op: 'delete', statement };
 }
@@ -823,12 +856,12 @@ export function decomposeUpdate(
 	const canCapture = capturedValues !== undefined;
 	const srcDedup = new Map<string, string>();
 	const registerCapturedExpr = capturedValues
-		? (key: string, expr: AST.Expression): string => {
+		? (key: string, expr: AST.Expression, schemaName?: string): string => {
 			const existing = srcDedup.get(key);
 			if (existing) return existing;
 			const alias = `src${capturedValues.length}`;
 			srcDedup.set(key, alias);
-			capturedValues.push({ alias, expr });
+			capturedValues.push({ alias, expr, schemaName });
 			return alias;
 		}
 		: undefined;
@@ -885,20 +918,47 @@ export function decomposeUpdate(
 		}
 	}
 
+	// Re-key gate (`decomposition-rekey.ts`), decided AFTER assignment routing so a shared-key
+	// / authored / computed-target refusal still fires first. `undefined` ⇒ this statement does
+	// not re-key and everything below is byte-identical to the `insert-time` lowering.
+	const rekey = analyzeRekey(ctx, view, shape, stmt);
+	if (rekey && !registerCapturedExpr) {
+		raiseMutationDiagnostic({
+			reason: 'unsupported-decomposition-update',
+			table: view.name,
+			message: `cannot update logical table '${view.name}': this update re-derives the row-derived shared key and moves the row, which needs the per-row capture carrier to hold the re-derived key and the post-update row; the legacy non-build path does not supply it`,
+		});
+	}
+	const rekeyCapture = rekey ? registerRekeyCapture(view, shape, stmt, rekey, registerCapturedExpr!) : undefined;
+	// Rows whose re-derived key equals the stored one update IN PLACE — today's whole emit path,
+	// narrowed to them. Narrowing matters: an in-place write to a MOVING row's member rows could
+	// trip a constraint against the row's own destination before the move's delete freed it.
+	const predInPlace = rekeyCapture ? combineAnd(pred, rekeyPartition(ctx, shape, 'stays', rekeyCapture)) : pred;
+
 	const ops: BaseOp[] = [];
 	const emit = (member: DecompositionMember): void => {
 		const m = mandatory.get(member.relationId);
-		if (m && m.length > 0) ops.push(memberUpdateOp(ctx, view, shape, member, m, pred, stmt));
+		if (m && m.length > 0) ops.push(memberUpdateOp(ctx, view, shape, member, m, predInPlace, stmt));
 		const o = optional.get(member.relationId);
-		if (o) emitOptionalMemberUpdate(ctx, view, shape, member, o.cells, pred, stmt, ops, registerCapturedExpr);
+		if (o) emitOptionalMemberUpdate(ctx, view, shape, member, o.cells, predInPlace, stmt, ops, registerCapturedExpr);
 		const e = eav.get(member.relationId);
-		if (e) emitEavMemberUpdate(ctx, view, shape, member, e.cells, pred, stmt, ops, registerCapturedExpr);
+		if (e) emitEavMemberUpdate(ctx, view, shape, member, e.cells, predInPlace, stmt, ops, registerCapturedExpr);
 	};
 	for (const member of shape.storage.members) {
 		if (member.relationId === shape.anchor.relationId) continue;
 		emit(member);
 	}
 	emit(shape.anchor); // anchor last
+
+	// The move, for the rows whose re-derived key differs: every delete of the statement, then
+	// every insert. The fan-out runs OP-MAJOR (each base op over every affected row before the
+	// next starts, inside one savepoint), so this list order IS the delete-before-insert
+	// ordering a within-statement key swap needs — see `decomposition-rekey.ts`.
+	if (rekeyCapture) {
+		const predMoves = combineAnd(pred, rekeyPartition(ctx, shape, 'moves', rekeyCapture));
+		ops.push(...fanOutDeleteOps(ctx, view, shape, predMoves, stmt));
+		ops.push(...buildRekeyMoveInsertOps(ctx, view, shape, rekeyCapture, stmt));
+	}
 	return ops;
 }
 
@@ -913,6 +973,17 @@ export function decomposeUpdate(
 export interface CapturedDecompValue {
 	readonly alias: string;
 	readonly expr: AST.Expression;
+	/**
+	 * The schema whose relation names the expression resolves against, when it is
+	 * **schema-authored** rather than written by the statement — set only for the
+	 * re-derived shared key, whose source is the anchor key column's declared `default`
+	 * (`decomposition-rekey.ts`). Such an expression's inner table references (`from
+	 * users__col_id h`) must resolve against the ANCHOR BASE TABLE's schema and never
+	 * against the writing statement's CTE namespace, exactly as the INSERT envelope's
+	 * `buildKeyDefault` resolves the same default. Absent for an ordinary captured value,
+	 * which is the statement's own expression and resolves on the statement's context.
+	 */
+	readonly schemaName?: string;
 }
 
 /**
@@ -985,13 +1056,16 @@ type RoutedAssignment =
  */
 function routeAssignment(view: MutableViewLike, shape: DecompShape, declaredNames: ReadonlyMap<string, string>, asg: AST.UpdateStmt['assignments'][number], canCapture: boolean): RoutedAssignment {
 	const logical = asg.column.toLowerCase();
-	// NOTE: accepted tradeoff — a surrogate shared key is sourced from the anchor key column's
-	// declared `default`, an INSERT-time value source only. So a write to a column that default
-	// READS (routed below to the member carrying it) lands in place and leaves the stored surrogate
-	// as it was; the row is not moved to the key the formula would now produce. Rationale, and the
-	// two declarable routes for a module that needs otherwise: docs/lens-default-mapper.md § UPDATE.
-	// The move itself is parked with its evidence as
-	// `feat-decomposition-update-moves-a-row-to-a-rederived-surrogate` — do not re-argue it here.
+	// Whether a write to a column the surrogate's formula READS moves the row is the
+	// advertisement's call, not this routing's: the anchor key column's `default` is an
+	// insert-time value source by itself, so such a write lands in place and leaves the stored
+	// surrogate as it was — unless the advertisement declares `sharedKey.derivation:
+	// 'row-derived'`, which says the key IS a function of the logical row, and then the key is
+	// re-derived and the row's member rows move to it ({@link decomposeUpdate}'s re-key gate,
+	// lowered in `decomposition-rekey.ts`; docs/lens-default-mapper.md § UPDATE). Either way the
+	// assignment itself routes below to the member carrying the column, exactly as any other
+	// value write does. An assignment TO the shared key column is a different thing — an identity
+	// write — and stays rejected:
 	if (isSharedKeyColumn(shape, logical)) {
 		raiseMutationDiagnostic({
 			reason: 'unsupported-decomposition-update',
@@ -1488,7 +1562,16 @@ export function buildDecompositionKeyCapture(
 	keyColumns.push({ name: keyColumnName(0, 0), type: anchorKeyNode.getType() });
 	projections.push({ node: anchorKeyNode, alias: keyColumnName(0, 0) });
 	for (const cv of capturedValues) {
-		const node = buildExpression({ ...ctx, scope }, cv.expr);
+		// A schema-authored entry (the re-derived shared key, whose source is the anchor key
+		// column's declared `default`) resolves relation names against the schema that declared
+		// it, never against the writing statement's CTE namespace — the same rule
+		// `buildKeyDefault` applies to the same default on the INSERT envelope. Only the scope
+		// is shared: the body scope is what resolves the member-relationId-qualified base
+		// columns the lowered expression carries.
+		const valueCtx = cv.schemaName !== undefined
+			? { ...schemaAuthoredContext(ctx, cv.schemaName), scope }
+			: { ...ctx, scope };
+		const node = buildExpression(valueCtx, cv.expr);
 		keyColumns.push({ name: cv.alias, type: node.getType() });
 		projections.push({ node, alias: cv.alias });
 	}
@@ -2238,7 +2321,7 @@ function anchorKeyCorrelation(
  * logical table's own name) with their backing get-body expression. Base-member-
  * qualified references are left untouched.
  */
-function substituteViewColumns(expr: AST.Expression, shape: DecompShape, view: MutableViewLike): AST.Expression {
+export function substituteViewColumns(expr: AST.Expression, shape: DecompShape, view: MutableViewLike): AST.Expression {
 	const viewName = view.name.toLowerCase();
 	return transformExpr(expr, (col) => {
 		if (col.table && col.table.toLowerCase() !== viewName) return undefined;
@@ -2247,9 +2330,23 @@ function substituteViewColumns(expr: AST.Expression, shape: DecompShape, view: M
 	});
 }
 
-/** Strip the anchor's alias qualifier so a predicate targets the bare anchor UPDATE/DELETE. */
+/**
+ * Strip the anchor's alias qualifier so a predicate targets the bare anchor UPDATE/DELETE.
+ *
+ * Descends into subquery operands, because a conjunct the fan-out itself synthesizes can
+ * carry the anchor-correlated reference *inside* one — the re-key partition predicate is
+ * `exists (select 1 from __vmupd_keys k where k.k0_0 = <anchor>.<anchorKey> and …)`, whose
+ * correlation must bind the bare anchor statement's own row. A user WHERE never reaches
+ * here with a subquery ({@link assertAnchorScoped} defers one), and the only synthesized
+ * subqueries that do carry an `anchor`-aliased FROM of their own
+ * ({@link anchorKeySubquery}, {@link anchorKeyCorrelation}) are built *around* an
+ * already-stripped predicate rather than passed through here — so there is no inner
+ * `from <anchor> as <relationId>` whose own references this could wrongly dequalify.
+ */
 function stripAnchorQualifier(expr: AST.Expression, shape: DecompShape): AST.Expression {
-	return transformExpr(expr, (col) => (col.table === shape.anchor.relationId ? { type: 'column', name: col.name } : undefined));
+	const substitute = (col: AST.ColumnExpr): AST.Expression | undefined =>
+		(col.table === shape.anchor.relationId ? { type: 'column', name: col.name } : undefined);
+	return transformExpr(expr, substitute, q => mapQueryExprUniform(q, substitute));
 }
 
 // --- shape helpers --------------------------------------------------------
@@ -2266,7 +2363,7 @@ function isSharedKeyColumn(shape: DecompShape, logical: string): boolean {
  * is deferred. `view` is optional purely so the deferral message can name the
  * logical table (the anchor-subquery call site has none in scope).
  */
-function singleKeyColumn(view: MutableViewLike | undefined, shape: DecompShape, member: DecompositionMember): string {
+export function singleKeyColumn(view: MutableViewLike | undefined, shape: DecompShape, member: DecompositionMember): string {
 	const keys = shape.storage.sharedKey.keyColumnsByRelation.get(member.relationId) ?? [];
 	if (keys.length !== 1) {
 		raiseMutationDiagnostic({
@@ -2278,7 +2375,7 @@ function singleKeyColumn(view: MutableViewLike | undefined, shape: DecompShape, 
 	return keys[0];
 }
 
-function memberIdentifier(member: DecompositionMember): AST.IdentifierExpr {
+export function memberIdentifier(member: DecompositionMember): AST.IdentifierExpr {
 	return { type: 'identifier', name: member.relation.table, schema: member.relation.schema };
 }
 
@@ -2286,7 +2383,7 @@ function memberIdentifierSource(member: DecompositionMember): AST.TableSource {
 	return { type: 'table', table: memberIdentifier(member) };
 }
 
-function resolveMemberTable(ctx: PlanningContext, member: DecompositionMember): TableReferenceNode {
+export function resolveMemberTable(ctx: PlanningContext, member: DecompositionMember): TableReferenceNode {
 	return buildTableReference(memberIdentifierSource(member), ctx).tableRef;
 }
 

@@ -46,6 +46,16 @@
  * do nothing`). A captured null on a matched triple writes `val = null` (reads identically to absent
  * through `x.E`); a captured null on an absent entity materializes no phantom triple.
  *
+ * An UPDATE through a decomposition whose advertisement declares `sharedKey.derivation:
+ * 'row-derived'` **re-keys**: assigning a logical column the anchor key column's `default`
+ * reads re-derives the key for the post-update row, and a row whose re-derived key differs
+ * from its stored one is deleted at the old key and re-inserted at the new one through
+ * ordinary member inserts (anchor first, optional members by presence) — all three groups
+ * of base ops reading one up-front capture, so a within-statement key swap is sound. A
+ * re-derived key of NULL, and a destination key already occupied, are refused atomically.
+ * The `insert-time` fixture above asserts the complementary rule (such a write lands in
+ * place) and is deliberately left unchanged.
+ *
  * Still deferred onto absent substrate (asserted to raise a precise diagnostic): a
  * non-anchor-predicate DELETE/UPDATE (snapshot-consistent multi-member execution), a
  * shared-key (identity) UPDATE, and a composite/absent shared key.
@@ -3647,3 +3657,191 @@ describe('lens decomposition put: anchor-resolvable upsert under a NULL stitch k
 	});
 });
 
+/**
+ * The same shape as {@link logicalNameDefaultAd} — anchor `RdProfile_core(rid pk, uid)` plus
+ * optional `RdProfile_bio(prid, bio)`, surrogate `rid` resolved out of a parent table by the
+ * row's own `userId` — but with the advertisement declaring `derivation: 'row-derived'`: the
+ * module says the surrogate IS a function of the logical row, so an UPDATE that assigns a
+ * column the default reads re-derives the key and **moves** the row's member rows to it.
+ *
+ * The `insert-time` fixture above keeps its own advertisement unchanged and asserts the
+ * opposite (such a write lands in place) — that pairing is the compatibility assertion.
+ */
+function rowDerivedKeyAd(): MappingAdvertisement {
+	return {
+		id: 'RdProfile_core',
+		logicalTable: 'RdProfile',
+		role: 'primary-storage',
+		storage: {
+			anchorRelationId: 'RdProfile_core',
+			members: [
+				{ relationId: 'RdProfile_core', relation: { schema: 'main', table: 'RdProfile_core' }, presence: 'mandatory', columns: [colMap('userId', 'uid')] },
+				{ relationId: 'RdProfile_bio', relation: { schema: 'main', table: 'RdProfile_bio' }, presence: 'optional', columns: [colMap('bio', 'bio')] },
+			],
+			sharedKey: {
+				kind: 'surrogate',
+				keyColumnsByRelation: keyMap(['RdProfile_core', ['rid']], ['RdProfile_bio', ['prid']]),
+				derivation: 'row-derived',
+			},
+		},
+	};
+}
+
+/**
+ * `RdUser` is the parent the surrogate is resolved from — an ordinary table, not part of the
+ * decomposition, whose own `rid` is the stable surrogate and whose `userKey` is what the
+ * child's logical `userId` points at. Three parents, so a move has somewhere to go.
+ */
+async function setupRowDerivedKey(db: Database): Promise<void> {
+	const mod = new AdvertisingModule();
+	mod.ads = [rowDerivedKeyAd()];
+	db.registerModule('rdmod', mod);
+	await db.exec('create table RdUser (rid integer primary key, userKey integer unique, label text)');
+	await db.exec("insert into RdUser values (900, 1, 'one'), (901, 2, 'two'), (902, 3, 'three')");
+	// `note` is a basis column the advertisement maps to no logical column: nullable with no
+	// default, so the move's coverage gate admits it — and it is what makes the in-place and
+	// move lowerings observably different, since only an in-place write preserves it.
+	await db.exec(`create table RdProfile_core (
+		rid integer not null primary key default (select h.rid from RdUser as h where h.userKey = new.userId),
+		uid integer,
+		note text null
+	) using rdmod`);
+	await db.exec('create table RdProfile_bio (prid integer primary key, bio text) using rdmod');
+	// The logical CHECK is carried by the lens, not the basis, so on a decomposition UPDATE it
+	// rides every op of the fan-out as a deferred logical-row re-read — including the move's
+	// member DELETEs (`OLD`-correlated, re-reading a key the move has freed, so vacuously true)
+	// and its member INSERTs (`NEW`-correlated, re-reading the post-move row). It is here to
+	// keep that seam exercised by every arm below rather than to be asserted on directly.
+	await db.exec('declare logical schema x { table RdProfile { userId integer primary key, bio text null, constraint pos check (userId > 0) } }');
+	await db.exec('apply schema x');
+}
+
+describe('lens decomposition put: UPDATE moves a row to a re-derived surrogate', () => {
+	it('re-derives the key and moves the row, in place when it is unchanged', async () => {
+		const db = new Database();
+		try {
+			await setupRowDerivedKey(db);
+			// The logical CHECK is live and lens-enforced (not silently inert), which is what makes
+			// its riding every op of the move below actual coverage. Asserted once, here, since
+			// every later arm depends on it and none of them can show it.
+			await db.exec("insert into RdUser values (903, -5, 'neg')");
+			await expectThrows(
+				() => db.exec('insert into x.RdProfile (userId) values (-5)'),
+				/CHECK constraint failed: lens:pos/,
+			);
+
+			// Two rows: one with the optional component, one without.
+			await db.exec("insert into x.RdProfile (userId, bio) values (1, 'a-bio')");
+			await db.exec('insert into x.RdProfile (userId) values (3)');
+			expect(await rows(db, 'select rid, uid from main.RdProfile_core order by rid')).to.deep.equal([
+				{ rid: 900, uid: 1 }, { rid: 902, uid: 3 },
+			]);
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio')).to.deep.equal([{ prid: 900, bio: 'a-bio' }]);
+
+			// MOVE, with the optional component: userId 1 -> 2 re-derives rid 900 -> 901. The old
+			// key reads free, and the optional member's row moved with it.
+			await db.exec('update x.RdProfile set userId = 2 where userId = 1');
+			expect(await rows(db, 'select rid, uid from main.RdProfile_core order by rid')).to.deep.equal([
+				{ rid: 901, uid: 2 }, { rid: 902, uid: 3 },
+			]);
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio')).to.deep.equal([{ prid: 901, bio: 'a-bio' }]);
+			expect(await rows(db, 'select * from x.RdProfile order by userId')).to.deep.equal([
+				{ userId: 2, bio: 'a-bio' }, { userId: 3, bio: null },
+			]);
+
+			// MOVE, without the optional component: the captured bio is null, so the presence gate
+			// springs no phantom member row at the new key.
+			await db.exec('update x.RdProfile set userId = 1 where userId = 3');
+			expect(await rows(db, 'select rid, uid from main.RdProfile_core order by rid')).to.deep.equal([
+				{ rid: 900, uid: 1 }, { rid: 901, uid: 2 },
+			]);
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio')).to.deep.equal([{ prid: 901, bio: 'a-bio' }]);
+
+			// KEY SWAP in one statement: each row derives the other's stored key. Every delete of
+			// the fan-out runs before every insert, so neither insert collides with the other row's
+			// old member rows. The bio rides along to the key its logical row moved to.
+			await db.exec('update x.RdProfile set userId = case userId when 1 then 2 else 1 end');
+			expect(await rows(db, 'select rid, uid from main.RdProfile_core order by rid')).to.deep.equal([
+				{ rid: 900, uid: 1 }, { rid: 901, uid: 2 },
+			]);
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio')).to.deep.equal([{ prid: 900, bio: 'a-bio' }]);
+			expect(await rows(db, 'select * from x.RdProfile order by userId')).to.deep.equal([
+				{ userId: 1, bio: 'a-bio' }, { userId: 2, bio: null },
+			]);
+
+			// Assigning a column the default does NOT read re-keys nothing — the `insert-time`
+			// lowering verbatim, so the row keeps its key.
+			await db.exec("update x.RdProfile set bio = 'b-bio' where userId = 2");
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio order by prid')).to.deep.equal([
+				{ prid: 900, bio: 'a-bio' }, { prid: 901, bio: 'b-bio' },
+			]);
+
+			// Assigning a read column AND another column in one statement: both the move's new key
+			// and the sibling's new value come from the one capture.
+			await db.exec("update x.RdProfile set userId = 3, bio = 'c-bio' where userId = 1");
+			expect(await rows(db, 'select rid, uid from main.RdProfile_core order by rid')).to.deep.equal([
+				{ rid: 901, uid: 2 }, { rid: 902, uid: 3 },
+			]);
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio order by prid')).to.deep.equal([
+				{ prid: 901, bio: 'b-bio' }, { prid: 902, bio: 'c-bio' },
+			]);
+
+			// STAYS: re-pointing the parent's own key, then assigning the child the new value,
+			// re-derives the SAME surrogate (the parent row's `rid` did not change) — so the row
+			// updates in place rather than moving. This is the shape an `on update cascade` from a
+			// logical parent produces. `note` is the witness: a move would re-insert the row from
+			// the logical values alone and leave this basis-only column null.
+			await db.exec("update main.RdProfile_core set note = 'kept' where rid = 902");
+			await db.exec('update main.RdUser set userKey = 7 where rid = 902');
+			await db.exec('update x.RdProfile set userId = 7 where userId = 3');
+			expect(await rows(db, 'select rid, uid, note from main.RdProfile_core order by rid')).to.deep.equal([
+				{ rid: 901, uid: 2, note: null }, { rid: 902, uid: 7, note: 'kept' },
+			]);
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio order by prid')).to.deep.equal([
+				{ prid: 901, bio: 'b-bio' }, { prid: 902, bio: 'c-bio' },
+			]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('refuses the move atomically when the destination is taken or the key derives to null', async () => {
+		// Destination already occupied by a row the statement does not touch: the occupant's rows
+		// survive the move's deletes, so the move's insert hits the anchor PK and the fan-out
+		// savepoint undoes the deletes. It must not overwrite the occupant.
+		const occupied = new Database();
+		try {
+			await setupRowDerivedKey(occupied);
+			await occupied.exec("insert into x.RdProfile (userId, bio) values (1, 'a-bio'), (2, 'b-bio')");
+			await expectThrows(
+				() => occupied.exec('update x.RdProfile set userId = 2 where userId = 1'),
+				/UNIQUE constraint failed: RdProfile_core/,
+			);
+			expect(await rows(occupied, 'select rid, uid from main.RdProfile_core order by rid')).to.deep.equal([
+				{ rid: 900, uid: 1 }, { rid: 901, uid: 2 },
+			]);
+			expect(await rows(occupied, 'select prid, bio from main.RdProfile_bio order by prid')).to.deep.equal([
+				{ prid: 900, bio: 'a-bio' }, { prid: 901, bio: 'b-bio' },
+			]);
+		} finally {
+			await occupied.close();
+		}
+
+		// The formula resolves nothing: the key derives to NULL, which lands in the MOVING
+		// partition (a NULL key equals no stored key), so the row is deleted and then refused by
+		// the anchor key's NOT NULL — atomically, leaving the tree as it was.
+		const nullKey = new Database();
+		try {
+			await setupRowDerivedKey(nullKey);
+			await nullKey.exec("insert into x.RdProfile (userId, bio) values (1, 'a-bio')");
+			await expectThrows(
+				() => nullKey.exec('update x.RdProfile set userId = 99 where userId = 1'),
+				/NOT NULL constraint failed: RdProfile_core/,
+			);
+			expect(await rows(nullKey, 'select rid, uid from main.RdProfile_core')).to.deep.equal([{ rid: 900, uid: 1 }]);
+			expect(await rows(nullKey, 'select prid, bio from main.RdProfile_bio')).to.deep.equal([{ prid: 900, bio: 'a-bio' }]);
+		} finally {
+			await nullKey.close();
+		}
+	});
+});

@@ -55,6 +55,21 @@ The option relaxes determinism only. It does not admit an `insert`, `update` or
 `delete` nested in a DEFAULT, CHECK or generated-column body: that is refused in
 both modes (see [Nested writes in column bodies](#nested-writes-in-column-bodies)).
 
+One DEFAULT is checked for determinism **unconditionally**, outside this option:
+the anchor key column's default of a decomposition whose advertisement declares
+`SharedKey.derivation: 'row-derived'` ([lens-default-mapper.md § The module
+mapping advertisement](lens-default-mapper.md#the-module-mapping-advertisement)).
+That default is not only evaluated per inserted row — it is **re-evaluated** on
+every UPDATE that changes a column it reads, to decide whether the row's stored
+key still matches and, when it does not, where to move the row. A
+non-deterministic one would therefore relocate the row somewhere different every
+time, which is a property of the declaration rather than of any one statement.
+`validateKeyDerivation` (`schema/lens-compiler.ts`) refuses it at deploy in both
+modes, along with a `mutation_ordinal()` call — valid only during insert-default
+/ mutation-context evaluation, which is not where a re-derivation evaluates. The
+same default's *insert-time* build still goes through the ordinary gate, which
+the option does lift.
+
 The option is not baked into any persisted schema; toggling it affects
 validation of *subsequent* DDL/DML only — already-created tables keep
 whatever expressions they were created with.
