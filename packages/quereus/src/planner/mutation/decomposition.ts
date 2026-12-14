@@ -1183,8 +1183,10 @@ function lowerMaterializedValue(view: MutableViewLike, shape: DecompShape, owner
  * qualifier is the anchor's (`anchor`) or the owning member's (`self`); an unqualified ref or
  * a subquery forces `arbitrary` (the user-term analogue of the predicate gate's
  * {@link collectViewColumnRefs}, but keyed on the base qualifier rather than the logical name).
+ * The re-key lowering reads only `hasSubquery` off it, to decide whether a value may be
+ * spliced into the schema-authored key default (`decomposition-rekey.ts`).
  */
-function collectValueScopes(expr: AST.Expression): { qualifiers: Set<string>; hasUnqualifiedColumn: boolean; hasSubquery: boolean } {
+export function collectValueScopes(expr: AST.Expression): { qualifiers: Set<string>; hasUnqualifiedColumn: boolean; hasSubquery: boolean } {
 	const qualifiers = new Set<string>();
 	let hasUnqualifiedColumn = false;
 	let hasSubquery = false;

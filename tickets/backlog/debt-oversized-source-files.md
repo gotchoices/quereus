@@ -187,6 +187,24 @@ substrate is the natural first extraction — it is the piece `decomposition.ts`
 `set-op.ts` both import, and `capture-correlation.ts` (added by that same ticket) is already
 the start of that module.
 
+`decomposition.ts` re-measured with `wc -l` on 2026-12-13 at 2,425 lines, while reviewing
+`feat-decomposition-update-moves-a-row-to-a-rederived-surrogate`. That ticket put its new
+lowering in its own 471-line `decomposition-rekey.ts` rather than growing this file, but it
+had to **export seven member/key primitives** out of it to do so — `singleKeyColumn`,
+`resolveMemberTable`, `memberIdentifier`, `columnByName`, `assertNoMissingNotNull`,
+`substituteViewColumns`, `classifyColumn` (plus `collectValueScopes`, exported by that
+ticket's review) — and `decomposition.ts` imports four functions back, so the two modules now
+form an **import cycle**. It resolves (both files evaluate to nothing but function and
+interface declarations, so ES module initialization is fine, and `tsc` and every test run
+agree) but it is the kind of cycle that stops resolving the first time either file grows a
+module-level constant that reads the other.
+
+Those seven primitives are the natural **first slice** off this file: they are pure
+member/key/shape helpers with no knowledge of any particular statement, every one of them is
+already used from two modules, and moving them to a third module breaks the cycle as a side
+effect rather than as its own piece of work. Doing that before the next lowering lands is
+cheaper than doing it after.
+
 ### `packages/quereus/src/vtab/memory/module.ts` — 1,284 lines
 
 Measured with `wc -l` on 2026-08-21. The index-seek row-estimate ticket added ~123 lines of

@@ -6,6 +6,7 @@ import type { BaseOp, MutableViewLike } from './propagate.js';
 import {
 	assertNoMissingNotNull,
 	classifyColumn,
+	collectValueScopes,
 	columnByName,
 	memberIdentifier,
 	resolveMemberTable,
@@ -175,13 +176,57 @@ export function registerRekeyCapture(
 		valueAliasByColumn.set(logical, register(`rekey:col:${logical}`, postUpdateValue(view, shape, stmt, logical)));
 	}
 	const derived = substituteViewColumns(
-		spliceLogicalRowRefs(analysis.keyDefault, name => postUpdateValue(view, shape, stmt, name.toLowerCase())),
+		spliceLogicalRowRefs(analysis.keyDefault, name => keyDefaultSpliceValue(view, shape, stmt, name.toLowerCase())),
 		shape, view,
 	);
 	return {
 		derivedKeyAlias: register('rekey:key', derived, analysis.anchorSchemaName),
 		valueAliasByColumn,
 	};
+}
+
+/**
+ * The post-update value spliced into the **schema-authored** key default, refusing the one
+ * value shape that cannot mean there what it means on the statement's own base ops.
+ *
+ * The re-derived key is registered as a schema-authored capture entry, so it is built with
+ * the writing statement's CTE namespace cleared and its schema path narrowed to the anchor
+ * base table's schema ({@link import('../building/schema-authored-context.js').schemaAuthoredContext}),
+ * the same rule the INSERT envelope applies to the same `default`. A spliced value that
+ * names no relation — a literal, a parameter, a base column, arithmetic over them — resolves
+ * identically either way: only `cteNodes` and `schemaPath` differ, and neither decides column
+ * or function resolution. A value that embeds a **subquery** does name relations, and would
+ * resolve them against a different namespace than the member ops that write the same value
+ * resolve them against, so the key would be derived from one value while the row is written
+ * with another — silently (`with Src as (…) update x.T set userId = (select v from Src)`
+ * derives the key off the real table `Src` and writes the column off the CTE). Refuse that
+ * rather than emit the incoherence; the statement's own ops keep resolving it their way.
+ *
+ * Only an **assigned** value is statement-authored. An unassigned read column resolves to its
+ * get-body backing expression, which is declaration-authored like the default itself, and
+ * whose one subquery-bearing shape (an EAV-backed column) is already refused upstream by
+ * {@link rejectEavOnMovePath}.
+ *
+ * NOTE: the gate is on *any* subquery, not on one that actually resolves differently — a
+ * subquery naming only schema-qualified relations (`select rid from main.RdUser …`) means the
+ * same thing in both namespaces and is refused anyway. Narrowing it needs a walk of the
+ * subquery's FROM names (unqualified name, or one the statement's `with` clause defines),
+ * which is more machinery than the shape has asked for; add it if a module ever hits this
+ * refusal on a fully-qualified value.
+ */
+function keyDefaultSpliceValue(view: MutableViewLike, shape: DecompShape, stmt: AST.UpdateStmt, logical: string): AST.Expression {
+	const value = postUpdateValue(view, shape, stmt, logical);
+	const assigned = stmt.assignments.find(a => a.column.toLowerCase() === logical);
+	if (assigned && collectValueScopes(value).hasSubquery) {
+		raiseMutationDiagnostic({
+			reason: 'unsupported-decomposition-update',
+			column: assigned.column,
+			table: view.name,
+			message: `cannot update logical table '${view.name}': assigning '${assigned.column}' re-derives the row-derived shared key, and the value embeds a subquery; the key's declared default resolves relation names against the anchor base table's schema rather than this statement's, so the key would be derived from a different value than the one written`,
+			suggestion: `Compute the value outside the statement (a parameter, or a literal) so the re-derived key and the written row agree.`,
+		});
+	}
+	return value;
 }
 
 /**
@@ -389,6 +434,11 @@ function buildMoveInsertOp(
 ): BaseOp {
 	const ref = resolveMemberTable(ctx, member);
 	const memberKey = singleKeyColumn(view, shape, member);
+	// The member's key column is threaded from the RE-DERIVED key below, so a logical column
+	// that also maps onto it (a surrogate a lens exposes read-only) must not name it a second
+	// time: the insert would reject the duplicate, and the captured value is the row's stale
+	// pre-move key. Same dedupe, same reason, as the INSERT fan-out's member insert.
+	const valueCells = cells.filter(c => c.basisColumn.toLowerCase() !== memberKey.toLowerCase());
 
 	// NOTE: a member column that is nullable with no default and that no logical column backs
 	// reads NULL on the moved row — the move re-creates the row from the logical values alone,
@@ -397,22 +447,23 @@ function buildMoveInsertOp(
 	// documented (docs/lens-default-mapper.md § Current limitations). If a module ever needs a
 	// basis-only column to ride a move, the capture would have to project it too, which means
 	// capturing in BASIS terms rather than logical ones.
-	const targetColumns = [memberKey, ...cells.map(c => c.basisColumn)];
+	const targetColumns = [memberKey, ...valueCells.map(c => c.basisColumn)];
 	assertMoveCoversMemberColumns(view, member, ref.tableSchema, targetColumns);
 	assertNoMissingNotNull(view, ref.tableSchema, targetColumns.map((baseColumn): DecompInsertColumn => ({ baseColumn })));
 
 	const captureColumn = (alias: string): AST.ColumnExpr => ({ type: 'column', name: alias, table: 'k' });
 	const projections: AST.ResultColumn[] = [
 		{ type: 'column', expr: captureColumn(capture.derivedKeyAlias) },
-		...cells.map((c): AST.ResultColumn => ({ type: 'column', expr: captureColumn(c.alias) })),
+		...valueCells.map((c): AST.ResultColumn => ({ type: 'column', expr: captureColumn(c.alias) })),
 	];
 
 	// An optional member materializes only for a row that carries ≥1 of its values, matching
-	// the INSERT fan-out's presence gate. A member with no captured cell at all (every logical
-	// column it backs is a computed mapping) would have an empty OR-chain, so gate on having
-	// cells too — such a member keeps only its key column, which is a row that exists.
-	const presence = member.presence === 'optional' && cells.length > 0
-		? cells
+	// the INSERT fan-out's presence gate. A member with no value cell at all (every logical
+	// column it backs is a computed mapping, or the only one maps onto its key) would have an
+	// empty OR-chain, so gate on having cells too — such a member keeps only its key column,
+	// which is a row that exists.
+	const presence = member.presence === 'optional' && valueCells.length > 0
+		? valueCells
 			.map((c): AST.Expression => ({ type: 'unary', operator: 'IS NOT NULL', expr: captureColumn(c.alias) } as AST.UnaryExpr))
 			.reduce((acc, e): AST.Expression => ({ type: 'binary', operator: 'OR', left: acc, right: e }))
 		: undefined;
