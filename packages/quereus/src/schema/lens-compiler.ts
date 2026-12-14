@@ -2,6 +2,7 @@ import type { Database } from '../core/database.js';
 import type { Schema } from './schema.js';
 import type { SchemaManager } from './manager.js';
 import { columnsFormDeclaredKey, type TableSchema } from './table.js';
+import type { ColumnSchema } from './column.js';
 import type { ViewSchema } from './view.js';
 import type * as AST from '../parser/ast.js';
 import { QuereusError } from '../common/errors.js';
@@ -2014,13 +2015,9 @@ function validatePrimaryAdvertisement(
 		// INSERT evaluates it once per row, and the EC threads the captured value to
 		// every member. A single-column anchor key whose column has no default is a
 		// deploy-time error — there is nowhere for the surrogate to come from.
-		const anchorKeys = sharedKey.keyColumnsByRelation.get(storage.anchorRelationId) ?? [];
-		const anchorTable = memberTables.get(storage.anchorRelationId);
-		if (anchorTable && anchorKeys.length === 1) {
-			const keyCol = anchorTable.columns.find(c => c.name.toLowerCase() === anchorKeys[0].toLowerCase());
-			if (keyCol && keyCol.defaultValue === null) {
-				errors.push(`shared key is 'surrogate' but anchor '${storage.anchorRelationId}' key column '${anchorKeys[0]}' declares no DEFAULT; a surrogate's value comes from that column's default (e.g. \`default (coalesce((select max(${anchorKeys[0]}) from ${anchorTable.name}), 0) + mutation_ordinal())\`) — the engine no longer auto-generates one`);
-			}
+		const anchorKey = resolveAnchorKeyColumn(storage, memberTables);
+		if (anchorKey && anchorKey.column.defaultValue === null) {
+			errors.push(`shared key is 'surrogate' but anchor '${storage.anchorRelationId}' key column '${anchorKey.name}' declares no DEFAULT; a surrogate's value comes from that column's default (e.g. \`default (${allocatorDefaultExample(anchorKey)})\`) — the engine no longer auto-generates one`);
 		}
 		// A surrogate is not tied to the logical PK arity, but the equi-join pairs
 		// each member's key columns positionally with the anchor's, so they must all
@@ -2174,32 +2171,41 @@ function resolveColumnIndices(table: TableSchema, names: readonly string[]): num
 	return out;
 }
 
+/** The anchor's single shared-key column — the surrogate's value source. */
+interface AnchorKeyColumn {
+	readonly table: TableSchema;
+	/** The column name as the advertisement spells it, which may differ in case. */
+	readonly name: string;
+	readonly column: ColumnSchema;
+}
+
 /**
- * Validates {@link StorageShape.rowRelation} — the basis table that presents the
- * decomposition's rows whole. Returns at once when the field is unset. Each failure
- * pushes one sited message to `errors`, aggregated by the caller into the
- * `advertisement for logical table '<schema>.<table>' is invalid: ...` error thrown
- * before body compilation and before any catalog change.
- *
- * The first three checks are a chain (a relation that does not resolve has no
- * writability or membership to report), so they stop after the first failure; the two
- * column checks then run against a resolved, writable, non-member table. Column names
- * compare case-insensitively via `columnIndexMap`, and a column is reported once.
- *
- * NOTE: a relation column the lens never writes is not checked for being writable
- * without a value. The body projects only the logical columns, so every other column of
- * the relation — an extra column, or the id column of a `surrogate` shared key, which is
- * not a logical column and whose member-side default this validation does check — must be
- * nullable or declare a default, else every write through the lens fails at runtime on
- * that column's NOT NULL rather than at deploy. Reachable only by a module that
- * advertises such a relation; if one hits it, check requiredness here (the shape
- * `basis-backfill.ts` already computes as `requiredBasisColumns`).
- *
- * Deliberately NOT checked: any relation between the relation's primary key and the
- * logical key. The prover classifies each logical key against the relation's declared
- * keys as it does for any name-matched lens (`classifyKeyConstraint`), so a logical key
- * the relation does not declare is enforced at commit with the usual advisory.
+ * Resolves {@link AnchorKeyColumn}, or undefined when the anchor relation, its single
+ * shared-key column, or that column's declaration is not there to resolve. Each of those
+ * is its own arm of {@link validatePrimaryAdvertisement}, so a caller treats undefined as
+ * "already reported" rather than reporting it again.
  */
+function resolveAnchorKeyColumn(
+	storage: StorageShape,
+	memberTables: ReadonlyMap<string, TableSchema>,
+): AnchorKeyColumn | undefined {
+	const names = storage.sharedKey.keyColumnsByRelation.get(storage.anchorRelationId) ?? [];
+	const table = memberTables.get(storage.anchorRelationId);
+	if (!table || names.length !== 1) return undefined;
+	const name = names[0];
+	const column = table.columns.find(c => c.name.toLowerCase() === name.toLowerCase());
+	return column ? { table, name, column } : undefined;
+}
+
+/**
+ * The documented per-row allocator spelled for this anchor key — the `insert-time` recipe
+ * both the missing-DEFAULT arm and the row-derived "reads nothing of the row" arm point a
+ * module author at, so the two refusals suggest the same thing.
+ */
+function allocatorDefaultExample(anchorKey: AnchorKeyColumn): string {
+	return `coalesce((select max(${anchorKey.name}) from ${anchorKey.table.name}), 0) + mutation_ordinal()`;
+}
+
 /**
  * Validates a `derivation: 'row-derived'` claim on the shared key — the declaration that
  * the surrogate's value is a **function of the logical row**, so a write through the lens
@@ -2258,17 +2264,13 @@ function validateKeyDerivation(
 		return;
 	}
 
-	const anchorKeys = sharedKey.keyColumnsByRelation.get(storage.anchorRelationId) ?? [];
-	const anchorTable = memberTables.get(storage.anchorRelationId);
-	if (!anchorTable || anchorKeys.length !== 1) return; // reported by the arms above
-	const keyColName = anchorKeys[0];
-	const keyCol = anchorTable.columns.find(c => c.name.toLowerCase() === keyColName.toLowerCase());
-	if (!keyCol) return; // reported by the key-column-existence arm
-	const defaultExpr = keyCol.defaultValue;
+	const anchorKey = resolveAnchorKeyColumn(storage, memberTables);
+	if (!anchorKey) return; // reported by the anchor / key-column arms above
+	const defaultExpr = anchorKey.column.defaultValue;
 	if (defaultExpr === null) return; // reported by the surrogate-needs-a-DEFAULT arm
-	const where = `${sited}, but the DEFAULT of anchor '${storage.anchorRelationId}' key column '${keyColName}'`;
+	const where = `${sited}, but the DEFAULT of anchor '${storage.anchorRelationId}' key column '${anchorKey.name}'`;
 
-	validateRowDerivedDefault(defaultExpr, where, keyColName, anchorTable, logicalTable, db, errors);
+	validateRowDerivedDefault(defaultExpr, where, anchorKey, logicalTable, db, errors);
 }
 
 /**
@@ -2278,8 +2280,7 @@ function validateKeyDerivation(
 function validateRowDerivedDefault(
 	defaultExpr: AST.Expression,
 	where: string,
-	keyColName: string,
-	anchorTable: TableSchema,
+	anchorKey: AnchorKeyColumn,
 	logicalTable: TableSchema,
 	db: Database,
 	errors: string[],
@@ -2291,8 +2292,7 @@ function validateRowDerivedDefault(
 	// logical column at all can never be projected.
 	const refs = writeRowColumns(defaultExpr);
 	if (refs.size === 0) {
-		const allocator = `coalesce((select max(${keyColName}) from ${anchorTable.name}), 0) + mutation_ordinal()`;
-		errors.push(`${where} reads no logical column, so it is not a function of the row; a per-row allocator (e.g. \`default (${allocator})\`) is 'insert-time', not 'row-derived'`);
+		errors.push(`${where} reads no logical column, so it is not a function of the row; a per-row allocator (e.g. \`default (${allocatorDefaultExample(anchorKey)})\`) is 'insert-time', not 'row-derived'`);
 		return;
 	}
 	let unknownRef = false;
@@ -2340,6 +2340,32 @@ function findMutationOrdinalCall(expr: AST.Expression): AST.FunctionExpr | undef
 	return findRejectedFunctionCall(expr, name => name.toLowerCase() !== 'mutation_ordinal');
 }
 
+/**
+ * Validates {@link StorageShape.rowRelation} — the basis table that presents the
+ * decomposition's rows whole. Returns at once when the field is unset. Each failure
+ * pushes one sited message to `errors`, aggregated by the caller into the
+ * `advertisement for logical table '<schema>.<table>' is invalid: ...` error thrown
+ * before body compilation and before any catalog change.
+ *
+ * The first three checks are a chain (a relation that does not resolve has no
+ * writability or membership to report), so they stop after the first failure; the two
+ * column checks then run against a resolved, writable, non-member table. Column names
+ * compare case-insensitively via `columnIndexMap`, and a column is reported once.
+ *
+ * NOTE: a relation column the lens never writes is not checked for being writable
+ * without a value. The body projects only the logical columns, so every other column of
+ * the relation — an extra column, or the id column of a `surrogate` shared key, which is
+ * not a logical column and whose member-side default this validation does check — must be
+ * nullable or declare a default, else every write through the lens fails at runtime on
+ * that column's NOT NULL rather than at deploy. Reachable only by a module that
+ * advertises such a relation; if one hits it, check requiredness here (the shape
+ * `basis-backfill.ts` already computes as `requiredBasisColumns`).
+ *
+ * Deliberately NOT checked: any relation between the relation's primary key and the
+ * logical key. The prover classifies each logical key against the relation's declared
+ * keys as it does for any name-matched lens (`classifyKeyConstraint`), so a logical key
+ * the relation does not declare is enforced at commit with the usual advisory.
+ */
 function validateRowRelation(
 	storage: StorageShape,
 	memberTables: ReadonlyMap<string, TableSchema>,
