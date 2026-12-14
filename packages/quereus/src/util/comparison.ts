@@ -889,6 +889,11 @@ export function createTypedComparator(
 			// compare can silently treat unrelated values as equal, causing index
 			// seeks to surface false matches. Fall back to SQLite cross-type
 			// ordering on storage-class mismatch.
+			// NOTE: `rule-key-set-seek`'s per-key value-class drop (`declaredValueClass`)
+			// reads as an OPTIMIZATION rather than a repair because of this guard — a
+			// foreign-class key sorts clear of every same-class one, so leaving it in
+			// could only buy an empty window. Narrow the guard and the drop becomes
+			// load-bearing and those comments go stale.
 			const classA = getStorageClass(a);
 			const classB = getStorageClass(b);
 			if (classA !== classB) return classA - classB;

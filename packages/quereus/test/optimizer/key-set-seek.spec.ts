@@ -310,12 +310,13 @@ describe('key-set-seek plan shape', () => {
 
 	describe('untyped seek keys', () => {
 		// A key list whose column type is ANY — `select value from json_each(?)` is the
-		// shape callers actually write — is admitted without a cast. `=` applies no
-		// conversion to a typed/ANY pair, so a raw-value seek IS the comparison: the
-		// answers are the ones the surviving hash semi join used to give, and only the
-		// access path changes, so a query's plan stops depending on whether the caller
-		// spelled a cast. Row-level proof across both backends lives in
-		// test/logic/08.4-key-set-semi-join.sqllogic.
+		// shape callers actually write — is admitted without a cast. `=` converts
+		// neither operand of a pair that reaches the gate (one it would convert carries a
+		// synthetic cast and demotes to the set probe before a semi join exists), so a
+		// raw-value seek IS the comparison: the answers are the ones the surviving hash
+		// semi join used to give, and only the access path changes, so a query's plan
+		// stops depending on whether the caller spelled a cast. Row-level proof across
+		// both backends lives in test/logic/08.4-key-set-semi-join.sqllogic.
 
 		it('pushes an uncast key list against an INTEGER target, confined to its value class', async () => {
 			const sql = "select pk from big where v in (select value from json_each('[10,20]'))";
@@ -328,6 +329,28 @@ describe('key-set-seek plan shape', () => {
 
 			await db.exec('insert into big (pk, v, w) values (1, 10, 0), (2, 20, 0), (3, 30, 0)');
 			expect(await drain(sql)).to.deep.equal([{ pk: 1 }, { pk: 2 }]);
+		});
+
+		it('pushes a typed key list against an ANY target, with nothing to confine', async () => {
+			// The mirror of the case above, and the gate's actual shape: it consults the
+			// TARGET type only, and `declaredValueClass` vouches for ANY itself because an
+			// ANY column's comparator is total across storage classes. So every drained key
+			// is seekable whatever the KEY column's own type — BOOLEAN here, which the same
+			// predicate declines as a target (next case), because there it is the type whose
+			// `compare` orders the structure being walked.
+			await db.exec('create table anyt (pk integer primary key, v any)');
+			await db.exec('create index idx_anyt_v on anyt(v)');
+			await db.exec('create table boolk (pk integer primary key, b boolean)');
+			const sql = 'select pk from anyt where v in (select b from boolk)';
+			const nodes = keySetNodes(sql);
+			expect(nodes, 'the rewrite applies').to.have.lengthOf(1);
+			expect(nodes[0].pushdown.seekKeyClass, 'no key is dropped').to.equal(undefined);
+
+			await db.exec("insert into anyt values (1, 1), (2, 0), (3, 'x')");
+			await db.exec('insert into boolk values (1, true), (2, false)');
+			// `true` answers to the stored 1 and `false` to the stored 0; the text row does
+			// not match either, and emission follows the seek's ascending key order.
+			expect(await drain(sql)).to.deep.equal([{ pk: 2 }, { pk: 1 }]);
 		});
 
 		it('declines a target type the engine does not vouch for (BOOLEAN)', async () => {

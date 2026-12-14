@@ -235,9 +235,10 @@ export function emitKeySetSemiJoin(plan: KeySetSemiJoinNode, ctx: EmissionContex
 		// NOT filtered — it keeps every drained key and still decides membership for
 		// every target row, so no answer depends on this.
 		const { seekKeyClass } = plan.pushdown;
-		const seekable = seekKeyClass === undefined
-			? [...seekByProbe.values()]
-			: [...seekByProbe.values()].filter(v => getStorageClass(v) === seekKeyClass);
+		const seekable: SqlValue[] = [];
+		for (const value of seekByProbe.values()) {
+			if (seekKeyClass === undefined || getStorageClass(value) === seekKeyClass) seekable.push(value);
+		}
 
 		// No key can equal any value this column holds, so no target row can match — the
 		// same disposition as an empty key set, reached for the same reason. This is the

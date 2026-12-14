@@ -492,12 +492,19 @@ export function sharesSeekKeySpace(a: DeepReadonly<LogicalType>, b: DeepReadonly
  * the engine does not vouch for the type.
  *
  * This answers the question a seek against an UNTYPED key list has to ask: which keys
- * could possibly equal a value this column holds? `=` applies no conversion to a
- * typed/ANY pair (`crossTypeCoercion` returns null — ANY declares neither `isNumeric`
- * nor `isTextual` nor `normalizeComparand`), so such a comparison ranks raw values by
- * storage class, and a key outside the column's own class can equal nothing in it.
+ * could possibly equal a value this column holds? For the typed/ANY pairs that REACH
+ * `rule-key-set-seek`, `=` converts neither operand, so the comparison ranks raw values
+ * by storage class and a key outside the column's own class can equal nothing in it.
  * Confining a seek's keys to this class is therefore answer-preserving, which is what
- * makes an untyped pair admissible to `rule-key-set-seek` at all.
+ * makes an untyped pair admissible at all.
+ *
+ * "that reach" is load-bearing, and `crossTypeCoercion` is NOT the reason: it returns a
+ * coercion for plenty of typed/ANY pairs, because `isComparandSource` deliberately counts
+ * ANY (measured: `crossTypeCoercion(TIMESTAMP, ANY)` converts the ANY side by TIMESTAMP's
+ * `normalizeComparand`, and a JSON side converts it to JSON). What keeps such a pair out
+ * is the synthetic cast that coercion mints: it fails `extractEquiPairs`' bare-column
+ * test, so the conjunct demotes to the runtime set probe and never becomes a semi join
+ * the rule can see (measured: a `ts_col in (select any_col …)` forms no join at all).
  *
  * The premise is that a `T`-declared column really does hold only `T`-class values. The
  * write path enforces it (`insert into t(id integer) values ('150')` stores the integer
@@ -516,6 +523,13 @@ export function sharesSeekKeySpace(a: DeepReadonly<LogicalType>, b: DeepReadonly
  * a `normalizeComparand` are all `undefined` here, for the reasons {@link sharesSeekKeySpace}
  * already sets out: their `compare` (or their conversion) is their own, and the probe side
  * does not share it. A seek has no residual able to repair an under-fetch, so they stay out.
+ *
+ * They stay out *as the TARGET*, which is the only position `rule-key-set-seek` applies
+ * this predicate to. A BOOLEAN KEY column against an ANY target is admitted, and
+ * soundly: the structure the seek walks is the ANY column's, ordered by ANY's own
+ * comparator, which is total across storage classes and needs no confinement — the key
+ * side's `compare` never enters. (Measured: `any_col in (select bool_col …)` seeks and
+ * returns the rows the scan does.)
  */
 export function declaredValueClass(type: DeepReadonly<LogicalType>): StorageClass | 'every' | undefined {
 	switch (type.name) {

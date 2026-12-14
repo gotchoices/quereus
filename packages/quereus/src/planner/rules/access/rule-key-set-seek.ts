@@ -83,8 +83,9 @@
  *   - target/key logical types that neither share one seek key space
  *     (`sharesSeekKeySpace`: identical types, or any two of INTEGER / REAL /
  *     NUMERIC) nor form an untyped pair the engine can confine: one side ANY
- *     and the other a type `declaredValueClass` vouches for, whose value class
- *     the runtime then drops the other keys down to
+ *     and the TARGET column's type one `declaredValueClass` vouches for, whose
+ *     value class the runtime then drops the other keys down to (an ANY target
+ *     is vouched for too, and confines nothing)
  *   - a semantic-ordering key type ('PT1H' ≡ 'PT60M' but byte-distinct: a
  *     raw-value seek under-fetches)
  *   - a collation cover that is MISMATCH_UNSAFE (a finer index under-fetches;
@@ -348,18 +349,22 @@ function resolveSeekColumns(
 	// truncate (`INTEGER_TYPE.parse(1.5)` → 1) and mint a key for a value `=`
 	// calls unequal.
 	//
-	// Raw pass-through IS the comparison for every pair that reaches this gate, which
-	// is why an ANY side is admitted too (provided `declaredValueClass` vouches for the
-	// other side). Both paths that mint this semi join reconcile their operands through
-	// `crossTypeCoercion` first (`rule-subquery-decorrelation`), and a synthetic cast on
-	// either side then fails `extractEquiPairs`' bare-column test and sends the conjunct
-	// to the runtime set probe instead — so a pair arriving here is by construction one
-	// `=` does not convert. An ANY operand is exactly that: it declares neither
-	// `isNumeric` nor `isTextual` nor `normalizeComparand`, so `crossTypeCoercion`
-	// returns null and the comparison falls to `compareSqlValuesFast`, which ranks by
-	// storage class — what the probe serializer tags by and what a raw-value seek does.
-	// The answers do not change; only the access path does, so the plan stops depending
-	// on whether the caller spelled a cast.
+	// Raw pass-through IS the comparison for every pair that reaches this gate, which is
+	// why an ANY side is admitted too — provided `declaredValueClass` vouches for the
+	// TARGET column's type, the only position the predicate is applied to (`ANY` itself
+	// counts: its comparator is total across storage classes, so a typed key list against
+	// an ANY target is admitted with no confinement at all). Both decorrelation paths
+	// reconcile their operands through `crossTypeCoercion` first
+	// (`rule-subquery-decorrelation`), and the synthetic cast it mints fails
+	// `extractEquiPairs`' bare-column test and sends the conjunct to the runtime set
+	// probe instead — so a pair arriving here is by construction one `=` does not
+	// convert, and its comparison falls to `compareSqlValuesFast`, which ranks by storage
+	// class: what the probe serializer tags by and what a raw-value seek does. That cast,
+	// not any property of ANY itself, is what keeps the convertible pairs out —
+	// `crossTypeCoercion` DOES convert an ANY operand against a `normalizeComparand` or
+	// object-physical type, because `isComparandSource` counts ANY. The answers do not
+	// change; only the access path does, so the plan stops depending on whether the
+	// caller spelled a cast.
 	//
 	// `seekKeyClass` then confines the keys the runtime actually issues to the target
 	// column's own value class. That is an optimization rather than a repair: a key of
@@ -380,12 +385,16 @@ function resolveSeekColumns(
 	// On the memory backend, REAL/NUMERIC rank NaN first and NaN = NaN in the
 	// very comparator their BTrees are built with, so the seek lands on the NaN
 	// entries; an INTEGER-declared column cannot hold NaN at all
-	// (`INTEGER_TYPE.validate` rejects it), so there is no row to miss — its
-	// comparator ranking NaN equal to everything can only over-fetch, which the
-	// probe trims. On the store backend `encodeNumeric` maps every NaN to one
+	// (`INTEGER_TYPE.validate` rejects it), so there is no row to miss and a NaN
+	// key lands on an empty window (measured: `INTEGER_TYPE.compare(NaN, 1)` is
+	// -1, not 0 — `compareNumericTotal` ranks NaN lowest rather than equal to
+	// everything, so the window is the NaN entries there too, of which an INTEGER
+	// column has none). On the store backend `encodeNumeric` maps every NaN to one
 	// byte string (above every finite double), so the window is exactly the NaN
 	// rows. Dropping NaN keys the way NULL keys are dropped would be WRONG: it
-	// would under-fetch a genuinely NaN-valued row in a REAL/NUMERIC column.
+	// would under-fetch a genuinely NaN-valued row in a REAL/NUMERIC column — and
+	// `seekKeyClass` does not: `getStorageClass(NaN)` is NUMERIC, so a NaN key
+	// survives the confinement against every numeric target.
 	// The reasoning is defensive: no builtin SQL surface produces a stored NaN —
 	// `0.0/0.0`, `1e308*1e308`, `sqrt(-1)` and `cast('nan' as real)` all yield NULL
 	// or 0, and a NaN bound as a parameter arrives as NULL. Only a plugin type,

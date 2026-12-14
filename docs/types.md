@@ -436,8 +436,8 @@ gate on it. Three consequences worth stating explicitly:
   memory BTree over a boolean column is ordered by a comparator the probe side does not
   share. Plugin-registered numeric types are excluded for the same reason: they supply
   their own `compare`.
-- **An untyped (`ANY`) side needs no shared space**: `=` converts neither operand of such a
-  pair, so `declaredValueClass` confines a seek's keys to the target column's storage class
+- **An untyped (`ANY`) side needs no shared space**: no pair reaching the gate converts
+  either operand, so `declaredValueClass` confines a seek's keys to the target column's class
   ([Optimizer Rules](optimizer-rules.md)).
 
 Outside this key space, the transaction change log's key codec is a fourth numeric keyer that must still keep `NaN`, `+Infinity` and `-Infinity` apart and fold `-0` onto `0` (docs/runtime.md § deferred constraint checks).

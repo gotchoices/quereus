@@ -166,7 +166,7 @@ export interface KeySetPushdown {
 	 * set is NOT filtered: it keeps every drained key and still decides membership for
 	 * every target row.
 	 */
-	readonly seekKeyClass?: StorageClass;
+	readonly seekKeyClass: StorageClass | undefined;
 }
 
 /**
