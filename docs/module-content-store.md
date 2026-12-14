@@ -2,9 +2,9 @@
 
 > **Stability: Experimental** — see [Stability Tiers](stability.md#tiers).
 
-An application that keeps photos, video or documents in a table has every byte of them inside the row: reading or writing one value loads the whole thing into memory. This document describes the arrangement that replaces it. The row holds a short text **reference**; the table's storage module keeps the **content** — an immutable sequence of bytes of any size — outside the row, in a **content store**, and stores and reads it as a stream. The engine's part is small and declarative: a flag on the column's type, an interface, one optional module method, one method on the table handle, and two error classes. A satellite of [Virtual Table Module Authoring Guide](module-authoring.md).
+An application that keeps photos, video or documents in a table has every byte of them inside the row: reading or writing one value loads the whole thing into memory. This document describes the arrangement that replaces it. The row holds a short text **reference**; the table's storage module keeps the **content** — an immutable sequence of bytes of any size — outside the row, in a **content store**, and stores and reads it as a stream. The engine's part is small and declarative: a flag on the column's type, one standard column type that sets it, an interface, one optional module method, one method on the table handle, and two error classes. A satellite of [Virtual Table Module Authoring Guide](module-authoring.md).
 
-Terms used throughout: a **reference** is the short text value a row holds; a **reference type** is a column type whose values are references (a storage module registers one — the engine names none); a **host** is the application code that calls the `Database` API; a store's **holding period** is how long it keeps content that no committed row references, counted from the end of the `put` that stored it, and each module states its own.
+Terms used throughout: a **reference** is the short text value a row holds; a **reference type** is a column type whose values are references — the engine registers one, `contentref`, and a storage module may register its own beside it; a **host** is the application code that calls the `Database` API; a store's **holding period** is how long it keeps content that no committed row references, counted from the end of the `put` that stored it, and each module states its own.
 
 ## Rules the design keeps
 
@@ -25,6 +25,7 @@ Nothing in the planner or the executor changes. A reference column is indexed, k
 | Addition | Where | What it is |
 | --- | --- | --- |
 | `LogicalType.contentReference?: true` | `types/logical-type.ts` | The marker that a type's values are references. Requires `physicalType: PhysicalType.TEXT`; `registerType` refuses anything else. Nothing in planning or execution reads it. |
+| `CONTENT_REFERENCE_TYPE`, registered as `contentref` | `types/content-reference-type.ts` | The standard reference type, a built-in like TEXT. Its `validate` accepts text and nothing more: the engine fixes no reference format, so each store checks its own. |
 | `ContentStore`, its option and result types | `vtab/content-store.ts` | The interface a module provides per table: `put`, `stat`, `read`. |
 | `resolveContentReadRange`, `clipContentRange` | `vtab/content-store.ts` | The shared read-option check and range arithmetic every store calls, so two stores cannot differ on a bad argument or on how a range past the end is cut. |
 | `VirtualTableModule.getContentStore?` | `vtab/module.ts` | The optional module method. Presence is the capability. |
@@ -62,11 +63,41 @@ The interface uses `AsyncIterable<Uint8Array>` and `AbortSignal` and nothing els
 
 ## Declaring a reference type
 
-A storage module registers its own reference type, normally from its `onRegister` hook, and always before any DDL that names it. The grammar below is made up; the real one is the module's.
+Two names can type a reference column. They differ in one thing: who checks that a value is a well-formed reference.
+
+### The standard type, `contentref`
+
+```sql
+create table Attachment (Id text primary key, Name text, ByteSize integer, Content contentref);
+```
+
+`contentref` is one of the engine's built-in types, so there is nothing to register, it resolves whether `strict_type_names` is on or off, and one schema runs on every module that has a content store. It is declared as:
 
 ```typescript
-db.registerType('contentref', {
+{
 	name: 'contentref',
+	physicalType: PhysicalType.TEXT,
+	contentReference: true,
+	supportedCollations: [],
+	validate: v => v === null || typeof v === 'string',
+}
+```
+
+**It checks that a value is text and nothing more.** The engine fixes no reference format — each store derives references its own way — so `validate` cannot tell a reference from any other string. Text that is not a reference is accepted into a row and refused when it is **read**: `stat` and `read` reject it with `StatusCode.MISMATCH` [S3] [D2]. A host that wants a malformed reference refused by the `insert` itself declares the module's own type instead (below).
+
+**No collation applies, and keys compare byte for byte.** `supportedCollations: []` makes `collate nocase` on such a column an error, and the type is not `collationAware`, so a `contentref` primary-key or index member keys under BINARY whatever the table's key collation is (`pkKeyCollationName`, mirrored by `resolvePkKeyCollations` in `@quereus/store`). Given no grammar, the engine assumes the strictest one it could be given: two references differing only in case are two different references.
+
+**Nothing is coerced into a reference.** The type declares no `parse`, so a number, a blob or a JSON document written to a `contentref` column raises `StatusCode.MISMATCH` instead of being stringified into something reference-shaped.
+
+**The name is reserved to the engine.** The type registry is process-wide and a second registration of a name replaces the first for every `Database` in the realm, so a module that registered its own definition under `contentref` would change what the standard name means everywhere, for other modules' tables included. A module registers its own name instead.
+
+### A module's own type
+
+A storage module may register a reference type of its own, normally from its `onRegister` hook and always before any DDL that names it. Its `validate` knows the module's grammar, so a malformed reference is refused where it is written. The grammar below is made up; the real one is the module's.
+
+```typescript
+db.registerType({
+	name: 'blobref',
 	physicalType: PhysicalType.TEXT,
 	contentReference: true,
 	supportedCollations: [],
@@ -76,9 +107,11 @@ db.registerType('contentref', {
 ```
 
 - **The registry is process-wide.** One map is shared by every `Database` in the JavaScript realm ([types.md § Registering Custom Types](types.md#registering-custom-types)). A host running several processes registers its types in each.
-- **An unregistered name becomes a BLOB column, silently**, when `strict_type_names` is off: the name is resolved by SQLite's affinity rules, and a name containing `blob` lands on BLOB. A process that forgot to register the type therefore gets no reference column and no error. Turn `strict_type_names` on, or register from `onRegister` so the module cannot be used without its type.
+- **An unregistered name becomes a BLOB column, silently**, when `strict_type_names` is off: the name is resolved by SQLite's affinity rules, and a name containing `blob` lands on BLOB. A process that forgot to register the type therefore gets no reference column and no error. Turn `strict_type_names` on, or register from `onRegister` so the module cannot be used without its type. This cannot happen to `contentref`, which is always registered.
 - **Set `supportedCollations: []` and leave `isTextual` unset** when the reference grammar is case-sensitive. Otherwise a session `default_collation`, or the store module's default key collation (which applies to `isTextual` primary-key columns), could compare two references without regard to case and call distinct content equal.
-- **Set `version`** as for any custom type, so a maintained table whose body uses the type has a derivation stamp.
+- **Set `version`** as for any custom type, so a maintained table whose body uses the type has a derivation stamp. `contentref` needs none: derivation stamps skip the engine's own types, whose behaviour is versioned with the engine.
+
+A schema that names a module's own type runs only where that type is registered. A process that wants the same DDL against another module — a memory table in a test, say — registers the name itself, and cannot host two modules whose reference types share a name but differ in format. `contentref` is the portable spelling; a module's own name is the checked one.
 
 ## Providing a store
 
@@ -226,7 +259,7 @@ So the host asks the **store of the stored table the reference was written to**,
 ## Current limitations
 
 - **No built-in module provides a store.** The capability exists for storage modules outside this repository to implement; neither the memory module nor `@quereus/store` does today.
-- **The engine names no standard reference type and fixes no grammar.** A reference from one module's store means nothing to another's.
+- **The engine names a standard reference type but fixes no reference format.** `contentref` makes a schema portable; the bytes behind a reference stay each store's own, so a reference from one module's store means nothing to another's, and the standard type's `validate` cannot refuse text that is not a reference — a read does ([S3], [D2]).
 - **There are no SQL functions over references** — no `content_size(ref)` or `content_locality(ref)`. A host calls `stat`. See *Rejected alternatives*.
 
 ## What other systems did
@@ -257,4 +290,6 @@ Taken from each system's own documentation; not re-measured here.
 - **Reading the method structurally instead of declaring it on `VirtualTableModule`.** A declared optional member makes the isolation wrapper's policy record fail to compile until the member is classified; a structurally read one is invisible to it.
 - **An asynchronous `getContentStore`.** Every store method is already asynchronous, so a module with lazy storage loses nothing, and a synchronous method lets `Table.getContentStore()` stay synchronous and lets the schema check read presence without calling it.
 - **SQL functions `content_size(ref)` and `content_locality(ref)`.** A scalar function receives only a value, so the engine would have to find the store from the column the argument came from, which contradicts "nothing in the planner or executor"; and neither result may appear in a written value, because another machine re-executing the statement would compute a different answer ([determinism.md](determinism.md)). A host calls `stat`. Revisit if a consumer needs size or locality inside a query and can name how the store is chosen for an argument that is not a plain column.
+- **Fixing the reference format in the engine as well as the name**, so a reference means the same bytes in every store and content could move between them. The format is more than a hash: a content identifier of this kind covers a tree of chunks, so the engine would own the hash function, the chunk size and the tree layout, and could change none of them afterwards without invalidating stored references. It also needs a collision-resistant hash that runs on Node, browsers, Hermes and NativeScript, which the engine does not have (`util/hash.ts` is FNV-1a; the one SHA-256 in the tree is Node's). And every module would have to adopt it, including ones whose storage already has a native content address. Decided with one store implemented; revisit when two stores want content to move between them.
+- **A synchronous `ContentStore.isReference(text)` the write path calls**, so the standard type could refuse a malformed reference at the `insert` rather than at the read. It puts a store call in row execution, which is what rule "nothing in the planner or executor" exists to prevent; and behind the isolation wrapper the module does not see the row until commit, so for the arrangement most hosts run the refusal would arrive at commit rather than at the statement anyway. A host that wants statement-time refusal declares the module's own reference type, whose `validate` already does it.
 - **Leaving it to each storage plugin.** It works — a module outside this repository has already built the storage part for its own tables. It costs a different type name, service and error vocabulary per module, no engine check that a reference column has a store, and nothing for the store and sync packages to adopt.
