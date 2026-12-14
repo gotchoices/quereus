@@ -8,6 +8,11 @@
  * platform API at all: `Uint8Array`, `DataView` and ES5 integer operators only.
  *
  * Kept apart from `util/hash.ts`, which holds small pure functions; this is a stateful hasher.
+ *
+ * NOTE: measured at ~93 MiB/s against `node:crypto`'s ~352 MiB/s (32 MiB, Node 24, one run) — about
+ * 3.8x slower, which is the cost of touching no platform API. If hashing large content ever shows up as a
+ * bottleneck on Node, a caller can select `node:crypto` behind a platform check; the digest is the
+ * same either way, so no stored reference changes.
  */
 
 import { MisuseError } from '../common/errors.js';
@@ -79,6 +84,8 @@ export class Sha256 {
 			offset += BLOCK_BYTES;
 		}
 
+		// Writing at 0 is safe: either the block was empty on entry, or the branch above filled and
+		// compressed it, and the loop leaves fewer than BLOCK_BYTES bytes behind either way.
 		if (offset < chunk.length) {
 			this.block.set(chunk.subarray(offset), 0);
 			this.blockLength = chunk.length - offset;

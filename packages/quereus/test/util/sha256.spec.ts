@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { MisuseError } from '../../src/common/errors.js';
 import { Sha256, sha256 } from '../../src/util/sha256.js';
 
 const bytesOf = (text: string): Uint8Array => {
@@ -90,14 +91,14 @@ describe('SHA-256', () => {
 			const hasher = new Sha256();
 			hasher.update(bytesOf('abc'));
 			hasher.digest();
-			expect(() => hasher.update(bytesOf('abc'))).to.throw(/single use/);
+			expect(() => hasher.update(bytesOf('abc'))).to.throw(MisuseError, /single use/);
 		});
 
 		it('refuses a second digest()', () => {
 			const hasher = new Sha256();
 			hasher.update(bytesOf('abc'));
 			hasher.digest();
-			expect(() => hasher.digest()).to.throw(/single use/);
+			expect(() => hasher.digest()).to.throw(MisuseError, /single use/);
 		});
 	});
 });
