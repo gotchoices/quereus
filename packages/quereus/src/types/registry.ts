@@ -12,6 +12,7 @@ import {
 import { PhysicalType, type LogicalType } from './logical-type.js';
 import { DATE_TYPE, TIME_TYPE, DATETIME_TYPE, TIMESTAMP_TYPE, TIMESPAN_TYPE } from './temporal-types.js';
 import { JSON_TYPE } from './json-type.js';
+import { CONTENT_REFERENCE_TYPE } from './content-reference-type.js';
 import { createLogger } from '../common/logger.js';
 import { QuereusError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
@@ -66,6 +67,7 @@ const BUILTIN_LOGICAL_TYPES: readonly LogicalType[] = [
 	TIMESTAMP_TYPE,
 	TIMESPAN_TYPE,
 	JSON_TYPE,
+	CONTENT_REFERENCE_TYPE,
 ];
 const BUILTIN_LOGICAL_TYPE_SET: ReadonlySet<LogicalType> = new Set(BUILTIN_LOGICAL_TYPES);
 

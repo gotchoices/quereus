@@ -63,10 +63,12 @@ export function castFallback(value: SqlValue, type: LogicalType): SqlValue {
  * *copy* of a comparison builtin's argument, where wrapping the operand would corrupt the
  * value that builtin returns.
  *
- * NOTE: a type with no `parse` defines no conversion, so the operand passes through while
- * the caller still advertises the target type — the very shape castFallback exists to
- * prevent. Unreachable today: NULL is the only builtin without `parse`, and the parser
- * rejects it as a CAST target. If a plugin ever registers a parse-less type, validate here.
+ * A type with no `parse` defines no conversion, so it takes {@link castFallback}'s default
+ * arm rather than passing the operand through: passing it through would advertise the target
+ * type over a value that does not inhabit it — `cast(42 as contentref)` yielding the integer
+ * 42 in a TEXT-physical expression — which is the very shape castFallback exists to prevent.
+ * `contentref` is the first such type reachable as a CAST target (NULL, the only other
+ * builtin without `parse`, the parser rejects as one).
  *
  * NOTE: the fallback path costs one *thrown* exception per call, and every caller runs
  * per row — so a scan whose operands mostly fail to parse (`json_col in (select
@@ -76,7 +78,8 @@ export function castFallback(value: SqlValue, type: LogicalType): SqlValue {
  */
 export function lenientCast(value: SqlValue, type: LogicalType): SqlValue {
 	if (value === null) return null;
-	if (!type.parse) return value;
+	// No conversion to run; ask the target whether the operand already inhabits it.
+	if (!type.parse) return castFallback(value, type);
 	try {
 		return type.parse(value);
 	} catch {

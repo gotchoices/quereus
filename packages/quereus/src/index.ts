@@ -213,6 +213,7 @@ export {
 	TIMESPAN_TYPE
 } from './types/temporal-types.js';
 export { JSON_TYPE } from './types/json-type.js';
+export { CONTENT_REFERENCE_TYPE } from './types/content-reference-type.js';
 export {
 	typeRegistry,
 	registerType,

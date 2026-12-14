@@ -116,6 +116,50 @@ describe('a reference column needs a content store', () => {
 		expect(db.getTable('main', 'Doc')!.getContentStore()).to.equal(STUB_STORE);
 	});
 
+	/**
+	 * The engine's own reference type (docs/module-content-store.md § The standard type,
+	 * `contentref`). This pair is the only end-to-end proof that it is registered, is TEXT,
+	 * carries the flag, and reaches the same gate a module's own type does — one behaviour, two
+	 * sides. Before it became a built-in the name resolved by affinity to BLOB, so the accept
+	 * case asserts the column really got the reference type rather than passing as a blob one.
+	 */
+	it('refuses the built-in contentref type when the module has no store', async () => {
+		const err = await refusal(
+			'create table Attachment (Id integer primary key, Content contentref) using storeless',
+		);
+		expect(err.message).to.contain('Content');
+		expect(err.message).to.contain(`'contentref'`);
+		expect(err.message).to.contain('storeless');
+		expect(db.schemaManager.getTable('main', 'Attachment')).to.be.undefined;
+	});
+
+	it('accepts the built-in contentref type where there is a store', async () => {
+		await db.exec('create table Attachment (Id integer primary key, Content contentref null) using withstore');
+		const content = db.schemaManager.getTable('main', 'Attachment')!.columns[1];
+		expect(content.logicalType.contentReference).to.be.true;
+		expect(content.logicalType.physicalType).to.equal(PhysicalType.TEXT);
+
+		await db.exec(`insert into Attachment values (1, 'ref-a'), (2, null)`);
+		expect(await db.prepare('select Content from Attachment where Id = 1').get())
+			.to.deep.equal({ Content: 'ref-a' });
+		expect(await db.prepare('select Id from Attachment where Content = ?').get(['ref-a']))
+			.to.deep.equal({ Id: 1 });
+		expect(await db.prepare('select Content from Attachment where Id = 2').get())
+			.to.deep.equal({ Content: null });
+
+		// The type declares no `parse`, so a non-text value is refused rather than stringified
+		// into something reference-shaped — the one spec guarantee nothing else here pins.
+		let refused: unknown;
+		try {
+			await db.exec('insert into Attachment values (3, 42)');
+		} catch (e) {
+			refused = e;
+		}
+		expect(refused, 'a non-text value written to a contentref column must be refused')
+			.to.be.instanceOf(QuereusError);
+		expect((refused as QuereusError).code).to.equal(StatusCode.MISMATCH);
+	});
+
 	it('refuses ADD COLUMN without a store and changes nothing', async () => {
 		await db.exec('create table T (Id integer primary key, Name text null) using storeless');
 		const err = await refusal(`alter table T add column Content ${REF_TYPE_NAME} null`);
