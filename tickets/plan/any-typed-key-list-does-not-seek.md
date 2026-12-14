@@ -9,12 +9,16 @@ if-nothing: Nothing breaks and no answer stays wrong; SiteCAD writes the cast at
 reversible: yes — B changes no behaviour at all, and A can be added later without altering any query's answer.
 confidence: low — it weighs about 215 call-site edits in another repository against new conversion logic in the engine's lookup path, which is a cost-and-ownership call rather than a technical one.
 checked: 2026-12-13
+decision: A
+decided: Nathan Allan, 2026-12-13
 architecture: docs/optimizer-rules.md
 files:
   - packages/quereus/src/planner/rules/access/rule-key-set-seek.ts # the refusal, ~l.353: `decline: INTEGER and ANY do not share a seek key space`
   - packages/quereus/src/types/builtin-types.ts                    # `sharesSeekKeySpace` — the predicate the refusal reads
   - packages/quereus/src/func/builtins/json-tvf.ts                 # `JSON_MEMBER_COLUMN` — `json_each`'s `value` column, declared ANY
 ----
+**Decision note (maintainer, 2026-12-13):** A, on the condition that it is in the spirit of The Third Manifesto. It is: the conversion adds no coercion of its own — it makes the access path return exactly what the existing `=` returns, so a query's plan no longer depends on whether the caller spelled a cast (physical data independence). The plan must keep that property: each key converts by the same rules `=` applies, and a key no target value can equal is dropped, never truncated or forced into the column type.
+
 **Blocked category: the specification is silent on a product question.** What unblocks it is a choice between the two options above. It blocks no in-flight work: `tickets/implement/bug-a-semi-join-on-a-key-from-a-short-list-reads-the-whole-table` ships without it, and that ticket says so.
 
 Surfaced by the fix stage of that ticket, on an explicit request from the SiteCAD board: *"If you would rather have the engine convert each key of an `ANY` list the way `=` compares, so that a plain `select value from json_each(?)` seeks, say so in the fix: SiteCAD's ticket then drops its cast step."* Answering this decides whether SiteCAD writes a cast at about 215 call sites.
