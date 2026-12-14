@@ -5,7 +5,7 @@ import { TEXT_TYPE, BLOB_TYPE } from './builtin-types.js';
 import { valueToText } from '../util/value-text.js';
 
 /**
- * What a CAST produces when the target type's `parse` rejects the operand.
+ * What a CAST produces when the target type's `parse` rejects the operand, or defines none.
  *
  * CAST stays lenient and never throws, but every arm must yield a value that
  * actually inhabits the target type — otherwise the cast advertises a logical

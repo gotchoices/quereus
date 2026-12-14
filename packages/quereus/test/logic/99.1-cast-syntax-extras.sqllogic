@@ -111,6 +111,13 @@ select cast(x'0102' as json) as r;
 select cast('abc' as json) as r;
 → [{"r":"abc"}]
 
+-- A target with no `parse` at all defines no conversion, so the same rule decides it:
+-- text already inhabits `contentref` and survives, a non-text operand has no result.
+-- Passing the operand through instead would advertise a TEXT-physical type over a
+-- number -- the representation violation (rule R2) this whole section exists to prevent.
+select cast('ref-a' as contentref) as t, cast(42 as contentref) as n;
+→ [{"t":"ref-a","n":null}]
+
 -- Successful casts are unaffected.
 select cast('2024-03-05' as date) as r;
 → [{"r":"2024-03-05"}]

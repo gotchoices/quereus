@@ -49,6 +49,13 @@ import { PhysicalType, type LogicalType } from './logical-type.js';
  * `registerType` refuse replacing a built-in reference type.
  */
 export const CONTENT_REFERENCE_TYPE: LogicalType = {
+	// NOTE: the one built-in whose `name` is spelled lower-case (the spelling
+	// docs/module-content-store.md § The standard type prints). The registry keys on
+	// `toUpperCase()`, so resolution is unaffected, but the raw name is what `schema/catalog.ts`
+	// persists as a column's `type` and what `schema/ddl-generator.ts` emits. Every name
+	// comparison against those today upper-cases both sides (`computeColumnAttributeChange`,
+	// `backingTypeMatches`); if one is ever added that does not, a `contentref` column reads as
+	// drifted from its own catalog entry.
 	name: 'contentref',
 	physicalType: PhysicalType.TEXT,
 	contentReference: true,

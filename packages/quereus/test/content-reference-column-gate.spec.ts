@@ -5,8 +5,10 @@
  *
  * Four statements are checked, and three things must NOT be: a table with a store treats the
  * column as ordinary text throughout, a reopened catalog still opens, and a derived table
- * (materialized view / maintained table) is not refused. Each test here is one of those
- * branches; the engine-side check itself has no other behaviour to pin.
+ * (materialized view / maintained table) is not refused. Most tests here are one of those
+ * branches, declaring the column with a module's own reference type; the two `contentref`
+ * cases cover the engine's built-in one, which has its own declaration to pin as well as the
+ * same gate to reach.
  */
 
 import { expect } from 'chai';
@@ -81,16 +83,20 @@ describe('a reference column needs a content store', () => {
 		await db.close();
 	});
 
-	const refusal = async (sql: string): Promise<QuereusError> => {
+	/** Runs `sql`, asserts it was refused with `code`, and hands back the error to inspect. */
+	const refusalWith = async (sql: string, code: StatusCode): Promise<QuereusError> => {
 		try {
 			await db.exec(sql);
 		} catch (e) {
 			expect(e, `expected a QuereusError from: ${sql}`).to.be.instanceOf(QuereusError);
-			expect((e as QuereusError).code).to.equal(StatusCode.UNSUPPORTED);
+			expect((e as QuereusError).code, `wrong status code from: ${sql}`).to.equal(code);
 			return e as QuereusError;
 		}
 		expect.fail(`expected a refusal from: ${sql}`);
 	};
+
+	/** The gate's own refusal — every DDL site here raises UNSUPPORTED. */
+	const refusal = (sql: string): Promise<QuereusError> => refusalWith(sql, StatusCode.UNSUPPORTED);
 
 	it('refuses CREATE TABLE and leaves no table behind', async () => {
 		const err = await refusal(
@@ -149,15 +155,7 @@ describe('a reference column needs a content store', () => {
 
 		// The type declares no `parse`, so a non-text value is refused rather than stringified
 		// into something reference-shaped — the one spec guarantee nothing else here pins.
-		let refused: unknown;
-		try {
-			await db.exec('insert into Attachment values (3, 42)');
-		} catch (e) {
-			refused = e;
-		}
-		expect(refused, 'a non-text value written to a contentref column must be refused')
-			.to.be.instanceOf(QuereusError);
-		expect((refused as QuereusError).code).to.equal(StatusCode.MISMATCH);
+		await refusalWith('insert into Attachment values (3, 42)', StatusCode.MISMATCH);
 	});
 
 	it('refuses ADD COLUMN without a store and changes nothing', async () => {
