@@ -12,6 +12,7 @@ import { physicalSourceRows } from '../util/row-estimates.js';
 import { formatExpression } from '../../util/plan-formatter.js';
 import { SeqScanNode, IndexScanNode, IndexSeekNode } from './table-access-nodes.js';
 import { imposesSameOrder, type AccessPath } from '../../vtab/index-descriptor.js';
+import type { StorageClass } from '../../util/comparison.js';
 
 /**
  * Admissible target leaves: a plain sequential scan, an ordering-only index
@@ -151,6 +152,21 @@ export interface KeySetPushdown {
 	readonly breakEvenKeys: number;
 	/** The costs `breakEvenKeys` was solved from. */
 	readonly costLine: KeySetCostLine;
+	/**
+	 * Storage class every seek key must belong to, from `declaredValueClass` on the
+	 * target column's declared type. `undefined` means "filter nothing" — either the
+	 * column is ANY (any class may be stored) or the engine does not vouch for the type.
+	 *
+	 * The runtime drops every drained key outside this class before issuing the
+	 * multi-seek, because such a key matches nothing the column holds. For a well-typed
+	 * pair that is a no-op by construction (the key source's own declared type confines
+	 * its values to the same class); it does real work only for the untyped arm of
+	 * `resolveSeekColumns`'s key-space gate, and even there it changes no answer — only
+	 * how many keys the seek issues, and whether the target is opened at all. The probe
+	 * set is NOT filtered: it keeps every drained key and still decides membership for
+	 * every target row.
+	 */
+	readonly seekKeyClass?: StorageClass;
 }
 
 /**

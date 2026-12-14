@@ -169,7 +169,7 @@ export function collationRefines(finer: string | undefined, coarser: string | un
 }
 
 /** Represents SQLite storage classes for comparison purposes */
-enum StorageClass {
+export enum StorageClass {
 	NULL = 0,
 	NUMERIC = 1, // INTEGER or REAL
 	TEXT = 2,
@@ -182,7 +182,7 @@ enum StorageClass {
  * Determines the effective storage class for comparison, converting boolean to numeric.
  * Optimized with early returns for common cases.
  */
-function getStorageClass(v: SqlValue): StorageClass {
+export function getStorageClass(v: SqlValue): StorageClass {
 	if (v === null) return StorageClass.NULL; // Most common null check
 
 	const type = typeof v;

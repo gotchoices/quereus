@@ -234,6 +234,39 @@ INSERT INTO xr VALUES (5, NULL);
 SELECT count(*) AS c, sum(v) AS s FROM xt WHERE v IN (SELECT r FROM xr);
 → [{"c":2,"s":40}]
 
+-- ===== Untyped (ANY) keys =====
+--
+-- A key list whose column type is ANY — `select value from json_each(?)` is the shape
+-- callers write when the list arrives as a parameter — needs no cast to be admitted. `=`
+-- applies no conversion to a typed/ANY pair, so a raw-value seek is exactly the
+-- comparison and these are the same answers the hash semi join gave before the rewrite
+-- was allowed to fire. The runtime additionally confines the keys it seeks with to the
+-- target column's own value class; that changes no answer here, it only keeps provably
+-- empty seek windows out of the request.
+
+CREATE TABLE ut (pk INTEGER PRIMARY KEY, v INTEGER NULL);
+CREATE INDEX idx_ut_v ON ut(v);
+INSERT INTO ut VALUES (1, 1), (2, 2), (3, 30), (4, NULL);
+
+-- The ordinary case: an uncast numeric list returns its rows.
+SELECT pk FROM ut WHERE v IN (SELECT value FROM json_each('[1,30]')) ORDER BY pk;
+→ [{"pk":1},{"pk":3}]
+
+-- A MIXED-class list must not lose a good key: the text member matches nothing, and both
+-- numeric members still do.
+SELECT pk FROM ut WHERE v IN (SELECT value FROM json_each('[1,"abc",2]')) ORDER BY pk;
+→ [{"pk":1},{"pk":2}]
+
+-- Numeric-looking TEXT does not match an INTEGER column: neither side of a typed/ANY pair
+-- converts, so '1' stays a text value and the column holds none. No key in the list can
+-- match anything.
+SELECT pk FROM ut WHERE v IN (SELECT value FROM json_each('["abc","1"]'));
+→ []
+
+-- A JSON boolean is a numeric-class key: `true` matches the stored 1.
+SELECT pk FROM ut WHERE v IN (SELECT value FROM json_each('[true]')) ORDER BY pk;
+→ [{"pk":1}]
+
 -- ===== Primary-key IN-subquery (the merge semi join arm) =====
 --
 -- `pk in (select <its own pk> from …)` walks BOTH sides in primary-key order, so on

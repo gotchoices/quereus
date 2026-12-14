@@ -12,7 +12,7 @@ import { IndexConstraintOp } from '../../common/constants.js';
 import { encodeIdxStr, makeIdxStrSpec, withWalkDirection } from '../../vtab/idx-str.js';
 import type { FilterInfo } from '../../vtab/filter-info.js';
 import { buildJoinKeyExtractor } from './join-key-extractor.js';
-import { compareSqlValuesFast, createTypedOrderByComparator, normalizeCollationName } from '../../util/comparison.js';
+import { compareSqlValuesFast, createTypedOrderByComparator, getStorageClass, normalizeCollationName } from '../../util/comparison.js';
 import { createLogger } from '../../common/logger.js';
 
 const log = createLogger('runtime:emit:key-set-semi-join');
@@ -227,20 +227,43 @@ export function emitKeySetSemiJoin(plan: KeySetSemiJoinNode, ctx: EmissionContex
 			return;
 		}
 
-		const withinBreakEven = probe.size <= Math.min(plan.pushdown.maxKeys, plan.pushdown.breakEvenKeys);
+		// === Keys the seek may actually issue. A key outside the target column's own
+		// value class (`declaredValueClass`) can equal nothing the column holds, because
+		// every pair this node's rule admits is one `=` compares RAW, by storage class.
+		// Such a key would only buy a provably empty seek window, so it is dropped here
+		// and the counts below are taken from what is left. The probe set is deliberately
+		// NOT filtered — it keeps every drained key and still decides membership for
+		// every target row, so no answer depends on this.
+		const { seekKeyClass } = plan.pushdown;
+		const seekable = seekKeyClass === undefined
+			? [...seekByProbe.values()]
+			: [...seekByProbe.values()].filter(v => getStorageClass(v) === seekKeyClass);
+
+		// No key can equal any value this column holds, so no target row can match — the
+		// same disposition as an empty key set, reached for the same reason. This is the
+		// mistake case (`where id in (select value from json_each('["150"]'))` against an
+		// INTEGER id): it now reads nothing instead of reading the table to return nothing.
+		if (seekable.length === 0) {
+			log('Key set holds %d keys, none in the target value class — target not opened', probe.size);
+			return;
+		}
+
+		// The seek issues `seekable.length` keys, so that is the count the module's cost
+		// line was asked about. `probe.size` still governs nothing but the probe itself.
+		const withinBreakEven = seekable.length <= Math.min(plan.pushdown.maxKeys, plan.pushdown.breakEvenKeys);
 		const [limitFn, offsetFn] = boundFns;
 		const walkStopsAfter = withinBreakEven && limitFn
 			? await rowsBeforeWalkStops(rctx, limitFn, offsetFn)
 			: undefined;
 		const push = withinBreakEven
-			&& (walkStopsAfter === undefined || seekBeatsStoppingWalk(plan.pushdown.costLine, probe.size, walkStopsAfter));
+			&& (walkStopsAfter === undefined || seekBeatsStoppingWalk(plan.pushdown.costLine, seekable.length, walkStopsAfter));
 		let seekKeys: SqlValue[] | null = null;
 		if (push) {
-			seekKeys = [...seekByProbe.values()]
-				.sort((a, b) => seekSign * compareSqlValuesFast(a, b, seekCollation));
+			seekKeys = seekable.sort((a, b) => seekSign * compareSqlValuesFast(a, b, seekCollation));
 		}
-		log('Key set drained: %d distinct keys, %s (breakEven=%d, max=%d, walkStopsAfter=%s)',
-			probe.size, push ? 'seeking' : 'scanning', plan.pushdown.breakEvenKeys, plan.pushdown.maxKeys, walkStopsAfter ?? 'none');
+		log('Key set drained: %d distinct keys (%d seekable), %s (breakEven=%d, max=%d, walkStopsAfter=%s)',
+			probe.size, seekable.length, push ? 'seeking' : 'scanning',
+			plan.pushdown.breakEvenKeys, plan.pushdown.maxKeys, walkStopsAfter ?? 'none');
 
 		stateByCtx.set(rctx, { probe, seekKeys });
 		try {

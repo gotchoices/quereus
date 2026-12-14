@@ -426,7 +426,7 @@ Because all three agree, `INTEGER`, `REAL` and `NUMERIC` are one **seek key spac
 index seek keyed by a value of one may be issued against a column declared another
 without missing a row. `sharesSeekKeySpace` (`src/types/builtin-types.ts`) is the
 plan-time predicate; `rule-key-set-seek` and the index-nested-loop candidate builder both
-gate on it. Two consequences worth stating explicitly:
+gate on it. Three consequences worth stating explicitly:
 
 - **The key value is never coerced.** Converting it into the target column's type would
   truncate (`INTEGER_TYPE.parse(1.5)` → `1`) and mint a key for a value `=` calls
@@ -436,6 +436,9 @@ gate on it. Two consequences worth stating explicitly:
   memory BTree over a boolean column is ordered by a comparator the probe side does not
   share. Plugin-registered numeric types are excluded for the same reason: they supply
   their own `compare`.
+- **An untyped (`ANY`) side needs no shared space**: `=` converts neither operand of such a
+  pair, so `declaredValueClass` confines a seek's keys to the target column's storage class
+  ([Optimizer Rules](optimizer-rules.md)).
 
 Outside this key space, the transaction change log's key codec is a fourth numeric keyer that must still keep `NaN`, `+Infinity` and `-Infinity` apart and fold `-0` onto `0` (docs/runtime.md § deferred constraint checks).
 

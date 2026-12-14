@@ -1,5 +1,5 @@
 import { PhysicalType, type LogicalType, compareNulls } from './logical-type.js';
-import { compareSqlValuesFast, BINARY_COLLATION, compareNumericTotal } from '../util/comparison.js';
+import { compareSqlValuesFast, BINARY_COLLATION, compareNumericTotal, StorageClass } from '../util/comparison.js';
 import { valueToText } from '../util/value-text.js';
 import { canonicalizeInteger, integerFromDigits } from '../util/numeric-canonical.js';
 import type { DeepReadonly, SqlValue } from '../common/types.js';
@@ -483,5 +483,50 @@ export function sharesSeekKeySpace(a: DeepReadonly<LogicalType>, b: DeepReadonly
 	// `logicalType.name` comparison this predicate replaced at both seek gates.
 	if (a.name === b.name) return true;
 	return isSeekKeySpaceNumeric(a) && isSeekKeySpaceNumeric(b);
+}
+
+/**
+ * The storage class (`util/comparison.ts`'s {@link StorageClass}, the class
+ * `compareSqlValuesFast` ranks by) that every value of a column declared `type` must
+ * belong to — `'every'` for ANY, whose values may be of any class, and `undefined` when
+ * the engine does not vouch for the type.
+ *
+ * This answers the question a seek against an UNTYPED key list has to ask: which keys
+ * could possibly equal a value this column holds? `=` applies no conversion to a
+ * typed/ANY pair (`crossTypeCoercion` returns null — ANY declares neither `isNumeric`
+ * nor `isTextual` nor `normalizeComparand`), so such a comparison ranks raw values by
+ * storage class, and a key outside the column's own class can equal nothing in it.
+ * Confining a seek's keys to this class is therefore answer-preserving, which is what
+ * makes an untyped pair admissible to `rule-key-set-seek` at all.
+ *
+ * The premise is that a `T`-declared column really does hold only `T`-class values. The
+ * write path enforces it (`insert into t(id integer) values ('150')` stores the integer
+ * 150, `values ('abc')` fails), and every comparator the memory backend keys its BTrees
+ * with already assumes it: `createTypedComparator` (`util/comparison.ts`) ranks a
+ * storage-class mismatch BY CLASS and consults the type's own `compare` only within one
+ * class — because that `compare` is written for its own type's values and can be
+ * arbitrarily coarse on anything else (`INTEGER_TYPE.compare('abc', 1)` is 0).
+ *
+ * Matched by NAME, not by singleton identity: a schema round-tripped through persistence
+ * may hold a non-singleton instance (same caveat as `textCoercionTarget`,
+ * `types/comparison-coercion.ts`), and an identity miss here would silently cost the
+ * optimization on exactly the store-backed tables that want it most.
+ *
+ * BOOLEAN, every plugin-registered type, and every type carrying a semantic ordering or
+ * a `normalizeComparand` are all `undefined` here, for the reasons {@link sharesSeekKeySpace}
+ * already sets out: their `compare` (or their conversion) is their own, and the probe side
+ * does not share it. A seek has no residual able to repair an under-fetch, so they stay out.
+ */
+export function declaredValueClass(type: DeepReadonly<LogicalType>): StorageClass | 'every' | undefined {
+	switch (type.name) {
+		case INTEGER_TYPE.name:
+		case REAL_TYPE.name:
+		case NUMERIC_TYPE.name:
+			return StorageClass.NUMERIC;
+		case TEXT_TYPE.name: return StorageClass.TEXT;
+		case BLOB_TYPE.name: return StorageClass.BLOB;
+		case ANY_TYPE.name: return 'every';
+		default: return undefined;
+	}
 }
 

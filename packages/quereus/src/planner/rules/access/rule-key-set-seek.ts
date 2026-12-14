@@ -80,10 +80,11 @@
  *     - a correlated subtree (`index-nested-loop` builds seeks keyed on the
  *       OUTER side of a join — re-applying is correct but the node drains the
  *       key source per outer row, turning a linear plan quadratic)
- *   - target/key logical types that do not share one seek key space
+ *   - target/key logical types that neither share one seek key space
  *     (`sharesSeekKeySpace`: identical types, or any two of INTEGER / REAL /
- *     NUMERIC). Anything else could be encoded into seek keys that miss rows
- *     `=` considers equal
+ *     NUMERIC) nor form an untyped pair the engine can confine: one side ANY
+ *     and the other a type `declaredValueClass` vouches for, whose value class
+ *     the runtime then drops the other keys down to
  *   - a semantic-ordering key type ('PT1H' ≡ 'PT60M' but byte-distinct: a
  *     raw-value seek under-fetches)
  *   - a collation cover that is MISMATCH_UNSAFE (a finer index under-fetches;
@@ -145,8 +146,8 @@ import { IndexSeekNode } from '../../nodes/table-access-nodes.js';
 import { FilterNode } from '../../nodes/filter.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { isCorrelatedSubquery } from '../../cache/correlation-detector.js';
-import { hasSemanticOrdering, normalizeCollationName } from '../../../util/comparison.js';
-import { sharesSeekKeySpace } from '../../../types/builtin-types.js';
+import { hasSemanticOrdering, normalizeCollationName, type StorageClass } from '../../../util/comparison.js';
+import { ANY_TYPE, declaredValueClass, sharesSeekKeySpace } from '../../../types/builtin-types.js';
 import { effectiveCollationOfTypes } from '../../analysis/comparison-collation.js';
 import { hasRelationalDescendant } from '../../analysis/scalar-subqueries.js';
 import { classifyConstraintCover, combineResidualExpressions } from './rule-select-access-path.js';
@@ -297,6 +298,14 @@ interface SeekColumns {
 	readonly seekCol: number;
 	readonly targetType: ScalarType;
 	readonly keyType: ScalarType;
+	/**
+	 * Storage class the runtime must confine the seek keys to, or `undefined` for
+	 * "filter nothing" (see {@link KeySetPushdown.seekKeyClass}). Computed for EVERY
+	 * admitted pair, not just the untyped ones, so the runtime keeps a single code
+	 * path: on a well-typed pair the key source's own declared type already confines
+	 * its values to the same class, making the drop a no-op by construction.
+	 */
+	readonly seekKeyClass: StorageClass | undefined;
 }
 
 /**
@@ -325,14 +334,46 @@ function resolveSeekColumns(
 	const targetType = leaf.getAttributes()[seekCol].type;
 	const keyType = right.getAttributes()[keyIdx].type;
 
-	// One seek key space only. Identical types qualify; so does any pair drawn
-	// from INTEGER / REAL / NUMERIC, whose keys are identified by VALUE rather
-	// than by JS representation at every layer (see `sharesSeekKeySpace`). The
+	// The storage class a `targetType`-declared column's values are confined to, which
+	// is therefore also the only class a seek key can equal anything in. `'every'` (an
+	// ANY column, which may hold any class) and `undefined` (a type the engine does not
+	// vouch for) both collapse to "the runtime filters nothing".
+	const declaredClass = declaredValueClass(targetType.logicalType);
+	const seekKeyClass = declaredClass === 'every' ? undefined : declaredClass;
+
+	// One seek key space, or an untyped side. Identical types qualify; so does any
+	// pair drawn from INTEGER / REAL / NUMERIC, whose keys are identified by VALUE
+	// rather than by JS representation at every layer (see `sharesSeekKeySpace`). The
 	// key value is passed through RAW — coercing it into the target's type would
 	// truncate (`INTEGER_TYPE.parse(1.5)` → 1) and mint a key for a value `=`
-	// calls unequal. Any other cross-type pair could be encoded into seek keys
-	// that miss rows `=` considers equal, and the probe cannot resurrect a row
-	// the seek never returned.
+	// calls unequal.
+	//
+	// Raw pass-through IS the comparison for every pair that reaches this gate, which
+	// is why an ANY side is admitted too (provided `declaredValueClass` vouches for the
+	// other side). Both paths that mint this semi join reconcile their operands through
+	// `crossTypeCoercion` first (`rule-subquery-decorrelation`), and a synthetic cast on
+	// either side then fails `extractEquiPairs`' bare-column test and sends the conjunct
+	// to the runtime set probe instead — so a pair arriving here is by construction one
+	// `=` does not convert. An ANY operand is exactly that: it declares neither
+	// `isNumeric` nor `isTextual` nor `normalizeComparand`, so `crossTypeCoercion`
+	// returns null and the comparison falls to `compareSqlValuesFast`, which ranks by
+	// storage class — what the probe serializer tags by and what a raw-value seek does.
+	// The answers do not change; only the access path does, so the plan stops depending
+	// on whether the caller spelled a cast.
+	//
+	// `seekKeyClass` then confines the keys the runtime actually issues to the target
+	// column's own value class. That is an optimization rather than a repair: a key of
+	// another class matches nothing the column holds, so leaving it in would issue a
+	// provably empty seek window, and dropping it keeps the key count the module priced
+	// equal to the count the seek issues. No row turns on it — `createTypedComparator`,
+	// which every memory BTree on this path is keyed by, ranks a storage-class mismatch
+	// BY CLASS, so a foreign-class key sorts clear of every same-class key and cannot
+	// displace one in `seekKeysInWalkOrder`'s adjacent-equality dedup, even where the
+	// type's own `compare` is coarse within that foreign class
+	// (`createTypedComparator(BLOB_TYPE)(1, 2)` is 0). A type `declaredValueClass` does
+	// not vouch for declines instead, for `sharesSeekKeySpace`'s own reason: BOOLEAN,
+	// plugin types and semantic-ordering types order their BTrees by a `compare` the
+	// probe side does not share, and no key-confinement fixes that.
 	//
 	// NOTE: a NaN seek key cannot under-fetch, so it needs no special handling
 	// here. A NaN key's probe string is `n:NaN`, which matches only a stored NaN.
@@ -350,9 +391,13 @@ function resolveSeekColumns(
 	// or 0, and a NaN bound as a parameter arrives as NULL. Only a plugin type,
 	// module or UDF can mint one.
 	if (!sharesSeekKeySpace(targetType.logicalType, keyType.logicalType)) {
-		log('decline: %s and %s do not share a seek key space',
-			targetType.logicalType.name, keyType.logicalType.name);
-		return null;
+		const untyped = targetType.logicalType.name === ANY_TYPE.name
+			|| keyType.logicalType.name === ANY_TYPE.name;
+		if (!untyped || declaredClass === undefined) {
+			log('decline: %s and %s do not share a seek key space',
+				targetType.logicalType.name, keyType.logicalType.name);
+			return null;
+		}
 	}
 	// Semantic-ordering types ('PT1H' equals 'PT60M' but is byte-distinct): a
 	// raw-value seek under-fetches. The store module declines these itself —
@@ -362,7 +407,7 @@ function resolveSeekColumns(
 		log('decline: semantic-ordering key type %s', targetType.logicalType.name);
 		return null;
 	}
-	return { seekCol, targetType, keyType };
+	return { seekCol, targetType, keyType, seekKeyClass };
 }
 
 /** A seek probe's claim, when the module accepted the runtime-set filter cleanly. */
@@ -520,6 +565,7 @@ function planPushdown(
 		maxKeys: RUNTIME_SET_MAX_KEYS,
 		breakEvenKeys,
 		costLine,
+		seekKeyClass: cols.seekKeyClass,
 	};
 }
 

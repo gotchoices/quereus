@@ -27,6 +27,7 @@ import { BetweenNode, BinaryOpNode, LiteralNode } from '../../src/planner/nodes/
 import { stampMultiSeek } from '../../src/runtime/emit/key-set-semi-join.js';
 import { makeFullScanFilterInfo } from '../../src/vtab/filter-info.js';
 import { PhysicalType } from '../../src/types/logical-type.js';
+import { StorageClass } from '../../src/util/comparison.js';
 import { MemoryTableModule } from '../../src/vtab/memory/module.js';
 import type { TableSchema } from '../../src/schema/table.js';
 import type { TableStatistics } from '../../src/planner/stats/catalog-stats.js';
@@ -74,6 +75,13 @@ describe('key-set-seek plan shape', () => {
 
 	function keySetNodes(sql: string): KeySetSemiJoinNode[] {
 		return collectNodes(db.getPlan(sql), isKeySetSemiJoin);
+	}
+
+	/** Every row of `sql`, in emission order. */
+	async function drain(sql: string): Promise<unknown[]> {
+		const rows: unknown[] = [];
+		for await (const r of db.eval(sql)) rows.push(r);
+		return rows;
 	}
 
 	it('rewrites an uncorrelated IN over an indexed column (select)', () => {
@@ -227,12 +235,6 @@ describe('key-set-seek plan shape', () => {
 		// encoding all agree — so INTEGER / REAL / NUMERIC share one seek key space
 		// (`sharesSeekKeySpace`). Row-level proof across both backends lives in
 		// test/logic/08.4-key-set-semi-join.sqllogic.
-		const drain = async (sql: string): Promise<unknown[]> => {
-			const rows: unknown[] = [];
-			for await (const r of db.eval(sql)) rows.push(r);
-			return rows;
-		};
-
 		it('pushes an INTEGER column against REAL keys, and the rows are unchanged', async () => {
 			await db.exec('create table rsrc (id integer primary key, r real)');
 			const sql = 'select pk from big where v in (select r from rsrc)';
@@ -302,6 +304,45 @@ describe('key-set-seek plan shape', () => {
 			// …and the hash semi join still answers.
 			await db.exec('insert into pnt values (1, 10), (2, 20)');
 			await db.exec('insert into small values (10)');
+			expect(await drain(sql)).to.deep.equal([{ pk: 1 }]);
+		});
+	});
+
+	describe('untyped seek keys', () => {
+		// A key list whose column type is ANY — `select value from json_each(?)` is the
+		// shape callers actually write — is admitted without a cast. `=` applies no
+		// conversion to a typed/ANY pair, so a raw-value seek IS the comparison: the
+		// answers are the ones the surviving hash semi join used to give, and only the
+		// access path changes, so a query's plan stops depending on whether the caller
+		// spelled a cast. Row-level proof across both backends lives in
+		// test/logic/08.4-key-set-semi-join.sqllogic.
+
+		it('pushes an uncast key list against an INTEGER target, confined to its value class', async () => {
+			const sql = "select pk from big where v in (select value from json_each('[10,20]'))";
+			const nodes = keySetNodes(sql);
+			expect(nodes, 'the rewrite applies without a cast').to.have.lengthOf(1);
+			expect(collectNodes(db.getPlan(sql), isHashJoin), 'the hash semi join is replaced').to.have.lengthOf(0);
+			// The runtime drops keys outside this class before issuing the seek.
+			expect(nodes[0].pushdown.seekKeyClass, 'keys confined to the numeric class')
+				.to.equal(StorageClass.NUMERIC);
+
+			await db.exec('insert into big (pk, v, w) values (1, 10, 0), (2, 20, 0), (3, 30, 0)');
+			expect(await drain(sql)).to.deep.equal([{ pk: 1 }, { pk: 2 }]);
+		});
+
+		it('declines a target type the engine does not vouch for (BOOLEAN)', async () => {
+			// BOOLEAN carries forward `sharesSeekKeySpace`'s deliberate exclusion: its
+			// BTree is ordered by a `compare` the probe side does not share, which
+			// confining the keys to a value class does not fix. This is the only decline
+			// arm the untyped admission has of its own.
+			await db.exec('create table bt (pk integer primary key, b boolean)');
+			await db.exec('create index idx_b on bt(b)');
+			const sql = "select pk from bt where b in (select value from json_each('[true]'))";
+			expect(keySetNodes(sql), 'must decline').to.have.lengthOf(0);
+			expect(collectNodes(db.getPlan(sql), isHashJoin), 'hash semi join survives').to.have.lengthOf(1);
+
+			// …and the hash semi join still answers.
+			await db.exec('insert into bt values (1, true), (2, false)');
 			expect(await drain(sql)).to.deep.equal([{ pk: 1 }]);
 		});
 	});
