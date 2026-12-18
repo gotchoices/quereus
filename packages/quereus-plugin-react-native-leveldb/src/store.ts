@@ -1,7 +1,7 @@
 /**
  * LevelDB-based KVStore implementation for React Native.
  *
- * Uses rn-leveldb for LevelDB bindings on iOS/Android.
+ * Uses @optimystic/rn-leveldb for LevelDB bindings on iOS/Android.
  * Keys and values are stored as binary ArrayBuffers.
  */
 
@@ -11,7 +11,7 @@
 import { compareBytes, defaultGetMany, type KVStore, type KVEntry, type WriteBatch, type IterateOptions } from '@quereus/store';
 
 /**
- * Type definition for rn-leveldb write batch.
+ * Type definition for @optimystic/rn-leveldb write batch.
  * Used internally for atomic batch writes.
  */
 export interface LevelDBWriteBatch {
@@ -33,15 +33,15 @@ export interface LevelDBWriteBatch {
 
 /**
  * Constructor type for LevelDBWriteBatch.
- * rn-leveldb exports this as a class that can be constructed without arguments.
+ * @optimystic/rn-leveldb exports this as a class that can be constructed without arguments.
  */
 export type LevelDBWriteBatchConstructor = new () => LevelDBWriteBatch;
 
 /**
- * Type definition for rn-leveldb database.
+ * Type definition for @optimystic/rn-leveldb database.
  * We use a minimal interface to avoid hard dependency on the package types.
  *
- * rn-leveldb provides synchronous, blocking APIs which are
+ * @optimystic/rn-leveldb provides synchronous, blocking APIs which are
  * significantly faster than alternatives like AsyncStorage.
  */
 export interface LevelDB {
@@ -78,7 +78,7 @@ export interface LevelDB {
 }
 
 /**
- * Type definition for rn-leveldb iterator.
+ * Type definition for @optimystic/rn-leveldb iterator.
  */
 export interface LevelDBIterator {
 	/**
@@ -129,7 +129,7 @@ export interface LevelDBIterator {
 
 /**
  * Factory function type for opening a LevelDB database.
- * Should be rn-leveldb's LevelDB constructor.
+ * Should be @optimystic/rn-leveldb's LevelDB constructor.
  */
 export type LevelDBOpenFn = (name: string, createIfMissing: boolean, errorIfExists: boolean) => LevelDB;
 
@@ -191,7 +191,7 @@ export class ReactNativeLevelDBStore implements KVStore {
 	}
 
 	/**
-	 * The shared fallback is the right answer here: rn-leveldb's `getBuf` is a SYNCHRONOUS
+	 * The shared fallback is the right answer here: @optimystic/rn-leveldb's `getBuf` is a SYNCHRONOUS
 	 * native call with no multi-get in its surface, so there is no round trip to collapse —
 	 * a batch is already just N in-process reads.
 	 */
@@ -220,7 +220,7 @@ export class ReactNativeLevelDBStore implements KVStore {
 
 		const iterator = this.db.newIterator();
 		try {
-			// rn-leveldb hands back a genuine streaming native cursor, so this walk yields
+			// @optimystic/rn-leveldb hands back a genuine streaming native cursor, so this walk yields
 			// each entry as it reaches it — peak is one entry, never the whole range.
 			for (const entry of this.walkEntries(iterator, options)) {
 				yield entry;
@@ -325,7 +325,7 @@ export class ReactNativeLevelDBStore implements KVStore {
 	 * erase behind the provider's reclaim of a dropped table (`LevelDBStore.clear`'s
 	 * counterpart, which its sublevel can do natively).
 	 *
-	 * rn-leveldb exposes no range delete, so the erase is a bounded walk that deletes what
+	 * @optimystic/rn-leveldb exposes no range delete, so the erase is a bounded walk that deletes what
 	 * it reads: each pass takes at most {@link CLEAR_CHUNK_SIZE} keys and deletes them in
 	 * one `WriteBatch`, then resumes strictly PAST the last key it saw. Resuming — rather
 	 * than re-reading from the start — is what makes the walk terminate after exactly one

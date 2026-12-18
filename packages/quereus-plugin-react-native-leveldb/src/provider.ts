@@ -36,7 +36,7 @@ const textEncoder = new TextEncoder();
  * True when `byte` may appear literally in a database name.
  *
  * Printable ASCII only, minus the escape introducer `%` and every byte that is hostile in
- * a filesystem path — rn-leveldb resolves the name it is given as a path under the app's
+ * a filesystem path — @optimystic/rn-leveldb resolves the name it is given as a path under the app's
  * documents directory, so the name has to be safe as a SINGLE path component.
  *
  * Excluded: `/` and `\` (path separators — excluding them is what stops a quoted table
@@ -87,7 +87,7 @@ function isSafeNameByte(byte: number): boolean {
  */
 // NOTE: escaping is a 3x expansion per unsafe byte, and the result is one path component,
 // which most filesystems cap at 255 bytes. A 90-character Cyrillic table name is 193 bytes
-// as raw UTF-8 (which the previous unescaped naming handed to rn-leveldb) but 553 bytes
+// as raw UTF-8 (which the previous unescaped naming handed to @optimystic/rn-leveldb) but 553 bytes
 // escaped, so names of roughly 80+ non-ASCII characters that used to open will now fail on
 // device with a filesystem error. Not reproducible off-device (the tests drive MockLevelDB,
 // which has no path). If long non-ASCII table names ever need to work here, hash the tail of
@@ -108,15 +108,15 @@ function encodeDatabaseName(name: string): string {
  */
 export interface ReactNativeLevelDBProviderOptions {
 	/**
-	 * The LevelDB open function from rn-leveldb.
-	 * Obtain this from: import { LevelDB } from 'rn-leveldb';
+	 * The LevelDB open function from @optimystic/rn-leveldb.
+	 * Obtain this from: import { LevelDB } from '@optimystic/rn-leveldb';
 	 * Then pass: (name, createIfMissing, errorIfExists) => new LevelDB(name, createIfMissing, errorIfExists)
 	 */
 	openFn: LevelDBOpenFn;
 
 	/**
-	 * The LevelDBWriteBatch constructor from rn-leveldb.
-	 * Obtain this from: import { LevelDBWriteBatch } from 'rn-leveldb';
+	 * The LevelDBWriteBatch constructor from @optimystic/rn-leveldb.
+	 * Obtain this from: import { LevelDBWriteBatch } from '@optimystic/rn-leveldb';
 	 */
 	WriteBatch: LevelDBWriteBatchConstructor;
 
@@ -290,8 +290,8 @@ export class ReactNativeLevelDBProvider implements KVStoreProvider {
 		// NOTE: this empties the database but leaves the on-device LevelDB DIRECTORY in place
 		// (a few KB of MANIFEST/LOG/CURRENT per dropped store). The row data — the leak that
 		// matters on a phone — is gone. If empty-database residue ever matters, add an optional
-		// `destroyFn` provider option (rn-leveldb's database-destroy entry point) and call it
-		// after clearing; check the installed rn-leveldb version for that API's real shape
+		// `destroyFn` provider option (@optimystic/rn-leveldb's database-destroy entry point) and call it
+		// after clearing; check the installed @optimystic/rn-leveldb version for that API's real shape
 		// rather than guessing, since it is only a peer dependency here.
 		await this.closeStoreByName(storeName);
 	}

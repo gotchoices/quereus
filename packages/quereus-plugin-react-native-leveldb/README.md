@@ -10,7 +10,7 @@ LevelDB storage plugin for Quereus on React Native. Provides fast, persistent st
 
 - **Fast**: LevelDB offers excellent read/write performance, significantly faster than AsyncStorage
 - **Transaction isolation**: Read-committed + read-your-own-writes by default (no write-write conflict detection; not snapshot isolation)
-- **Synchronous API**: Uses rn-leveldb's synchronous, blocking APIs
+- **Synchronous API**: Uses @optimystic/rn-leveldb's synchronous, blocking APIs
 - **Binary data**: Full support for binary keys and values via ArrayBuffers
 - **Sorted keys**: Efficient range queries with ordered iteration
 - **Persistent**: Data survives app restarts
@@ -32,7 +32,7 @@ percent-escaped into a filename-safe form, and is prefixed with the configurable
 | unified stats | `quereus.__stats__` |
 | catalog (DDL) | `quereus.__catalog__` |
 
-rn-leveldb resolves the name it is given as a path under the app's documents directory, so
+@optimystic/rn-leveldb resolves the name it is given as a path under the app's documents directory, so
 the escape covers every byte that is hostile in a filename: the path separators `/` and
 `\`, `:`, the Windows-illegal `* ? " < > |`, `%` itself (the escape introducer), and every
 control, space and non-ASCII byte. Because the separators can never appear literally, the
@@ -53,7 +53,7 @@ unreachable from any user table: every logical store name contains a `.` (it is 
 ## Installation
 
 ```bash
-npm install @quereus/plugin-react-native-leveldb @quereus/store @quereus/isolation rn-leveldb
+npm install @quereus/plugin-react-native-leveldb @quereus/store @quereus/isolation @optimystic/rn-leveldb
 
 # Don't forget to link native modules
 cd ios && pod install
@@ -104,7 +104,7 @@ npx react-native start --reset-cache    # Metro caches transformed modules with 
 ### With registerPlugin (Recommended)
 
 ```typescript
-import { LevelDB, LevelDBWriteBatch } from 'rn-leveldb';
+import { LevelDB, LevelDBWriteBatch } from '@optimystic/rn-leveldb';
 import { Database, registerPlugin } from '@quereus/quereus';
 import leveldbPlugin from '@quereus/plugin-react-native-leveldb/plugin';
 
@@ -141,7 +141,7 @@ await registerPlugin(db, leveldbPlugin, {
 ### Direct Usage with Provider
 
 ```typescript
-import { LevelDB, LevelDBWriteBatch } from 'rn-leveldb';
+import { LevelDB, LevelDBWriteBatch } from '@optimystic/rn-leveldb';
 import { Database } from '@quereus/quereus';
 import { createReactNativeLevelDBProvider } from '@quereus/plugin-react-native-leveldb';
 import { createIsolatedStoreModule } from '@quereus/store';
@@ -167,7 +167,7 @@ await db.exec(`
 Low-level KVStore implementation:
 
 ```typescript
-import { LevelDB, LevelDBWriteBatch } from 'rn-leveldb';
+import { LevelDB, LevelDBWriteBatch } from '@optimystic/rn-leveldb';
 import { ReactNativeLevelDBStore } from '@quereus/plugin-react-native-leveldb';
 
 // Open using the factory function
@@ -198,7 +198,7 @@ await store.close();
 Factory for managing multiple stores:
 
 ```typescript
-import { LevelDB, LevelDBWriteBatch } from 'rn-leveldb';
+import { LevelDB, LevelDBWriteBatch } from '@optimystic/rn-leveldb';
 import { createReactNativeLevelDBProvider } from '@quereus/plugin-react-native-leveldb';
 
 const provider = createReactNativeLevelDBProvider({
@@ -221,7 +221,7 @@ await provider.closeAll();
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `openFn` | function | **required** | Factory function: `(name, createIfMissing, errorIfExists) => LevelDB` |
-| `WriteBatch` | constructor | **required** | LevelDBWriteBatch constructor from rn-leveldb |
+| `WriteBatch` | constructor | **required** | LevelDBWriteBatch constructor from @optimystic/rn-leveldb |
 | `databaseName` | string | `'quereus'` | Base name prefix for all LevelDB databases |
 | `createIfMissing` | boolean | `true` | Create databases if they don't exist |
 | `moduleName` | string | `'store'` | Name to register the virtual table module under |
@@ -229,7 +229,7 @@ await provider.closeAll();
 ## Example with Transactions
 
 ```typescript
-import { LevelDB, LevelDBWriteBatch } from 'rn-leveldb';
+import { LevelDB, LevelDBWriteBatch } from '@optimystic/rn-leveldb';
 import { Database, registerPlugin } from '@quereus/quereus';
 import leveldbPlugin from '@quereus/plugin-react-native-leveldb/plugin';
 
@@ -254,11 +254,11 @@ try {
 
 ## Why LevelDB?
 
-rn-leveldb provides significant performance advantages over other React Native storage options:
+`@optimystic/rn-leveldb` provides significant performance advantages over other React Native storage options:
 
 | Storage Solution | Operations/sec | Notes |
 |------------------|----------------|-------|
-| rn-leveldb | ~50,000 | Synchronous, blocking API |
+| `@optimystic/rn-leveldb` | ~50,000 | Synchronous, blocking API |
 | AsyncStorage | ~2,000 | JSON serialization overhead |
 | react-native-sqlite-storage | ~5,000 | Full SQL parsing overhead |
 
@@ -272,7 +272,7 @@ LevelDB is ideal for Quereus because:
 This plugin requires:
 - `@quereus/quereus` ^0.24.0
 - `@quereus/store` ^0.3.5
-- `rn-leveldb` ^3.11.0
+- `@optimystic/rn-leveldb` ^3.12.0
 
 ## Related Packages
 

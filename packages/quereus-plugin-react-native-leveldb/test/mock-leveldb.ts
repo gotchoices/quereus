@@ -1,5 +1,5 @@
 /**
- * In-process stand-in for rn-leveldb, shared by every spec in this package.
+ * In-process stand-in for @optimystic/rn-leveldb, shared by every spec in this package.
  *
  * The real bindings are a native module that cannot load under Node, so the store's
  * behavior is pinned against this mock instead. It therefore has to be a FAITHFUL
@@ -28,7 +28,7 @@
  * bytes live in a {@link MockLevelDBData} map owned by whoever opened it — normally a
  * {@link MockLevelDBFiles} registry keyed by database name, the stand-in for "one on-device
  * LevelDB file per name". Re-opening a name after closing it therefore hands back a fresh,
- * usable handle over the same data, exactly as rn-leveldb does on device. A handle that owns
+ * usable handle over the same data, exactly as @optimystic/rn-leveldb does on device. A handle that owns
  * its own data (`new MockLevelDB()`) is the single-store case and behaves as before.
  *
  * NOTE: what the file/handle split does NOT model is LevelDB's single-writer lock — a real
@@ -118,7 +118,7 @@ function latin1ToBytes(s: string): Uint8Array {
 	return out;
 }
 
-/** Normalize rn-leveldb's `ArrayBuffer | string` key/value argument to bytes. */
+/** Normalize @optimystic/rn-leveldb's `ArrayBuffer | string` key/value argument to bytes. */
 function toBytes(value: ArrayBuffer | string): Uint8Array {
 	return typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value);
 }
@@ -160,7 +160,7 @@ export class MockLevelDBWriteBatch implements LevelDBWriteBatch {
 }
 
 /**
- * Mock LevelDB database — synchronous, like rn-leveldb's real API.
+ * Mock LevelDB database — synchronous, like @optimystic/rn-leveldb's real API.
  */
 export class MockLevelDB implements LevelDB {
 	/** The file's bytes — shared with every other handle opened over the same name. */

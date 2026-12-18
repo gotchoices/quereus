@@ -2,7 +2,7 @@
  * React Native LevelDB plugin for Quereus.
  *
  * Registers a StoreModule backed by LevelDB for React Native mobile environments.
- * Uses rn-leveldb for native LevelDB bindings.
+ * Uses @optimystic/rn-leveldb for native LevelDB bindings.
  */
 
 import type { Database, SqlValue } from '@quereus/quereus';
@@ -61,15 +61,15 @@ function checkRequiredPolyfills(): void {
  */
 export interface ReactNativeLevelDBPluginConfig {
 	/**
-	 * The LevelDB open function from rn-leveldb.
-	 * Obtain this from: import { LevelDB } from 'rn-leveldb';
+	 * The LevelDB open function from @optimystic/rn-leveldb.
+	 * Obtain this from: import { LevelDB } from '@optimystic/rn-leveldb';
 	 * Then pass: (name, createIfMissing, errorIfExists) => new LevelDB(name, createIfMissing, errorIfExists)
 	 */
 	openFn: LevelDBOpenFn;
 
 	/**
-	 * The LevelDBWriteBatch constructor from rn-leveldb.
-	 * Obtain this from: import { LevelDBWriteBatch } from 'rn-leveldb';
+	 * The LevelDBWriteBatch constructor from @optimystic/rn-leveldb.
+	 * Obtain this from: import { LevelDBWriteBatch } from '@optimystic/rn-leveldb';
 	 */
 	WriteBatch: LevelDBWriteBatchConstructor;
 
@@ -105,7 +105,7 @@ export interface ReactNativeLevelDBPluginConfig {
  *
  * @example
  * ```typescript
- * import { LevelDB, LevelDBWriteBatch } from 'rn-leveldb';
+ * import { LevelDB, LevelDBWriteBatch } from '@optimystic/rn-leveldb';
  * import { Database, registerPlugin } from '@quereus/quereus';
  * import leveldbPlugin from '@quereus/plugin-react-native-leveldb/plugin';
  *
@@ -133,7 +133,7 @@ export default function register(
 	if (!openFn) {
 		throw new Error(
 			'@quereus/plugin-react-native-leveldb requires an "openFn" option. ' +
-			'Import LevelDB from "rn-leveldb" and pass: (name, createIfMissing, errorIfExists) => new LevelDB(name, createIfMissing, errorIfExists)'
+			'Import LevelDB from "@optimystic/rn-leveldb" and pass: (name, createIfMissing, errorIfExists) => new LevelDB(name, createIfMissing, errorIfExists)'
 		);
 	}
 
@@ -142,7 +142,7 @@ export default function register(
 	if (!WriteBatch) {
 		throw new Error(
 			'@quereus/plugin-react-native-leveldb requires a "WriteBatch" option. ' +
-			'Import LevelDBWriteBatch from "rn-leveldb" and pass it as WriteBatch.'
+			'Import LevelDBWriteBatch from "@optimystic/rn-leveldb" and pass it as WriteBatch.'
 		);
 	}
 

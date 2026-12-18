@@ -2,7 +2,7 @@
  * Tests for React Native LevelDB store implementation.
  *
  * Uses the shared mock LevelDB (`test/mock-leveldb.ts`) to test the store without
- * requiring the actual rn-leveldb native module. The broader contract is covered by
+ * requiring the actual @optimystic/rn-leveldb native module. The broader contract is covered by
  * `test/conformance.spec.ts`, which drives the same mock through the shared
  * `runKVStoreConformance` battery; these cases are the package's own targeted checks.
  */

@@ -4,7 +4,7 @@
  * The suite lives in `@quereus/store/testing` (built to dist — run the store build, or
  * `yarn build`, before this spec so the import resolves).
  *
- * The real rn-leveldb bindings are a native module that cannot load under Node, so the
+ * The real @optimystic/rn-leveldb bindings are a native module that cannot load under Node, so the
  * backend under test is the store driving `MockLevelDB` (see `test/mock-leveldb.ts` for
  * why that mock is written to be a faithful LevelDB rather than a convenient map).
  *

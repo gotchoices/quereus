@@ -2050,10 +2050,10 @@ __metadata:
     ts-node: "npm:^10.9.2"
     typescript: "npm:^5.9.3"
   peerDependencies:
+    "@optimystic/rn-leveldb": ^3.12.0
     "@quereus/isolation": "workspace:^"
     "@quereus/quereus": "workspace:^"
     "@quereus/store": "workspace:^"
-    rn-leveldb: ^3.11.0
   languageName: unknown
   linkType: soft
 
