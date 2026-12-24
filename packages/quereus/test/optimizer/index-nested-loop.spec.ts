@@ -988,4 +988,17 @@ describe('joins over a recursion sized from its start rows', () => {
 		expect(collectNodes(plan, isJoin), 'no surviving nested-loop JoinNode').to.have.lengthOf(0);
 		expect(collectNodes(plan, isHashJoin), 'the step join and the outer join').to.have.lengthOf(2);
 	});
+
+	it('never picks a plain nested loop over a finished recursion whose start count is unknown', async () => {
+		// Never analyzed, so the start row's count is unknown; its relative count is still 1.
+		await db.exec('create table fresh (id integer primary key, parent integer null)');
+		await db.exec('insert into fresh values (1, null), (2, 1), (3, 2)');
+		const plan = db.getPlan(`
+			with recursive tree(id) as (
+				select min(id) from fresh
+				union all
+				select n.id from tree t join fresh n on n.parent = t.id
+			) select t.id, n.id as child from tree t join fresh n on n.parent = t.id`);
+		expect(collectNodes(plan, isJoin), 'no surviving nested-loop JoinNode').to.have.lengthOf(0);
+	});
 });

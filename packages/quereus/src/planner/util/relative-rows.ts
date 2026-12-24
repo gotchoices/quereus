@@ -28,6 +28,7 @@ import { AggregateNode } from '../nodes/aggregate-node.js';
 import { HashAggregateNode } from '../nodes/hash-aggregate.js';
 import { StreamAggregateNode } from '../nodes/stream-aggregate.js';
 import { InternalRecursiveCTERefNode } from '../nodes/internal-recursive-cte-ref-node.js';
+import { RecursiveCTENode } from '../nodes/recursive-cte-node.js';
 import { joinPhysicalRows } from '../nodes/join-utils.js';
 import { costedRows, filterRowsFrom, physicalSourceRows } from './row-estimates.js';
 
@@ -54,13 +55,24 @@ export function relativeRows(side: RelationalPlanNode, unknownLeafRows: number):
  */
 export function nestedLoopSideRows(side: RelationalPlanNode, rows: number, unknownLeafRows: number): number {
 	if (rows >= unknownLeafRows) return rows;
-	return readsSizedWorkingTable(side) ? unknownLeafRows : rows;
+	return isSizedFromRecursionStart(side) ? unknownLeafRows : rows;
 }
 
-/** Does `root` hold a working-table reference sized from its recursion's base case? */
-function readsSizedWorkingTable(root: PlanNode): boolean {
+/**
+ * Can `root`'s relative row count rest on a recursion's base-case count? True over a
+ * working-table reference stamped with that count, and over any finished recursion:
+ * `relayedRows` prices one through its base case even when no count was recorded (an
+ * ungrouped aggregate over a never-analyzed table relays one row).
+ *
+ * NOTE: also true above an operator that bounds the recursion again (`max(id)` over it,
+ * `limit 1`), where the small count is right. Such a side gets a hash join over one row
+ * instead of a nested loop, which costs little; if it ever matters, stop the walk at a
+ * node that provably emits one row.
+ */
+function isSizedFromRecursionStart(root: PlanNode): boolean {
 	const seen = new Set<PlanNode>([root]);
 	for (const node of seen) {
+		if (node instanceof RecursiveCTENode) return true;
 		if (node instanceof InternalRecursiveCTERefNode && node.estimatedRows !== undefined) return true;
 		for (const child of node.getChildren()) seen.add(child);
 	}
