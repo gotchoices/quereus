@@ -67,6 +67,21 @@ describe('nested-loop right-side cache: scan count', () => {
 		expect(module.scanCounts.get('r'), 'right table scanned').to.equal(1);
 	});
 
+	it('scans the right table once when a correlated filter sits on its branch', async () => {
+		// `r.v < o.x` lands on the r branch and no index serves it. The cache goes beneath
+		// that Filter, so r is read once while the Filter still follows the outer row.
+		await db.exec('create table o (id integer primary key, x integer) using memory');
+		await db.exec('insert into o values (1, 15), (2, 25), (3, 5)');
+		module.scanCounts.clear();
+		const counts: unknown[] = [];
+		for await (const row of db.eval(
+			'select (select count(*) from l cross join r where r.v < o.x) as n from o order by o.id')) {
+			counts.push(row.n);
+		}
+		expect(counts).to.deep.equal([5, 10, 0]);
+		expect(module.scanCounts.get('r'), 'right table scanned').to.equal(1);
+	});
+
 	it('produces correct rows under the theta join', async () => {
 		const rows: { lv: number; rv: number }[] = [];
 		for await (const row of db.eval(

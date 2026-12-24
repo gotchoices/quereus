@@ -11,6 +11,9 @@
  *   scan each side once, so caching their right side only wastes memory.
  * - Right side is pure (no side effects — that is the mutating-subquery-cache
  *   rule's job), deterministic, uncorrelated, and small enough to materialize.
+ * - "Uncorrelated" is asked below any correlated Filter / Project / Alias nodes at the
+ *   top of the right side: `Filter(b.v < <outer>.x, scan b)` becomes
+ *   `Filter(b.v < <outer>.x, Cache(scan b))`. See {@link cacheTarget}.
  *
  * Applied When:
  * - A pure right side would otherwise be re-scanned N times, one full scan per
@@ -21,10 +24,13 @@
  */
 
 import { createLogger } from '../../../common/logger.js';
-import { PlanNode } from '../../nodes/plan-node.js';
+import { PlanNode, type RelationalPlanNode } from '../../nodes/plan-node.js';
 import { PlanNodeType } from '../../nodes/plan-node-type.js';
 import type { OptContext } from '../../framework/context.js';
 import { CacheNode } from '../../nodes/cache-node.js';
+import { AliasNode } from '../../nodes/alias-node.js';
+import { FilterNode } from '../../nodes/filter.js';
+import { ProjectNode } from '../../nodes/project-node.js';
 import { JoinNode } from '../../nodes/join-node.js';
 import { TableAccessNode } from '../../nodes/table-access-nodes.js';
 import { PlanNodeCharacteristics, CapabilityDetectors, CachingAnalysis } from '../../framework/characteristics.js';
@@ -112,6 +118,47 @@ function estimateRightRows(node: PlanNode): number | undefined {
 	return max;
 }
 
+/** A node that maps each source row on its own and restarts with nothing carried over. */
+type RowWrapper = FilterNode | ProjectNode | AliasNode;
+
+function isRowWrapper(node: RelationalPlanNode): node is RowWrapper {
+	return node instanceof FilterNode || node instanceof ProjectNode || node instanceof AliasNode;
+}
+
+/**
+ * The part of a nested loop's right side a `CacheNode` would wrap: `right` itself, or,
+ * when `right` is correlated, what lies beneath its correlated Filters, Projects and
+ * Aliases.
+ *
+ * `rule-join-predicate-pushdown` moves `b.v < <enclosing row>.x` onto the `b` branch. When
+ * no index serves that conjunct it stays there as a Filter, and judging the branch as a
+ * whole would leave `b` uncached and re-read once per left row. The peeled nodes run above
+ * the buffer, so they still see the current outer row. An uncorrelated node is not peeled:
+ * its output is as reusable as its input. The result may itself be correlated (a seek on an
+ * outer value); {@link canCacheNestedLoopRight} declines that.
+ */
+function cacheTarget(right: RelationalPlanNode): RelationalPlanNode {
+	let target = right;
+	while (isRowWrapper(target) && isCorrelatedSubquery(target)) {
+		target = target.source;
+	}
+	return target;
+}
+
+/** Rebuild `right` with `replacement` where {@link cacheTarget} found `target`. */
+function replaceCacheTarget(
+	right: RelationalPlanNode,
+	target: RelationalPlanNode,
+	replacement: RelationalPlanNode,
+): RelationalPlanNode {
+	if (right === target) return replacement;
+	const [source, ...scalars] = right.getChildren();
+	return right.withChildren([
+		replaceCacheTarget(source as RelationalPlanNode, target, replacement),
+		...scalars,
+	]) as RelationalPlanNode;
+}
+
 /**
  * Would this join's right side be wrapped in a `CacheNode` by
  * {@link ruleNestedLoopRightCache}? The single source of truth for that
@@ -141,9 +188,10 @@ export function canCacheNestedLoopRight(node: JoinNode, context: OptContext): bo
 	}
 
 	const right = node.right;
+	const target = cacheTarget(right);
 
 	// Already cached (e.g. by cte / in-subquery / mutating-subquery cache).
-	if (CapabilityDetectors.isCached(right) && right.isCached()) {
+	if (CapabilityDetectors.isCached(target) && target.isCached()) {
 		return false;
 	}
 
@@ -160,13 +208,18 @@ export function canCacheNestedLoopRight(node: JoinNode, context: OptContext): bo
 		return false;
 	}
 
-	// Correlation gate: a right subtree that references left attributes (a
-	// parameterized/lateral seek produced by predicate pushdown) is
-	// re-parameterized per left row and MUST NOT be cached. Note the plain
+	// Correlation gate: a target that references left attributes, or an enclosing
+	// query's (a parameterized/lateral seek produced by predicate pushdown), is
+	// re-parameterized per outer row and MUST NOT be cached. Note the plain
 	// `a JOIN b ON a.x > b.y` case is *uncorrelated*: the ON predicate is a
 	// separate JoinNode.condition child, not inside the right subtree — so the
 	// bare right access has no external refs and is cacheable.
-	if (isCorrelatedSubquery(right)) {
+	// NOTE: a range seek on an enclosing query's column (`b.id < <outer>.x` over a cross or
+	// theta join) is declined here and re-read once per left row, although it is constant
+	// within one run of the join. On memory tables it still beat one cached full scan
+	// (3x faster, 5x the rows read). If it shows up on a high-latency module, buffer it per
+	// run of the join instead of per statement.
+	if (isCorrelatedSubquery(target)) {
 		return false;
 	}
 
@@ -211,8 +264,8 @@ export function canCacheNestedLoopRight(node: JoinNode, context: OptContext): bo
  * — discarding the cache and landing on the costlier plan.
  */
 export function nestedLoopRightOpensOnce(node: JoinNode, context: OptContext): boolean {
-	const right = node.right;
-	if (CapabilityDetectors.isCached(right) && right.isCached()) return true;
+	const target = cacheTarget(node.right);
+	if (CapabilityDetectors.isCached(target) && target.isCached()) return true;
 	return canCacheNestedLoopRight(node, context);
 }
 
@@ -229,7 +282,7 @@ export function ruleNestedLoopRightCache(node: PlanNode, context: OptContext): P
 		return null;
 	}
 
-	const right = node.right;
+	const target = cacheTarget(node.right);
 
 	log('Caching pure nested-loop right side (%s)', node.joinType);
 
@@ -239,13 +292,14 @@ export function ruleNestedLoopRightCache(node: PlanNode, context: OptContext): P
 	// Spill is unreachable under `canCacheNestedLoopRight`'s size gate
 	// (maxRightRowsForCaching < cache.spillThreshold), so 'memory' is the only
 	// live choice here.
-	const threshold = CachingAnalysis.getCacheThreshold(right, context.tuning);
-	const cached = new CacheNode(right.scope, right, 'memory', threshold);
+	const threshold = CachingAnalysis.getCacheThreshold(target, context.tuning);
+	const cached = new CacheNode(target.scope, target, 'memory', threshold);
+	const newRight = replaceCacheTarget(node.right, target, cached);
 
 	// Reconstruct via withChildren, NOT the raw JoinNode constructor: withChildren
 	// threads usingColumns AND existence through verbatim, so existence match-flag
 	// columns survive the rebuild (the manual constructor drops `existence`).
 	return node.withChildren(
-		node.condition ? [node.left, cached, node.condition] : [node.left, cached],
+		node.condition ? [node.left, newRight, node.condition] : [node.left, newRight],
 	);
 }
