@@ -420,22 +420,30 @@ describe('Maintained-table declared-constraint validation', () => {
 		});
 
 		describe('materialized view the optimizer answers a CHECK subquery from', () => {
-			it('dropping the view leaves the CHECK validating against its source', async () => {
-				await db.exec(`
-					create table t (id integer primary key, g integer not null, v integer not null);
-					insert into t values (1, 1, 10), (2, 1, 20), (3, 2, 5);
-					create materialized view a as select g, sum(v) as s from t group by g;
-					create table src (k integer primary key);
-					create table m (k integer primary key, check ((select sum(v) from t) > 0))
-						maintained as select k from src;
-					drop materialized view a;
-					insert into src values (1);
-				`);
-				expect(await readAll('select * from m')).to.deep.equal([{ k: 1 }]);
-				await db.exec('delete from t');
-				await db.exec('insert into t values (4, 1, -1)');
-				await expectError('insert into src values (2)', `row derived into maintained table 'main.m'`);
-			});
+			// Three different event sequences: `drop maintained` fires no table event at all, and
+			// a rename's table event carries only the new name.
+			for (const ddl of [
+				'drop materialized view a',
+				'alter table a drop maintained',
+				'alter table a rename to a2',
+			]) {
+				it(`the CHECK still validates against its source after: ${ddl}`, async () => {
+					await db.exec(`
+						create table t (id integer primary key, g integer not null, v integer not null);
+						insert into t values (1, 1, 10), (2, 1, 20), (3, 2, 5);
+						create materialized view a as select g, sum(v) as s from t group by g;
+						create table src (k integer primary key);
+						create table m (k integer primary key, check ((select sum(v) from t) > 0))
+							maintained as select k from src;
+						${ddl};
+						insert into src values (1);
+					`);
+					expect(await readAll('select * from m')).to.deep.equal([{ k: 1 }]);
+					await db.exec('delete from t');
+					await db.exec('insert into t values (4, 1, -1)');
+					await expectError('insert into src values (2)', `row derived into maintained table 'main.m'`);
+				});
+			}
 		});
 
 		describe('shared dependency across plans', () => {

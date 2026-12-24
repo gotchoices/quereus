@@ -225,8 +225,15 @@ export class MaterializedViewManager {
 				// through this drop, and `view_modified` fires only for tag changes and the
 				// rename propagation's semantics-preserving rewrite.
 				this.markViewDependentsStale(event.schemaName, event.objectName, event.type);
-			} else if (event.type === 'materialized_view_removed') {
-				this.releaseRowTime(mvKey(event.schemaName, event.objectName));
+			} else if (event.type === 'materialized_view_removed' || event.type === 'materialized_view_modified') {
+				if (event.type === 'materialized_view_removed') {
+					this.releaseRowTime(mvKey(event.schemaName, event.objectName));
+				}
+				// A validator's CHECK subquery can be answered from this view without naming
+				// it. `drop maintained` (the rows stop following the source) and a rename
+				// report the view under its old name through this event alone.
+				this.rebuildConstraintValidatorsFor(
+					`${event.schemaName}.${event.objectName}`.toLowerCase(), /*matchOwnName*/ false);
 			}
 		});
 	}

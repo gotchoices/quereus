@@ -188,4 +188,15 @@ describe('Materialized-view query rewrite — a cached plan follows the view it 
 		db.markMaterializedViewStale(db.schemaManager.getMaintainedTable('main', 'a')!);
 		expect(new Set(tablesRead())).to.deep.equal(new Set(['main.t']));
 	});
+
+	it('an assertion answered from the view is still enforced once the view is detached', async () => {
+		await db.exec(`
+			create assertion pos check (not exists (select g, sum(v) as s from t group by g having sum(v) < 0));
+			insert into t values (6,3,1);
+			alter table a drop maintained;
+		`);
+		let error: unknown;
+		try { await db.exec('insert into t values (7,1,-100)'); } catch (e) { error = e; }
+		expect(String(error)).to.contain('Integrity assertion failed: pos');
+	});
 });

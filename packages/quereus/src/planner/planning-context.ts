@@ -53,7 +53,7 @@ export interface SchemaDependency {
  * Tracks schema dependencies during planning and provides invalidation callbacks.
  */
 export class BuildTimeDependencyTracker {
-	private dependencies = new Set<string>();
+	private dependencies = new Map<string, SchemaDependency>();
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	private resolvedObjects = new Map<string, WeakRef<any>>();
 	private invalidationCallbacks = new Set<() => void>();
@@ -64,7 +64,7 @@ export class BuildTimeDependencyTracker {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	recordDependency(dep: SchemaDependency, object: any): void {
 		const key = this.dependencyKey(dep);
-		this.dependencies.add(key);
+		this.dependencies.set(key, dep);
 		this.resolvedObjects.set(key, new WeakRef(object));
 	}
 
@@ -93,7 +93,7 @@ export class BuildTimeDependencyTracker {
 	 * Gets all tracked dependencies.
 	 */
 	getDependencies(): SchemaDependency[] {
-		return Array.from(this.dependencies).map(key => this.parseDependencyKey(key));
+		return Array.from(this.dependencies.values());
 	}
 
 	/**
@@ -115,17 +115,7 @@ export class BuildTimeDependencyTracker {
 	private dependencyKey(dep: SchemaDependency): string {
 		const schema = dep.schemaName || '';
 		const version = dep.objectVersion || 0;
-		return `${dep.type}:${schema}:${dep.objectName}:${version}`;
-	}
-
-	private parseDependencyKey(key: string): SchemaDependency {
-		const [type, schemaName, objectName, versionStr] = key.split(':');
-		return {
-			type: type as SchemaDependency['type'],
-			schemaName: schemaName || undefined,
-			objectName,
-			objectVersion: parseInt(versionStr) || undefined
-		};
+		return JSON.stringify([dep.type, schema, dep.objectName, version]);
 	}
 }
 

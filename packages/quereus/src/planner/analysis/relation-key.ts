@@ -134,15 +134,19 @@ export function relationKeyHasNodeId(key: RelationKey, nodeId: string | null | u
  */
 export function collectTableReferences(plan: PlanNode): Map<RelationKey, PlanTableReference> {
 	const out = new Map<RelationKey, PlanTableReference>();
-	collectInto(plan, out);
+	// `seen` because the plan is a DAG: a chain of CTEs each reading the previous one
+	// twice would otherwise be walked 2^depth times. Children are pushed in reverse so
+	// references come out in left-to-right order.
+	const stack: PlanNode[] = [plan];
+	const seen = new Set<PlanNode>();
+	while (stack.length > 0) {
+		const node = stack.pop()!;
+		if (seen.has(node)) continue;
+		seen.add(node);
+		if (node instanceof TableReferenceNode) {
+			out.set(relationKeyOf(node), { node, base: relationBaseName(node.tableSchema) });
+		}
+		stack.push(...[...node.getChildren()].reverse());
+	}
 	return out;
-}
-
-function collectInto(node: PlanNode, out: Map<RelationKey, PlanTableReference>): void {
-	if (node instanceof TableReferenceNode) {
-		out.set(relationKeyOf(node), { node, base: relationBaseName(node.tableSchema) });
-	}
-	for (const child of node.getChildren()) {
-		collectInto(child as unknown as PlanNode, out);
-	}
 }

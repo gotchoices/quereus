@@ -40,6 +40,15 @@ describe('View plan dependencies and invalidation', () => {
 	const viewDeps = (sql: string): SchemaDependency[] =>
 		planDeps(sql).filter(d => d.type === 'view');
 
+	it('a table name containing a colon still invalidates the plan', async () => {
+		await db.exec('create table "x:y" (id integer primary key)');
+		const stmt = db.prepare('select * from "x:y"');
+		stmt.compile();
+		await db.exec('alter table "x:y" add column z integer null');
+		expect(stmt.getColumnNames()).to.deep.equal(['id', 'z']);
+		await stmt.finalize();
+	});
+
 	describe('dependency recording (buildViewMutation funnel)', () => {
 		it('a single-source view INSERT records a view dependency', async () => {
 			await db.exec(`

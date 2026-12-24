@@ -936,9 +936,9 @@ carry no `OR` clause, so `IGNORE` / `REPLACE` can never mask one.
 A compiled validator bakes in the live incarnations of the tables its checks reference — an
 FK parent, a subquery-CHECK target, a substituted view. These are not derivation *sources*, so no source-change
 path rebuilds them; the validator records them on `dependencyTables` and is rebuilt when one
-is renamed, dropped, or re-created. Rebuilding touches the validator only: no staleness, no
+is renamed, dropped, detached, or re-created. Rebuilding touches the validator only: no staleness, no
 maintenance interruption. A target that cannot recompile installs a *poisoned* validator that
-re-raises the sited planning error on the next derivation write and self-heals when the
+re-raises the planning error on the next derivation write and self-heals when the
 dependency returns — never a silent pass.
 
 ### MV-019 — Secondary UNIQUE is enforced by the host, post-batch
