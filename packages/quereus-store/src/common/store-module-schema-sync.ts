@@ -601,7 +601,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *
 	 * @param uncommitted whether the rows that made a view current may still be uncommitted
 	 */
-	protected updateStaleMvRecord(uncommitted = this.moduleCoordinator?.isInTransaction() ?? false): string[] {
+	private updateStaleMvRecord(uncommitted = this.moduleCoordinator?.isInTransaction() ?? false): string[] {
 		for (const mv of this.subscribedDb?.schemaManager.getAllMaintainedTables() ?? []) {
 			const name = `${mv.schemaName}.${mv.name}`.toLowerCase();
 			if (storedRowsMayDiffer(mv.derivation)) {

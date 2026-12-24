@@ -299,13 +299,15 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * (`derivation.stale` — row-time maintenance detached mid-session by a
  * body-relevant source schema change, so later source writes never reached the
  * backing — or a host's `Database.markMaterializedViewBehind`, or a failed import at the
- * last rehydrate). Modeled on {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker, it is **persistent current-truth, not single-use**: `StoreModule` overwrites it
- * (a `sync: true` point-write) whenever the stale set changes during a session and
- * at clean close, `rehydrateCatalog` only **reads** it (never deletes it), and a
- * crash leaves the last synced value intact.
+ * last rehydrate). A refreshed view stays named until its refresh commits. Modeled on
+ * {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker, it is **persistent
+ * current-truth, not single-use**: `StoreModule` overwrites it (a `sync: true`
+ * point-write) whenever the stale set changes during a session and at clean close,
+ * `rehydrateCatalog` only **reads** it (never deletes it), and a crash leaves the last
+ * synced value intact.
  *
- * The **value** is a JSON array of lowercased qualified `schema.mv` names, a refreshed view's
- * until the refresh commits (e.g. `[]` or `["main.mv","main.mv2"]`). In the atomic-commit domain (a
+ * The **value** is a JSON array of lowercased qualified `schema.mv` names (e.g. `[]` or
+ * `["main.mv","main.mv2"]`). In the atomic-commit domain (a
  * provider exposing {@link KVStoreProvider.beginAtomicBatch}) this is the adopt
  * fast path's logical-staleness exclusion basis — `!durableStale.has(name)` —
  * which (unlike the clean-shutdown marker) survives a crash, so a non-stale backing
