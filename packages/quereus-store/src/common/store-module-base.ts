@@ -196,9 +196,9 @@ export abstract class StoreModuleBase {
 	/**
 	 * The JSON-serialized stale-MV set last enqueued onto {@link persistQueue} (the
 	 * `\x00meta\x00stale_mvs` value), or `undefined` when no baseline is established
-	 * for the current subscription. The schema-change listener compares each
-	 * recomputed set against this so an unrelated `table_modified` (e.g. a tag swap
-	 * that changes no MV's staleness) costs no extra fsync. Reset to `undefined`
+	 * for the current subscription. Each event and each commit that releases a name
+	 * compares the updated set against this, so an unrelated `table_modified` (e.g. a tag
+	 * swap that changes no MV's staleness) costs no extra fsync. Reset to `undefined`
 	 * whenever a fresh `Database` is subscribed (`StoreModuleSchemaSync.ensureSchemaSubscription`) so
 	 * a reopened module re-establishes the baseline from the first relevant event (or
 	 * the rehydrate tail).
@@ -323,15 +323,18 @@ export abstract class StoreModuleBase {
 	 * coordinator before any table's store has been opened.
 	 */
 	getCoordinator(): TransactionCoordinator {
-		if (!this.moduleCoordinator) {
-			this.moduleCoordinator = new TransactionCoordinator(
-				this.eventEmitter,
-				// Re-evaluated per commit (see TransactionCoordinator.atomicBatchFactory)
-				// so a provider that gains/loses the capability is always honored.
-				() => this.provider.beginAtomicBatch?.(),
-			);
-		}
+		this.moduleCoordinator ??= this.createCoordinator();
 		return this.moduleCoordinator;
+	}
+
+	/** Construct a coordinator; a layer that reacts to commits registers its callback here. */
+	protected createCoordinator(): TransactionCoordinator {
+		return new TransactionCoordinator(
+			this.eventEmitter,
+			// Re-evaluated per commit (see TransactionCoordinator.atomicBatchFactory)
+			// so a provider that gains/loses the capability is always honored.
+			() => this.provider.beginAtomicBatch?.(),
+		);
 	}
 
 	/**

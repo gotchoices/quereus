@@ -60,8 +60,15 @@ type PersistentProvider = KVStoreProvider & {
  *
  * `opts.stores` lets two providers share one byte-map — used to model a capability
  * gained (upgrade) or lost (downgrade) BETWEEN sessions over the same on-disk store.
+ *
+ * `opts.onBatchWritten` runs once an atomic batch's rows are stored, before the commit
+ * that wrote them goes on.
  */
-function createPersistentProvider(opts?: { atomic?: boolean; stores?: Map<string, InMemoryKVStore> }): PersistentProvider {
+function createPersistentProvider(opts?: {
+	atomic?: boolean;
+	stores?: Map<string, InMemoryKVStore>;
+	onBatchWritten?: () => Promise<void>;
+}): PersistentProvider {
 	const stores = opts?.stores ?? new Map<string, InMemoryKVStore>();
 	const getOrCreate = (key: string): InMemoryKVStore => {
 		let s = stores.get(key);
@@ -83,6 +90,7 @@ function createPersistentProvider(opts?: { atomic?: boolean; stores?: Map<string
 					else await op.store.delete(op.key);
 				}
 				ops.length = 0;
+				await opts?.onBatchWritten?.();
 			},
 			clear() { ops.length = 0; },
 		};
@@ -185,6 +193,30 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		await db.exec('create materialized view mv using store as select id, v from src');
 		await db.exec('create view plain as select id from src');
 		await mod.closeAll();
+	}
+
+	/** Why a view's stored rows can lack a source change, and what puts `mv` in that state. */
+	const LAGGING = {
+		stale: db => db.exec('alter table src alter column v set data type text'),
+		behind: async db => { db.markMaterializedViewBehind('main', 'mv'); },
+	} satisfies Record<string, (db: Database) => Promise<void>>;
+
+	/** A session whose `mv` stores row 1 while its body yields rows 1 and 2. */
+	async function openLagging(cause: keyof typeof LAGGING): Promise<{ db: Database; mod: StoreModule }> {
+		const { db, mod } = open();
+		await db.exec('create table src (id integer primary key, v integer) using store');
+		await db.exec('insert into src values (1, 10)');
+		await db.exec('create materialized view mv using store as select id from src where v <> 5');
+		await LAGGING[cause](db);
+		await db.exec('insert into src values (2, 20)');
+		return { db, mod };
+	}
+
+	/** Reopen the store and check that `mv` serves what its body yields. */
+	async function expectReopenServesBothRows(): Promise<void> {
+		const { db, result } = await reopen();
+		expect(result.errors).to.have.lengthOf(0);
+		expect(await rows(db, 'select id from mv order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
 	}
 
 	it('adopts a store backing after a clean shutdown: the sentinel survives and serves', async () => {
@@ -780,9 +812,8 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			await seedSession();
 			await plantSentinel('main.mv', [99, 990]);
 
-			// Session 2a: a module never registered on any Database — `computeStaleMvSet`
-			// takes its no-`subscribedDb` arm. (Since `onRegister` subscribes at
-			// `registerModule`, this is now the ONLY way to reach that arm.)
+			// Session 2a: a module never registered on any Database, so it observed no
+			// schema and has no names to write.
 			const unregistered = new StoreModule(provider);
 			await unregistered.closeAll();
 			expect(await markerValue(), 'unobserved close writes an empty stale set').to.equal('[]');
@@ -800,6 +831,23 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			expect(result.errors).to.have.lengthOf(0);
 			expect(await rows(db3, 'select id from mv where id = 99'), 'adopted under empty stale set')
 				.to.deep.equal([{ id: 99 }]);
+		});
+
+		it('a close that discards an uncommitted refresh still names the MV', async () => {
+			const { db, mod } = await openLagging('stale');
+			await db.exec('begin');
+			await db.exec('refresh materialized view mv');
+			await mod.closeAll();
+			expect(await markerValue()).to.equal('["main.mv"]');
+			await expectReopenServesBothRows();
+		});
+
+		it('closing the database before the module still names the MV', async () => {
+			const { db, mod } = await openLagging('stale');
+			await db.close();
+			await mod.closeAll();
+			expect(await markerValue()).to.equal('["main.mv"]');
+			await expectReopenServesBothRows();
 		});
 
 		it('a garbage (legacy bare-flag) marker payload degrades to refill', async () => {
@@ -1081,6 +1129,61 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 				expect(db2.isMaintenanceLive('main', 'mv')).to.equal(true);
 			});
 		}
+
+		for (const cause of ['stale', 'behind'] as const) {
+			it(`a ${cause} MV stays on the durable list until its refresh commits`, async () => {
+				const { db, mod } = await openLagging(cause);
+				await db.exec('begin');
+				await db.exec('refresh materialized view mv');
+				await mod.whenCatalogPersisted();
+				expect(await durableStaleValue(), 'refresh not committed').to.equal('["main.mv"]');
+				// `db` stays open below, so a second session over its stores is what a crash here leaves.
+				await expectReopenServesBothRows();
+			});
+
+			it(`a ${cause} MV leaves the durable list once its refresh commits`, async () => {
+				const { db, mod } = await openLagging(cause);
+				await db.exec('begin');
+				await db.exec('refresh materialized view mv');
+				await db.exec('commit');
+				await mod.whenCatalogPersisted();
+				expect(await durableStaleValue()).to.equal('[]');
+			});
+		}
+
+		it('an autocommit refresh shortens the durable list only after its rows are written', async () => {
+			let listWhenRowsLanded: string | undefined;
+			provider = createPersistentProvider({
+				atomic: true,
+				onBatchWritten: async () => { listWhenRowsLanded = await durableStaleValue(); },
+			});
+			const { db, mod } = await openLagging('stale');
+			await db.exec('refresh materialized view mv');
+			await mod.whenCatalogPersisted();
+			expect(listWhenRowsLanded).to.equal('["main.mv"]');
+			expect(await durableStaleValue()).to.equal('[]');
+		});
+
+		it('rolling back the refreshes of two MVs leaves both on the durable list', async () => {
+			const { db, mod } = await openLagging('stale');
+			await db.exec('create materialized view mv2 using store as select id from src where v <> 6');
+			db.markMaterializedViewBehind('main', 'mv2');
+			await db.exec('begin');
+			await db.exec('refresh materialized view mv');
+			await db.exec('refresh materialized view mv2');
+			const written: string[] = [];
+			const catalog = await provider.getCatalogStore();
+			const put = catalog.put.bind(catalog);
+			const listKey = buildMetaCatalogKey(STALE_MVS_META_NAME).join();
+			catalog.put = async (key, value, options) => {
+				if (key.join() === listKey) written.push(new TextDecoder().decode(value));
+				await put(key, value, options);
+			};
+			await db.exec('rollback');
+			await mod.whenCatalogPersisted();
+			expect(await durableStaleValue()).to.equal('["main.mv","main.mv2"]');
+			expect(written, 'no shorter list was written on the way').to.deep.equal([]);
+		});
 
 		it('an MV one session could not import refills in the next, even if that session crashed', async () => {
 			const registerTwice = (db: Database): void =>

@@ -304,8 +304,8 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * at clean close, `rehydrateCatalog` only **reads** it (never deletes it), and a
  * crash leaves the last synced value intact.
  *
- * The **value** is a JSON array of lowercased qualified `schema.mv` names currently
- * stale or behind (e.g. `[]` or `["main.mv","main.mv2"]`). In the atomic-commit domain (a
+ * The **value** is a JSON array of lowercased qualified `schema.mv` names, a refreshed view's
+ * until the refresh commits (e.g. `[]` or `["main.mv","main.mv2"]`). In the atomic-commit domain (a
  * provider exposing {@link KVStoreProvider.beginAtomicBatch}) this is the adopt
  * fast path's logical-staleness exclusion basis — `!durableStale.has(name)` —
  * which (unlike the clean-shutdown marker) survives a crash, so a non-stale backing

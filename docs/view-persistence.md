@@ -146,8 +146,8 @@ table nobody ever touches again — never surfacing at all.
 **Rehydrate phasing.** `rehydrateCatalog` first consumes the clean-shutdown marker
 (the reserved `\x00meta\x00clean_shutdown` entry `closeAll` writes after every batch
 flushed — read and immediately deleted, single-use; its value is the JSON set of
-`schema.mv` names **stale-at-close**: stale, marked behind their sources, or not importable
-in the session that closed), then loads all entries once and classifies
+`schema.mv` names **stale-at-close**: stale, marked behind their sources, refreshed without a
+commit, or not importable in the session that closed), then loads all entries once and classifies
 them by key prefix (meta entries never reach DDL import; `loadAllDDL` filters them
 too), then imports in dependency order — every phase through `importCatalog`:
 (1) **tables** (connect to storage — a store-hosted maintained table reconnects here

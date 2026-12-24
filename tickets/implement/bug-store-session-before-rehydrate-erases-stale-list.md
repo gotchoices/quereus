@@ -27,13 +27,21 @@ Both were seen for a stale view and for one marked behind. The prerequisite tick
 
 `docs/store.md` recommends calling `rehydrateCatalog` right after registration, and `quoomb-web` does, so this needs a caller that runs DDL first or that opens and closes without loading.
 
+## The same loss inside `rehydrateCatalog` (added 2026-12-24)
+
+Recomputing a view during `rehydrateCatalog` recreates its table, which announces `table_added`. The listener then writes the list from a record that knows nothing of what is on disk. Observed with two views, `a1` and `a2`, both on the list at open: the only write during `rehydrateCatalog` was `[]`, made when `a1`'s new store was still empty and `a2` still held its old rows. A crash at that point was not simulated; by reading, the next open would adopt both.
+
+The design below covers this if the record is seeded from `rehydrateCatalog`'s read before the first import: the engine attaches the derivation only after the fill has been written, so a name stays until its own view is refilled. Add a test for it.
+
+By reading only: a view can also be recomputed without being on the list, for example because the view it reads was recomputed. Its table is recreated empty and its entry saved before the fill, so a crash in between could leave an empty table that the next open adopts. Seeding does not cover that. Check it, and either put the name on the record before the import or file it.
+
 ## Expected
 
 Until a session has loaded a stored view, what it writes must be no more trusting than what it found.
 
 ## Design
 
-The prerequisite ticket gives the module a persistent record of names, in which a name stays for as long as the database holds no maintained table of that name. This ticket seeds that record from disk, once per subscription, before the first write of the list or the marker:
+The prerequisite ticket gives the module a persistent record of names (`staleMvRecord` in `store-module-schema-sync.ts`, updated by `updateStaleMvRecord`), in which a name stays for as long as the database holds no maintained table of that name. This ticket seeds that record from disk, once per subscription, before the first write of the list or the marker:
 
 - atomic provider, list present and readable: the names on it;
 - otherwise, marker present and readable: the names in it;

@@ -744,24 +744,14 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	 * Close all stores.
 	 */
 	async closeAll(): Promise<void> {
-		// Capture the stale-at-close MV set BEFORE the unsubscribe block clears
-		// `subscribedDb`. Nothing between here and the marker write can change these
-		// flags (closeAll only drains the persist queue and disconnects tables).
-		// `stale` is in-memory-only runtime state — an MV whose row-time maintenance was
-		// detached mid-session (any `table_modified` on a source: an ALTER, even a
-		// `create index`) so subsequent source writes never reached its backing — and so is a
-		// host's behind mark, which the set covers too. Carrying
-		// the names lets the next open exclude exactly those from the adopt fast path.
-		//
-		// No subscribed db ⇒ the empty set. `onRegister` subscribes at
-		// `Database.registerModule`, so that case now means a module never registered on
-		// any `Database` (constructed and closed directly), which by construction observed
-		// no schema at all and so detached no persisted MV's maintenance. A module that IS
-		// registered but otherwise idle takes the normal path and enumerates its db's
-		// maintained tables — an empty list when it has none. Memory-backed MVs that appear in the set are
-		// harmless: their catalog entries always refill (no phase-1 pre-existing backing),
-		// so withholding trust from them is a no-op.
-		const staleAtClose = this.computeStaleMvSet();
+		// Capture the stale-at-close MV names BEFORE the unsubscribe block clears
+		// `subscribedDb`: this last update catches a flag that cleared without an event.
+		// Nothing between here and the marker write can change the flags (closeAll only
+		// drains the persist queue and disconnects tables). They are in-memory-only runtime
+		// state, so carrying the names lets the next open exclude exactly those MVs from the
+		// adopt fast path. The names come from the session's record, not from the catalog as
+		// it is now, so a `Database` closed before this module changes nothing.
+		const staleAtClose = this.closeStaleMvRecord();
 
 		// Stop listening first so no new persist work is enqueued mid-close, then drain
 		// the queued catalog writes (tag swaps) before the provider closes.
