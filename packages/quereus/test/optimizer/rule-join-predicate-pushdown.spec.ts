@@ -273,6 +273,42 @@ describe('rule-join-predicate-pushdown', () => {
 		expect(filtersAboveJoin(await planOps(q)), 'the lateral right side is never null-extended').to.equal(0);
 	});
 
+	// ── Correlated conjuncts (an outer query's column) ───────────────────────
+
+	describe('a conjunct comparing one side with an enclosing query\'s column', () => {
+		beforeEach(async () => {
+			await db.exec('create table outer_row (id integer primary key) using memory');
+			await db.exec('insert into outer_row values (1),(3),(9)');
+		});
+
+		/**
+		 * `source` is a `from` body exposing `entry` as `e`. Several outer rows, so a branch
+		 * that kept the first outer row's result would return wrong rows.
+		 */
+		async function expectCorrelatedSeek(source: string): Promise<void> {
+			const q = `select o.id, (select e.amount from ${source} where e.id = o.id limit 1) as amount `
+				+ 'from outer_row o order by o.id';
+			expect(await rows(q)).to.deep.equal([
+				{ id: 1, amount: 10 },
+				{ id: 3, amount: 30 },
+				{ id: 9, amount: null },
+			]);
+			const details = await planDetails(q);
+			expect(filtersAboveJoin(details.map(d => d.op)), 'no Filter above the join').to.equal(0);
+			expect(details.some(d => d.op === 'INDEXSEEK' && /entry/.test(d.detail)),
+				`expected an entry seek; got ${JSON.stringify(details.map(d => `${d.op} ${d.detail}`))}`).to.equal(true);
+		}
+
+		it('seeks through an inner join', () =>
+			expectCorrelatedSeek('entry e join txn t on t.id = e.txn_id'));
+
+		it('seeks the preserved side of a left join', () =>
+			expectCorrelatedSeek('entry e left join txn t on t.id = e.txn_id'));
+
+		it('seeks through a lateral cross join', () =>
+			expectCorrelatedSeek("entry e cross join lateral json_each('[1]') j"));
+	});
+
 	// ── Refusals ─────────────────────────────────────────────────────────────
 
 	it('does NOT push a left-column conjunct whose subquery correlates to the RIGHT side', async () => {
@@ -345,8 +381,8 @@ describe('rule-join-predicate-pushdown', () => {
 			{ id: 3, hasT: true },
 			{ id: 4, hasT: true },
 		]);
-		// The flag's attribute id is in neither branch's set, so the conjunct is
-		// un-pushable; and the rebuilt join must still expose the flag (which the
+		// The join mints the flag's attribute id and neither branch outputs it, so the
+		// conjunct is un-pushable; and the rebuilt join must still expose the flag (which the
 		// projection reads) — a dropped `existence` spec would strand it.
 		const details = await planDetails(q);
 		expect(details.some(d => /hasT/.test(d.detail)), 'the existence flag survives the rebuild').to.equal(true);
@@ -361,6 +397,22 @@ describe('rule-join-predicate-pushdown', () => {
 		]);
 		const ops = await planOps(q);
 		expect(filtersAboveJoin(ops), 'only the flag conjunct remains above').to.equal(1);
+	});
+
+	it('does NOT mistake an existence flag for an outer column beside a left column', async () => {
+		// Like an outer column, the flag is output by neither branch. Ignoring it would
+		// leave `e.id` as the only vote and push the OR to a branch where the flag has no value.
+		await db.exec("insert into entry values (5,99,'a3',50),(6,99,'a3',60)");   // txn_id 99 matches no txn
+		const q = 'select e.id, hasT from entry e left join txn t on t.id = e.txn_id exists right as hasT '
+			+ 'where hasT or e.id = 5 order by e.id';
+		expect(await rows(q)).to.deep.equal([
+			{ id: 1, hasT: true },
+			{ id: 2, hasT: true },
+			{ id: 3, hasT: true },
+			{ id: 4, hasT: true },
+			{ id: 5, hasT: false },
+		]);
+		expect(filtersAboveJoin(await planOps(q)), 'the mixed conjunct stays above').to.equal(1);
 	});
 
 	// ── Interactions ─────────────────────────────────────────────────────────

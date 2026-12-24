@@ -2,8 +2,8 @@
  * Rule: Join Predicate Pushdown
  *
  * For a `FilterNode(predicate, JoinNode)`, each conjunct of `predicate` whose
- * column references all land on ONE side of the join is MOVED onto that side's
- * branch (wrapped as a `FilterNode` around `join.left` / `join.right`).
+ * references to the join's own columns all land on ONE side is MOVED onto that
+ * side's branch (wrapped as a `FilterNode` around `join.left` / `join.right`).
  * Cross-side conjuncts, and anything the refusals below reject, stay in a
  * residual Filter above the rebuilt join.
  *
@@ -32,32 +32,34 @@
  * a join cannot reference a right column at all — but it is encoded anyway so
  * the table is exhaustive and the reasoning stays local.
  *
- * Attribution is a plain attribute-id set test: ids are minted per node instance
- * and are stable across this pass's rewrites, so a self-join's two branches
- * carry distinct ids, and a join's `exists … as` flag ids are in neither side's
- * set (a conjunct over a flag falls out as un-pushable with no special case).
+ * Attribution sorts each attribute id a conjunct reads into one of three kinds
+ * (the join counterpart of `canPushBelowProject` in `rule-predicate-pushdown`):
+ * - **An output of the left or right branch** — counts for that side; a conjunct
+ *   reading both sides stays above. Ids are minted per node instance and are
+ *   stable across this pass's rewrites, so a self-join's branches carry distinct
+ *   ids.
+ * - **Defined in the join's subtree but output by neither branch** — a join's own
+ *   `exists … as` flag above all. The conjunct stays above: the id has no value
+ *   below the node that mints it.
+ * - **Defined nowhere in the join's subtree** — a column of an enclosing query's
+ *   row, when this `Filter(Join)` is inside a correlated subquery. Ignored: such a
+ *   reference resolves by attribute id from the enclosing row's runtime context,
+ *   which is installed before the join opens, so it reads the same value on a
+ *   branch as above the join. This is what lets `x.id = <outer>.id` seek `x`.
  *
  * Refusals:
- * - A conjunct whose subtree references a RELATIONAL child (any subquery) is
- *   left above. The id collector descends through relational children too, so
- *   `exists (select 1 from x where x.a = e.id and x.b = t.id)` contributes `x`'s
- *   own ids — which belong to neither side — and the conjunct is declined. That
- *   descent is load-bearing: a scalar-only walk would see only `e.id` and push a
- *   conjunct onto the left branch where `t.id` does not resolve.
- * - Symmetrically, a conjunct naming a column from OUTSIDE the join — an outer
- *   reference, when this `Filter(Join)` is itself the body of a correlated
- *   subquery — sees an id in neither side's set and is declined.
- *   NOTE: sound but pessimistic — `x.a = <outer>.b` would be safe on the `x`
- *   branch. Ignoring "in neither side" ids instead of refusing on them would
- *   recover that. {@link collectSubtreeAttributeIds} does not distinguish a
- *   genuinely-outer id from a subquery-internal one, but
- *   `analysis/predicate-dependencies.ts` does — its `correlated` set is exactly
- *   the outer ids, and swapping this walk for it is the whole change. Left alone
- *   until a real correlated body is measured losing a seek to it; the swap also
- *   makes more conjuncts pushable, which needs its own plan-shape coverage.
+ * - A conjunct containing a subquery is declined on ANY id in neither side's set,
+ *   without the third kind above: the subquery's own ids are also defined nowhere
+ *   in the join, so they cannot be told from an outer column's. The id collector
+ *   descends through relational children for this reason. In
+ *   `exists (select 1 from x where x.a = e.id and x.b = t.id)`, a scalar-only walk
+ *   would miss `t.id` and push the conjunct onto the left branch, where `t.id` does
+ *   not resolve. A subquery that reads no column, as in
+ *   `e.id = (select count(*) from x)`, adds no id and does not hold its conjunct back.
  * - A conjunct with NO column references (`where 1 = 1`, `where :p > 0`) stays
  *   above; pushing it buys nothing and would make the rule fire on plans it
- *   should leave alone.
+ *   should leave alone. Likewise one reading ONLY outer columns: neither side
+ *   supplies a column to it.
  * - A non-functional conjunct (`random() < e.amount`) stays above — moving it
  *   below the join changes how many times it is evaluated.
  * - A branch whose subtree carries a write keeps ITS conjuncts above while the
@@ -80,6 +82,8 @@ import { JoinNode, type JoinType } from '../../nodes/join-node.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
 import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
 import { splitConjuncts, combineConjuncts } from '../../analysis/predicate-conjuncts.js';
+import { collectDefinedAttrIds } from '../../analysis/equi-correlation.js';
+import { hasRelationalDescendant } from '../../analysis/scalar-subqueries.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 
 const log = createLogger('optimizer:rule:join-predicate-pushdown');
@@ -126,24 +130,28 @@ function collectSubtreeAttributeIds(expr: ScalarPlanNode): Set<number> {
 	return ids;
 }
 
-/** The single side `ids` lands entirely on, or null when it spans / escapes both. */
+/**
+ * The one side supplying every join-side id in `ids`. Null when they span both
+ * sides, when none is a join-side id, or when `isOuter` rejects an id that neither
+ * side outputs.
+ */
 function attributeSide(
 	ids: ReadonlySet<number>,
 	leftIds: ReadonlySet<number>,
 	rightIds: ReadonlySet<number>,
+	isOuter: (id: number) => boolean,
 ): JoinSide | null {
-	let allLeft = true;
-	let allRight = true;
+	let side: JoinSide | null = null;
 	for (const id of ids) {
-		if (!leftIds.has(id)) allLeft = false;
-		if (!rightIds.has(id)) allRight = false;
-		if (!allLeft && !allRight) return null;
+		const idSide: JoinSide | null = leftIds.has(id) ? 'left' : rightIds.has(id) ? 'right' : null;
+		if (idSide === null) {
+			if (!isOuter(id)) return null;
+			continue;
+		}
+		if (side !== null && side !== idSide) return null;
+		side = idSide;
 	}
-	// A self-join mints distinct ids per branch, so the two sets are disjoint and
-	// a non-empty `ids` can satisfy at most one of these.
-	if (allLeft) return 'left';
-	if (allRight) return 'right';
-	return null;
+	return side;
 }
 
 export function ruleJoinPredicatePushdown(node: PlanNode, _context: OptContext): PlanNode | null {
@@ -157,6 +165,10 @@ export function ruleJoinPredicatePushdown(node: PlanNode, _context: OptContext):
 
 	const leftIds = new Set(join.left.getAttributes().map(a => a.id));
 	const rightIds = new Set(join.right.getAttributes().map(a => a.id));
+
+	// Lazy: only a conjunct reading an id that neither side outputs needs the walk.
+	let definedIds: ReadonlySet<number> | undefined;
+	const definedInJoin = (): ReadonlySet<number> => (definedIds ??= collectDefinedAttrIds(join));
 
 	const conjuncts = splitConjuncts(normalizePredicate(filter.predicate));
 
@@ -177,7 +189,8 @@ export function ruleJoinPredicatePushdown(node: PlanNode, _context: OptContext):
 			residual.push(conj);
 			continue;
 		}
-		const side = attributeSide(ids, leftIds, rightIds);
+		const side = attributeSide(ids, leftIds, rightIds,
+			id => !hasRelationalDescendant(conj) && !definedInJoin().has(id));
 		if (side === null || !sides.has(side)) {
 			residual.push(conj);
 			continue;
