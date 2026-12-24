@@ -62,7 +62,7 @@ import {
 } from './equi-pair-extractor.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { readsColumnsOf } from '../../cache/correlation-detector.js';
-import { relativeRows } from '../../util/relative-rows.js';
+import { nestedLoopSideRows, relativeRows } from '../../util/relative-rows.js';
 import {
 	tryIndexNestedLoop,
 	mirrorEquiPairs,
@@ -337,10 +337,13 @@ export function ruleJoinPhysicalSelection(node: PlanNode, context: OptContext): 
 
 	// Plain nested loop: one drain of the left, and one drain of the right per
 	// left row unless the right side is already materialized or the cache rule
-	// is about to make it so.
-	const nlCost = nestedLoopJoinCost(leftRows, rightRows)
+	// is about to make it so. Its work is the product of the sides, so a side fed by a
+	// recursion is priced for growth here and nowhere else (`nestedLoopSideRows`).
+	const nlLeftRows = nestedLoopSideRows(node.left, leftRows, tuning.defaultRowEstimate);
+	const nlRightRows = nestedLoopSideRows(node.right, rightRows, tuning.defaultRowEstimate);
+	const nlCost = nestedLoopJoinCost(nlLeftRows, nlRightRows)
 		+ leftReadCost
-		+ latencyCost(nestedLoopInnerLatency(node, context, leftRows, rightReadMs), tuning);
+		+ latencyCost(nestedLoopInnerLatency(node, context, nlLeftRows, rightReadMs), tuning);
 
 	// Index-nested-loop candidate: the logical JoinNode survives with its right
 	// leaf replaced by a per-outer-row correlated IndexSeek. Considered BEFORE

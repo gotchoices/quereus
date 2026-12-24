@@ -940,3 +940,52 @@ describe('index-nested-loop over never-analyzed tables', () => {
 		expectBigOnlySeeked(plan);
 	});
 });
+
+/**
+ * The recursive step of a `with recursive` query joins its working table — the previous
+ * round's rows — to a base table. The working table is sized from the recursion's start
+ * rows (`rule-recursive-working-table-rows`), which later rounds may outgrow.
+ */
+describe('joins over a recursion sized from its start rows', () => {
+	const NODES = 500;
+	let db: Database;
+
+	beforeEach(async () => {
+		db = new Database();
+		// `node`: chains of four, 1 <- 2 <- 3 <- 4, 5 <- 6 ...; `parent` has no index.
+		await db.exec('create table node (id integer primary key, parent integer null)');
+		const rows = Array.from({ length: NODES }, (_, i) => `(${i + 1}, ${i % 4 === 0 ? 'null' : i})`);
+		await db.exec(`insert into node values ${rows.join(', ')}`);
+		await db.exec('create table start (id integer primary key)');
+		await db.exec('insert into start values (4)');
+		for await (const _ of db.eval('analyze')) { /* consume */ }
+	});
+
+	afterEach(async () => {
+		await db.close();
+	});
+
+	it('seeks the joined table when a climb starts from one row', async () => {
+		const sql = `
+			with recursive chain(b, p) as (
+				select start.id, start.id from start
+				union
+				select c.b, n.parent from chain c join node n on n.id = c.p where c.p is not null
+			) select b from chain where p is null`;
+		const reads = collectNodes(db.getPlan(sql), isTableAccess).filter(n => n.tableSchema.name === 'node');
+		expect(reads, 'the step reads node once').to.have.lengthOf(1);
+		expect(isIndexSeek(reads[0]), 'and by seek, not scan').to.equal(true);
+		expect(await drain(db, sql)).to.deep.equal([{ b: 4 }]);
+	});
+
+	it('never picks a plain nested loop on the start count, in the step or over the finished recursion', () => {
+		const plan = db.getPlan(`
+			with recursive tree(id) as (
+				select 1
+				union all
+				select n.id from tree t join node n on n.parent = t.id
+			) select t.id, n.id as child from tree t join node n on n.parent = t.id`);
+		expect(collectNodes(plan, isJoin), 'no surviving nested-loop JoinNode').to.have.lengthOf(0);
+		expect(collectNodes(plan, isHashJoin), 'the step join and the outer join').to.have.lengthOf(2);
+	});
+});

@@ -108,7 +108,7 @@ The optimizer executes transformations through a series of **optimization passes
 
 #### Pass 2: Physical Selection (Bottom-up)
 - **Purpose**: Convert logical operators to physical implementations
-- **Key Rules**: `ruleSelectAccessPath`, `ruleAggregatePhysical`
+- **Key Rules**: `ruleSelectAccessPath`, `ruleAggregatePhysical`, `ruleRecursiveWorkingTableRows`
 - **Traversal**: Bottom-up to select implementations based on child properties
 - **Result**: Executable physical plan with concrete operators
 

@@ -62,6 +62,7 @@ import { ruleMonotonicWindow } from './rules/window/rule-monotonic-window.js';
 import { ruleMutatingSubqueryCache } from './rules/cache/rule-mutating-subquery-cache.js';
 import { ruleNestedLoopRightCache } from './rules/cache/rule-nested-loop-right-cache.js';
 import { ruleScalarSubqueryCache } from './rules/cache/rule-scalar-subquery-cache.js';
+import { ruleRecursiveWorkingTableRows } from './rules/cte/rule-recursive-working-table-rows.js';
 import { ruleSubqueryDecorrelation, ruleExistsInSelectDecorrelation } from './rules/subquery/rule-subquery-decorrelation.js';
 import { ruleScalarAggDecorrelation, ruleScalarAggDecorrelationAggregate, ruleScalarAggDecorrelationFilter, ruleScalarAggDecorrelationSort } from './rules/subquery/rule-scalar-agg-decorrelation.js';
 import { ruleAntiJoinFkEmpty } from './rules/subquery/rule-anti-join-fk-empty.js';
@@ -942,6 +943,20 @@ export const RULE_MANIFEST: readonly RuleManifestEntry[] = [
 		fn: ruleAggregatePhysical,
 		// Selects Stream vs Hash aggregate; the source is preserved verbatim
 		// (or wrapped in a Sort, which executes its source once).
+		sideEffectMode: 'safe',
+	},
+
+	// Physical, because this pass is bottom-up and ends before PostOptimization: the base
+	// case already has its access nodes (and so a real count), and the joins that read the
+	// working table are not chosen yet.
+	{
+		pass: PassId.Physical,
+		id: 'recursive-working-table-rows',
+		nodeType: PlanNodeType.RecursiveCTE,
+		phase: 'impl',
+		fn: ruleRecursiveWorkingTableRows,
+		// Annotation-only: rebuilds the recursive case with the same nodes in the same
+		// places, differing only in the row estimate on its working-table references.
 		sideEffectMode: 'safe',
 	},
 

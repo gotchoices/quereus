@@ -38,7 +38,7 @@ import { nestedLoopJoinCost, hashJoinCost, mergeJoinCost } from '../../cost/inde
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { extractEquiPairs, combineResidual, isMergeReadyOnAllPairs } from './equi-pair-extractor.js';
 import { readsColumnsOf } from '../../cache/correlation-detector.js';
-import { relativeRows } from '../../util/relative-rows.js';
+import { nestedLoopSideRows, relativeRows } from '../../util/relative-rows.js';
 import { tryIndexNestedLoop, mirrorEquiPairs, mayMirrorIndexNestedLoop } from './index-nested-loop.js';
 
 const log = createLogger('optimizer:rule:monotonic-merge-join');
@@ -140,7 +140,9 @@ export function ruleMonotonicMergeJoin(node: PlanNode, context: OptContext): Pla
 	const rightRows = relativeRows(node.right, unknownLeafRows);
 	const mergeC = mergeJoinCost(leftRows, rightRows, false, false);
 	const hashC = hashJoinCost(Math.min(leftRows, rightRows), Math.max(leftRows, rightRows));
-	const nlC = nestedLoopJoinCost(leftRows, rightRows);
+	const nlC = nestedLoopJoinCost(
+		nestedLoopSideRows(node.left, leftRows, unknownLeafRows),
+		nestedLoopSideRows(node.right, rightRows, unknownLeafRows));
 
 	// Hash and plain nested loop price from row counts alone, so they are
 	// settled before the index-nested-loop rivals, each of which costs the

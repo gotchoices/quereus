@@ -44,6 +44,7 @@ import { JoinNode } from '../nodes/join-node.js';
 import { BloomJoinNode } from '../nodes/bloom-join-node.js';
 import { MergeJoinNode } from '../nodes/merge-join-node.js';
 import type { EquiJoinPair } from '../nodes/join-utils.js';
+import { rewriteNodes } from '../util/rewrite-nodes.js';
 
 /** One child of a node and whether the node consumes that child's rows whole. */
 type ChildDemand = readonly [child: PlanNode, wholeRow: boolean];
@@ -72,10 +73,6 @@ export function computeRequiredColumns(root: PlanNode): Map<TableAccessNode, Rea
  * plan that was already stamped against a different root (a subtree about to run on its
  * own) leaves no stale, too-narrow set behind. Run on the finished plan by the
  * `required-columns` optimizer pass; returns `root` itself when no stamp changes.
- *
- * Only the nodes on a path to a changed scan are re-minted, each once — a subtree shared
- * by several parents (a CTE body) stays shared. Iterative post-order so a deep plan
- * cannot overflow the native stack.
  */
 export function stampRequiredColumns(root: PlanNode): PlanNode {
 	const required = computeRequiredColumns(root);
@@ -84,44 +81,12 @@ export function stampRequiredColumns(root: PlanNode): PlanNode {
 	}
 	if (required.size === 0) return root;
 
-	const rebuilt = new Map<PlanNode, PlanNode>();
-	const stack: Array<{ node: PlanNode; expanded: boolean }> = [{ node: root, expanded: false }];
-	while (stack.length > 0) {
-		const top = stack[stack.length - 1];
-		if (rebuilt.has(top.node)) {
-			stack.pop();
-			continue;
-		}
-		const children = top.node.getChildren();
-		if (!top.expanded) {
-			top.expanded = true;
-			for (const child of children) {
-				if (!rebuilt.has(child)) stack.push({ node: child, expanded: false });
-			}
-			continue;
-		}
-		stack.pop();
-		rebuilt.set(top.node, rebuildNode(top.node, children, rebuilt, required));
-	}
-	return rebuilt.get(root)!;
-}
-
-function rebuildNode(
-	node: PlanNode,
-	children: readonly PlanNode[],
-	rebuilt: ReadonlyMap<PlanNode, PlanNode>,
-	restamp: ReadonlyMap<TableAccessNode, ReadonlySet<number> | undefined>,
-): PlanNode {
-	const newChildren = children.map(child => rebuilt.get(child) ?? child);
-	const withNewChildren = newChildren.some((child, i) => child !== children[i])
-		? node.withChildren(newChildren)
-		: node;
-	// A seek key can hold a subquery whose own scan was stamped, so the scan's children
-	// are rebuilt first and the stamp lands on the rebuilt node.
-	if (node instanceof TableAccessNode && restamp.has(node) && withNewChildren instanceof TableAccessNode) {
-		return withNewChildren.withRequiredColumns(restamp.get(node));
-	}
-	return withNewChildren;
+	return rewriteNodes(root, (original, rebuilt) =>
+		// A seek key can hold a subquery whose own scan was stamped, so the scan's children
+		// are rebuilt first and the stamp lands on the rebuilt node.
+		original instanceof TableAccessNode && required.has(original) && rebuilt instanceof TableAccessNode
+			? rebuilt.withRequiredColumns(required.get(original))
+			: rebuilt);
 }
 
 function sameColumns(a: ReadonlySet<number> | undefined, b: ReadonlySet<number> | undefined): boolean {

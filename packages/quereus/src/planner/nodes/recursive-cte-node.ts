@@ -133,8 +133,10 @@ export class RecursiveCTENode extends PlanNode implements CTEPlanNode, CTEScopeN
 	// over the working table; the number of iterations is not derivable from the
 	// base and recursive branch counts, so any composition of them would be an
 	// invented multiplier. `undefined` — "nobody knows" — is the honest answer, and
-	// consumers apply their own default to it. `CTENode` (the non-recursive path)
-	// does relay its body's count.
+	// consumers apply their own default to it. The recursive case's WORKING TABLE is a
+	// different question with a known first answer: the first round reads the base case's
+	// rows, and `rule-recursive-working-table-rows` stamps that count on the references.
+	// `CTENode` (the non-recursive path) does relay its body's count.
 
 	withChildren(newChildren: readonly PlanNode[]): PlanNode {
 		const expectedLength = 2 + (this.limitExpr ? 1 : 0) + (this.offsetExpr ? 1 : 0);
