@@ -119,6 +119,22 @@ describe('ruleAsyncGatherZipByKey', () => {
 		expect(hasAsyncGather(plan), `ops=${plan.map(r => r.op).join(',')}`).to.equal(true);
 	});
 
+	it('folds a full-outer pair inside a `select *` view, keeping the projection aliases', async () => {
+		await db.exec('create table p (pk integer primary key, pv text) using hi_lat_memory');
+		await db.exec('create table q (qk integer primary key, qv text) using hi_lat_memory');
+		await db.exec("insert into p values (1,'p1'),(2,'p2')");
+		await db.exec("insert into q values (2,'q2'),(3,'q3')");
+		await db.exec('create view pq as select * from p full outer join q on p.pk = q.qk');
+		const sql = 'select coalesce(pk, qk) as k, pv as x, qv from pq';
+		const plan = await planRows(db, sql);
+		expect(hasAsyncGather(plan), `ops=${plan.map(r => r.op).join(',')}`).to.equal(true);
+		expect(sortByK(await results(db, sql))).to.deep.equal([
+			{ k: 1, x: 'p1', qv: null },
+			{ k: 2, x: 'p2', qv: 'q2' },
+			{ k: 3, x: null, qv: 'q3' },
+		]);
+	});
+
 	it('folds a composite (K=2) shared key', async () => {
 		await db.exec('create table p (k1 integer, k2 integer, pv text, primary key (k1, k2)) using hi_lat_memory');
 		await db.exec('create table q (k1 integer, k2 integer, qv text, primary key (k1, k2)) using hi_lat_memory');

@@ -24,12 +24,13 @@
  *
  * The binary full-outer chain is O(N²) null-padding and infers worse FDs than
  * the symmetric N-ary merge; the `zipByKey` gather drives the N branches
- * concurrently and hash-merges them by key. (Binary FULL JOIN has no runtime
- * lowering at all — this rewrite is the only execution path for it.)
+ * concurrently and hash-merges them by key. A chain the rule declines runs as
+ * nested-loop full joins.
  *
  * ## Recognized shape
  *
- *   1. A `ProjectNode` whose `source` is a `JoinNode(joinType='full')`.
+ *   1. A `ProjectNode` whose `source` is a `JoinNode(joinType='full')`, directly or
+ *      below `AliasNode`s (a `select *` view or derived table), which are dropped.
  *   2. The full-join chain flattens (any nesting) into ≥ `minBranches` leaf
  *      branches. Each join's `ON` condition is a pure conjunction of
  *      column-ref equalities (no residual / non-equi predicate — those block).
@@ -107,6 +108,7 @@ import { JoinNode } from '../../nodes/join-node.js';
 import { BinaryOpNode } from '../../nodes/scalar.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
 import { ScalarFunctionCallNode } from '../../nodes/function.js';
+import { stripAliases } from '../../nodes/alias-node.js';
 import { AsyncGatherNode } from '../../nodes/async-gather-node.js';
 import { isCorrelatedSubquery } from '../../cache/correlation-detector.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
@@ -124,7 +126,8 @@ interface KeyGroup {
 
 export function ruleAsyncGatherZipByKey(node: PlanNode, context: OptContext): PlanNode | null {
 	if (!(node instanceof ProjectNode)) return null;
-	if (!(node.source instanceof JoinNode) || node.source.joinType !== 'full') return null;
+	const source = stripAliases(node.source);
+	if (!(source instanceof JoinNode) || source.joinType !== 'full') return null;
 
 	const tuning = context.tuning.parallel;
 	if (tuning.minBranches < 2) return null;
@@ -132,7 +135,7 @@ export function ruleAsyncGatherZipByKey(node: PlanNode, context: OptContext): Pl
 	// (1) Flatten the full-outer chain into leaf branches + ON conditions.
 	const branches: RelationalPlanNode[] = [];
 	const conditions: PlanNode[] = [];
-	if (!collectFullJoinChain(node.source, branches, conditions)) return null;
+	if (!collectFullJoinChain(source, branches, conditions)) return null;
 	if (branches.length < tuning.minBranches) return null;
 
 	// (2) Each ON condition must be a pure AND-of-column-equalities. Collect the
@@ -187,8 +190,8 @@ export function ruleAsyncGatherZipByKey(node: PlanNode, context: OptContext): Pl
 	// Collation agreement per key position (the runtime comparator uses branch
 	// 0's collation only). validateZipByKey also enforces this and *throws* on a
 	// mismatch, but checking here lets the rule decline the rewrite gracefully —
-	// the chain simply stays a JoinNode (which then errors at emit as an
-	// unsupported FULL JOIN, the pre-rule baseline) rather than aborting planning.
+	// the chain simply stays a JoinNode, run as a nested loop, rather than
+	// aborting planning.
 	//
 	// Non-binary collations are permitted as long as every branch agrees on the
 	// collation per key position. The emitter's merged key value is deterministic
@@ -400,11 +403,12 @@ function collectFullJoinChain(
 	branches: RelationalPlanNode[],
 	conditions: PlanNode[],
 ): boolean {
-	if (node instanceof JoinNode && node.joinType === 'full') {
-		if (!node.condition) return false;
-		conditions.push(node.condition);
-		return collectFullJoinChain(node.left, branches, conditions)
-			&& collectFullJoinChain(node.right, branches, conditions);
+	const join = stripAliases(node);
+	if (join instanceof JoinNode && join.joinType === 'full') {
+		if (!join.condition) return false;
+		conditions.push(join.condition);
+		return collectFullJoinChain(join.left, branches, conditions)
+			&& collectFullJoinChain(join.right, branches, conditions);
 	}
 	branches.push(node);
 	return true;

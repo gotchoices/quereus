@@ -16,7 +16,7 @@
 import { createLogger } from '../../../common/logger.js';
 import type { PlanNode, RelationalPlanNode, ScalarPlanNode } from '../../nodes/plan-node.js';
 import type { OptContext } from '../../framework/context.js';
-import { AliasNode } from '../../nodes/alias-node.js';
+import { AliasNode, stripAliases } from '../../nodes/alias-node.js';
 import { ProjectNode } from '../../nodes/project-node.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
@@ -48,8 +48,7 @@ export function ruleProjectionPruning(node: PlanNode, _context: OptContext): Pla
 	if (!(node instanceof ProjectNode)) return null;
 
 	const outer = node;
-	let inner = outer.source;
-	while (inner instanceof AliasNode) inner = inner.source;
+	const inner = stripAliases(outer.source);
 	if (!(inner instanceof ProjectNode)) return null;
 
 	// Collect attribute IDs the outer project's expressions reference

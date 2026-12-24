@@ -117,3 +117,9 @@ export class AliasNode extends PlanNode implements UnaryRelationalNode {
 	}
 }
 
+/** The relation under any AliasNodes at the top of `node`. Attribute IDs and column order are the same. */
+export function stripAliases(node: RelationalPlanNode): RelationalPlanNode {
+	let current = node;
+	while (current instanceof AliasNode) current = current.source;
+	return current;
+}

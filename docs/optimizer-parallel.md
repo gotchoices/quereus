@@ -12,7 +12,7 @@ fire on a side-effect-bearing branch; see
 
 ## Async gather UNION ALL
 
-`rule-async-gather-union-all.ts` (PostOptimization pass) folds a chain of `SetOperationNode(op='unionAll')` into one N-ary `AsyncGatherNode({ kind: 'unionAll' })` that drives the branches concurrently via the runtime's `ParallelDriver` (see `docs/runtime.md` § AsyncGatherNode). The rule walks the entire tree of unionAll-`SetOperationNode`s (any shape — left-deep, right-deep, balanced) plus any unionAll `AsyncGatherNode`s the rule has already produced on inner sub-chains, flattening them into a single child list.
+`rule-async-gather-union-all.ts` (PostOptimization pass) folds a chain of `SetOperationNode(op='unionAll')` into one N-ary `AsyncGatherNode({ kind: 'unionAll' })` that drives the branches concurrently via the runtime's `ParallelDriver` (see `docs/runtime.md` § AsyncGatherNode). The rule walks the entire tree of unionAll-`SetOperationNode`s (any shape — left-deep, right-deep, balanced) plus any unionAll `AsyncGatherNode`s the rule has already produced on inner sub-chains, flattening them into a single child list. It looks through `AliasNode`s, so a union inside a view or derived table joins the enclosing chain.
 
 **Two gates must clear** for the rewrite to fire:
 
@@ -38,7 +38,7 @@ fire on a side-effect-bearing branch; see
 
 ## Async gather ZIP BY KEY
 
-`rule-async-gather-zip-by-key.ts` (PostOptimization pass) generalizes the UNION ALL fold to the `zipByKey` combinator. It recognizes a `ProjectNode` over a chain of binary full-outer `JoinNode`s that all equate the **same** key column set across every participating relation, and folds the whole shape into one N-ary `AsyncGatherNode({ kind: 'zipByKey', branchKeyAttrs, outputKeyAttrs })` (a symmetric N-way hash-merge — see `docs/runtime.md` § AsyncGatherNode). Binary `FULL JOIN` has **no runtime lowering of its own**, so this rewrite is its only execution path; a recognized full-outer-on-shared-key query that fails any gate simply stays a `JoinNode(full)` and errors at emit (`FULL JOIN is not supported`), exactly as before the rule existed.
+`rule-async-gather-zip-by-key.ts` (PostOptimization pass) generalizes the UNION ALL fold to the `zipByKey` combinator. It recognizes a `ProjectNode` over a chain of binary full-outer `JoinNode`s that all equate the **same** key column set across every participating relation, and folds the whole shape into one N-ary `AsyncGatherNode({ kind: 'zipByKey', branchKeyAttrs, outputKeyAttrs })` (a symmetric N-way hash-merge — see `docs/runtime.md` § AsyncGatherNode). A query that fails any gate stays a chain of `JoinNode(full)`, which runs as a nested loop. `AliasNode`s above a join in the chain are looked through, so a full join inside a `select *` view or derived table folds too.
 
 **Recognized shape.** The natural spelling
 

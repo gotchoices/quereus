@@ -42,8 +42,8 @@
 import { createLogger } from '../../../common/logger.js';
 import type { OptContext } from '../../framework/context.js';
 import type { PlanNode, RelationalPlanNode } from '../../nodes/plan-node.js';
-import { PlanNodeType } from '../../nodes/plan-node-type.js';
 import { SetOperationNode } from '../../nodes/set-operation-node.js';
+import { stripAliases } from '../../nodes/alias-node.js';
 import { AsyncGatherNode } from '../../nodes/async-gather-node.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 
@@ -111,6 +111,8 @@ export function ruleAsyncGatherUnionAll(node: PlanNode, context: OptContext): Pl
  * bounded by the unionAll chain depth, which is the same depth bound the
  * optimizer's pass already enforces.
  *
+ * Looks through `AliasNode`s, which a union inside a view or derived table sits below.
+ *
  * Also absorbs nested `AsyncGatherNode({ kind: 'unionAll' })` children — the
  * rule is registered for bottom-up traversal, so the inner `SetOperation` of
  * `(A unionAll B) unionAll C` will already have been rewritten into a
@@ -120,20 +122,17 @@ export function ruleAsyncGatherUnionAll(node: PlanNode, context: OptContext): Pl
  * invariant the tests pin.
  */
 function collectUnionAllChildren(node: RelationalPlanNode, out: RelationalPlanNode[]): void {
-	if (node.nodeType === PlanNodeType.SetOperation && (node as SetOperationNode).op === 'unionAll') {
-		const setOp = node as SetOperationNode;
-		collectUnionAllChildren(setOp.left, out);
-		collectUnionAllChildren(setOp.right, out);
+	const relation = stripAliases(node);
+	if (relation instanceof SetOperationNode && relation.op === 'unionAll') {
+		collectUnionAllChildren(relation.left, out);
+		collectUnionAllChildren(relation.right, out);
 		return;
 	}
-	if (node.nodeType === PlanNodeType.AsyncGather) {
-		const gather = node as AsyncGatherNode;
-		if (gather.combinator.kind === 'unionAll') {
-			for (const child of gather.children) {
-				collectUnionAllChildren(child, out);
-			}
-			return;
+	if (relation instanceof AsyncGatherNode && relation.combinator.kind === 'unionAll') {
+		for (const child of relation.children) {
+			collectUnionAllChildren(child, out);
 		}
+		return;
 	}
 	out.push(node);
 }

@@ -97,6 +97,16 @@ describe('ruleAsyncGatherUnionAll', () => {
 		expect(hasAsyncGather(plan), `ops=${plan.map(r => r.op).join(',')}`).to.equal(true);
 	});
 
+	it('flattens a union inside a view into the enclosing chain', async () => {
+		await setup();
+		await db.exec('create view hi_ab as select id, v from hi_a union all select id, v from hi_b');
+		const sql = 'select * from hi_ab union all select id, v from hi_c';
+		const plan = await planRows(db, sql);
+		const gathers = plan.filter(r => r.op === 'ASYNCGATHER');
+		expect(gathers, `ops=${plan.map(r => r.op).join(',')}`).to.have.lengthOf(1);
+		expect((await results(db, sql)).map(r => r.id).sort()).to.deep.equal([1, 2, 3, 4, 5, 6]);
+	});
+
 	it('does NOT fold a single SELECT (no SetOperation to match)', async () => {
 		await setup();
 		const plan = await planRows(db, 'select id, v from hi_a');

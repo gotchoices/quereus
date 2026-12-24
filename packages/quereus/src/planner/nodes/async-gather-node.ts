@@ -503,11 +503,14 @@ export class AsyncGatherNode extends PlanNode implements RelationalPlanNode {
 		for (let b = 0; b < this.children.length; b++) {
 			for (const ix of branchNonKeyIndices[b]) columns.push(nullSuppliedColumn(types[b].columns[ix]));
 		}
+		// The attributes name the output: when the gather replaces a projection, they
+		// carry its column aliases, which no branch knows.
+		const attributes = this.getAttributes();
 		const k = outputKeyAttrs.length;
 		const keys: ColRef[][] = [Array.from({ length: k }, (_v, i) => ({ index: i }))];
 		return {
 			typeClass: 'relation',
-			columns,
+			columns: columns.map((column, i) => ({ ...column, name: attributes[i].name })),
 			isSet: false,
 			isReadOnly: types.every(t => t.isReadOnly),
 			keys,
