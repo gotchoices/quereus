@@ -55,6 +55,10 @@ export class AliasNode extends PlanNode implements UnaryRelationalNode {
 		return this.typeCache.value;
 	}
 
+	get estimatedRows(): number | undefined {
+		return this.source.estimatedRows;
+	}
+
 	getChildren(): readonly [RelationalPlanNode] {
 		return [this.source];
 	}

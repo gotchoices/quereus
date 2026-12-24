@@ -707,7 +707,7 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 				// logical schema's lens slot yields any — a plain view / MV has none,
 				// so this never affects ordinary views. The
 				// node wraps the view's ProjectNode (whose output indices == the lens
-				// prover's output-index space), inside the optional AliasNode.
+				// prover's output-index space), inside the AliasNode.
 				const lensSlot = parentContext.db.schemaManager.getSchema(viewSchema.schemaName)?.getLensSlot(viewSchema.name);
 				if (lensSlot) {
 					const assertedFds = computeLensAssertedKeyFds(lensSlot, parentContext.db);
@@ -735,23 +735,22 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 				fromTable = buildTableSource(fromClause, parentContext);
 			}
 
-			// Wrap with AliasNode if aliased to update relationName on attributes
-			if (fromClause.alias) {
-				fromTable = new AliasNode(parentContext.scope, fromTable, fromClause.alias.toLowerCase());
+			// `t.*` matches on the attributes' relationName. A table's attributes already carry
+			// its name, but a view body's carry whatever the body left on them — for a
+			// `select *` body, the inner table's name — so a view is always renamed.
+			const exposedName = fromClause.alias?.toLowerCase() ?? viewSchema?.name;
+			if (exposedName) {
+				fromTable = new AliasNode(parentContext.scope, fromTable, exposedName);
 			}
 			columnScope = registerColumnScope(fromTable, tableName, fromClause.alias?.toLowerCase() ?? tableName);
 		}
 
 	} else if (fromClause.type === 'functionSource') {
-		let funcNode: RelationalPlanNode = buildTableFunctionCall(fromClause, parentContext);
+		// Always renamed: a function call's attributes carry no name `f.*` could match.
+		const exposedName = (fromClause.alias ?? fromClause.name.name).toLowerCase();
+		fromTable = new AliasNode(parentContext.scope, buildTableFunctionCall(fromClause, parentContext), exposedName);
 
-		// Wrap with AliasNode if aliased to update relationName on attributes
-		if (fromClause.alias) {
-			funcNode = new AliasNode(parentContext.scope, funcNode, fromClause.alias.toLowerCase());
-		}
-		fromTable = funcNode;
-
-		columnScope = registerColumnScope(fromTable, '', fromClause.alias?.toLowerCase() ?? fromClause.name.name.toLowerCase());
+		columnScope = registerColumnScope(fromTable, '', exposedName);
 
 	} else if (fromClause.type === 'subquerySource') {
 		// Build the subquery body. SubquerySource now carries any QueryExpr;

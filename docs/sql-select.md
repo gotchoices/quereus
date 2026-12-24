@@ -498,7 +498,7 @@ table_reference:
 ```
 
 **Source names:**
-Each source exposes a name for qualified references (`t.x`, `t.*`): its alias, else its table or function name (without the schema). These names must be distinct within one FROM clause — `from t join t`, `from t join u as t` and `from main.t join s2.t` are errors (`table name "t" specified more than once in FROM clause`), so a self-join needs an alias on at least one side. A subquery without an alias gets a generated one and never collides. A subquery in the WHERE or select list has its own FROM clause and may reuse an outer name, shadowing it.
+Each source exposes a name for qualified references (`t.x`, `t.*`): its alias, else its table, view or function name (without the schema). A view exposes only its own name, never those of the tables inside its body. These names must be distinct within one FROM clause — `from t join t`, `from t join u as t` and `from main.t join s2.t` are errors (`table name "t" specified more than once in FROM clause`), so a self-join needs an alias on at least one side. A subquery without an alias gets a generated one and never collides. A subquery in the WHERE or select list has its own FROM clause and may reuse an outer name, shadowing it.
 
 **Mutating Statements:**
 Quereus supports **relational orthogonality** - any statement that results in a relation can be used anywhere that expects a relation value. This includes:

@@ -116,3 +116,37 @@ select * from v_sj order by child;
 
 drop view v_sj;
 drop table tsj;
+
+-- ===================================
+-- 7. Qualified star over an unaliased view or table function
+-- ===================================
+
+create table qs_t (id integer primary key, v integer);
+insert into qs_t values (1, 10), (2, 20);
+
+create view qs_w as select id, v from qs_t;
+create view qs_star as select * from qs_t;
+
+select qs_w.* from qs_w;
+→ [{"id":1,"v":10},{"id":2,"v":20}]
+
+select qs_w.* from main.qs_w;
+→ [{"id":1,"v":10},{"id":2,"v":20}]
+
+select qs_w.*, qs_t.id as tid from qs_w join qs_t on qs_t.id = qs_w.id;
+→ [{"id":1,"v":10,"tid":1},{"id":2,"v":20,"tid":2}]
+
+-- The view's inner table is not a source of the outer query
+select qs_t.* from qs_star;
+-- error: Table 'qs_t' not found in FROM clause
+
+-- ... so joined with that table, the star covers the table's columns only
+select qs_t.* from qs_star join qs_t on qs_t.id = qs_star.id;
+→ [{"id":1,"v":10},{"id":2,"v":20}]
+
+select generate_series.* from generate_series(1, 2);
+→ [{"value":1},{"value":2}]
+
+drop view qs_star;
+drop view qs_w;
+drop table qs_t;

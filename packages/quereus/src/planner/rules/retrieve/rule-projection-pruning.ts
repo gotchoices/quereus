@@ -5,16 +5,18 @@
  * output attributes, the inner projections that are not referenced can be removed.
  *
  * This commonly arises after view expansion:
- *   Project(outer: name) → Project(view: id, name, email, category, value) → Scan
+ *   Project(outer: name) → Alias → Project(view: id, name, email, category, value) → Scan
  * becomes:
- *   Project(outer: name) → Project(view: name) → Scan
+ *   Project(outer: name) → Alias → Project(view: name) → Scan
  *
- * The rule only fires on ProjectNode whose source is also a ProjectNode.
+ * The rule only fires on ProjectNode whose source is also a ProjectNode, directly or
+ * below AliasNodes (which only rename the relation; attribute IDs are unchanged).
  */
 
 import { createLogger } from '../../../common/logger.js';
-import type { PlanNode, ScalarPlanNode } from '../../nodes/plan-node.js';
+import type { PlanNode, RelationalPlanNode, ScalarPlanNode } from '../../nodes/plan-node.js';
 import type { OptContext } from '../../framework/context.js';
+import { AliasNode } from '../../nodes/alias-node.js';
 import { ProjectNode } from '../../nodes/project-node.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
@@ -35,13 +37,20 @@ function collectReferencedAttributeIds(node: PlanNode, out: Set<number>): void {
 	}
 }
 
+/** Rebuild the AliasNodes between `root` and the ProjectNode they wrap over a replacement for it. */
+function rewrapAliases(root: RelationalPlanNode, replacement: ProjectNode): RelationalPlanNode {
+	return root instanceof AliasNode
+		? new AliasNode(root.scope, rewrapAliases(root.source, replacement), root.alias)
+		: replacement;
+}
+
 export function ruleProjectionPruning(node: PlanNode, _context: OptContext): PlanNode | null {
 	if (!(node instanceof ProjectNode)) return null;
 
 	const outer = node;
-	if (!(outer.source instanceof ProjectNode)) return null;
-
-	const inner = outer.source;
+	let inner = outer.source;
+	while (inner instanceof AliasNode) inner = inner.source;
+	if (!(inner instanceof ProjectNode)) return null;
 
 	// Collect attribute IDs the outer project's expressions reference
 	const referencedIds = new Set<number>();
@@ -111,7 +120,7 @@ export function ruleProjectionPruning(node: PlanNode, _context: OptContext): Pla
 
 	return new ProjectNode(
 		outer.scope,
-		prunedInner,
+		rewrapAliases(outer.source, prunedInner),
 		newOuterProjections,
 		undefined,
 		outerAttrs,

@@ -85,7 +85,7 @@ describe('Plan shape decisions', () => {
 			await db.exec("DROP VIEW va");
 		});
 
-		it('non-PK predicate pushed through view has no ALIAS above FILTER', async () => {
+		it('non-PK predicate is pushed through a view to below its ALIAS', async () => {
 			await setupJoinTables();
 			await db.exec("CREATE VIEW va AS SELECT id, val, name FROM a");
 			const q = "SELECT * FROM va WHERE val > 10";
@@ -97,11 +97,13 @@ describe('Plan shape decisions', () => {
 				expect(row.val).to.be.greaterThan(10);
 			}
 
-			// Plan shape: the filter should be pushed through the alias boundary.
-			// The ALIAS node should not appear above the FILTER — it should be eliminated.
+			// Plan shape: the ALIAS carrying the view's name stays, and the filter is pushed
+			// below it. This plan is a single chain listed root first, so a later row is deeper.
 			const details = await queryPlanDetails(q);
 			const aliasIdx = details.findIndex(r => r.op === 'ALIAS');
-			expect(aliasIdx).to.equal(-1, 'ALIAS node should be eliminated after predicate pushdown');
+			const filterIdx = details.findIndex(r => r.op === 'FILTER');
+			expect(aliasIdx).to.be.greaterThan(-1, 'the view should be named by an ALIAS node');
+			expect(filterIdx).to.be.greaterThan(aliasIdx, 'FILTER should be pushed below the ALIAS');
 
 			await db.exec("DROP VIEW va");
 		});
