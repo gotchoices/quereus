@@ -23,7 +23,9 @@
 
 import { describe, it, beforeEach, afterEach } from 'mocha';
 import { expect } from 'chai';
-import { Database, asyncIterableToArray, type SqlValue } from '@quereus/quereus';
+import {
+	Database, INTEGER_TYPE, TEXT_TYPE, asyncIterableToArray, createScalarFunction, scalarReturn, type SqlValue,
+} from '@quereus/quereus';
 import {
 	StoreModule,
 	InMemoryKVStore,
@@ -44,6 +46,27 @@ type PersistentProvider = KVStoreProvider & {
 	_hardClose: () => void;
 };
 
+/** Have `store` call `changed` after each put, delete and batch; a batch counts as one write. */
+function reportWrites(store: InMemoryKVStore, changed: () => Promise<void>): void {
+	const put = store.put.bind(store);
+	const del = store.delete.bind(store);
+	store.put = async (key, value, options) => { await put(key, value, options); await changed(); };
+	store.delete = async (key, options) => { await del(key, options); await changed(); };
+	store.batch = () => {
+		const ops: Array<() => Promise<void>> = [];
+		return {
+			put(key, value) { ops.push(() => put(key, value)); },
+			delete(key) { ops.push(() => del(key)); },
+			async write() {
+				for (const op of ops) await op();
+				ops.length = 0;
+				await changed();
+			},
+			clear() { ops.length = 0; },
+		};
+	};
+}
+
 /**
  * A persistent in-memory provider mirroring `view-mv-persistence.spec.ts`: byte
  * maps whose `closeStore`/`closeAll` are no-ops, so a logical `StoreModule.closeAll()`
@@ -63,18 +86,28 @@ type PersistentProvider = KVStoreProvider & {
  *
  * `opts.onBatchWritten` runs once an atomic batch's rows are stored, before the commit
  * that wrote them goes on.
+ *
+ * `opts.onStoreChanged` runs after each write, batch or table deletion takes effect, before its
+ * caller goes on.
  */
 function createPersistentProvider(opts?: {
 	atomic?: boolean;
 	stores?: Map<string, InMemoryKVStore>;
 	onBatchWritten?: () => Promise<void>;
+	onStoreChanged?: (stores: ReadonlyMap<string, InMemoryKVStore>) => Promise<void>;
 }): PersistentProvider {
 	const stores = opts?.stores ?? new Map<string, InMemoryKVStore>();
+	const changed = async (): Promise<void> => { await opts?.onStoreChanged?.(stores); };
+	const watched = new WeakSet<InMemoryKVStore>();
 	const getOrCreate = (key: string): InMemoryKVStore => {
 		let s = stores.get(key);
 		if (!s) {
 			s = new InMemoryKVStore();
 			stores.set(key, s);
+		}
+		if (opts?.onStoreChanged && !watched.has(s)) {
+			watched.add(s);
+			reportWrites(s, changed);
 		}
 		return s;
 	};
@@ -117,6 +150,7 @@ function createPersistentProvider(opts?: {
 			// A refill's drop must destroy the physical stores (mirrors a real provider).
 			stores.delete(`${schemaName}.${tableName}`);
 			for (const i of indexNames) stores.delete(`${schemaName}.${tableName}_idx_${i}`);
+			await changed();
 		},
 		...(opts?.atomic ? { beginAtomicBatch } : {}),
 		_hardClose() {
@@ -124,6 +158,17 @@ function createPersistentProvider(opts?: {
 			stores.clear();
 		},
 	};
+}
+
+/** A copy of everything the provider has stored: what a crash at this moment would leave. */
+async function copyStores(stores: ReadonlyMap<string, InMemoryKVStore>): Promise<Map<string, InMemoryKVStore>> {
+	const copy = new Map<string, InMemoryKVStore>();
+	for (const [name, store] of stores) {
+		const target = new InMemoryKVStore();
+		for await (const { key, value } of store.iterate()) await target.put(key, value);
+		copy.set(name, target);
+	}
+	return copy;
 }
 
 async function rows(db: Database, sql: string): Promise<Record<string, unknown>[]> {
@@ -863,6 +908,108 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			expect(await rows(db2, 'select id from mv where id = 99'), 'garbage payload ⇒ refill (sentinel scrubbed)')
 				.to.deep.equal([]);
 		});
+	});
+
+	describe('a session that has not rehydrated', () => {
+		for (const atomic of [true, false]) {
+			for (const cause of ['stale', 'behind'] as const) {
+				const setting = `${atomic ? 'atomic' : 'non-atomic'} provider, ${cause} MV`;
+
+				/** A crash that leaves `mv` lacking a source row. */
+				const crashLagging = async (): Promise<void> => {
+					provider = createPersistentProvider({ atomic });
+					const { mod } = await openLagging(cause);
+					await mod.whenCatalogPersisted();
+				};
+
+				it(`runs DDL first and then rehydrates: the MV still refills (${setting})`, async () => {
+					await crashLagging();
+					const { db, mod } = open();
+					await db.exec('create table memt (a integer primary key)');
+					expect((await mod.rehydrateCatalog(db)).errors).to.have.lengthOf(0);
+					expect(await rows(db, 'select id from mv order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+				});
+
+				it(`closes without rehydrating: the next session still refills the MV (${setting})`, async () => {
+					await crashLagging();
+					await open().mod.closeAll();
+					expect(await markerValue()).to.equal('["main.mv"]');
+					await expectReopenServesBothRows();
+				});
+			}
+		}
+
+		it('crashes: the marker of the clean close before it no longer vouches for its views', async () => {
+			await seedSession();
+			const { db, mod } = open();
+			await db.exec('create table src2 (id integer primary key) using store');
+			await db.exec('create materialized view mv2 using store as select id from src2');
+			db.markMaterializedViewBehind('main', 'mv2');
+			await db.exec('insert into src2 values (1)');
+			await mod.whenCatalogPersisted();
+
+			const { db: db2, result } = await reopen();
+			expect(result.errors).to.have.lengthOf(0);
+			expect(await rows(db2, 'select id from mv2')).to.deep.equal([{ id: 1 }]);
+		});
+
+		it('reads an unreadable durable list as naming every stored MV, whatever the marker says', async () => {
+			provider = createPersistentProvider({ atomic: true });
+			await seedSession();
+			const catalog = await provider.getCatalogStore();
+			await catalog.put(buildMetaCatalogKey(STALE_MVS_META_NAME), new TextEncoder().encode('1'));
+			await open().mod.closeAll();
+			expect(await durableStaleValue()).to.equal('["main.mv"]');
+		});
+	});
+
+	it('a crash after any write of a rehydrate leaves every MV correct at the next open', async () => {
+		/** A session in which `label` returns text; it returned an integer in the first one. */
+		const openWithLabel = (returnType = TEXT_TYPE): { db: Database; mod: StoreModule } => {
+			const session = open();
+			session.db.registerFunction(createScalarFunction(
+				{ name: 'label', numArgs: 1, deterministic: true, returnType: scalarReturn(returnType) },
+				v => (returnType === TEXT_TYPE ? `#${String(v)}` : v),
+			));
+			return session;
+		};
+		const stores = new Map<string, InMemoryKVStore>();
+		provider = createPersistentProvider({ atomic: true, stores });
+		const { db, mod } = openWithLabel(INTEGER_TYPE);
+		await db.exec('create table src (id integer primary key) using store');
+		await db.exec('insert into src values (1)');
+		await db.exec('create materialized view a1 using store as select id from src');
+		await db.exec('create materialized view a2 using store as select id from src');
+		db.markMaterializedViewBehind('main', 'a1');
+		db.markMaterializedViewBehind('main', 'a2');
+		await db.exec('insert into src values (2)');
+		// Neither is on the list, but the next session refills both: `labelled` because its column
+		// has another type there, `dependent` because it reads `labelled`.
+		await db.exec('create materialized view labelled using store as select id, label(id) as l from src');
+		await db.exec('create materialized view dependent using store as select id from labelled');
+		await mod.whenCatalogPersisted();
+		expect(await durableStaleValue()).to.equal('["main.a1","main.a2"]');
+
+		const crashes: Map<string, InMemoryKVStore>[] = [];
+		provider = createPersistentProvider({
+			atomic: true,
+			stores: await copyStores(stores),
+			onStoreChanged: async now => { crashes.push(await copyStores(now)); },
+		});
+		const rehydrating = openWithLabel();
+		expect((await rehydrating.mod.rehydrateCatalog(rehydrating.db)).errors).to.have.lengthOf(0);
+		await rehydrating.mod.whenCatalogPersisted();
+		expect(await durableStaleValue()).to.equal('[]');
+
+		for (const [i, left] of crashes.entries()) {
+			provider = createPersistentProvider({ atomic: true, stores: left });
+			const next = openWithLabel();
+			expect((await next.mod.rehydrateCatalog(next.db)).errors, `crash ${i}`).to.have.lengthOf(0);
+			for (const name of ['a1', 'a2', 'labelled', 'dependent']) {
+				expect(await rows(next.db, `select id from ${name} order by id`), `${name} after crash ${i}`)
+					.to.deep.equal([{ id: 1 }, { id: 2 }]);
+			}
+		}
 	});
 
 	describe('engine importCatalog arm (no rehydrateCatalog)', () => {

@@ -199,9 +199,9 @@ export abstract class StoreModuleBase {
 	 * for the current subscription. Each event and each commit that releases a name
 	 * compares the updated set against this, so an unrelated `table_modified` (e.g. a tag
 	 * swap that changes no MV's staleness) costs no extra fsync. Reset to `undefined`
-	 * whenever a fresh `Database` is subscribed (`StoreModuleSchemaSync.ensureSchemaSubscription`) so
-	 * a reopened module re-establishes the baseline from the first relevant event (or
-	 * the rehydrate tail).
+	 * whenever a fresh `Database` is subscribed (`StoreModuleSchemaSync.ensureSchemaSubscription`)
+	 * and once the record has taken in what the last session left (`seedStaleMvRecord`), so the
+	 * next event (or the rehydrate tail) establishes the baseline.
 	 */
 	protected lastPersistedStaleMvs: string | undefined;
 
@@ -392,6 +392,17 @@ export abstract class StoreModuleBase {
 				const message = err instanceof Error ? err.message : String(err);
 				console.warn(`[StoreModule] Failed to persist catalog DDL after schema change: ${message}`);
 			});
+	}
+
+	/**
+	 * Run `work` in its turn on the `persistQueue` and hand its outcome to the caller. A
+	 * failure rejects here and nowhere else: the queue goes on. For catalog work a caller
+	 * depends on; {@link enqueuePersist} is for work nobody waits for.
+	 */
+	protected runOnPersistQueue<T>(work: () => Promise<T>): Promise<T> {
+		const run = this.persistQueue.then(work);
+		this.persistQueue = run.catch(() => { /* the caller holds `run` */ });
+		return run;
 	}
 
 	/**

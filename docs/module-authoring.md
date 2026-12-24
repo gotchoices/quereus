@@ -737,7 +737,7 @@ phase 1 reconnects the table before the MV entries import), and pass
 `importCatalog`'s `trustBackings: true` (plus one shared `adoptedBackings` set
 across the session's calls) **only when it can attest no crash since the last
 open** — the store module's vehicle is a single-use clean-shutdown catalog
-marker written by `closeAll` and consumed at `rehydrateCatalog`. Never pass
+marker written by `closeAll` and consumed by the next session. Never pass
 `trustBackings` unconditionally: the engine's remaining gates are DDL-level and
 cannot see content divergence from a crash. See
 [`docs/mv-backing-host.md` § Cross-module atomicity](mv-backing-host.md#cross-module-atomicity)

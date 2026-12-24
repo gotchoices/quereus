@@ -144,6 +144,15 @@ export interface ImportCatalogOptions {
 	 * of the body failing to plan until the upstream MV record existed.)
 	 */
 	pendingDerivations?: ReadonlySet<string>;
+	/**
+	 * Called and awaited, with the lowercased qualified name, before anything is dropped or
+	 * created to recompute a materialized view that is not being adopted. Until the recompute
+	 * commits, the stored table can be missing its rows while its definition is current, which
+	 * the adopt gates cannot see. A host whose `trustBackings` comes from a durable record must
+	 * put the name on it here, or a crash would let the next import adopt that table. A throw
+	 * fails the entry and leaves any pre-existing backing in place.
+	 */
+	beforeRefill?: (qualifiedName: string) => Promise<void>;
 }
 
 /**
@@ -3783,20 +3792,20 @@ export class SchemaManager {
 					StatusCode.CONSTRAINT,
 				);
 			}
-			if ((preExisting.vtabModuleName ?? '').toLowerCase() === backing.moduleName) {
-				if (options?.trustBackings && await this.tryAdoptPreExistingBacking(def, preExisting, backing.moduleName, options.adoptedBackings, shape)) {
-					log(`Adopted materialized view %s.%s (durable backing trusted; refill skipped)`, targetSchemaName, viewName);
-					return { type: 'materializedView', name: `${targetSchemaName}.${viewName}` };
-				}
-				await this.dropTable(targetSchemaName, viewName, /*ifExists*/ true);
-			} else {
+			if ((preExisting.vtabModuleName ?? '').toLowerCase() !== backing.moduleName) {
 				throw new QuereusError(
 					`cannot import materialized view '${targetSchemaName}.${viewName}': table '${viewName}' already exists in module '${preExisting.vtabModuleName}', not the MV's backing module '${backing.moduleName}'`,
 					StatusCode.CONSTRAINT,
 				);
 			}
+			if (options?.trustBackings && await this.tryAdoptPreExistingBacking(def, preExisting, backing.moduleName, options.adoptedBackings, shape)) {
+				log(`Adopted materialized view %s.%s (durable backing trusted; refill skipped)`, targetSchemaName, viewName);
+				return { type: 'materializedView', name: `${targetSchemaName}.${viewName}` };
+			}
 		}
 
+		await options?.beforeRefill?.(`${targetSchemaName}.${viewName}`.toLowerCase());
+		if (preExisting) await this.dropTable(targetSchemaName, viewName, /*ifExists*/ true);
 		await materializeView(this.db, def, shape);
 		log(`Imported materialized view %s.%s`, targetSchemaName, viewName);
 

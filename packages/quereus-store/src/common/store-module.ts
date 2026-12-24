@@ -744,6 +744,10 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	 * Close all stores.
 	 */
 	async closeAll(): Promise<void> {
+		// Both writes at the end replace what the last session left, so its names have to be in
+		// the record even if this session saw no event, or was never registered on a `Database`.
+		await this.ensureStaleMvRecordSeeded();
+
 		// Capture the stale-at-close MV names BEFORE the unsubscribe block clears
 		// `subscribedDb`: this last update catches a flag that cleared without an event.
 		// Nothing between here and the marker write can change the flags (closeAll only

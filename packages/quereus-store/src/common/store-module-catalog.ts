@@ -29,6 +29,7 @@ import {
 	buildMetaCatalogKey,
 	buildViewCatalogKey,
 	classifyCatalogKey,
+	parseMaterializedViewCatalogKey,
 } from './key-builder.js';
 import { assertNoUnpairedSurrogate } from './encoding.js';
 import { StoreModuleBase } from './store-module-base.js';
@@ -422,50 +423,70 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		return entries;
 	}
 
+	/** The qualified lowercased `schema.mv` names of the materialized views the catalog holds. */
+	protected async loadMaterializedViewNames(): Promise<string[]> {
+		return (await this.loadCatalogEntries())
+			.filter(({ key }) => classifyCatalogKey(key) === 'materializedView')
+			.map(({ key }) => parseMaterializedViewCatalogKey(key));
+	}
+
 	/**
-	 * Consume the clean-shutdown marker, deleting it in the same breath (single-use).
+	 * Take from the catalog what the last session left about its materialized views: the
+	 * qualified lowercased names of those whose stored rows may lack source changes, or `null`
+	 * when nothing on disk vouches for any of them.
 	 *
-	 * Returns `{ trusted, staleAtClose }`:
-	 * - `trusted` — the marker was present AND its payload parsed as a string array.
-	 *   Absence (a fresh store, a crash, or a prior rehydrate without an intervening
-	 *   `StoreModule.closeAll`) yields `false`, so every adopt this session falls back to
-	 *   refill.
-	 * - `staleAtClose` — the qualified lowercased `schema.mv` names that were
-	 *   stale-at-close (written by `StoreModule.closeAll`); those MVs refill even under trust.
+	 * The durable stale-MV set answers on an atomic provider. The clean-shutdown marker answers
+	 * otherwise, including on an atomic provider whose store has no set yet (written before the
+	 * set existed). `null` is the answer when the one consulted is unreadable (an unreadable set
+	 * does not fall back to the marker) or when there is no marker: a crash, or a store no
+	 * session has closed.
 	 *
-	 * Conservative parse: any unparseable / wrong-shape payload (including a legacy
-	 * bare `'1'`, which parses to a number, not an array) degrades to
-	 * `{ trusted: false, staleAtClose: ∅ }` — refill everything — rather than
-	 * trust-everything. The marker is deleted regardless of parse outcome.
+	 * The marker is deleted whichever of the two answers, because the caller is about to change
+	 * the store: it says that no crash followed the last close, and left in place it would still
+	 * say so after a crash of this session. A second call therefore finds less than the first.
 	 */
-	protected async consumeCleanShutdownMarker(): Promise<{ trusted: boolean; staleAtClose: ReadonlySet<string> }> {
-		const catalogStore = await this.provider.getCatalogStore();
-		const markerKey = buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME);
-		const raw = await catalogStore.get(markerKey);
-		if (raw === undefined) return { trusted: false, staleAtClose: new Set() };
+	protected async takeStaleMvNames(): Promise<ReadonlySet<string> | null> {
+		const durable = this.atomicProvider ? await this.readMvNames(STALE_MVS_META_NAME) : undefined;
+		const marked = await this.consumeCleanShutdownMarker();
+		return durable !== undefined ? durable : marked ?? null;
+	}
+
+	/** Read the clean-shutdown marker as {@link readMvNames} does and delete it if present. */
+	private async consumeCleanShutdownMarker(): Promise<ReadonlySet<string> | null | undefined> {
+		const names = await this.readMvNames(CLEAN_SHUTDOWN_META_NAME);
+		if (names === undefined) return undefined;
 		// Single-use AND durable-before-session-writes: forcing this delete to stable
 		// storage before any of the session's (independently flushed, different-store)
 		// data writes can land closes the power-loss window where a persisted data write
 		// outlives a lost marker-delete and resurrects a consumed marker. (Backends
 		// without a durability knob no-op the hint — losing it is conservative there, and
 		// memory has no crash.) See docs/mv-backing-host.md § Cross-module atomicity.
-		await catalogStore.delete(markerKey, { sync: true }); // single-use, regardless of parse outcome
+		const catalogStore = await this.provider.getCatalogStore();
+		await catalogStore.delete(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME), { sync: true });
+		return names;
+	}
 
+	/**
+	 * Read a meta entry holding a JSON array of qualified `schema.mv` names (the clean-shutdown
+	 * marker or the durable stale-MV set). `undefined` when absent; `null` when present but not
+	 * such an array, including the legacy bare `'1'` marker.
+	 */
+	private async readMvNames(metaName: string): Promise<ReadonlySet<string> | null | undefined> {
+		const catalogStore = await this.provider.getCatalogStore();
+		const raw = await catalogStore.get(buildMetaCatalogKey(metaName));
+		if (raw === undefined) return undefined;
 		try {
 			const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
-			if (!Array.isArray(parsed) || !parsed.every((s): s is string => typeof s === 'string')) {
-				console.warn('[StoreModule] clean-shutdown marker payload is not a string array; refilling all backings.');
-				return { trusted: false, staleAtClose: new Set() };
-			}
-			return { trusted: true, staleAtClose: new Set(parsed) };
+			if (Array.isArray(parsed) && parsed.every((s): s is string => typeof s === 'string')) return new Set(parsed);
+			console.warn(`[StoreModule] catalog entry '${metaName}' is not a string array; every materialized view will be recomputed.`);
 		} catch (e) {
 			console.warn(
-				`[StoreModule] clean-shutdown marker payload did not parse as JSON; refilling all backings: ${
+				`[StoreModule] catalog entry '${metaName}' did not parse as JSON; every materialized view will be recomputed: ${
 					e instanceof Error ? e.message : String(e)
 				}`,
 			);
-			return { trusted: false, staleAtClose: new Set() };
 		}
+		return null;
 	}
 
 	/**
@@ -482,39 +503,5 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 			new TextEncoder().encode(json),
 			{ sync: true },
 		);
-	}
-
-	/**
-	 * Read + conservative-parse the durable stale-MV set, mirroring
-	 * {@link consumeCleanShutdownMarker}'s parse discipline (but READ-only — never
-	 * deleted). Returns:
-	 * - `{ present: false }` — no entry on disk (a pre-atomic store, or an upgrade where
-	 *   the capability was gained but no stale-set has been written yet) → the caller
-	 *   falls back to the clean-shutdown marker path.
-	 * - `{ present: true, stale }` — the parsed set of qualified `schema.mv` names.
-	 * - `{ present: true, stale: null }` — a present but unparseable / wrong-shape payload
-	 *   → the caller refills everything (the always-safe posture).
-	 */
-	protected async readDurableStaleMvSet(): Promise<
-		{ present: false } | { present: true; stale: ReadonlySet<string> | null }
-	> {
-		const catalogStore = await this.provider.getCatalogStore();
-		const raw = await catalogStore.get(buildMetaCatalogKey(STALE_MVS_META_NAME));
-		if (raw === undefined) return { present: false };
-		try {
-			const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
-			if (!Array.isArray(parsed) || !parsed.every((s): s is string => typeof s === 'string')) {
-				console.warn('[StoreModule] durable stale-MV set payload is not a string array; refilling all backings.');
-				return { present: true, stale: null };
-			}
-			return { present: true, stale: new Set(parsed) };
-		} catch (e) {
-			console.warn(
-				`[StoreModule] durable stale-MV set payload did not parse as JSON; refilling all backings: ${
-					e instanceof Error ? e.message : String(e)
-				}`,
-			);
-			return { present: true, stale: null };
-		}
 	}
 }

@@ -280,8 +280,9 @@ export function buildMetaCatalogKey(name: string): Uint8Array {
 
 /**
  * Reserved meta-entry name for the clean-shutdown marker: written by
- * `StoreModule.closeAll` after every batch has flushed, consumed (read +
- * immediately deleted — single-use) by `rehydrateCatalog`. Its presence at open
+ * `StoreModule.closeAll` after every batch has flushed, consumed (read + immediately
+ * deleted — single-use) when the next session first needs it: at `rehydrateCatalog`, or
+ * before that at its first schema event or its own `closeAll`. Its presence at open
  * attests no crash since the last close, which is the trust basis for the
  * materialized-view adopt-without-refill fast path.
  *
@@ -302,8 +303,8 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * last rehydrate). A refreshed view stays named until its refresh commits. Modeled on
  * {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker, it is **persistent
  * current-truth, not single-use**: `StoreModule` overwrites it (a `sync: true`
- * point-write) whenever the stale set changes during a session and at clean close,
- * `rehydrateCatalog` only **reads** it (never deletes it), and a crash leaves the last
+ * point-write) whenever the stale set changes during a session and at clean close, a new
+ * session starts its own record from it and never deletes it, and a crash leaves the last
  * synced value intact.
  *
  * The **value** is a JSON array of lowercased qualified `schema.mv` names (e.g. `[]` or

@@ -143,11 +143,9 @@ string literal, a `CHECK` constant) is refused at `CREATE TABLE` and never regis
 than surfacing on the first INSERT/SELECT that happens to touch the table, or — worse, for a
 table nobody ever touches again — never surfacing at all.
 
-**Rehydrate phasing.** `rehydrateCatalog` first consumes the clean-shutdown marker
-(the reserved `\x00meta\x00clean_shutdown` entry `closeAll` writes after every batch
-flushed — read and immediately deleted, single-use; its value is the JSON set of
-`schema.mv` names **stale-at-close**: stale, marked behind their sources, refreshed without a
-commit, or not importable in the session that closed), then loads all entries once and classifies
+**Rehydrate phasing.** `rehydrateCatalog` first takes the names of the materialized views the
+last session left out of date, unless an earlier schema event already had the store take them
+([which entry they come from](mv-backing-host.md#a-session-that-has-not-rehydrated)), then loads all entries once and classifies
 them by key prefix (meta entries never reach DDL import; `loadAllDDL` filters them
 too), then imports in dependency order — every phase through `importCatalog`:
 (1) **tables** (connect to storage — a store-hosted maintained table reconnects here
@@ -157,8 +155,8 @@ fires); (3) **materialized views** per entry (engine re-materialize via the shar
 `materializeView` core: rebuild contents from current source data, re-register
 row-time maintenance, re-run the eligibility gate — or adopt the phase-1 table
 without a refill). Phase 3 threads `{ trustBackings, adoptedBackings,
-pendingDerivations }` into each `importCatalog` call; `trustBackings` is decided
-**per entry** (`<marker present> && this MV was not stale-at-close`), enabling the
+pendingDerivations, beforeRefill }` into each `importCatalog` call; `trustBackings` is decided
+**per entry** (this MV is not among those names), enabling the
 store-hosted-backing **adopt fast path** (no refill) when every gate passes — see
 [`docs/mv-backing-host.md` § Cross-module atomicity](mv-backing-host.md#cross-module-atomicity).
 Import is silent — no `materialized_view_added` fires — so rehydration writes

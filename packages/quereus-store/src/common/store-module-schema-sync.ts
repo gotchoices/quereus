@@ -55,6 +55,16 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 */
 	private readonly staleMvsAwaitingCommit = new Set<string>();
 
+	/**
+	 * The names {@link seedStaleMvRecord} found on disk; `undefined` until it has run for the
+	 * current subscription. Until then {@link staleMvRecord} holds only what this session's events
+	 * put there and must not be written on its own.
+	 */
+	private staleMvsFound: ReadonlySet<string> | undefined;
+
+	/** Whether {@link rehydrateCatalog} has already run for the current subscription. */
+	private rehydrated = false;
+
 	protected override createCoordinator(): TransactionCoordinator {
 		const coordinator = super.createCoordinator();
 		coordinator.registerCallbacks({
@@ -118,23 +128,17 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *      uses, but silent: no `materialized_view_added` fires, so phase 3 writes
 	 *      nothing back to the catalog). A store-hosted backing that phase 1 already
 	 *      rehydrated is **adopted without the refill** when the engine's adopt gates
-	 *      pass — see the clean-shutdown marker below.
+	 *      pass — see **Adopt trust** below.
 	 *
-	 * **Clean-shutdown marker.** Before anything loads, the reserved
-	 * `\x00meta\x00clean_shutdown` catalog entry (written by `StoreModule.closeAll` after
-	 * every batch flushed) is consumed: parsed into `{ trusted, staleAtClose }`, then
-	 * **deleted immediately** — single-use, so a crash later in this session (or a
-	 * second rehydrate without an intervening clean close) is detected at the next open
-	 * and every adopt falls back to the always-correct drop+refill, self-healing any
-	 * crash-window divergence (coordinated commit is not 2PC across stores). The marker
-	 * payload is the JSON set of MVs that were **stale-at-close** (stale, or marked behind
-	 * their sources — see {@link updateStaleMvRecord}); phase 3 withholds trust per-entry
-	 * for those — `trustBackings: trusted && !staleAtClose.has(name)` — so a
-	 * stale-at-close MV refills (recomputing content and re-arming maintenance) while
-	 * every live-at-close MV keeps the fast path. The one shared `adoptedBackings` set
-	 * composes across fixpoint rounds (an upstream MV adopted in round 1 enables its
-	 * dependent in round 2, while a refilled — or stale-at-close — upstream is never
-	 * added to it, forcing dependents to refill).
+	 * **Adopt trust.** Before anything loads, {@link seedStaleMvRecord} fills the record of
+	 * stale MVs from what the last session left on disk, unless an earlier event already had it
+	 * do so. Phase 3 withholds trust from every MV on the record, so those refill (recomputing
+	 * content and re-arming maintenance) while the others keep the fast path. When nothing on
+	 * disk vouches for the stored rows — a crash on a non-atomic provider, say — the record names
+	 * every MV and all of them refill, which heals any crash-window divergence (coordinated commit
+	 * is not 2PC across stores). The one shared `adoptedBackings` set composes across fixpoint
+	 * rounds (an upstream MV adopted in round 1 enables its dependent in round 2, while a refilled
+	 * upstream is never added to it, forcing dependents to refill).
 	 *
 	 * **MV-over-MV ordering** is handled by a fixpoint retry rather than a static topo
 	 * sort: an MV's resolved `sourceTables` are computed at import time, not serialized
@@ -160,34 +164,13 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// the subscription must exist before phase 3 can observe MV staleness.
 		this.ensureSchemaSubscription(db);
 
-		// Capability gate (method presence — matching the coordinator's own gate): an
-		// atomic-commit provider commits a source write and its same-module backing in
-		// one all-or-nothing batch, so a crash can no longer tear them apart (the
-		// crash-divergence window gate 5 historically guarded). In that domain, gate 4
-		// alone governs same-module backings and a non-stale backing adopts after a crash
-		// too — the LOGICAL-staleness window is closed instead by the durable stale-MV
-		// set, which (unlike the clean-shutdown marker) survives a crash. A non-atomic
-		// provider never writes the set (see `StoreModuleBase.atomicProvider`), so skip the read.
-		const atomic = this.atomicProvider;
-		const durableStale = atomic ? await this.readDurableStaleMvSet() : { present: false } as const;
-
-		// Consume the clean-shutdown marker FIRST (before the catalog scan): in the
-		// non-atomic domain its presence is the adopt trust basis for this rehydration
-		// only, and deleting it immediately makes it single-use. Its payload names the MVs
-		// that were stale-at-close. Always consumed for single-use hygiene even in the
-		// atomic branch (where its trust bit is ignored in favor of the durable set).
-		const { trusted, staleAtClose } = await this.consumeCleanShutdownMarker();
-
-		// Per-entry adopt trust basis, capability-aware:
-		// - Atomic domain WITH a durable stale-set on disk → gate 4 alone governs; the
-		//   marker is NOT required, so a non-stale backing adopts even after a crash. A
-		//   present-but-unparseable stale-set (`stale === null`) refills everything.
-		// - Otherwise (non-atomic provider, OR atomic but no stale-set yet — the upgrade
-		//   path) → today's marker path, byte-for-byte.
-		const trustBacking = (name: string): boolean =>
-			atomic && durableStale.present
-				? durableStale.stale !== null && !durableStale.stale.has(name)
-				: trusted && !staleAtClose.has(name);
+		// Taken before the first import, which starts changing the record. A provider without an
+		// atomic commit is trusted for one rehydrate only: the marker spoke of the last close, and
+		// a commit that failed halfway since then would have left no trace on the record.
+		await this.ensureStaleMvRecordSeeded();
+		const stale: ReadonlySet<string> = new Set(this.staleMvRecord);
+		const trustStoredRows = this.atomicProvider || !this.rehydrated;
+		this.rehydrated = true;
 
 		const entries = await this.loadCatalogEntries();
 		const result: RehydrationResult = { tables: [], indexes: [], views: [], materializedViews: [], errors: [] };
@@ -207,15 +190,14 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		const tableDDLs: string[] = [];
 		const viewDDLs: string[] = [];
 		// MV entries retain their qualified `schema.mv` name (derived from the catalog
-		// key) so phase 3 can withhold the adopt fast path per-entry for any MV that
-		// was stale-at-close.
+		// key) so phase 3 can withhold the adopt fast path per-entry for any MV on the
+		// record of stale MVs.
 		const mvEntries: Array<{ name: string; ddl: string }> = [];
 		for (const { key, ddl } of entries) {
 			switch (classifyCatalogKey(key)) {
 				case 'view': { viewDDLs.push(ddl); break; }
 				case 'materializedView': { mvEntries.push({ name: parseMaterializedViewCatalogKey(key), ddl }); break; }
-				// Meta entries are store-internal, never DDL. (The marker itself was
-				// already consumed above; this guards any future meta key.)
+				// Meta entries are store-internal, never DDL.
 				case 'meta': { break; }
 				default: { tableDDLs.push(ddl); break; }
 			}
@@ -260,17 +242,14 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 					const pendingDerivations = new Set(
 						pending.filter(p => p !== entry).map(p => p.name),
 					);
-					// Trust this backing only when the per-entry capability-aware basis
-					// (`trustBacking`) holds: in the atomic domain a non-stale backing is
-					// trusted (even after a crash); otherwise a clean shutdown AND not
-					// stale-at-close. A withheld MV refills — recomputing content and
-					// re-arming maintenance (clearing `stale`) — and is never added to
-					// `adoptedBackings`, so the ledger gate forces its MV-over-MV dependents
-					// to refill too.
+					// A withheld MV refills — recomputing content and re-arming maintenance
+					// (clearing `stale`) — and is never added to `adoptedBackings`, so the
+					// ledger gate forces its MV-over-MV dependents to refill too.
 					const imported = await db.schemaManager.importCatalog([entry.ddl], {
-						trustBackings: trustBacking(entry.name),
+						trustBackings: trustStoredRows && !stale.has(entry.name),
 						adoptedBackings,
 						pendingDerivations,
+						beforeRefill: name => this.recordMvRefill(name),
 					});
 					result.materializedViews.push(...imported.materializedViews);
 					progressed = true;
@@ -353,16 +332,13 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			}
 		}
 
-		// Compare-write the durable stale-MV set: refilled MVs are current, adopted MVs were
-		// never in the set, and MVs that failed to import were just added, so the on-disk
-		// entry (which a crash may have left naming an MV this rehydrate just refilled)
-		// now reflects post-rehydrate truth — preventing a wasteful re-refill at the next
-		// open. Phase 3's `importCatalog` is silent (no schema-change events fire), so the
-		// listener never ran this rehydration; this explicit tail write establishes the
-		// session baseline (`lastPersistedStaleMvs`). It rides `persistQueue`, drained by
-		// the next `closeAll`/`whenCatalogPersisted`. A crash before it lands leaves a
-		// stale-set that only over-names (a sound refill), except for an MV that failed to
-		// import: its name must be durable before this session can write to its sources.
+		// Compare-write the durable stale-MV set: the refilled MVs are current and those that
+		// failed to import were just added. A refill announces its table but not its end, so
+		// without this write the last MV refilled would stay named and refill again at the next
+		// open. It rides `persistQueue`, drained by the next `closeAll`/`whenCatalogPersisted`. A
+		// crash before it lands leaves a stale-set that only over-names (a sound refill), except
+		// for an MV that failed to import: its name must be durable before this session can write
+		// to its sources.
 		this.persistStaleMvSetIfChanged();
 		if (pending.length > 0) await this.persistQueue;
 
@@ -396,9 +372,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			return;
 		}
 		this.subscribedDb = db;
-		// A fresh subscription has no on-disk stale-set baseline yet (this module never
-		// wrote one this session); reset so the first relevant event — or the rehydrate
-		// tail — re-establishes it rather than comparing against a prior subscription's.
+		// A fresh subscription is a new session: it starts from what is on disk (read later, by
+		// `seedStaleMvRecord`), not from the record of the `Database` this instance served before.
+		this.staleMvRecord.clear();
+		this.staleMvsAwaitingCommit.clear();
+		this.staleMvsFound = undefined;
+		this.rehydrated = false;
 		this.lastPersistedStaleMvs = undefined;
 		this.schemaListenerUnsub = db.schemaManager.getChangeNotifier().addListener(this.onEngineSchemaChange);
 	}
@@ -440,6 +419,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * `derivation.stale` flags are already current when this update reads them.
 	 */
 	private onEngineSchemaChange = (event: EngineSchemaChangeEvent): void => {
+		// Ahead of this event's own catalog writes: when nothing on disk vouches for the stored
+		// rows, the seed names every MV in the catalog, and one this event adds is not among them.
+		if (!this.staleMvsFound) this.enqueuePersist(async () => { await this.seedStaleMvRecord(); });
 		this.dispatchSchemaChange(event);
 		// Every staleness SET transition is bracketed by an event observed here (a source
 		// `table_modified`/`table_removed`, or the synthetic backing-invalidation
@@ -579,6 +561,45 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	}
 
 	/**
+	 * Add to {@link staleMvRecord} what the last session left on disk, once per subscription, and
+	 * return the names found. Until this session has loaded a stored view it knows nothing about
+	 * that view's rows, so whatever it writes has to carry over the doubt it found: the names on
+	 * the durable set or in the marker, or every MV in the catalog when neither can be trusted
+	 * (see {@link StoreModuleCatalog.takeStaleMvNames}). The names then leave by the ordinary
+	 * rules of {@link updateStaleMvRecord}.
+	 *
+	 * Runs only as a `persistQueue` task: events arrive while it reads, and its place in the queue
+	 * is what puts it ahead of the writes they cause. Not run at `registerModule`, so that a module
+	 * nobody uses never opens its catalog store. A failure leaves it to be tried again.
+	 */
+	private async seedStaleMvRecord(): Promise<ReadonlySet<string>> {
+		if (this.staleMvsFound) return this.staleMvsFound;
+		const found = new Set(await this.takeStaleMvNames() ?? await this.loadMaterializedViewNames());
+		for (const name of found) this.staleMvRecord.add(name);
+		this.staleMvsFound = found;
+		// The sets queued so far were compared without these names; compare the next one afresh.
+		this.lastPersistedStaleMvs = undefined;
+		return found;
+	}
+
+	/** Resolve once {@link seedStaleMvRecord} has run; reject if the catalog cannot be read. */
+	protected async ensureStaleMvRecordSeeded(): Promise<void> {
+		if (!this.staleMvsFound) await this.runOnPersistQueue(() => this.seedStaleMvRecord());
+	}
+
+	/**
+	 * Name an MV whose refill `rehydrateCatalog` is about to start, durably on an atomic provider.
+	 * The refill drops the stored table and fills a new one, and a crash in between can leave the
+	 * table's catalog entry over a store without rows. An MV not on the record gets here when its
+	 * definition or a view it reads made the engine decline to adopt it.
+	 */
+	private async recordMvRefill(name: string): Promise<void> {
+		this.staleMvRecord.add(name);
+		this.persistStaleMvSetIfChanged();
+		await this.persistQueue;
+	}
+
+	/**
 	 * Bring {@link staleMvRecord} up to date with the engine's flags and return its names, sorted.
 	 * The single source of truth for both the clean-shutdown marker payload and the durable
 	 * stale-MV set; a named MV refills on reopen, which makes it current. A name
@@ -586,8 +607,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * - **enters** while its maintained table is flagged, for either reason: `derivation.stale` —
 	 *   row-time maintenance detached mid-session (a body-relevant
 	 *   `table_modified`/`table_removed` on a source, or a cascade backing-invalidation) — or a
-	 *   host's `Database.markMaterializedViewBehind`. `rehydrateCatalog` adds the MVs it could not
-	 *   import;
+	 *   host's `Database.markMaterializedViewBehind`. {@link seedStaleMvRecord} adds the names the
+	 *   last session left, and `rehydrateCatalog` those it is about to refill or could not import;
 	 * - **leaves** when its maintained table is not flagged and the rows that made it current are
 	 *   committed (see {@link staleMvsAwaitingCommit}), or when the view is dropped or detached
 	 *   ({@link forgetStaleMv});
@@ -595,7 +616,6 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *   detached, its import failed, or the database is closed. None of these brings its stored
 	 *   rows up to date.
 	 *
-	 * A module never registered on any `Database` observed no schema and has an empty record.
 	 * Memory-backed MVs that appear here are harmless — their catalog entries always refill (no
 	 * phase-1 pre-existing backing), so withholding trust from them is a no-op.
 	 *
@@ -655,18 +675,30 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * the ordering the adopt soundness argument depends on. A name is removed only after the
 	 * rows that made its view current are written, so a crash between the two costs one refill.
 	 *
+	 * Before the seed has landed, the write waits for it in the queue and adds the names it found.
+	 * It uses the names as they are now plus those, not the record as it stands when the write runs:
+	 * a name that has left by then may have left for an event whose catalog writes come later.
+	 *
 	 * NOTE: every behind mark, and every refresh that ends one, costs one synced write; if a
 	 * host marks and refreshes at high frequency and this write shows up, batch it.
 	 */
 	private persistStaleMvSetIfChanged(uncommitted?: boolean): void {
 		// On every provider: `closeAll` writes the record to the clean-shutdown marker.
-		const json = JSON.stringify(this.updateStaleMvRecord(uncommitted));
+		const names = this.updateStaleMvRecord(uncommitted);
+		const json = JSON.stringify(names);
 		// Only an atomic-capable session writes the durable set — it is the sole reader and
 		// trust basis (see `StoreModuleBase.atomicProvider`); a non-atomic session's trust basis is the
 		// clean-shutdown marker, so writing the set there is both useless and a soundness
 		// hazard (it could be trusted by a later atomic reopen).
 		if (!this.atomicProvider || json === this.lastPersistedStaleMvs) return;
 		this.lastPersistedStaleMvs = json;
-		this.enqueuePersist(() => this.writeDurableStaleMvSet(json));
+		if (this.staleMvsFound) {
+			this.enqueuePersist(() => this.writeDurableStaleMvSet(json));
+			return;
+		}
+		this.enqueuePersist(async () => {
+			const found = await this.seedStaleMvRecord();
+			await this.writeDurableStaleMvSet(JSON.stringify([...new Set([...names, ...found])].sort()));
+		});
 	}
 }
