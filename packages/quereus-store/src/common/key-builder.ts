@@ -286,8 +286,8 @@ export function buildMetaCatalogKey(name: string): Uint8Array {
  * materialized-view adopt-without-refill fast path.
  *
  * The marker **value** is a JSON array of the qualified lowercased `schema.mv`
- * names that were stale-at-close (row-time maintenance detached, so the durable
- * backing may be behind) — see {@link parseMaterializedViewCatalogKey}. `[]` is
+ * names that were stale-at-close (stale, or marked behind their sources, so the
+ * durable backing may lack source changes) — see {@link parseMaterializedViewCatalogKey}. `[]` is
  * the common clean case (nothing stale). Any unparseable / wrong-shape payload
  * (including a legacy bare `'1'`) degrades to refill-everything: the safe posture.
  */
@@ -298,14 +298,14 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * record of which materialized views have **logically** fallen out of date
  * (`derivation.stale` — row-time maintenance detached mid-session by a
  * body-relevant source schema change, so later source writes never reached the
- * backing). Modeled on {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker,
+ * backing — or a host's `Database.markMaterializedViewBehind`). Modeled on {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker,
  * it is **persistent current-truth, not single-use**: `StoreModule` overwrites it
  * (a `sync: true` point-write) whenever the stale set changes during a session and
  * at clean close, `rehydrateCatalog` only **reads** it (never deletes it), and a
  * crash leaves the last synced value intact.
  *
  * The **value** is a JSON array of lowercased qualified `schema.mv` names currently
- * stale (e.g. `[]` or `["main.mv","main.mv2"]`). In the atomic-commit domain (a
+ * stale or behind (e.g. `[]` or `["main.mv","main.mv2"]`). In the atomic-commit domain (a
  * provider exposing {@link KVStoreProvider.beginAtomicBatch}) this is the adopt
  * fast path's logical-staleness exclusion basis — `!durableStale.has(name)` —
  * which (unlike the clean-shutdown marker) survives a crash, so a non-stale backing

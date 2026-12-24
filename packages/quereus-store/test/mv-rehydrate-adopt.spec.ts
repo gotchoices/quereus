@@ -1062,6 +1062,43 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 				.to.deep.equal([{ id: 1, v: 10 }, { id: 2, v: 20 }, { id: 3, v: 30 }, { id: 99, v: 990 }]);
 		});
 
+		for (const ending of ['clean close', 'crash'] as const) {
+			it(`an MV marked behind its sources refills after a ${ending}`, async () => {
+				const { db, mod } = open();
+				await db.exec('create table src (id integer primary key, v integer) using store');
+				await db.exec('insert into src values (1, 10), (2, 20)');
+				await db.exec('create materialized view mv using store as select id, v from src');
+				db.markMaterializedViewBehind('main', 'mv');
+				await db.exec('insert into src values (3, 30)'); // not maintained into the backing
+				await (ending === 'crash' ? mod.whenCatalogPersisted() : mod.closeAll());
+				await plantSentinel('main.mv', [99, 990]);
+
+				const { db: db2, result } = await reopen();
+				expect(result.errors).to.have.lengthOf(0);
+				expect(await rows(db2, 'select id, v from mv order by id'))
+					.to.deep.equal([{ id: 1, v: 10 }, { id: 2, v: 20 }, { id: 3, v: 30 }]);
+				// Current again: the rows above came from the backing, not from the body.
+				expect(db2.isMaintenanceLive('main', 'mv')).to.equal(true);
+			});
+		}
+
+		it('an MV marked behind and then refreshed adopts', async () => {
+			const { db, mod } = open();
+			await db.exec('create table src (id integer primary key, v integer) using store');
+			await db.exec('insert into src values (1, 10)');
+			await db.exec('create materialized view mv using store as select id, v from src');
+			db.markMaterializedViewBehind('main', 'mv');
+			await db.exec('insert into src values (2, 20)');
+			await db.exec('refresh materialized view mv');
+			await mod.closeAll();
+			await plantSentinel('main.mv', [99, 990]);
+
+			const { db: db2, result } = await reopen();
+			expect(result.errors).to.have.lengthOf(0);
+			expect(await rows(db2, 'select id, v from mv order by id'))
+				.to.deep.equal([{ id: 1, v: 10 }, { id: 2, v: 20 }, { id: 99, v: 990 }]);
+		});
+
 		it('MV-over-MV: a stale upstream forces both to refill across a crash (cascade in the durable set)', async () => {
 			const { db, mod } = open();
 			await db.exec('create table src (id integer primary key, v integer) using store');

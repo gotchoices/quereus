@@ -11,7 +11,7 @@
  */
 
 import type { Database, SchemaChangeEvent as EngineSchemaChangeEvent, TableSchema } from '@quereus/quereus';
-import { isMaintainedTable } from '@quereus/quereus';
+import { isMaintainedTable, storedRowsMayDiffer } from '@quereus/quereus';
 import { StoreTable } from './store-table.js';
 import { buildCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey } from './key-builder.js';
 import { StoreModuleCatalog } from './store-module-catalog.js';
@@ -102,8 +102,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * second rehydrate without an intervening clean close) is detected at the next open
 	 * and every adopt falls back to the always-correct drop+refill, self-healing any
 	 * crash-window divergence (coordinated commit is not 2PC across stores). The marker
-	 * payload is the JSON set of MVs that were **stale-at-close** (row-time maintenance
-	 * detached, so the durable backing may be behind); phase 3 withholds trust per-entry
+	 * payload is the JSON set of MVs that were **stale-at-close** (stale, or marked behind
+	 * their sources — see {@link computeStaleMvSet}); phase 3 withholds trust per-entry
 	 * for those — `trustBackings: trusted && !staleAtClose.has(name)` — so a
 	 * stale-at-close MV refills (recomputing content and re-arming maintenance) while
 	 * every live-at-close MV keeps the fast path. The one shared `adoptedBackings` set
@@ -326,7 +326,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		}
 
 		// Recompute the durable stale-MV set from the now-current flags and compare-write
-		// it: refilled MVs cleared `stale`, adopted MVs were never stale, so the on-disk
+		// it: refilled MVs are current, adopted MVs were never in the set, so the on-disk
 		// entry (which a crash may have left naming an MV this rehydrate just refilled)
 		// now reflects post-rehydrate truth — preventing a wasteful re-refill at the next
 		// open. Phase 3's `importCatalog` is silent (no schema-change events fire), so the
@@ -414,7 +414,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// Every staleness SET transition is bracketed by an event observed here (a source
 		// `table_modified`/`table_removed`, or the synthetic backing-invalidation
 		// `table_modified` for an MV-over-MV cascade), and every CLEAR but the no-event
-		// rename-restore fires one too — so recompute on each event keeps the durable set
+		// rename-restore fires one too (a host's behind mark and its end both announce
+		// `materialized_view_behind`) — so recompute on each event keeps the durable set
 		// current. Enqueued on `persistQueue` AFTER the dispatch above, so the `sync` lands
 		// after the event's own source-DDL write is queued (the durability ordering the
 		// adopt soundness argument relies on — see `docs/mv-backing-host.md` § Cross-module atomicity).
@@ -546,11 +547,13 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	}
 
 	/**
-	 * The qualified lowercased `schema.mv` names of every maintained table currently
-	 * marked `derivation.stale` — an MV whose row-time maintenance detached mid-session
-	 * (a body-relevant `table_modified`/`table_removed` on a source, or a cascade
-	 * backing-invalidation), so its durable backing may be behind. The single source of
-	 * truth for both the clean-shutdown marker payload and the durable stale-MV set.
+	 * The qualified lowercased `schema.mv` names of every maintained table whose durable
+	 * backing may lack source changes, for either reason: `derivation.stale` — row-time
+	 * maintenance detached mid-session (a body-relevant `table_modified`/`table_removed` on
+	 * a source, or a cascade backing-invalidation) — or a host's
+	 * `Database.markMaterializedViewBehind`. The single source of truth for both the
+	 * clean-shutdown marker payload and the durable stale-MV set. Neither state is itself
+	 * persisted: a named MV refills on reopen, which makes it current.
 	 *
 	 * No subscribed db ⇒ the empty set. Since `StoreModule.onRegister` subscribes at
 	 * `Database.registerModule`, that now means a module never registered on any
@@ -562,7 +565,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	protected computeStaleMvSet(): string[] {
 		return this.subscribedDb
 			? this.subscribedDb.schemaManager.getAllMaintainedTables()
-				.filter(mv => mv.derivation.stale)
+				.filter(mv => storedRowsMayDiffer(mv.derivation))
 				.map(mv => `${mv.schemaName}.${mv.name}`.toLowerCase())
 			: [];
 	}
@@ -573,13 +576,16 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * point-write of it onto `StoreModuleBase.persistQueue`. The compare-skip keeps an unrelated
 	 * `table_modified` (a tag swap that changes no MV's staleness) from costing an fsync.
 	 *
-	 * The recompute reads `derivation.stale` synchronously (the flags are current at
+	 * The recompute reads the stale and behind flags synchronously (the flags are current at
 	 * listener-dispatch time); the field is updated synchronously at enqueue time, and
 	 * `persistQueue` serializes the writes in order, so the field always names the last
 	 * enqueued value. Riding `persistQueue` (rather than a bare `put`) also serializes
 	 * this `sync` behind the triggering event's own source-DDL compare-write, so the
 	 * stale-set becomes durable no-later-than the source DDL that caused the staleness —
 	 * the ordering the adopt soundness argument depends on.
+	 *
+	 * NOTE: every behind mark, and every refresh that ends one, costs one synced write; if a
+	 * host marks and refreshes at high frequency and this write shows up, batch it.
 	 */
 	private persistStaleMvSetIfChanged(): void {
 		// Only an atomic-capable session writes the durable set — it is the sole reader and

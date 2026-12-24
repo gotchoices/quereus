@@ -749,7 +749,8 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// flags (closeAll only drains the persist queue and disconnects tables).
 		// `stale` is in-memory-only runtime state — an MV whose row-time maintenance was
 		// detached mid-session (any `table_modified` on a source: an ALTER, even a
-		// `create index`) so subsequent source writes never reached its backing. Carrying
+		// `create index`) so subsequent source writes never reached its backing — and so is a
+		// host's behind mark, which the set covers too. Carrying
 		// the names lets the next open exclude exactly those from the adopt fast path.
 		//
 		// No subscribed db ⇒ the empty set. `onRegister` subscribes at

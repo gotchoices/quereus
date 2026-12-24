@@ -99,7 +99,7 @@ A mark that arrives while the view is being refreshed outlasts that refresh, whi
 - Mark **after** the changed rows are visible to a new read of the source and **before** telling watchers. Then call `notifyExternalChange` for the source table and for each returned view. The mark fires no watch, and a watch on a view built on another view covers only its direct source.
 - Mark every view that reads the changed table directly (its `derivation.sourceTables` names the table). The views above those follow.
 - Mark again when a transaction ends, if it ran a refresh while reading an older snapshot of the source: that refresh computed from the snapshot.
-- Mark after loading the schema, if the sources can change while the database is closed. The mark is not stored. A host that keeps [derivation stamps](mv-backing-host.md#derivation-stamp) voids the stamp of each returned view.
+- Mark after loading the schema, if the sources can change while the database is closed. The mark is not stored. `@quereus/store` remembers which views were behind and [recomputes them on reopen](mv-backing-host.md#cross-module-atomicity), so a mark made before closing need not be repeated. A host that keeps [derivation stamps](mv-backing-host.md#derivation-stamp) voids the stamp of each returned view.
 - Mark a view once it exists. A change that arrives while `create materialized view`, or the first `set maintained` on a table, is still reading its sources has no view to mark yet.
 
 **What to expect while a view is behind.**
