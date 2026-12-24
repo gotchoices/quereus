@@ -27,11 +27,17 @@ The doc comment and `docs/optimizer-costing.md` l.259 now say when the clamp app
 
 Both were run before the change and failed: the unit test got `undefined`, and the runtime test read 504 rows of `E`. Both pass with it.
 
-# Validation
+## Review findings
 
-`yarn test` (all workspaces; `packages/quereus` 11,462 passing, 23 pending), `yarn lint` and `yarn typecheck` all pass. `yarn test:store` was not run.
+**Checked**
 
-# For the reviewer
+- *Soundness of the bound.* Each surviving probe row has a distinct key that must appear on the key side, so the count of the probe side never enters the argument. This also holds for a multi-column join key and with a residual condition, which only removes rows. The callers' restriction to equalities that compare by exact value is unchanged.
+- *Callers.* All four (`JoinNode`, `BloomJoinNode`, `MergeJoinNode`, `KeySetSemiJoinNode`) pass the result through `joinPhysicalRows`; none relied on "unknown probe side means no cap". The other arms of `analyzeJoinKeyCoverage` (inner, left, right) already use a single known side, so the same gap does not exist there.
+- *Large key list over a table of unknown size*, which the implementer left unmeasured. A throwaway script joined two never-analyzed 6,000-row tables, filtered by an analyzed key table, on a build without the change and on the current source. With 400 and 5,000 keys the plan has the same shape in both (merge join over ordered scans). With 10 keys the merge join over a whole scan becomes a nested-loop join with a primary-key seek, as intended.
+- *Tests.* The unit test pins the new branch and its two refusals; the runtime test is the bug's reproduction. Neither is redundant. The comment in the runtime test already warns that it must be the first read of its tables.
+- *Docs.* `docs/optimizer-costing.md` and the doc comment match the code. `docs/progressive-optimizer.md` §3.4 also discusses tables of unknown size, but only what is learned from executions, so it needs no edit.
+- *Error handling, resource cleanup, type safety.* Nothing to find: the change is a pure function over two optional numbers, and the new test closes its database in `finally`.
 
-- With an unknown probe side, a large key side now gives a large estimate (5,000 keys gives 5,000), where join selection previously priced that side at half the 1000-row default. It is a sound upper bound, and the doc comment says so. No test measures plan choice for a large key list over a table of unknown size.
-- The runtime test depends on being the first read of its tables. Adding `analyze` or a whole-table read before the measured query would hide the bug.
+**Found**: no defects, major or minor. No code was changed, no ticket filed and no tripwire recorded.
+
+**Validation**: `yarn test` (all workspaces; `packages/quereus` 11,462 passing, 23 pending), `yarn lint` and `yarn typecheck` all pass. `yarn test:store` was not run: the change is in row estimation and does not touch the store.
