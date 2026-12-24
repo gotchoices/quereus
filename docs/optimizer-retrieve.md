@@ -441,7 +441,7 @@ Table-valued functions can advertise relational and physical characteristics thr
 | `constantBindings` | `ReadonlyArray<ConstantBinding>` | Columns pinned to a single value over the call. |
 | `estimatedRows` | `number` | Row-count estimate; the `TableFunctionCallNode.estimatedRows` getter consults this before falling back to the default. |
 | `accessCapabilities` | `PhysicalProperties['accessCapabilities']` | `ordinalSeek` / `asofRight`. |
-| `deterministic`, `readonly`, `idempotent` | `boolean` | Overrides the FunctionFlags-derived defaults. |
+| `deterministic`, `readonly`, `idempotent` | `boolean` | What the function itself guarantees, in place of the FunctionFlags-derived default. The call also needs every argument to qualify: `json_each(json_array(random()))` is non-deterministic. |
 
 **Literal operand inspection** — `evaluateLiteralOperand(operand)` (from `schema/function.js`) returns `operand.expression.value` when the operand is a literal and `undefined` otherwise. Use it in a `TVFAdvertiseFn` closure to declare parameter-dependent values:
 

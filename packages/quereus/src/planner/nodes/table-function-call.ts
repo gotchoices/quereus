@@ -157,14 +157,14 @@ export class TableFunctionCallNode extends PlanNode implements RelationalPlanNod
     if (!isTableValuedFunctionSchema(this.functionSchema)) return {};
 
     const schema = this.functionSchema;
-    const deterministicByFlag = (schema.flags & FunctionFlags.DETERMINISTIC) !== 0;
-    const out: Partial<PhysicalProperties> = {
-      deterministic: deterministicByFlag,
-      readonly: true,
-      idempotent: true,
-    };
-
     const adv = schema.relationalAdvertisement;
+    // Only what the function itself rules out. A property left unset is merged from the
+    // arguments, so `json_each(json_array(random()))` is non-deterministic although
+    // `json_each` is not.
+    const out: Partial<PhysicalProperties> = {};
+    if (!(adv?.deterministic ?? (schema.flags & FunctionFlags.DETERMINISTIC) !== 0)) out.deterministic = false;
+    if (adv?.readonly === false) out.readonly = false;
+    if (adv?.idempotent === false) out.idempotent = false;
     if (!adv) return out;
 
     const ops = this.operands;
@@ -228,9 +228,6 @@ export class TableFunctionCallNode extends PlanNode implements RelationalPlanNod
     }
 
     if (adv.accessCapabilities) out.accessCapabilities = adv.accessCapabilities;
-    if (adv.deterministic !== undefined) out.deterministic = adv.deterministic;
-    if (adv.readonly !== undefined) out.readonly = adv.readonly;
-    if (adv.idempotent !== undefined) out.idempotent = adv.idempotent;
 
     return out;
   }

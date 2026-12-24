@@ -48,6 +48,9 @@ export function factsHoldPerLeftRowOnly(right: RelationalPlanNode, left: Relatio
  * holds a column reference. A node that did would have to leave this list.
  *
  * Unlisted node types answer false, which loses facts but never invents one.
+ * NOTE: `peelToSeekableAccessLeaf` also puts a seek under a Distinct, so that join loses the
+ * right side's keys. If a plan is worse for it, add DistinctNode here, after checking a
+ * NOCASE column: each evaluation may keep a different spelling of one value.
  */
 function isSubsetOfFixedRelation(right: RelationalPlanNode, left: RelationalPlanNode): boolean {
 	let node = right;

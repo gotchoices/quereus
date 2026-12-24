@@ -43,6 +43,14 @@ select count(*) as n from (
 ) q;
 → [{"n":9}]
 
+-- So is a deterministic function whose argument is not. Reading U.tid, from an enclosing
+-- query, keeps the planner from caching the call.
+select U.tid, (select count(*) from (
+	select s.id, s.value from P cross join json_each(json_array(random() + U.tid)) s group by s.id, s.value
+) q) as n
+from U where U.k = 1 order by U.tid;
+→ [{"tid":1,"n":3},{"tid":2,"n":3}]
+
 drop table T;
 drop table P;
 drop table U;
