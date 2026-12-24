@@ -2,10 +2,10 @@ import type * as AST from '../../parser/ast.js';
 import { PlanNode, type Attribute, type RelationalPlanNode, type ScalarPlanNode } from '../nodes/plan-node.js';
 import { QuereusError, quereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
-import type { PlanningContext } from '../planning-context.js';
+import { rowSourceOverrideKey, type PlanningContext } from '../planning-context.js';
 import { SingleRowNode } from '../nodes/single-row.js';
 import { buildTableSource } from './table.js';
-import { isMaintainedTable } from '../../schema/derivation.js';
+import { isBehindSources, isMaintainedTable, type MaintainedTableSchema } from '../../schema/derivation.js';
 import { isViewSchema } from '../../schema/view.js';
 import { AliasedScope } from '../scopes/aliased.js';
 import { RegisteredScope } from '../scopes/registered.js';
@@ -489,6 +489,141 @@ function registerColumnScope(
 }
 
 /**
+ * Plans the stored body of a view or materialized view as the relation a reference to it reads.
+ *
+ * The body plans under the owner's home-schema path, not the caller's, so its unqualified source
+ * names resolve next to the owner whatever the reading statement's search path is.
+ *
+ * The body is a QueryExpr; today only SELECT and VALUES bodies plan. A write anywhere in a body
+ * is rejected at create time; the checks here cover one that never went through create: a catalog
+ * reload (`importView` defers planning to here) of an entry persisted before the nested-write
+ * check existed, or hand-edited.
+ */
+function buildStoredViewBody(
+	context: PlanningContext,
+	kind: 'view' | 'materialized view',
+	owner: { readonly schemaName: string; readonly name: string; readonly selectAst: AST.QueryExpr },
+): RelationalPlanNode {
+	const bodyContext = storedBodyContext(context, owner.schemaName);
+	let body: RelationalPlanNode;
+	if (owner.selectAst.type === 'select') {
+		body = buildSelectStmt(bodyContext, owner.selectAst) as RelationalPlanNode;
+	} else if (owner.selectAst.type === 'values') {
+		body = buildValuesStmt(bodyContext, owner.selectAst);
+	} else {
+		throw new QuereusError(
+			`View '${owner.name}' has a ${owner.selectAst.type.toUpperCase()} body, which is not yet supported.`,
+			StatusCode.UNSUPPORTED,
+		);
+	}
+	rejectStoredBodyWrites(body, kind, owner.name);
+	return body;
+}
+
+/** Projects `body` so that its columns carry `names`, by position. */
+function renameViewColumns(
+	context: PlanningContext,
+	body: RelationalPlanNode,
+	names: readonly string[],
+	viewName: string,
+): RelationalPlanNode {
+	const attributes = body.getAttributes();
+	const projections = names.map((columnName, i) => {
+		if (i >= attributes.length) {
+			throw new QuereusError(
+				`View '${viewName}' has more explicit column names than SELECT columns`,
+				StatusCode.ERROR
+			);
+		}
+		const attr = attributes[i];
+		const columnRef = new ColumnReferenceNode(
+			context.scope,
+			{ type: 'column', name: attr.name } as AST.ColumnExpr,
+			attr.type,
+			attr.id,
+			i
+		);
+		return {
+			node: columnRef,
+			alias: columnName
+		};
+	});
+	return new ProjectNode(context.scope, body, projections);
+}
+
+/**
+ * Plans a reference to a maintained table (materialized view): its stored rows, through the
+ * ordinary table path, unless a host has marked it behind its sources, when its body answers.
+ *
+ * The engine's own writes never leave the stored rows behind. Two other things can: a change of
+ * source shape (`stale`), for which the body is re-planned here to check that it still compiles
+ * and the stored snapshot is then served; and a source change the engine never saw (`behind`).
+ *
+ * Stored rows are read regardless by the scans that judge those very rows
+ * (`PlanningContext.storedRowsOf`), and behind ones by the planning that derives or maintains
+ * another view (`SchemaManager.isPlanningDerivationBody`).
+ */
+function buildMaintainedTableSource(
+	fromClause: AST.TableSource,
+	table: MaintainedTableSchema,
+	context: PlanningContext,
+): RelationalPlanNode {
+	if (context.storedRowsOf === rowSourceOverrideKey(table.schemaName, table.name)) {
+		return buildTableSource(fromClause, context);
+	}
+	if (isBehindSources(table.derivation) && !context.schemaManager.isPlanningDerivationBody()) {
+		// The plan reads only the sources, so nothing else would re-plan it when the view is
+		// refreshed, dropped or altered.
+		context.schemaDependencies.recordDependency(
+			{ type: 'table', schemaName: table.schemaName, objectName: table.name },
+			table,
+		);
+		const body = planOrReportStale(fromClause.table.name, () => buildBehindViewBody(table, context));
+		// Attributes named for the view, as its table's are, so that `select v.*` resolves.
+		return new AliasNode(context.scope, body, table.name);
+	}
+	if (table.derivation.stale) {
+		planOrReportStale(fromClause.table.name, () => buildMaintainedBody(table, context));
+	}
+	return buildTableSource(fromClause, context);
+}
+
+function buildMaintainedBody(table: MaintainedTableSchema, context: PlanningContext): RelationalPlanNode {
+	return buildStoredViewBody(context, 'materialized view', {
+		schemaName: table.schemaName,
+		name: table.name,
+		selectAst: table.derivation.selectAst,
+	});
+}
+
+/** The body of a view that is behind, under the names its table gives the columns. Once a source
+ *  has changed shape as well the two may not line up, so the body names its own columns then, as a
+ *  plain view's would. */
+function buildBehindViewBody(table: MaintainedTableSchema, context: PlanningContext): RelationalPlanNode {
+	const body = buildMaintainedBody(table, context);
+	const names = table.derivation.stale ? table.derivation.columns : table.columns.map(column => column.name);
+	const attributes = body.getAttributes();
+	return names?.some((name, i) => attributes[i]?.name !== name)
+		? renameViewColumns(context, body, names, table.name)
+		: body;
+}
+
+/** Runs `plan` over a materialized view's body, reporting a failure as the view being stale: the
+ *  body compiled when it was stored, so what no longer compiles is a changed source. */
+function planOrReportStale<T>(viewName: string, plan: () => T): T {
+	try {
+		return plan();
+	} catch (e) {
+		const message = e instanceof Error ? e.message : String(e);
+		throw new QuereusError(
+			`materialized view '${viewName}' is stale; a source changed in an incompatible way — drop and recreate (${message})`,
+			StatusCode.ERROR,
+			e instanceof Error ? e : undefined,
+		);
+	}
+}
+
+/**
  * Processes a FROM clause item into a relational plan node.
  *
  * Handles different types of FROM items:
@@ -561,53 +696,9 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 					{ type: 'view_read', schemaName: viewSchema.schemaName, objectName: viewSchema.name },
 					viewSchema,
 				);
-				// Build the view's body. The body is a QueryExpr — today only
-				// SELECT and VALUES bodies plan. DML anywhere in a body is rejected
-				// at CREATE VIEW plan time; the DML-body throw and the nested-write
-				// check below re-check it for a view that never went through create —
-				// a catalog reload (`importView` defers planning to here) of an entry
-				// persisted before the nested check existed, or hand-edited.
-				// The body plans under the VIEW's home-schema path (not the
-				// caller's) so its unqualified source names resolve next to the
-				// view — independent of the reading statement's search path.
-				const viewBodyContext = storedBodyContext(parentContext, viewSchema.schemaName);
-				let viewSelectNode: RelationalPlanNode;
-				if (viewSchema.selectAst.type === 'select') {
-					viewSelectNode = buildSelectStmt(viewBodyContext, viewSchema.selectAst) as RelationalPlanNode;
-				} else if (viewSchema.selectAst.type === 'values') {
-					viewSelectNode = buildValuesStmt(viewBodyContext, viewSchema.selectAst);
-				} else {
-					throw new QuereusError(
-						`View '${viewSchema.name}' has a ${viewSchema.selectAst.type.toUpperCase()} body, which is not yet supported.`,
-						StatusCode.UNSUPPORTED,
-					);
-				}
-				rejectStoredBodyWrites(viewSelectNode, 'view', viewSchema.name);
-
-				// If the view has explicit column names, wrap with a projection to rename columns
+				let viewSelectNode = buildStoredViewBody(parentContext, 'view', viewSchema);
 				if (viewSchema.columns && viewSchema.columns.length > 0) {
-					const viewAttributes = viewSelectNode.getAttributes();
-					const projections = viewSchema.columns.map((columnName, i) => {
-						if (i >= viewAttributes.length) {
-							throw new QuereusError(
-								`View '${viewSchema.name}' has more explicit column names than SELECT columns`,
-								StatusCode.ERROR
-							);
-						}
-						const attr = viewAttributes[i];
-						const columnRef = new ColumnReferenceNode(
-							parentContext.scope,
-							{ type: 'column', name: attr.name } as AST.ColumnExpr,
-							attr.type,
-							attr.id,
-							i
-						);
-						return {
-							node: columnRef,
-							alias: columnName
-						};
-					});
-					viewSelectNode = new ProjectNode(parentContext.scope, viewSelectNode, projections);
+					viewSelectNode = renameViewColumns(parentContext, viewSelectNode, viewSchema.columns, viewSchema.name);
 				}
 
 				// Lens boundary: contribute the declared logical key(s) the lens proves
@@ -637,69 +728,18 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 					}
 				}
 
-				// Wrap with AliasNode if aliased to update relationName on attributes
-				if (fromClause.alias) {
-					fromTable = new AliasNode(parentContext.scope, viewSelectNode, fromClause.alias.toLowerCase());
-				} else {
-					fromTable = viewSelectNode;
-				}
-
-				columnScope = registerColumnScope(fromTable, fromClause.table.name.toLowerCase(), fromClause.alias?.toLowerCase() ?? fromClause.table.name.toLowerCase());
+				fromTable = viewSelectNode;
 			} else if (maintainedTable) {
-				// Maintained table (materialized view): resolves through the ORDINARY
-				// table path — the table IS the materialization, one catalog record.
-
-				// The only currency hazard for a row-time MV is a *structural* source
-				// change (`stale`): the table's data itself is kept consistent
-				// transactionally, so it never silently drifts. Re-validate the body on
-				// `stale` before resolving the reference.
-				if (maintainedTable.derivation.stale) {
-					// Re-validate the body against current source schemas. An
-					// incompatible change (dropped source, dropped column, …) makes
-					// the body fail to plan — surface the staleness diagnostic. Under the
-					// MV's home-schema path, like every other body re-plan: the caller's
-					// path would make a perfectly resolvable non-`main` body look
-					// incompatibly changed, hiding the materialized rows behind a false
-					// staleness error.
-					const bodyContext = storedBodyContext(parentContext, maintainedTable.schemaName);
-					try {
-						if (maintainedTable.derivation.selectAst.type === 'select') {
-							buildSelectStmt(bodyContext, maintainedTable.derivation.selectAst);
-						} else if (maintainedTable.derivation.selectAst.type === 'values') {
-							buildValuesStmt(bodyContext, maintainedTable.derivation.selectAst);
-						}
-					} catch (e) {
-						const message = e instanceof Error ? e.message : String(e);
-						throw new QuereusError(
-							`materialized view '${fromClause.table.name}' is stale; a source changed in an incompatible way — drop and recreate (${message})`,
-							StatusCode.ERROR,
-							e instanceof Error ? e : undefined,
-						);
-					}
-				}
-
-				let tableNode: RelationalPlanNode = buildTableSource(fromClause, parentContext);
-
-				if (fromClause.alias) {
-					tableNode = new AliasNode(parentContext.scope, tableNode, fromClause.alias.toLowerCase());
-				}
-
-				fromTable = tableNode;
-
-				columnScope = registerColumnScope(fromTable, fromClause.table.name.toLowerCase(), fromClause.alias?.toLowerCase() ?? fromClause.table.name.toLowerCase());
+				fromTable = buildMaintainedTableSource(fromClause, maintainedTable, parentContext);
 			} else {
-				// Regular table
-				let tableNode: RelationalPlanNode = buildTableSource(fromClause, parentContext);
-
-				// Wrap with AliasNode if aliased to update relationName on attributes
-				if (fromClause.alias) {
-					tableNode = new AliasNode(parentContext.scope, tableNode, fromClause.alias.toLowerCase());
-				}
-
-				fromTable = tableNode;
-
-				columnScope = registerColumnScope(fromTable, fromClause.table.name.toLowerCase(), fromClause.alias?.toLowerCase() ?? fromClause.table.name.toLowerCase());
+				fromTable = buildTableSource(fromClause, parentContext);
 			}
+
+			// Wrap with AliasNode if aliased to update relationName on attributes
+			if (fromClause.alias) {
+				fromTable = new AliasNode(parentContext.scope, fromTable, fromClause.alias.toLowerCase());
+			}
+			columnScope = registerColumnScope(fromTable, tableName, fromClause.alias?.toLowerCase() ?? tableName);
 		}
 
 	} else if (fromClause.type === 'functionSource') {

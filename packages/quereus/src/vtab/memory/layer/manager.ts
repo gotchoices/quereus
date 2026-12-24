@@ -1463,6 +1463,9 @@ export class MemoryTableManager {
 		// self-exclusion), and the loop below re-excludes self through the real PK
 		// comparator — which is why no query result can observe this line.
 		const newSourcePk = keyParts(self.key, primaryKeyArity(schema) !== 1) as SqlValue[];
+		// Nothing may be awaited between finding `mv` (`findIndexForConstraint`) and this call. A
+		// host can mark the view behind its sources at any await, which drops its plan, and the
+		// lookup answers "no conflict" for a view with no plan.
 		const conflicts = await this.db._lookupCoveringConflicts(mv, uc, newRowData, newSourcePk);
 		// Re-validate under each column's enforcement collation — the index's per-column
 		// COLLATE for an index-derived UNIQUE, else the declared column collation

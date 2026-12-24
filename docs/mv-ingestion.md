@@ -70,7 +70,45 @@ A change reported against a maintained table directly is out of contract — its
 
 ## Relationship to `Database.notifyExternalChange`
 
-`notifyExternalChange(tableName, schemaName?)` stays as the coarse, no-transaction, whole-table watch invalidation (over-fires, never misses). The seam's capture facet is the precise, in-transaction alternative: row-granular hits, fires at commit, and additionally feeds global assertions. Use `notifyExternalChange` when you only know "something in this table changed"; use the seam when you have the row images.
+`notifyExternalChange(tableName, schemaName?)` stays as the coarse, no-transaction, whole-table watch invalidation (over-fires, never misses). The seam's capture facet is the precise, in-transaction alternative: row-granular hits, fires at commit, and additionally feeds global assertions. Use `notifyExternalChange` when you only know "something in this table changed"; use the seam when you have the row images. `notifyExternalChange` does nothing for materialized views: without row images, mark them first, as the next section describes.
+
+## Marking a view behind its sources
+
+`Database.markMaterializedViewBehind(schemaName, name)` is for a host that learns a source table changed but cannot say how, for instance because the write came from another machine and the row's previous value is not known. The seam above needs exact before-images; a view maintained from wrong ones is wrong with nothing left to correct it. With the images, use the seam: it keeps the view current, and this call is never needed.
+
+```ts
+/** Marks a materialized view, and every materialized view that reads it, as behind its sources. */
+markMaterializedViewBehind(schemaName: string, name: string): Array<{ schemaName: string; name: string }>;
+```
+
+While a view is **behind**:
+
+- a query that names it computes its body over the sources, as for a plain view;
+- the optimizer never substitutes its stored rows for its body or a rollup, and no `UNIQUE` is enforced through it;
+- source writes are not maintained into it, and `isMaintenanceLive` returns false;
+- `refresh materialized view` and [`refreshAllMaterializedViews`](#converging-all-materialized-views) rebuild it and end the state.
+
+The call is synchronous, takes no lock, runs no query and is not undone by a rollback, so a module callback may make it at any time, including while a statement or a refresh of the same view is running. It returns every view that is behind because of it, the named one first, whether or not each was behind already. A name that is not a materialized view throws.
+
+A mark that arrives while the view is being refreshed outlasts that refresh, which may have read the source before the change: the refresh succeeds and the view stays behind. A refresh that is rolled back leaves the view behind again. A view that reads one still behind cannot be refreshed first (the error names the source), and a view created or attached over one that is behind starts out behind.
+
+`stale` is a different state: a source changed *shape*, the engine set it, and the definition may no longer compile ([Schema-change staleness](mv-schema-change.md)). A view can be both.
+
+**What the host must do.**
+
+- Mark **after** the changed rows are visible to a new read of the source and **before** telling watchers. Then call `notifyExternalChange` for the source table and for each returned view. The mark fires no watch, and a watch on a view built on another view covers only its direct source.
+- Mark every view that reads the changed table directly (its `derivation.sourceTables` names the table). The views above those follow.
+- Mark again when a transaction ends, if it ran a refresh while reading an older snapshot of the source: that refresh computed from the snapshot.
+- Mark after loading the schema, if the sources can change while the database is closed. The mark is not stored. A host that keeps [derivation stamps](mv-backing-host.md#derivation-stamp) voids the stamp of each returned view.
+- Mark a view once it exists. A change that arrives while `create materialized view`, or the first `set maintained` on a table, is still reading its sources has no view to mark yet.
+
+**What to expect while a view is behind.**
+
+- A statement already running when the mark arrives finishes with the rows it started on.
+- Columns have the types, collations and nullability the body gives them, which can differ from what a table with a declared shape declares.
+- A view whose key [merges source rows](materialized-views.md#coarsened-backing-keys) stores fewer rows than its body yields, so it can return more rows until it is refreshed.
+- `committed.<view>` still reads the stored rows, since it asks the module for them by name.
+- `alter table … drop maintained` keeps the stored rows as they are, as it does for a stale view. Refresh first if they should be current.
 
 ## DML replay vs. the ingestion seam
 
@@ -91,15 +129,20 @@ When inbound changes could instead be replayed as SQL (`insert or replace …` /
 
 ## Converging all materialized views
 
-`Database.refreshAllMaterializedViews()` refreshes **every** maintained table in source-dependency order, returning the refreshed `{ schemaName, name }` list (for coarse watch notification). It is the deferred-maintenance catch-up point after a **wholesale external load** — most directly the snapshot-bootstrap path, which applies whole tables directly to storage with row-time MV maintenance deferred (`maintainMaterializedViews: false`) and then brings every MV current in one pass. Each MV is refreshed through the **same full-rebuild path** as [`REFRESH MATERIALIZED VIEW`](materialized-views.md#refresh-materialized-view) (`refreshMaintainedTable` — stale revalidation → shape re-derivation/reshape → row-time re-registration → propagation of the realized diff → `stale` clear → `materialized_view_refreshed` notify); the single-MV verb and this sweep share that one helper, so there is no second copy of the rebuild logic.
+`Database.refreshAllMaterializedViews()` refreshes **every** maintained table in source-dependency order, returning the refreshed `{ schemaName, name }` list (for coarse watch notification). It is the deferred-maintenance catch-up point after a **wholesale external load** — most directly the snapshot-bootstrap path, which applies whole tables directly to storage with row-time MV maintenance deferred (`maintainMaterializedViews: false`) and then brings every MV current in one pass. Each MV is refreshed through the **same full-rebuild path** as [`REFRESH MATERIALIZED VIEW`](materialized-views.md#refresh-materialized-view) (`refreshMaintainedTable` — stale revalidation → shape re-derivation/reshape → row-time re-registration → propagation of the realized diff → `stale` and behind cleared → `materialized_view_refreshed` notify); the single-MV verb and this sweep share that one helper, so there is no second copy of the rebuild logic.
 
 Because refresh full-rebuilds, convergence does **not** depend on bounded-delta replay: the rebuild re-reads the *complete* source through the vtab regardless of how its rows arrived (out-of-band direct-storage writes included), so a bounded-delta MV over an unmaintained source converges identically to a full-rebuild one. An empty-body MV rebuilds to zero rows (`replace-all []`), correctly emptying the backing.
 
-**Ordering.** The order is built in `MaterializedViewManager` over `getAllMaintainedTables()`: each MV's prerequisites are its source bases (`MaterializedViewManager.sourceBasesFor` — a live MV's compiled-plan bases, or a stale MV's recorded `derivation.sourceTables`, which never re-plans a body that may no longer plan) intersected with the MV-key set, topologically sorted (Kahn). MV-over-MV is honored because a base MV's backing is a table under its own name, so a dependent's source bases contain the base's qualified name. A cycle — impossible past the create-time recursion gate — throws `INTERNAL` rather than silently dropping an MV.
+**Ordering.** The order is built in `MaterializedViewManager` over `getAllMaintainedTables()`: each MV's prerequisites are its source bases (`MaterializedViewManager.sourceBasesFor` — a live MV's compiled-plan bases, or the recorded `derivation.sourceTables` of an MV that is stale or behind, which never re-plans a body that may no longer plan) intersected with the MV-key set, topologically sorted (Kahn). MV-over-MV is honored because a base MV's backing is a table under its own name, so a dependent's source bases contain the base's qualified name. A cycle — impossible past the create-time recursion gate — throws `INTERNAL` rather than silently dropping an MV.
 
 **One transaction per MV, not atomic.** The sweep is deliberately **not** wrapped in one explicit transaction, which would hold every MV's rebuilt rows pending at once. Each MV ensures/commits its own implicit transaction exactly as the single-MV verb does, so a base MV's backing is committed before a dependent MV's body re-reads it. A dependent that is still live has already been brought current by its base's refresh, which cascades its diff to it, so the dependent's own refresh is then a no-op. A failure partway leaves the already-refreshed MVs converged; the caller (snapshot bootstrap) retries the whole load idempotently. A caller that opens its own `begin` around the sweep runs every refresh inside it, so its commit or rollback decides them all — except a reshaping refresh, whose rows commit early (see [§ REFRESH](materialized-views.md#refresh-materialized-view)). Like `REFRESH` and the ingestion seam, the sweep serializes on the exec mutex — **do not call from within statement execution or a vtab callback** (deadlock). With no maintained tables it is a true no-op (`[]`, no mutex, no transaction).
 
+**Skipped views.** A source-first sweep ends the behind state of a source before its readers' turn. If the host [marks that source again](#marking-a-view-behind-its-sources) in between, its readers cannot be refreshed: the sweep logs and skips them, leaves them out of the returned list, and goes on. They keep answering through their bodies until the next refresh.
+
 ## Rejected alternatives
+
+- **Refusing to read a view that is behind.** Every application query over the view would fail until the rebuild.
+- **Publishing the engine's own stale mark for hosts, or making stale views read through their bodies.** A direct read of a stale view only checks that the body compiles and then serves the stored rows, so the first gives wrong answers. The second changes what every source schema change does today, and loses the difference between "a refresh fixes this" and "the definition may be broken".
 
 - **Registered per-source facet policy** — letting each reporter declare its facets once instead of passing them per call. Rejected as premature: every current consumer is a single integration layer per host, so per-call selection is enough. Revisit if multiple independent reporters appear against one database.
 - **Emitting module data events from the seam.** Rejected: the external writer already owns its event emission and the `remote` flag (a sync adapter emits `remote: true` itself), so re-emitting would double-fire sync change recording. Event emission stays the writer's job.

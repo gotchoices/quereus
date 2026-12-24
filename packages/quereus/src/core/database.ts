@@ -96,11 +96,13 @@ export interface BuildPlanResult {
 
 /**
  * @internal What only the existing-row validation scans plan with — see
- * {@link Statement._noEnvelopeContextTable} and {@link Statement._rowSourceOverrides}.
+ * {@link Statement._noEnvelopeContextTable}, {@link Statement._rowSourceOverrides} and
+ * {@link Statement._storedRowsOf}.
  */
 export interface ExistingRowScanPlanning {
 	readonly noEnvelopeContextTable?: TableSchema;
 	readonly rowSourceOverrides?: RowSourceOverrides;
+	readonly storedRowsOf?: string;
 }
 
 /** Options accepted by {@link Database.registerCollation}'s third argument. */
@@ -861,6 +863,9 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *   what it does — `execution_trace('insert ...')`, for one, prepares and
 	 *   runs arbitrary SQL. Fail closed, matching the module contract's
 	 *   opt-in-or-serialize discipline.
+	 * - No materialized view is read whose behind-its-sources state ended in the
+	 *   transaction still open: plans already read its stored rows, but the committed
+	 *   ones are still those from before the refresh.
 	 *
 	 * Evaluated at routing time; a `BEGIN` landing after routing does not
 	 * invalidate an in-flight concurrent read — that read is already pinned to a
@@ -883,16 +888,18 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		}
 		if (block.statements.length === 0) return false;
 		return block.statements.every(stmt =>
-			isRelationalNode(stmt) && Database.isCommittedReadSafeSubtree(stmt));
+			isRelationalNode(stmt) && this.isCommittedReadSafeSubtree(stmt));
 	}
 
 	/**
 	 * @internal Single walk over one optimized statement tree: rejects on any
-	 * side-effecting node, any table-valued function call, or any table whose
-	 * module does not declare `readCommittedSnapshot`. See
-	 * {@link _isConcurrentReadEligible} for why each is disqualifying.
+	 * side-effecting node, any table-valued function call, any table whose
+	 * module does not declare `readCommittedSnapshot`, or any view whose refreshed
+	 * rows are not committed yet. See {@link _isConcurrentReadEligible} for why each
+	 * is disqualifying.
 	 */
-	private static isCommittedReadSafeSubtree(root: PlanNode): boolean {
+	private isCommittedReadSafeSubtree(root: PlanNode): boolean {
+		const openTransaction = this._openTransactionId();
 		const stack: PlanNode[] = [root];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
@@ -902,8 +909,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			// arbitrary SQL. If a pure TVF ever needs this path, add an explicit
 			// opt-in flag to the table-valued function schema and gate on it here.
 			if (node.nodeType === PlanNodeType.TableFunctionCall) return false;
-			if (node instanceof TableReferenceNode && !getModuleReadCommittedSnapshot(node.vtabModule)) {
-				return false;
+			if (node instanceof TableReferenceNode) {
+				if (!getModuleReadCommittedSnapshot(node.vtabModule)) return false;
+				const endedIn = node.tableSchema.derivation?.behind.endedInTransaction;
+				if (endedIn !== undefined && endedIn === openTransaction) return false;
 			}
 			for (const child of node.getChildren()) {
 				stack.push(child);
@@ -2841,6 +2850,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			outputScopes: new Map(),
 			schemaPath,
 			rowSourceOverrides: scan?.rowSourceOverrides,
+			storedRowsOf: scan?.storedRowsOf,
 		};
 	}
 
@@ -3372,6 +3382,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * watch hits at commit, plus MV maintenance, assertion evaluation, and
 	 * opt-in FK actions.
 	 *
+	 * Neither maintains nor marks the materialized views over the table: a host that
+	 * cannot supply row images calls {@link markMaterializedViewBehind} first, for each
+	 * view over the table, and then this.
+	 *
 	 * @param tableName  The table whose watchers to fire.
 	 * @param schemaName Defaults to the current schema
 	 *   (`schemaManager.getCurrentSchemaName()`).
@@ -3456,6 +3470,53 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		return ingestExternalRowWriteBatch(this, write, options);
 	}
 
+	/**
+	 * Say that a materialized view's stored rows are missing changes to its sources, made where
+	 * this `Database` could not see them, by another machine for instance. For a host that
+	 * cannot describe those changes row by row; one that can uses {@link ingestExternalRowChanges}
+	 * and never needs this.
+	 *
+	 * Until a refresh, the view and every materialized view that reads it are **behind**:
+	 *  - a query that names one computes its body from the sources, as for a plain view;
+	 *  - the optimizer does not answer other queries from its rows;
+	 *  - writes to its sources are not maintained into it, and {@link isMaintenanceLive} is false.
+	 *
+	 * `refresh materialized view` and {@link refreshAllMaterializedViews} rebuild the rows and end
+	 * the state, unless the view is marked again while they run.
+	 *
+	 * Synchronous: takes no lock, runs no query, and is not undone by a rollback. Safe to call
+	 * from a module callback, including while a statement or a refresh of the same view is running;
+	 * a statement already running finishes on the rows it started with. Call it once the changes
+	 * are visible to a new read of the source and before {@link notifyExternalChange}, which the
+	 * host owes the source and each returned view: the mark itself fires no watch. The mark is not
+	 * stored. See `docs/mv-ingestion.md` § Marking a view behind its sources.
+	 *
+	 * @returns every view now behind because of this call, the named one first, whether or not it
+	 *   was behind already.
+	 * @throws QuereusError when the name is not a materialized view.
+	 */
+	public markMaterializedViewBehind(schemaName: string, name: string): Array<{ schemaName: string; name: string }> {
+		this.checkOpen();
+		const mv = this.schemaManager.getMaintainedTableOrFail(schemaName, name);
+		return this.materializedViewManager.markMaterializedViewBehind(mv)
+			.map(view => ({ schemaName: view.schemaName, name: view.name }));
+	}
+
+	/** @internal See `MaterializedViewManager.settleBehindMark`. */
+	public _settleBehindMark(mv: MaintainedTableSchema, noted: number | undefined): boolean {
+		return this.materializedViewManager.settleBehindMark(mv, noted);
+	}
+
+	/** @internal The first source of `mv` that is itself a view behind its sources. */
+	public _behindSourceOf(mv: MaintainedTableSchema): MaintainedTableSchema | undefined {
+		return this.materializedViewManager.behindSourceOf(mv);
+	}
+
+	/** @internal See `TransactionManager.openTransactionId`. */
+	public _openTransactionId(): number | undefined {
+		return this.transactionManager.openTransactionId();
+	}
+
 	/** @internal Compile + register an MV for row-time write-through maintenance.
 	 *  Throws on a body that is not row-time maintainable (the mandatory create-time gate).
 	 *  Returns `true` when a body function now resolves to a different registration than the
@@ -3468,9 +3529,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/**
 	 * True when the engine is keeping the maintained table `schemaName.tableName` equal to its
 	 * body in this Database right now: the table is declared here, its derivation is attached,
-	 * and it is not stale — so every write to its sources is maintained into it. False for a
-	 * table that is not maintained, not declared in this session yet, or stale (a source
-	 * change released its maintenance; `refresh` restores it).
+	 * and it is neither stale nor behind its sources — so every write to its sources is maintained
+	 * into it. False for a table that is not maintained, not declared in this session yet, stale (a
+	 * source change released its maintenance), or marked by {@link markMaterializedViewBehind};
+	 * `refresh` restores the last two.
 	 *
 	 * For backing-host modules that keep a derivation stamp: a write to a source or to the
 	 * backing while this is false means the stored rows may no longer equal the body, so the
@@ -3479,7 +3541,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * module, so asking at commit time sees the stale state.
 	 */
 	public isMaintenanceLive(schemaName: string, tableName: string): boolean {
-		return this.materializedViewManager.hasRowTimePlan(schemaName, tableName);
+		return this.materializedViewManager.isMaintenanceLive(schemaName, tableName);
 	}
 
 	/** @internal Detach an MV's row-time maintenance plan (DROP path). */
@@ -3533,7 +3595,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * point after a wholesale external load (e.g. a sync snapshot bootstrap) that
 	 * deferred row-time maintenance. Each MV is refreshed through the same
 	 * full-rebuild path as `refresh materialized view` (stale revalidation, shape
-	 * re-derivation/reshape, row-time re-registration, `stale` clear), so a
+	 * re-derivation/reshape, row-time re-registration, `stale` and behind cleared), so a
 	 * bounded-delta MV is full-rebuilt here too — convergence does not depend on
 	 * delta replay, and the full rebuild re-reads the complete source through the
 	 * vtab regardless of how its rows arrived (out-of-band direct-storage writes
@@ -3558,7 +3620,9 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * statement execution or a vtab callback (deadlock; same constraint as
 	 * `refresh materialized view` itself). Returns the refreshed MV identifiers
 	 * (for coarse watch notification); `[]` (no mutex, no transaction) when there
-	 * are no maintained tables. See `docs/mv-ingestion.md` § Converging all
+	 * are no maintained tables. A view left out of the result was skipped, because
+	 * {@link markMaterializedViewBehind} marked one of its sources again during the
+	 * sweep; it stays behind and keeps reading through its body. See `docs/mv-ingestion.md` § Converging all
 	 * materialized views.
 	 */
 	public async refreshAllMaterializedViews(): Promise<Array<{ schemaName: string; name: string }>> {
@@ -3576,11 +3640,17 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			for (const mv of order) {
 				try {
 					await this._ensureTransaction();
-					const live = await refreshMaintainedTable(this, mv);
+					const behindSource = this._behindSourceOf(mv);
+					if (behindSource) {
+						log('Convergence sweep skipped %s.%s: its source %s.%s was marked behind again during the sweep',
+							mv.schemaName, mv.name, behindSource.schemaName, behindSource.name);
+					} else {
+						const live = await refreshMaintainedTable(this, mv);
+						refreshed.push({ schemaName: live.schemaName, name: live.name });
+					}
 					if (this._isImplicitTransaction()) {
 						await this._commitTransaction();
 					}
-					refreshed.push({ schemaName: live.schemaName, name: live.name });
 				} catch (err) {
 					if (this._isImplicitTransaction()) {
 						await this._rollbackTransaction();

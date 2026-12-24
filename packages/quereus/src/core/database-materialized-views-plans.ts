@@ -57,6 +57,10 @@ export interface MaterializedViewManagerContext {
 	/** Backing-connection resolution for row-time write-through (see {@link MaterializedViewManager.getBackingConnection}). */
 	getConnectionsForTable(tableName: string): VirtualTableConnection[];
 	registerConnection(connection: VirtualTableConnection): Promise<void>;
+	/** See `TransactionManager.openTransactionId`. */
+	_openTransactionId(): number | undefined;
+	/** See `TransactionManager.onUndo`. */
+	_onTransactionUndo(action: () => void): void;
 	/** Marks a resolved backing connection so the coordinated commit reaches it after its sources. */
 	_markBackingConnection(connection: VirtualTableConnection): void;
 

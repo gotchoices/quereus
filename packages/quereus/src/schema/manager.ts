@@ -354,6 +354,9 @@ export class SchemaManager {
 	 * stale/empty snapshot instead of recomputing from the source.
 	 */
 	private mvRewriteSuppressed: number = 0;
+	/** Depth of {@link withSuppressedMaterializedViewRewrite} calls only — see
+	 *  {@link isPlanningDerivationBody}. */
+	private derivationBodyPlanning: number = 0;
 
 	/**
 	 * Catalog-level reverse foreign-key index: referenced `schema.table`
@@ -709,20 +712,40 @@ export class SchemaManager {
 	}
 
 	/**
-	 * Run a synchronous `fn` with the materialized-view query-rewrite rule
-	 * suppressed. Re-entrant via a depth counter; always restores state, even on
-	 * throw. Wrap every place that plans an MV body to (re)compute its backing.
+	 * True while a materialized view's body is being planned to derive its shape or build its
+	 * maintenance. That plan must bind to the stored table of every view the body reads, even one
+	 * that is behind its sources, or the body's recorded `sourceTables` would name the tables under
+	 * that view instead (`building/select.ts` otherwise plans such a view as its body).
+	 *
+	 * Synchronous planning only. The async suppression stays set across awaits, and a mutex-free
+	 * read compiled in that time would cache a plan over the stored rows.
+	 */
+	isPlanningDerivationBody(): boolean {
+		return this.derivationBodyPlanning > 0;
+	}
+
+	/**
+	 * Run a synchronous `fn` that plans a materialized view's body, with the query-rewrite rule
+	 * suppressed and {@link isPlanningDerivationBody} true. Re-entrant via depth counters; always
+	 * restores state, even on throw. Wrap every place that plans an MV body to derive or maintain
+	 * its backing.
 	 */
 	withSuppressedMaterializedViewRewrite<T>(fn: () => T): T {
 		this.mvRewriteSuppressed++;
+		this.derivationBodyPlanning++;
 		try {
 			return fn();
 		} finally {
+			this.derivationBodyPlanning--;
 			this.mvRewriteSuppressed--;
 		}
 	}
 
-	/** Async counterpart of {@link withSuppressedMaterializedViewRewrite}. */
+	/**
+	 * Run an async `fn` with the query-rewrite rule suppressed: executing a body to compute its
+	 * rows. Not {@link isPlanningDerivationBody}: a source that is behind is read through its own
+	 * body, so the computed rows are current.
+	 */
 	async withSuppressedMaterializedViewRewriteAsync<T>(fn: () => Promise<T>): Promise<T> {
 		this.mvRewriteSuppressed++;
 		try {
@@ -928,6 +951,22 @@ export class SchemaManager {
 	getMaintainedTable(schemaName: string | null | undefined, name: string): MaintainedTableSchema | undefined {
 		const table = this.getTable(schemaName ?? undefined, name);
 		return isMaintainedTable(table) ? table : undefined;
+	}
+
+	/**
+	 * {@link getMaintainedTable} for a statement or call that names a materialized view.
+	 *
+	 * @throws QuereusError when the name is a plain table, or no materialized view at all
+	 */
+	getMaintainedTableOrFail(schemaName: string, name: string): MaintainedTableSchema {
+		const mv = this.getMaintainedTable(schemaName, name);
+		if (mv) return mv;
+		throw new QuereusError(
+			this.getTable(schemaName, name)
+				? `'${name}' is a table, not a materialized view`
+				: `no such materialized view: ${name}`,
+			StatusCode.ERROR,
+		);
 	}
 
 	/**

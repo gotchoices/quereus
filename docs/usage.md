@@ -811,7 +811,11 @@ touch this `Database`'s commit change-log — call
 `db.notifyExternalChange(tableName, schemaName?)` to fire every watcher
 on that table as if the whole table changed. It is coarse by design
 (table-granular, no key narrowing); see the *External / out-of-band
-changes* section of [change-scope.md](change-scope.md).
+changes* section of [change-scope.md](change-scope.md). It does not touch
+materialized views over the table: call
+`db.markMaterializedViewBehind(schemaName, name)` for each of them first, so
+that they are computed from their sources until they are refreshed; see
+[Marking a view behind its sources](mv-ingestion.md#marking-a-view-behind-its-sources).
 
 ## Write-scope introspection
 

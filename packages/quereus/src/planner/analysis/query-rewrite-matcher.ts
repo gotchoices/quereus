@@ -62,7 +62,7 @@ import { AggregateNode } from '../nodes/aggregate-node.js';
 import { AggregateFunctionCallNode } from '../nodes/aggregate-function.js';
 import { JoinNode } from '../nodes/join-node.js';
 import { CapabilityDetectors } from '../framework/characteristics.js';
-import type { MaintainedTableSchema } from '../../schema/derivation.js';
+import { storedRowsMayDiffer, type MaintainedTableSchema } from '../../schema/derivation.js';
 import type { TableSchema } from '../../schema/table.js';
 import { columnNeverNullOnRead } from '../../vtab/capabilities.js';
 import { getFunctionKey, type AggregateFunctionSchema } from '../../schema/function.js';
@@ -369,8 +369,8 @@ export function matchFragmentToMv(
 	const baseTable = shape.baseTable;
 
 	// ---- Candidate gates (a false-positive here only forgoes a speedup). ----
-	// Stale: the backing is an unmaintained snapshot — never read it.
-	if (mv.derivation.stale === true) return fail('no-candidate');
+	// Stale or behind its sources: the backing is an unmaintained snapshot — never read it.
+	if (storedRowsMayDiffer(mv.derivation)) return fail('no-candidate');
 	// Registered + has a live backing table.
 	if (!backing) return fail('no-candidate');
 	// Deterministic body: a random()/now()/volatile-UDF body cannot substitute for
@@ -623,7 +623,7 @@ export function matchAggregateFragmentToMv(
 	const baseTable = shape.baseTable;
 
 	// ---- Candidate gates (a false-positive here only forgoes a speedup). ----
-	if (mv.derivation.stale === true) return fail('no-candidate');
+	if (storedRowsMayDiffer(mv.derivation)) return fail('no-candidate');
 	if (!backing) return fail('no-candidate');
 	if (mvBodyHasNonDeterminism(mv.derivation.selectAst, isDeterministic)) return fail('no-candidate');
 
@@ -920,7 +920,7 @@ export function matchJoinFragmentToMv(
 	isDeterministic: DeterminismProbe,
 ): RewriteResult {
 	// ---- Candidate gates (a false-positive here only forgoes a speedup). ----
-	if (mv.derivation.stale === true) return fail('no-candidate');
+	if (storedRowsMayDiffer(mv.derivation)) return fail('no-candidate');
 	if (!backing) return fail('no-candidate');
 	if (!mvBodyRoot) return fail('no-candidate'); // body did not plan
 	if (mvBodyHasNonDeterminism(mv.derivation.selectAst, isDeterministic)) return fail('no-candidate');

@@ -9,7 +9,7 @@ import { QuereusError } from '../../common/errors.js';
 import { StatusCode, type SqlValue } from '../../common/types.js';
 import { astToString } from '../../emit/ast-stringify.js';
 import type { Database } from '../../core/database.js';
-import type { MaintainedTableSchema } from '../../schema/derivation.js';
+import { storedRowsMayDiffer, type MaintainedTableSchema } from '../../schema/derivation.js';
 import type { BackingRowChange } from '../../vtab/backing-host.js';
 import { requireVtabModule } from '../../schema/table.js';
 import { normalizeBackingModuleName } from '../../schema/view.js';
@@ -28,6 +28,7 @@ import {
 	adoptShapeFacts,
 	markForeignKeysUnscanned,
 	stageDerivationStamp,
+	concludeBehindMark,
 } from './materialized-view-helpers.js';
 
 /**
@@ -147,21 +148,8 @@ export function emitRefreshMaterializedView(plan: RefreshMaterializedViewNode, _
 		// an emitter-backed module stays silent for them. The scope is the invariant every DDL
 		// emitter holds, and the guard if a reshape ever announces.
 		return withStatementScopedSchemaEvents(rctx, async () => {
-			const db = rctx.db;
-			const sm = db.schemaManager;
-
-			const mv = sm.getMaintainedTable(plan.schemaName, plan.viewName);
-			if (!mv) {
-				if (sm.getTable(plan.schemaName, plan.viewName)) {
-					throw new QuereusError(
-						`'${plan.viewName}' is a table, not a materialized view`,
-						StatusCode.ERROR,
-					);
-				}
-				throw new QuereusError(`no such materialized view: ${plan.viewName}`, StatusCode.ERROR);
-			}
-
-			await refreshMaintainedTable(db, mv);
+			const mv = rctx.db.schemaManager.getMaintainedTableOrFail(plan.schemaName, plan.viewName);
+			await refreshMaintainedTable(rctx.db, mv);
 			return null;
 		});
 	}
@@ -193,10 +181,24 @@ let refreshSavepointCounter = 0;
  * `stale` is catalog state, which a rollback does not touch. So a refresh that
  * cleared it — or that committed early — registers a transaction undo action that
  * marks the MV stale again if its work is undone; otherwise a rolled-back refresh
- * would leave the MV marked fresh over its restored, drifted rows.
+ * would leave the MV marked fresh over its restored, drifted rows. The mark a host
+ * sets on a view that is behind its sources ends the same way, unless it was set
+ * again during the refresh ({@link concludeBehindMark}).
+ *
+ * Refuses a view that reads one still behind: the rows would come from that view's
+ * body, not from the stored rows its maintenance would then be driven by.
  */
 export async function refreshMaintainedTable(db: Database, mv: MaintainedTableSchema): Promise<MaintainedTableSchema> {
+	const behindSource = db._behindSourceOf(mv);
+	if (behindSource) {
+		const source = `${behindSource.schemaName}.${behindSource.name}`;
+		throw new QuereusError(
+			`cannot refresh materialized view '${mv.schemaName}.${mv.name}': it reads '${source}', which is behind its own sources; refresh '${source}' first`,
+			StatusCode.ERROR,
+		);
+	}
 	const wasStale = mv.derivation.stale === true;
+	const notedBehind = mv.derivation.behind.mark;
 	const savepoint = `__refresh_${refreshSavepointCounter++}`;
 	await db._createSavepointBroadcast(savepoint);
 	let refreshed: RefreshedRecord;
@@ -205,9 +207,9 @@ export async function refreshMaintainedTable(db: Database, mv: MaintainedTableSc
 		await db._releaseSavepointBroadcast(savepoint);
 	} catch (e) {
 		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
-		// Registration may have run before the failure. A stale MV keeps no row-time
-		// plan, and this one is back over its pre-refresh rows.
-		if (mv.derivation.stale) db.unregisterMaterializedView(mv.schemaName, mv.name);
+		// Registration may have run before the failure. An MV that is stale or behind its
+		// sources keeps no row-time plan, and this one is back over its pre-refresh rows.
+		if (storedRowsMayDiffer(mv.derivation)) db.unregisterMaterializedView(mv.schemaName, mv.name);
 		throw e;
 	}
 
@@ -216,6 +218,7 @@ export async function refreshMaintainedTable(db: Database, mv: MaintainedTableSc
 	if (wasStale || reshaped) {
 		db._onTransactionUndo(() => markStaleIfPresent(db, live.schemaName, live.name));
 	}
+	await concludeBehindMark(db, live, notedBehind);
 	db.schemaManager.getChangeNotifier().notifyChange({
 		type: 'materialized_view_refreshed',
 		// Stored names of the refreshed MV, not the raw statement spelling — see

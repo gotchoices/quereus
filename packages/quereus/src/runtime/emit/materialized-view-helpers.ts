@@ -5,7 +5,7 @@ import { declaresNotNull, isUnverifiedNotNull } from '../../common/datatype.js';
 import type * as AST from '../../parser/ast.js';
 import { astToString, expressionToString, quoteIdentifier, viewDefinitionToCanonicalString } from '../../emit/ast-stringify.js';
 import type { PlanNode, RelationalPlanNode } from '../../planner/nodes/plan-node.js';
-import type { BuildTimeDependencyTracker } from '../../planner/planning-context.js';
+import { rowSourceOverrideKey, type BuildTimeDependencyTracker } from '../../planner/planning-context.js';
 import { TableReferenceNode, ColumnReferenceNode } from '../../planner/nodes/reference.js';
 import { Parser } from '../../parser/parser.js';
 import { keysOf } from '../../planner/util/fd-utils.js';
@@ -22,7 +22,7 @@ import {
 } from '../../schema/constraint-builder.js';
 import type { CoarsenedKeyInfo } from '../../schema/view.js';
 import { computeBodyHash, normalizeBackingModuleName } from '../../schema/view.js';
-import { isMaintainedTable, splitQualifiedSourceName, type MaintainedTableSchema, type TableDerivation } from '../../schema/derivation.js';
+import { isBehindSources, isMaintainedTable, splitQualifiedSourceName, type BehindMark, type MaintainedTableSchema, type TableDerivation } from '../../schema/derivation.js';
 import { assertCatalogObjectPersistable } from '../../schema/catalog-persistability.js';
 import type { Schema } from '../../schema/schema.js';
 import { renameTableInAst, renameColumnInAst } from '../../schema/rename-rewriter.js';
@@ -611,8 +611,10 @@ export function assertDeclaredColumnArity(def: MaterializeViewDefinition, shape:
  * `with defaults (…)` clause, which the read planner ignores — defaults are
  * realized only in the view write-through rewrite): it feeds execution
  * (collectBodyRows / deriveBackingShape / linkCoveredUniqueConstraints).
+ *
+ * `behind` is the mark of the derivation this one replaces, when there is one.
  */
-function buildTableDerivation(def: MaterializeViewDefinition, shape: BackingShape): TableDerivation {
+function buildTableDerivation(def: MaterializeViewDefinition, shape: BackingShape, behind: BehindMark = {}): TableDerivation {
 	return {
 		selectAst: def.selectAst,
 		columns: def.columns,
@@ -622,6 +624,7 @@ function buildTableDerivation(def: MaterializeViewDefinition, shape: BackingShap
 		ordering: shape.ordering,
 		...shapeFacts(shape),
 		stale: false,
+		behind,
 	};
 }
 
@@ -1471,6 +1474,11 @@ export async function attachMaintainedDerivation(
 	}
 	assertNoDerivationCycle(db, schemaName, name, shape.sourceTables);
 
+	// The new derivation takes over the replaced one's mark, noted before the body is read — see
+	// `concludeBehindMark`. The registrations below leave the mark alone, so a failed attach does.
+	const behind: BehindMark = isMaintainedTable(table) ? table.derivation.behind : {};
+	const notedBehind = behind.mark;
+
 	const rows: Row[] = await collectBodyRows(db, schemaName, bodySql);
 	// Shape-derived physical key (see assertDerivedRowsAreSet): under a reshape the
 	// table's own PK definition may carry pre-reshape indices; equivalent otherwise.
@@ -1497,20 +1505,18 @@ export async function attachMaintainedDerivation(
 	// released it when registering the new one).
 	const restorePrior = (): void => {
 		schema.addTable(prior);
-		if (priorMaintained) {
-			if (!priorMaintained.derivation.stale) {
-				try {
-					db.registerMaterializedView(priorMaintained);
-				} catch (e) {
-					// The prior plan registered before, so this should not throw; if it
-					// does, fail safe: stale (reads re-validate) beats silently live.
-					db.markMaterializedViewStale(priorMaintained);
-					log('Re-registering the prior derivation of %s.%s failed during attach rollback; marked stale: %s',
-						schemaName, name, e instanceof Error ? e.message : String(e));
-				}
-			}
-		} else {
-			db.unregisterMaterializedView(schemaName, name);
+		// The gate registration's plan maintains the body being given up; a stale prior gets no
+		// plan in its place.
+		db.unregisterMaterializedView(schemaName, name);
+		if (!priorMaintained || priorMaintained.derivation.stale) return;
+		try {
+			db.registerMaterializedView(priorMaintained);
+		} catch (e) {
+			// The prior plan registered before, so this should not throw; if it
+			// does, fail safe: stale (reads re-validate) beats silently live.
+			db.markMaterializedViewStale(priorMaintained);
+			log('Re-registering the prior derivation of %s.%s failed during attach rollback; marked stale: %s',
+				schemaName, name, e instanceof Error ? e.message : String(e));
 		}
 	};
 
@@ -1525,7 +1531,7 @@ export async function attachMaintainedDerivation(
 	// invariant on `BackingHost.requiresReplicableDerivations`.
 	const gateHostAbsent = tryResolveBackingHost(db, table) === undefined;
 
-	const maintained = sm.attachDerivation(schemaName, name, buildTableDerivation(def, shape));
+	const maintained = sm.attachDerivation(schemaName, name, buildTableDerivation(def, shape, behind));
 	try {
 		// The create-time gates (determinism, keyed-or-coarsened body, relational
 		// output, full-rebuild size threshold) run here — identical to create.
@@ -1534,7 +1540,7 @@ export async function attachMaintainedDerivation(
 		// the full-rebuild floor where the final record fits a bounded-delta arm;
 		// the post-reshape re-registration below rebuilds the binding plan, and
 		// nothing exercises the interim plan inside this DDL statement.
-		db.registerMaterializedView(maintained);
+		db.registerMaterializedView(maintained, { backingRecomputed: true });
 	} catch (e) {
 		restorePrior();
 		throw e;
@@ -1678,7 +1684,7 @@ export async function attachMaintainedDerivation(
 			// Final binding: the early registration gated against the pre-reshape
 			// record; re-register (idempotent) so the row-time plan binds the
 			// RESHAPED backing's columns and physical PK.
-			db.registerMaterializedView(live);
+			db.registerMaterializedView(live, { backingRecomputed: true });
 		}
 	} catch (e) {
 		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
@@ -1712,9 +1718,12 @@ export async function attachMaintainedDerivation(
 		await stageDerivationStamp(db, live, shape);
 	} catch (e) {
 		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
+		// Still behind, now over its earlier rows again, so nothing may maintain them.
+		if (isBehindSources(live.derivation)) db.unregisterMaterializedView(schemaName, name);
 		throw e;
 	}
 	await db._releaseSavepointBroadcast(savepoint);
+	await concludeBehindMark(db, live, notedBehind);
 
 	sm.getChangeNotifier().notifyChange(priorMaintained
 		? {
@@ -1830,11 +1839,10 @@ export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSche
  * listed columns, so a table over verified sources pays nothing. The caller runs this before
  * {@link detachMaintainedDerivation}, which stays synchronous.
  *
- * The scan reads the table's stored rows, with the read-side rewrite suppressed. A stale
- * table's reads re-plan its body first and fail when it no longer plans, yet detaching a
- * stale table is allowed, so a stale record is swapped for a copy marked current while the
- * scan runs. The copy keeps `unverifiedNotNull`, so the column still reads as unverified and
- * `is null` is not folded away.
+ * The scan reads the table's stored rows, which are what a detach keeps: with the read-side
+ * rewrite suppressed, and without going through the body of a table that is stale or behind its
+ * sources (`Statement._storedRowsOf`). Detaching either is allowed, even when a stale body no
+ * longer plans.
  *
  * Stands down during a schema unwind, which returns to a state that already existed
  * (docs/schema-undo-plan.md § Guards during an unwind).
@@ -1842,26 +1850,16 @@ export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSche
 export async function assertDetachKeepsNotNullTrue(db: Database, mv: MaintainedTableSchema): Promise<void> {
 	const unverified = mv.derivation.unverifiedNotNull;
 	if (!unverified || unverified.length === 0 || db._isSchemaUnwinding()) return;
-	const scanAll = async (): Promise<void> => {
-		for (const i of unverified) {
-			const column = mv.columns[i];
-			if (await storedColumnHoldsNull(db, mv, column.name)) {
-				throw new QuereusError(
-					`cannot drop maintained on '${mv.name}': column '${column.name}' is declared not null but holds rows `
-						+ `with no value, copied from a source whose NOT NULL is not verified; remove those rows from `
-						+ `the source, or filter them out in the body, before detaching`,
-					StatusCode.CONSTRAINT,
-				);
-			}
+	for (const i of unverified) {
+		const column = mv.columns[i];
+		if (await storedColumnHoldsNull(db, mv, column.name)) {
+			throw new QuereusError(
+				`cannot drop maintained on '${mv.name}': column '${column.name}' is declared not null but holds rows `
+					+ `with no value, copied from a source whose NOT NULL is not verified; remove those rows from `
+					+ `the source, or filter them out in the body, before detaching`,
+				StatusCode.CONSTRAINT,
+			);
 		}
-	};
-	if (!mv.derivation.stale) return scanAll();
-	const schema = db.schemaManager.getSchemaOrFail(mv.schemaName);
-	schema.addTable({ ...mv, derivation: { ...mv.derivation, stale: false } });
-	try {
-		await scanAll();
-	} finally {
-		schema.addTable(mv);
 	}
 }
 
@@ -1871,6 +1869,7 @@ async function storedColumnHoldsNull(db: Database, table: TableSchema, columnNam
 		+ `where ${quoteIdentifier(columnName)} is null limit 1`;
 	return db.schemaManager.withSuppressedMaterializedViewRewriteAsync(async () => {
 		const stmt = db.prepare(sql);
+		stmt._storedRowsOf = rowSourceOverrideKey(table.schemaName, table.name);
 		try {
 			for await (const _row of stmt._iterateRowsRaw()) return true;
 			return false;
@@ -3262,13 +3261,25 @@ export function tryResolveBackingHost(db: Database, backingSchema: TableSchema):
  *
  * A table with no stamp (`computeDerivationStamp` undefined) stages that absence, voiding the
  * stored stamp: it described the rows this re-derivation just replaced, and could otherwise
- * match again later (a refresh, or a re-attach of the same body, keeps the definition).
+ * match again later (a refresh, or a re-attach of the same body, keeps the definition). So does
+ * an undefined `shape`, for rows that turned out to be missing source changes.
  */
-export async function stageDerivationStamp(db: Database, record: MaintainedTableSchema, shape: BackingShape): Promise<void> {
+export async function stageDerivationStamp(db: Database, record: MaintainedTableSchema, shape: BackingShape | undefined): Promise<void> {
 	const host = resolveBackingHost(db, record);
 	if (!keepsDerivationStamps(host)) return;
 	const conn = await getBackingConnection(db, host, `${record.schemaName}.${record.name}`);
-	host.stageDerivationStamp(conn, computeDerivationStamp(db, record, shape));
+	host.stageDerivationStamp(conn, shape && computeDerivationStamp(db, record, shape));
+}
+
+/**
+ * The last step of a full re-derivation of `live`'s rows (attach, refresh), taken together with
+ * clearing `stale`: ends its behind-its-sources state, unless a mark arrived since `noted` was read
+ * from {@link TableDerivation.behind} — before the re-derivation read anything — or a source is
+ * itself behind (`MaterializedViewManager.settleBehindMark`). One that stays behind must not keep
+ * the stamp staged with its rows, which would vouch for them to a later session.
+ */
+export async function concludeBehindMark(db: Database, live: MaintainedTableSchema, noted: number | undefined): Promise<void> {
+	if (!db._settleBehindMark(live, noted)) await stageDerivationStamp(db, live, undefined);
 }
 
 /**

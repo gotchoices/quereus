@@ -623,6 +623,7 @@ async function scanChecksOverRows(
 		// every CHECK the DML builders compile.
 		stmt._schemaPathOverride = [tableSchema.schemaName];
 		if (contextVariables) stmt._noEnvelopeContextTable = tableSchema;
+		stmt._storedRowsOf = rowSourceOverrideKey(tableSchema.schemaName, tableSchema.name);
 		if (rows) stmt._rowSourceOverrides = new Map([[rowSourceOverrideKey(tableSchema.schemaName, tableSchema.name), rows]]);
 		try {
 			for await (const _row of stmt._iterateRowsRaw()) {
@@ -821,6 +822,7 @@ async function scanForOrphans(
 ): Promise<void> {
 	log('FK existing-row validation for %s.%s: %s', childSchema.schemaName, childSchema.name, sql);
 	const stmt = db.prepare(sql);
+	stmt._storedRowsOf = rowSourceOverrideKey(childSchema.schemaName, childSchema.name);
 	if (overrides) stmt._rowSourceOverrides = overrides;
 	try {
 		for await (const _row of stmt._iterateRowsRaw()) {

@@ -114,6 +114,8 @@ export class TransactionManager {
 	private isAutocommit = true;
 	private inTransaction = false;
 	private transactionSource: TransactionSource | null = null;
+	/** Number of transactions begun so far, the open one included. */
+	private transactionsBegun = 0;
 
 	/**
 	 * Per-transaction change tracking: base table → PK JSON → CapturedRow
@@ -188,6 +190,14 @@ export class TransactionManager {
 		return this.inTransaction;
 	}
 
+	/**
+	 * Identifies the open transaction among all this manager has run, or undefined when none is
+	 * open. Still set while that transaction's connections are committing or rolling back.
+	 */
+	openTransactionId(): number | undefined {
+		return this.inTransaction ? this.transactionsBegun : undefined;
+	}
+
 	/** Get the source of the current transaction, or null if not in a transaction */
 	getTransactionSource(): TransactionSource | null {
 		return this.transactionSource;
@@ -260,6 +270,7 @@ export class TransactionManager {
 		// another's begin() is awaited joins through joinConnection rather than being
 		// missed by the snapshot this loop iterates.
 		this.inTransaction = true;
+		this.transactionsBegun++;
 		this.isAutocommit = false;
 		this.transactionSource = source;
 

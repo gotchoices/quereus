@@ -601,6 +601,7 @@ function mvSchemaFromDDL(ddl: string): MaintainedTableSchema {
 				logicalKey: [],
 				sourceTables: [],
 				sourceViews: [],
+				behind: {},
 			},
 		};
 	}
@@ -633,6 +634,7 @@ function mvSchemaFromDDL(ddl: string): MaintainedTableSchema {
 				logicalKey: [],
 				sourceTables: [],
 				sourceViews: [],
+				behind: {},
 			},
 		};
 	}

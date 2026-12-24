@@ -66,7 +66,7 @@ import {
 	type DeterminismProbe,
 	type AggregateResolver,
 } from '../../analysis/query-rewrite-matcher.js';
-import type { MaintainedTableSchema, TableDerivation } from '../../../schema/derivation.js';
+import { storedRowsMayDiffer, type MaintainedTableSchema, type TableDerivation } from '../../../schema/derivation.js';
 import type * as AST from '../../../parser/ast.js';
 
 const log = createLogger('optimizer:rule:materialized-view-rewrite');
@@ -302,8 +302,9 @@ function rewriteJoinFragment(
  * re-pointed at any backing) — the nested optimize then bails on the suppression
  * flag, avoiding recursion.
  *
- * Staleness: a **stale** MV (some source changed) drops its cache entry and returns
- * `null`, so it is never a candidate while stale (matching the matcher's stale gate).
+ * Staleness: a **stale** MV (some source changed), or one a host marked behind its sources,
+ * drops its cache entry and returns `null`, so it is never a candidate in that state (matching
+ * the matcher's gate).
  *
  * Freshness validation: the stale flag alone is *not* sufficient to invalidate the
  * cache. A `refresh` clears `stale` (rebuilding the backing) without firing this
@@ -323,7 +324,7 @@ function plannedMvBodyRoot(db: OptContext['db'], mv: MaintainedTableSchema): Rel
 	// Keyed on the derivation object — stable across catalog swaps of the owning
 	// table (tag updates spread a fresh TableSchema but share the derivation).
 	const d = mv.derivation;
-	if (d.stale === true) {
+	if (storedRowsMayDiffer(d)) {
 		MV_BODY_ROOT_CACHE.delete(d);
 		return null;
 	}

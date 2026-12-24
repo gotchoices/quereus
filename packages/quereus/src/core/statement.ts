@@ -155,6 +155,14 @@ export class Statement {
 	 */
 	_rowSourceOverrides?: RowSourceOverrides;
 	/**
+	 * @internal The table (`rowSourceOverrideKey`) this statement judges the stored rows of. If it
+	 * is a materialized view that is stale or behind its sources, its body would answer for other
+	 * rows. Set right after `db.prepare(...)`, under the same deferred-compile reasoning as
+	 * {@link _schemaPathOverride}, by the scans over a table's existing rows. Per statement, so
+	 * unlike a catalog flag it cannot reach a query compiled while the scan runs.
+	 */
+	_storedRowsOf?: string;
+	/**
 	 * @internal When true, this statement emits with scalar fusion disabled, so its
 	 * instruction graph is the full, faithful sub-program form. Set right after
 	 * `db.prepare(...)` by debug introspection (the `execution_trace()` TVF), which
@@ -404,7 +412,8 @@ export class Statement {
 						dependencyTypes = ['view', 'view_read'];
 					} else if (event.type === 'materialized_view_added'
 						|| event.type === 'materialized_view_removed'
-						|| event.type === 'materialized_view_modified') {
+						|| event.type === 'materialized_view_modified'
+						|| event.type === 'materialized_view_behind') {
 						// Unified model: a maintained table IS a table, so plans that read
 						// or write it record 'table' dependencies — an attach/detach/
 						// re-attach must invalidate them (a cached direct-write plan must
@@ -431,7 +440,12 @@ export class Statement {
 						(!dep.schemaName || dep.schemaName === event.schemaName)
 					);
 
-					if (affectedDependency) {
+					// The end of a view's behind state also concerns a plan over its sources: one
+					// compiled during the state could not be answered from the view.
+					const sourceOfRestoredView = event.type === 'materialized_view_behind' && !event.behind
+						&& event.object.derivation.sourceTables.some(source => this.planTableKeys.has(source));
+
+					if (affectedDependency || sourceOfRestoredView) {
 						log('Schema change invalidated plan for statement: %s %s', event.type, event.objectName);
 						this.invalidatePlan();
 					}
@@ -1212,7 +1226,11 @@ export class Statement {
 	}
 
 	private existingRowScanPlanning(): ExistingRowScanPlanning {
-		return { noEnvelopeContextTable: this._noEnvelopeContextTable, rowSourceOverrides: this._rowSourceOverrides };
+		return {
+			noEnvelopeContextTable: this._noEnvelopeContextTable,
+			rowSourceOverrides: this._rowSourceOverrides,
+			storedRowsOf: this._storedRowsOf,
+		};
 	}
 
 	/**

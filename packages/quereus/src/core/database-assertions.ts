@@ -195,11 +195,12 @@ export class AssertionEvaluator {
 	private subscribeToSchemaChanges(): void {
 		const notifier = this.ctx.schemaManager.getChangeNotifier();
 		this.unsubscribeSchemaChanges = notifier.addListener((event: SchemaChangeEvent) => {
-			// The `materialized_view_*` pair: an assertion can be answered from a view it does
+			// The `materialized_view_*` events: an assertion can be answered from a view it does
 			// not name, and `drop maintained` fires no table event. Its plan would then watch
 			// and read a table that no longer follows the assertion's own source.
 			if (event.type === 'table_added' || event.type === 'table_removed' || event.type === 'table_modified'
-				|| event.type === 'materialized_view_removed' || event.type === 'materialized_view_modified') {
+				|| event.type === 'materialized_view_removed' || event.type === 'materialized_view_modified'
+				|| event.type === 'materialized_view_behind') {
 				this.schemaGeneration++;
 				log('Schema generation bumped to %d due to %s on %s', this.schemaGeneration, event.type, event.objectName);
 			} else if (event.type === 'schema_removed') {

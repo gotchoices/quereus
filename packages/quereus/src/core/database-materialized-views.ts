@@ -1,8 +1,8 @@
 /**
- * Materialized-view maintenance: schema-change staleness tracking plus row-time
- * write-through maintenance.
+ * Materialized-view maintenance: schema-change staleness tracking, the host-set *behind* mark,
+ * and row-time write-through maintenance.
  *
- * Two responsibilities:
+ * Three responsibilities:
  *
  *  1. **Staleness** — a *schema* change to a source table (drop / alter) can break
  *     an MV's body. This manager subscribes to schema-change events and marks any
@@ -37,6 +37,12 @@
  *     connection a `select` from the MV uses, so the change is visible mid-transaction
  *     (reads-own-writes) and is committed/rolled-back in lockstep with the source write by
  *     the coordinated commit (see {@link MaterializedViewManager.buildMaintenancePlan}).
+ *
+ *  3. **Behind** (`markMaterializedViewBehind`) — a host whose tables also change where the engine
+ *     cannot see it says a view's stored rows are missing changes. The view then has no installed
+ *     plan and reads through its body, until a re-derivation that started after the last mark ends
+ *     the state ({@link MaterializedViewManager.settleBehindMark}). Separate from `stale`: the
+ *     definition is not in doubt, and only a host sets it.
  */
 
 import type { SchemaChangeEvent } from '../schema/change-events.js';
@@ -50,7 +56,7 @@ import { buildDerivedRowValidator, makePoisonedDerivedRowValidator, type Derived
 import type { BackingRowChange } from '../vtab/backing-host.js';
 import type { VirtualTableConnection } from '../vtab/connection.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../util/comparison.js';
-import { splitQualifiedSourceName, type MaintainedTableSchema } from '../schema/derivation.js';
+import { isBehindSources, splitQualifiedSourceName, storedRowsMayDiffer, type MaintainedTableSchema } from '../schema/derivation.js';
 import type { FunctionSchema } from '../schema/function.js';
 import type { TableSchema, UniqueConstraintSchema } from '../schema/table.js';
 import type { ViewSchema } from '../schema/view.js';
@@ -127,6 +133,11 @@ export interface RegisterMaterializedViewOptions {
 	 * body-function drift check below. Omit (the default) for any re-registration that
 	 * leaves the stored rows as they are: ALTER … RENAME, an in-place recompile, a
 	 * rollback re-attach.
+	 *
+	 * Also installs the plan of a view that is behind its sources, which registration otherwise
+	 * withholds, and does not yet mark a view that reads one behind. The caller owes
+	 * {@link MaterializedViewManager.settleBehindMark}, which decides both, once its
+	 * re-derivation is complete; if that fails instead, the marks are as they were.
 	 */
 	readonly backingRecomputed?: boolean;
 }
@@ -140,6 +151,9 @@ export class MaterializedViewManager {
 	/** Source base (lowercased `schema.table`) → set of MV keys with a row-time plan
 	 *  reading it. The per-row DML maintenance hook looks plans up by source base. */
 	private readonly rowTimeBySource = new Map<string, Set<string>>();
+
+	/** The last {@link import('../schema/derivation.js').BehindMark.mark} handed out. */
+	private lastBehindMark = 0;
 
 	constructor(private readonly ctx: MaterializedViewManagerContext) {
 		this.subscribeToSchemaChanges();
@@ -365,6 +379,12 @@ export class MaterializedViewManager {
 	 * body that is not row-time maintainable — the create emitter rolls the MV back on
 	 * throw, so an ineligible body errors cleanly at create time.
 	 *
+	 * A view that reads a view that is behind its sources becomes behind too: its rows could only
+	 * be maintained from that view's stored ones. The plan of a view that is behind is built, so
+	 * ineligibility is still reported, but not installed unless the caller has just recomputed
+	 * the rows. Every re-registration of such a view (rename, in-place recompile after a source
+	 * change, rollback re-attach) therefore leaves it behind.
+	 *
 	 * Returns whether **body-function drift** was detected and the view consequently
 	 * marked stale (see {@link applyBodyFunctionDrift}). A caller that clears
 	 * `derivation.stale` after registering must honour a `true` — the backing's rows are
@@ -417,16 +437,9 @@ export class MaterializedViewManager {
 		// gate that keeps a non-coarsened MV's maintenance path untouched (see
 		// {@link detectAndReportCoarseningCollisions}).
 		plan.coarseningWatch = this.buildCoarseningWatch(mv);
-		this.rowTime.set(key, plan);
-		// Index the plan under every source base it reads. Single-source arms index
-		// under `sourceBase` only; the join-residual arm also indexes under the lookup base
-		// so a write to `P` fires maintenance too (handled by the reverse residual).
-		for (const base of planSourceBases(plan)) {
-			let set = this.rowTimeBySource.get(base);
-			if (!set) { set = new Set(); this.rowTimeBySource.set(base, set); }
-			set.add(key);
-		}
-		log('Registered row-time materialized view %s.%s', mv.schemaName, mv.name);
+		const backingRecomputed = options?.backingRecomputed === true;
+		if (!backingRecomputed && this.behindSourceOf(mv)) this.markMaterializedViewBehind(mv);
+		if (backingRecomputed || !isBehindSources(mv.derivation)) this.installRowTime(key, plan);
 		// NOTE: deliberately AFTER the plan is built and installed, even though drift discards
 		// it again. The create-time eligibility gate inside `buildMaintenancePlan` must run on
 		// every registration (callers roll the MV back on its throw), and a drifted view that
@@ -435,7 +448,7 @@ export class MaterializedViewManager {
 		// replacing one of its own functions), so the wasted plan build costs nothing that
 		// shows up; if a workload ever re-registers drifted views in bulk, split the gate out
 		// of `buildMaintenancePlan` and run it alone on the drift path.
-		return this.applyBodyFunctionDrift(mv, priorFunctions, bodyFunctions, options?.backingRecomputed === true);
+		return this.applyBodyFunctionDrift(mv, priorFunctions, bodyFunctions, backingRecomputed);
 	}
 
 	/**
@@ -475,6 +488,19 @@ export class MaterializedViewManager {
 			mv.schemaName, mv.name, drifted.join(', '));
 		this.markMaterializedViewStale(mv);
 		return true;
+	}
+
+	private installRowTime(key: string, plan: MaintenancePlan): void {
+		this.rowTime.set(key, plan);
+		// Index the plan under every source base it reads. Single-source arms index
+		// under `sourceBase` only; the join-residual arm also indexes under the lookup base
+		// so a write to `P` fires maintenance too (handled by the reverse residual).
+		for (const base of planSourceBases(plan)) {
+			let set = this.rowTimeBySource.get(base);
+			if (!set) { set = new Set(); this.rowTimeBySource.set(base, set); }
+			set.add(key);
+		}
+		log('Registered row-time materialized view %s', key);
 	}
 
 	/** Detach an MV's row-time plan + its source-base index entry (DROP path). */
@@ -544,6 +570,115 @@ export class MaterializedViewManager {
 		this.emitBackingInvalidation(mv);
 	}
 
+	/* ──────────────────── behind its sources ──────────────────── */
+
+	/**
+	 * Mark `mv`, and every maintained table that reads it directly or through others, as behind
+	 * its sources: no maintenance, and reads go through the body. Returns all of them, `mv` first,
+	 * including those already behind. See `Database.markMaterializedViewBehind`.
+	 *
+	 * Every one gets a new number, so a re-derivation of any of them that is already running does
+	 * not end the state. Only those that were not behind lose a plan or send an event.
+	 *
+	 * Synchronous and callable at any time: all the state is in place before the first listener
+	 * runs, and nothing here is undone by a rollback.
+	 */
+	markMaterializedViewBehind(mv: MaintainedTableSchema): MaintainedTableSchema[] {
+		const affected = this.withTransitiveReaders(mv);
+		const newlyBehind = affected.filter(view => !isBehindSources(view.derivation));
+		const mark = ++this.lastBehindMark;
+		for (const view of affected) view.derivation.behind.mark = mark;
+		for (const view of newlyBehind) this.releaseRowTime(mvKey(view.schemaName, view.name));
+		this.announceBehind(newlyBehind, true);
+		return affected;
+	}
+
+	/**
+	 * End `mv`'s behind state, if it is behind, after a re-derivation of its stored rows. `noted`
+	 * is the mark read before that re-derivation read anything. A mark set since may describe a
+	 * change it missed, so then the view stays behind and the plan its registration installed is
+	 * released. A view over one that is itself behind is marked here, whatever it was before.
+	 *
+	 * The mark describes rows that a rollback of the open transaction restores, so that marks the
+	 * view again.
+	 *
+	 * Returns whether the view is out of the state.
+	 */
+	settleBehindMark(mv: MaintainedTableSchema, noted: number | undefined): boolean {
+		if (this.behindSourceOf(mv)) this.markMaterializedViewBehind(mv);
+		const { behind } = mv.derivation;
+		if (behind.mark === undefined) return true;
+		if (behind.mark !== noted) {
+			this.releaseRowTime(mvKey(mv.schemaName, mv.name));
+			log('Materialized view %s.%s is behind its sources after its rows were re-derived: it was marked meanwhile, or reads a view that is behind',
+				mv.schemaName, mv.name);
+			return false;
+		}
+		behind.mark = undefined;
+		behind.endedInTransaction = this.ctx._openTransactionId();
+		this.ctx._onTransactionUndo(() => {
+			// By its mark, which a rename since then has kept and a drop and create has not.
+			const current = this.ctx.schemaManager.getAllMaintainedTables().find(view => view.derivation.behind === behind);
+			if (current) this.markMaterializedViewBehind(current);
+		});
+		this.announceBehind([mv], false);
+		return true;
+	}
+
+	/** The first of `mv`'s recorded sources that is itself a view behind its sources. */
+	behindSourceOf(mv: MaintainedTableSchema): MaintainedTableSchema | undefined {
+		for (const source of mv.derivation.sourceTables) {
+			const { schemaName, name } = splitQualifiedSourceName(source);
+			const view = this.ctx.schemaManager.getMaintainedTable(schemaName, name);
+			if (view && isBehindSources(view.derivation)) return view;
+		}
+		return undefined;
+	}
+
+	/** `mv` followed by every maintained table that reads it, directly or through others. */
+	private withTransitiveReaders(mv: MaintainedTableSchema): MaintainedTableSchema[] {
+		const all = this.ctx.schemaManager.getAllMaintainedTables();
+		const found = new Map([[mvKey(mv.schemaName, mv.name), mv]]);
+		// A Map iterates entries added while it is being walked, so this reaches readers of readers.
+		for (const base of found.keys()) {
+			for (const reader of all) {
+				if (reader.derivation.sourceTables.includes(base)) {
+					const key = mvKey(reader.schemaName, reader.name);
+					if (!found.has(key)) found.set(key, reader);
+				}
+			}
+		}
+		return [...found.values()];
+	}
+
+	/** Bring compiled readers in line with a change of the behind state already made to `views`:
+	 *  derived-row validators here, everything else through the event. */
+	private announceBehind(views: readonly MaintainedTableSchema[], behind: boolean): void {
+		if (views.length === 0) return;
+		// The sources too: a validator's optimized plan can read the view, or could read it now,
+		// while its expression names only a source.
+		const tables = new Set(views.flatMap(view => [mvKey(view.schemaName, view.name), ...view.derivation.sourceTables]));
+		this.rebuildConstraintValidatorsWhere(
+			validator => [...validator.dependencyTables].some(table => tables.has(table)),
+			`behind=${behind} for ${views.map(view => view.name).join(', ')}`,
+		);
+		for (const view of views) {
+			const registered = this.ctx.schemaManager.getMaintainedTable(view.schemaName, view.name);
+			if (!registered) {
+				log('Not announcing behind=%s for %s.%s: it is no longer in the catalog', behind, view.schemaName, view.name);
+				continue;
+			}
+			log('Materialized view %s.%s is %s its sources', view.schemaName, view.name, behind ? 'behind' : 'no longer behind');
+			this.ctx.schemaManager.getChangeNotifier().notifyChange({
+				type: 'materialized_view_behind',
+				schemaName: view.schemaName,
+				objectName: view.name,
+				behind,
+				object: registered,
+			});
+		}
+	}
+
 	dispose(): void {
 		if (this.unsubscribeSchemaChanges) {
 			this.unsubscribeSchemaChanges();
@@ -576,7 +711,7 @@ export class MaterializedViewManager {
 	 * convergence sweep on. A registered (live) MV reports its compiled plan's
 	 * bases ({@link planSourceBases} — the same set `rowTimeBySource` indexes it
 	 * under). A **stale** MV has no live plan (a body-relevant source change
-	 * released it), so its bases come from the recorded
+	 * released it), nor has one marked behind its sources, so its bases come from the recorded
 	 * {@link import('../schema/derivation.js').TableDerivation.sourceTables} — the
 	 * body's source-table set captured at (re)registration and kept current
 	 * through every reshape. That recorded set is identical to what re-planning
@@ -777,11 +912,12 @@ export class MaterializedViewManager {
 		return set !== undefined && set.size > 0;
 	}
 
-	/** True iff the maintained table `schemaName.name` has a registered row-time maintenance
-	 *  plan — declared in this Database, its derivation attached, and not stale (a stale table
-	 *  keeps its derivation but releases its plan). See `Database.isMaintenanceLive`. */
-	hasRowTimePlan(schemaName: string, name: string): boolean {
-		return this.rowTime.has(mvKey(schemaName, name));
+	/** True iff source writes are being maintained into the table `schemaName.name` and its rows
+	 *  are not known to miss any — see `Database.isMaintenanceLive`. Asks for the mark as well as
+	 *  the plan: re-deriving a view that is behind installs the plan before the state ends. */
+	isMaintenanceLive(schemaName: string, name: string): boolean {
+		const plan = this.rowTime.get(mvKey(schemaName, name));
+		return plan !== undefined && !isBehindSources(plan.mv.derivation);
 	}
 
 	/**
@@ -974,6 +1110,9 @@ export class MaterializedViewManager {
 		const key = mvKey(mv.schemaName, mv.name);
 		const plan = this.rowTime.get(key);
 		if (!plan) {
+			// Marked behind since the registration: its readers were marked with it, so there is
+			// no maintained table left to cascade to.
+			if (isBehindSources(mv.derivation)) return;
 			throw new QuereusError(
 				`Internal error: maintained table '${mv.schemaName}.${mv.name}' has no row-time plan after its rewrite registered it`,
 				StatusCode.INTERNAL,
@@ -1358,7 +1497,7 @@ export class MaterializedViewManager {
 			// end-of-statement flush, so its backing lags the source mid-statement and
 			// cannot answer a synchronous per-row UNIQUE probe.
 			if (plan.kind !== 'inverse-projection') return undefined;
-			if (mv.derivation.stale) return undefined; // not row-time consistent
+			if (storedRowsMayDiffer(mv.derivation)) return undefined; // not row-time consistent
 			// Decline the MV when its declared-collation candidate set is not a sound
 			// superset of the index-collation matches (finer/incomparable index-derived
 			// UNIQUE). Resolve the source schema for the declared/index collations; if it

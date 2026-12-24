@@ -1,3 +1,4 @@
+import type { MaintainedTableSchema } from './derivation.js';
 import type { TableSchema } from './table.js';
 import type { FunctionSchema } from './function.js';
 import type { IntegrityAssertionSchema } from './assertion.js';
@@ -123,6 +124,23 @@ export interface MaterializedViewRefreshedEvent {
 	object: TableSchema;
 }
 
+/**
+ * Emitted when a materialized view becomes behind its sources (`behind: true`, from
+ * `Database.markMaterializedViewBehind`) and when a re-derivation of its rows ends that state
+ * (`behind: false`). Plans that read the view change either way; its definition does not.
+ *
+ * Separate from `table_modified`, which would mark every reader stale and cancel watches. A
+ * listener must not adopt `object` as its own copy of the table: a mark can arrive while a
+ * constraint scan has a constraint-stripped record registered.
+ */
+export interface MaterializedViewBehindEvent {
+	type: 'materialized_view_behind';
+	schemaName: string;
+	objectName: string;
+	behind: boolean;
+	object: MaintainedTableSchema;
+}
+
 // ── Module / collation events (name-only payload) ──────────────────
 
 interface SchemaNameEvent<Type extends string> {
@@ -173,6 +191,7 @@ export type SchemaChangeEvent =
 	| MaterializedViewRemovedEvent
 	| MaterializedViewModifiedEvent
 	| MaterializedViewRefreshedEvent
+	| MaterializedViewBehindEvent
 	| ModuleAddedEvent
 	| ModuleRemovedEvent
 	| CollationAddedEvent
@@ -201,6 +220,7 @@ function announcedRegisteredTable(event: SchemaChangeEvent): TableSchema | undef
 		case 'materialized_view_modified':
 			return event.newObject;
 		case 'materialized_view_refreshed':
+		case 'materialized_view_behind':
 			return event.object;
 		default:
 			return undefined;

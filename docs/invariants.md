@@ -999,10 +999,10 @@ other marks it **stale**: its row-time plan detaches, it serves its last snapsho
 writes stop propagating. Dropping a plain view the body reads, directly or through other views,
 stales it too, as does a re-registration that resolves a body function to a different
 registration than the one that produced the stored rows
-([body-function drift](mv-schema-change.md#body-function-drift)). `stale` is the only
-read-state flag. Staleness keeps MV-001 true under DDL: a stale view's next reference
-re-validates the body and errors with a staleness diagnostic rather than serving rows against a
-broken definition. Only `REFRESH`, or drop-and-recreate, clears the flag.
+([body-function drift](mv-schema-change.md#body-function-drift)). Staleness keeps MV-001 true
+under DDL: a stale view's next reference re-validates the body and errors if it no longer
+compiles. Only `REFRESH`, or drop-and-recreate, clears the flag. A host-set *behind* mark, unlike
+`stale`, [reads through the body](mv-ingestion.md#marking-a-view-behind-its-sources).
 
 ### MV-023 — A rename rewrites the stored body rather than stranding it
 

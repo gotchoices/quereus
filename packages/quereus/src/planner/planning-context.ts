@@ -233,6 +233,13 @@ export interface PlanningContext {
   readonly rowSourceOverrides?: RowSourceOverrides;
 
   /**
+   * The materialized view ({@link rowSourceOverrideKey}) whose FROM references plan as its stored
+   * rows even while it is stale or behind its sources. Set only for a statement carrying
+   * `Statement._storedRowsOf`, and inherited the same way as {@link rowSourceOverrides}.
+   */
+  readonly storedRowsOf?: string;
+
+  /**
    * Optional schema search path for resolving unqualified table names.
    * Overrides the database-level default search path when present.
    * Comes from the WITH SCHEMA clause on statements.

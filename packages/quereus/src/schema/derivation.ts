@@ -6,6 +6,24 @@ import type { TableSchema } from './table.js';
 import { splitBaseKey } from '../util/qualified-name.js';
 
 /**
+ * Set while a host has said that a materialized view's stored rows are missing source changes the
+ * engine never saw (`Database.markMaterializedViewBehind`). Runtime state, never serialized.
+ */
+export interface BehindMark {
+	/**
+	 * Present while the view is behind: the number of the call that last marked it, unique per
+	 * database and increasing. A re-derivation reads it before it starts and ends the state only
+	 * if it is unchanged, so a mark that arrives after the source was read is kept.
+	 */
+	mark?: number;
+	/**
+	 * The transaction (`TransactionManager.openTransactionId`) whose re-derivation last ended the
+	 * state. Until that transaction commits, the view's committed rows are still the old ones.
+	 */
+	endedInTransaction?: number;
+}
+
+/**
  * The optional maintenance contract attached to a {@link TableSchema}: a table
  * carrying a derivation is a **maintained table** — what `create materialized
  * view` produces. One `TableSchema`, one catalog name, one physical incarnation;
@@ -18,7 +36,7 @@ import { splitBaseKey } from '../util/qualified-name.js';
  * `create materialized view` DDL is rendered on demand from the unified record
  * (`generateMaintainedTableDDL`). The derivation object is shared by reference
  * across catalog swaps of the owning table (tag updates, index appends), so its
- * runtime state (`stale`, `sourceScope`, `bodyFunctions`) survives those swaps.
+ * runtime state (`stale`, `behind`, `sourceScope`, `bodyFunctions`) survives those swaps.
  */
 export interface TableDerivation {
 	/** The parsed body AST — any relation-producing QueryExpr (SELECT / VALUES / compound). */
@@ -78,6 +96,13 @@ export interface TableDerivation {
 	 */
 	stale?: boolean;
 	/**
+	 * Whether a host has marked the table behind its sources. Independent of `stale`, which the
+	 * engine sets for a change of source *shape*; a table may be both. A derivation that replaces
+	 * another on the same table keeps the same object, so a mark that arrives while either is
+	 * being installed is not lost.
+	 */
+	readonly behind: BehindMark;
+	/**
 	 * Cached source-union change-scope, computed at registration
 	 * (`MaterializedViewManager.registerMaterializedView`). A `select` from this
 	 * table substitutes this scope so a `Database.watch` fires on a *source*
@@ -113,6 +138,18 @@ export type MaintainedTableSchema = TableSchema & { derivation: TableDerivation 
 /** Narrowing guard: true iff `table` is a maintained table (carries a derivation). */
 export function isMaintainedTable(table: TableSchema | undefined): table is MaintainedTableSchema {
 	return table?.derivation !== undefined;
+}
+
+/** True while a host's mark says the table's stored rows are missing source changes: it reads
+ *  through its body and is not maintained. */
+export function isBehindSources(derivation: TableDerivation): boolean {
+	return derivation.behind.mark !== undefined;
+}
+
+/** True when the stored rows may differ from what the body yields now — stale, behind, or both —
+ *  so nothing may answer a query over the sources from them. */
+export function storedRowsMayDiffer(derivation: TableDerivation): boolean {
+	return derivation.stale === true || isBehindSources(derivation);
 }
 
 /** Splits a {@link TableDerivation.sourceTables} / `sourceViews` entry into its schema and
