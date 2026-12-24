@@ -69,8 +69,9 @@ function compileLike(pattern: string): PatternMatcher {
 	const regexPattern = escapedPattern.replace(/%/g, '.*').replace(/_/g, '.');
 
 	try {
-		// 'u' flag: match by Unicode code point so `_` matches one code point (incl. non-BMP)
-		const regex = new RegExp(`^${regexPattern}$`, 'u');
+		// 'u' flag: match by Unicode code point so `_` matches one code point (incl. non-BMP).
+		// 's' flag: without it `.` skips line terminators, so `%` and `_` would not cross a line break.
+		const regex = new RegExp(`^${regexPattern}$`, 'su');
 		return (text: string): boolean => regex.test(text);
 	} catch (e) {
 		errorLog('Invalid LIKE pattern converted to regex: ^%s$, %O', regexPattern, e);
@@ -123,7 +124,8 @@ function compileGlob(pattern: string): PatternMatcher {
 
 	try {
 		// 'u' flag: code-point ranges like `[😀-😎]` and `?`/`.` matching by code point.
-		const compiled = new RegExp(`^${regex}$`, 'u');
+		// 's' flag: without it `.` skips line terminators, so `*` and `?` would not cross a line break.
+		const compiled = new RegExp(`^${regex}$`, 'su');
 		return (text: string): boolean => compiled.test(text);
 	} catch (e) {
 		errorLog('Invalid GLOB pattern compiled to regex: ^%s$, %O', regex, e);

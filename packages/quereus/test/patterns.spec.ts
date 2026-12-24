@@ -8,7 +8,7 @@ import {
 import { Database } from '../src/index.js';
 
 describe('pattern matching (util/patterns)', () => {
-	// --- Semantics unchanged: LIKE ---
+	// --- LIKE semantics ---
 	describe('simpleLike semantics', () => {
 		const cases: Array<[string, string, boolean]> = [
 			['a%', 'apple', true],
@@ -22,6 +22,11 @@ describe('pattern matching (util/patterns)', () => {
 			['', '', true],
 			['', 'a', false],
 			['12%', '1234', true],
+			['%b%', 'a\nb', true],        // wildcards cross line breaks
+			['a_b', 'a\nb', true],
+			['a__b', 'a\r\nb', true],     // CRLF is two characters
+			['a_b', 'a\u2028b', true],
+			['a', 'a\n', false],          // anchored to the whole text, not a line
 		];
 		for (const [pattern, text, expected] of cases) {
 			it(`like(${JSON.stringify(pattern)}, ${JSON.stringify(text)}) === ${expected}`, () => {
@@ -30,7 +35,7 @@ describe('pattern matching (util/patterns)', () => {
 		}
 	});
 
-	// --- Semantics unchanged: GLOB ---
+	// --- GLOB semantics ---
 	describe('simpleGlob semantics', () => {
 		const cases: Array<[string, string, boolean]> = [
 			['ABC*', 'abcdef', false],    // case-sensitive
@@ -42,6 +47,10 @@ describe('pattern matching (util/patterns)', () => {
 			['[a-c]', 'd', false],
 			['[^abc]', 'd', true],
 			['[^abc]', 'a', false],
+			['*b*', 'a\nb', true],        // wildcards cross line breaks
+			['a?b', 'a\nb', true],
+			['a??b', 'a\r\nb', true],     // CRLF is two characters
+			['a?b', 'a\u2028b', true],
 		];
 		for (const [pattern, text, expected] of cases) {
 			it(`glob(${JSON.stringify(pattern)}, ${JSON.stringify(text)}) === ${expected}`, () => {
