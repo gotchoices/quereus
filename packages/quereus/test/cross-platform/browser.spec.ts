@@ -5,10 +5,15 @@
  * Approach: temporarily remove Node.js globals (process, Buffer, __dirname, etc.)
  * from globalThis, run core CRUD operations, then restore them. This simulates
  * a browser environment and catches accidental Node.js API usage in the hot path.
+ *
+ * The globals must be back before Mocha regains control, so they are stubbed inside
+ * the test body and never in hooks. Mocha reports a test before it runs `afterEach`,
+ * and some reporters (`dot`) write through the global `process`: with it still missing
+ * the reporter throws, the run stops there, and node exits 0 with no summary.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, it, beforeEach, afterEach } from 'mocha';
+import { describe, it } from 'mocha';
 import { expect } from 'chai';
 import { Database } from '../../src/index.js';
 
@@ -57,28 +62,51 @@ async function collectRows(db: Database, sql: string): Promise<Record<string, un
 	return rows;
 }
 
-describe('Browser Environment Smoke Test', () => {
-	let db: Database;
-	let saved: Map<string, unknown>;
-
-	beforeEach(() => {
-		saved = stubNodeGlobals();
-		db = new Database();
+/** Rejects if `work` has not settled within `ms`; 0 means no limit, as in Mocha. */
+async function withDeadline(work: Promise<void>, ms: number): Promise<void> {
+	if (ms === 0) return work;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<never>((_resolve, reject) => {
+		timer = setTimeout(() => reject(new Error(`Timeout of ${ms}ms exceeded`)), ms);
 	});
+	try {
+		await Promise.race([work, deadline]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
-	afterEach(async () => {
+async function runWithDatabase(body: (db: Database) => void | Promise<void>): Promise<void> {
+	const db = new Database();
+	try {
+		await body(db);
+	} finally {
+		await db.close();
+	}
+}
+
+/** Declares a test whose whole database lifetime runs without the Node.js globals. */
+function itInBrowser(title: string, body: (db: Database) => void | Promise<void>): void {
+	it(title, async function () {
+		// Mocha's own timer would report the failure while the globals are still missing.
+		const timeoutMs = this.timeout();
+		this.timeout(0);
+
+		const saved = stubNodeGlobals();
 		try {
-			await db.close();
+			await withDeadline(runWithDatabase(body), timeoutMs);
 		} finally {
 			restoreNodeGlobals(saved);
 		}
 	});
+}
 
-	it('should create a database instance', () => {
+describe('Browser Environment Smoke Test', () => {
+	itInBrowser('should create a database instance', db => {
 		void expect(db).to.be.instanceOf(Database);
 	});
 
-	it('should create a table and verify via schema()', async () => {
+	itInBrowser('should create a table and verify via schema()', async db => {
 		await db.exec('create table t (id integer primary key, name text, value real)');
 
 		const rows = await collectRows(db, "select name from schema() where type = 'table' and name = 't'");
@@ -86,7 +114,7 @@ describe('Browser Environment Smoke Test', () => {
 		void expect(rows[0].name).to.equal('t');
 	});
 
-	it('should insert and select rows', async () => {
+	itInBrowser('should insert and select rows', async db => {
 		await db.exec('create table items (id integer primary key, label text)');
 		await db.exec("insert into items values (1, 'alpha'), (2, 'beta'), (3, 'gamma')");
 
@@ -96,7 +124,7 @@ describe('Browser Environment Smoke Test', () => {
 		void expect(rows[2]).to.deep.include({ id: 3, label: 'gamma' });
 	});
 
-	it('should update rows', async () => {
+	itInBrowser('should update rows', async db => {
 		await db.exec('create table data (k text primary key, v integer)');
 		await db.exec("insert into data values ('x', 10), ('y', 20)");
 		await db.exec("update data set v = 99 where k = 'x'");
@@ -106,7 +134,7 @@ describe('Browser Environment Smoke Test', () => {
 		void expect(rows[0].v).to.equal(99);
 	});
 
-	it('should delete rows', async () => {
+	itInBrowser('should delete rows', async db => {
 		await db.exec('create table tmp (id integer primary key)');
 		await db.exec('insert into tmp values (1), (2), (3)');
 		await db.exec('delete from tmp where id = 2');
@@ -116,7 +144,7 @@ describe('Browser Environment Smoke Test', () => {
 		void expect(rows.map(r => r.id)).to.deep.equal([1, 3]);
 	});
 
-	it('should handle aggregation queries', async () => {
+	itInBrowser('should handle aggregation queries', async db => {
 		await db.exec('create table nums (val integer)');
 		await db.exec('insert into nums values (10), (20), (30)');
 
@@ -126,7 +154,7 @@ describe('Browser Environment Smoke Test', () => {
 		void expect(rows[0].cnt).to.equal(3);
 	});
 
-	it('should handle joins', async () => {
+	itInBrowser('should handle joins', async db => {
 		await db.exec('create table users (id integer primary key, name text)');
 		await db.exec('create table orders (id integer primary key, user_id integer, item text)');
 		await db.exec("insert into users values (1, 'Alice'), (2, 'Bob')");
@@ -142,7 +170,7 @@ describe('Browser Environment Smoke Test', () => {
 		void expect(rows[2]).to.deep.include({ name: 'Bob', item: 'Gizmo' });
 	});
 
-	it('should handle subqueries', async () => {
+	itInBrowser('should handle subqueries', async db => {
 		await db.exec('create table scores (player text, points integer)');
 		await db.exec(
 			"insert into scores values ('a', 100), ('b', 200), ('a', 150), ('b', 300)",
