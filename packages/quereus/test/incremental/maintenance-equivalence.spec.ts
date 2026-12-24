@@ -1825,10 +1825,10 @@ async function readGroundTruth(db: Database, sql: string): Promise<string[]> {
  *  full-rebuild chain drives it to round 2+, exercising the multi-round worklist convergence
  *  (and the `assertFlushRounds` bound) that single-round drains never reach. */
 function instrumentFlushRounds(db: Database): { max: () => number } {
-	const mgr = (db as unknown as ManagerHandle).materializedViewManager as unknown as { assertFlushRounds: (n: number) => void };
+	const mgr = (db as unknown as ManagerHandle).materializedViewManager as unknown as { assertFlushRounds: (n: number, maxRounds: number) => void };
 	let max = 0;
 	const orig = mgr.assertFlushRounds;
-	mgr.assertFlushRounds = function (this: unknown, n: number) { if (n > max) max = n; return orig.call(this, n); };
+	mgr.assertFlushRounds = function (this: unknown, n: number, maxRounds: number) { if (n > max) max = n; return orig.call(this, n, maxRounds); };
 	return { max: () => max };
 }
 

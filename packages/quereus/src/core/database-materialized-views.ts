@@ -1233,9 +1233,12 @@ export class MaterializedViewManager {
 		residualBatch: ResidualKeyBatch,
 		cache?: BackingConnectionCache,
 	): Promise<void> {
+		// Counted before the first round: a mark arriving during the drain releases plans whose
+		// keys are already queued, and those rounds still have to run out.
+		const maxRounds = this.rowTime.size + 1;
 		let round = 0;
 		while (deferred.size > 0 || residualBatch.size > 0) {
-			this.assertFlushRounds(++round);
+			this.assertFlushRounds(++round, maxRounds);
 			const residuals = [...residualBatch.entries()];
 			residualBatch.clear();
 			const rebuilds = [...deferred];
@@ -1315,14 +1318,14 @@ export class MaterializedViewManager {
 	/**
 	 * Round backstop for {@link flushDeferredMaintenance}. The full-rebuild sub-DAG is acyclic,
 	 * so the drain converges in at most one round per chain level — bounded by the row-time
-	 * MV count. A round count beyond that (`+1` slack for an initial dirty set already
-	 * spanning multiple levels) signals a structural impossibility (a cycle) — fail loud
-	 * rather than spin. This should never fire.
+	 * MV count at the start of the drain. A round count beyond that (`+1` slack for an
+	 * initial dirty set already spanning multiple levels) signals a structural impossibility
+	 * (a cycle) — fail loud rather than spin. This should never fire.
 	 */
-	private assertFlushRounds(round: number): void {
-		if (round > this.rowTime.size + 1) {
+	private assertFlushRounds(round: number, maxRounds: number): void {
+		if (round > maxRounds) {
 			throw new QuereusError(
-				`materialized-view deferred-rebuild flush exceeded maximum rounds (${this.rowTime.size + 1}) — `
+				`materialized-view deferred-rebuild flush exceeded maximum rounds (${maxRounds}) — `
 					+ `a row-time dependency cycle should be structurally impossible`,
 				StatusCode.INTERNAL,
 			);

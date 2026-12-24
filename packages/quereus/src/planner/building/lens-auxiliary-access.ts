@@ -21,6 +21,8 @@ import type { ScalarType } from '../../common/datatype.js';
 import type { LensSlot } from '../../schema/lens.js';
 import type { MappingAdvertisement } from '../../vtab/mapping-advertisement.js';
 import { LensAuxiliaryAccessNode, type AuxAccessColumn, type AuxJoinPair, type RoutableAuxiliary } from '../nodes/lens-auxiliary-access-node.js';
+import type { RetrieveNode } from '../nodes/retrieve-node.js';
+import { storedRowsMayDiffer } from '../../schema/derivation.js';
 import { buildTableReference } from './table.js';
 import { createLogger } from '../../common/logger.js';
 
@@ -91,7 +93,7 @@ function buildRoutable(
 	if (!auxKeyBasisCols || auxKeyBasisCols.length !== pkColumns.length) return undefined;
 
 	// Build the scan over the auxiliary's backing member relation.
-	let auxScan: RelationalPlanNode;
+	let auxScan: RetrieveNode;
 	try {
 		const from: AST.TableSource = {
 			type: 'table',
@@ -102,6 +104,10 @@ function buildRoutable(
 		log('auxiliary %s scan build failed: %O', advertisement.id, e);
 		return undefined;
 	}
+	// An auxiliary that is a materialized view not known to equal its body would drop or add rows
+	// (D5). Checked after the build, which records the dependency that re-plans once it is current.
+	const auxDerivation = auxScan.tableRef.tableSchema.derivation;
+	if (auxDerivation && storedRowsMayDiffer(auxDerivation)) return undefined;
 
 	// Pair the logical PK to the auxiliary key positionally (D4).
 	const joinPairs: AuxJoinPair[] = [];

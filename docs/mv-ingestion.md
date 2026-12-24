@@ -84,7 +84,7 @@ markMaterializedViewBehind(schemaName: string, name: string): Array<{ schemaName
 While a view is **behind**:
 
 - a query that names it computes its body over the sources, as for a plain view;
-- the optimizer never substitutes its stored rows for its body or a rollup, and no `UNIQUE` is enforced through it;
+- the optimizer never substitutes its stored rows for its body or a rollup, nor routes a lens predicate through it, and no `UNIQUE` is enforced through it;
 - source writes are not maintained into it, and `isMaintenanceLive` returns false;
 - `refresh materialized view` and [`refreshAllMaterializedViews`](#converging-all-materialized-views) rebuild it and end the state.
 

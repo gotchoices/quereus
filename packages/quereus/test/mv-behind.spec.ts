@@ -6,6 +6,7 @@ import type { SqlValue } from '../src/common/types.js';
 import { collectTableReferences } from '../src/planner/analysis/relation-key.js';
 import { isBehindSources } from '../src/schema/derivation.js';
 import { installCommitStall, settleMacrotasks } from '../src/vtab/test-support/commit-stall.js';
+import { NdTreeModule, ndTreeAdvertisement, registerNdTreeFixture } from './vtab/test-nd-tree-module.js';
 
 /**
  * `Database.markMaterializedViewBehind` — a host says a materialized view's stored rows are missing
@@ -237,6 +238,50 @@ describe('Database.markMaterializedViewBehind', () => {
 			seen.push(row.id as SqlValue);
 		}
 		expect(seen).to.deep.equal([1, 2, 3]);
+	});
+
+	it('a mark set while a write is being maintained lets the write finish', async () => {
+		let mark = false;
+		db.createScalarFunction('seen', { numArgs: 1, deterministic: true }, (v: SqlValue) => {
+			if (mark) for (const name of ['totals', 'copy', 'a', 'c']) db.markMaterializedViewBehind('main', name);
+			mark = false;
+			return v;
+		});
+		// Each is rebuilt whole at the end of the statement, `b` in a round after `a`.
+		await db.exec(`
+			create materialized view a as select id, row_number() over (order by v) as rn from t;
+			create materialized view b as select id, row_number() over (order by rn) as rn from a;
+			create materialized view c as select id, row_number() over (order by seen(v)) as rn from t;
+		`);
+		mark = true;
+		await db.exec('insert into t values (4, 2, 1, 1)');
+		expect(mark, 'the hook ran').to.equal(false);
+		expect(await readAll('select id from b order by rn')).to.deep.equal([{ id: 4 }, { id: 3 }, { id: 1 }, { id: 2 }]);
+	});
+
+	it('a lens does not route a predicate through an auxiliary view that is behind', async () => {
+		const module = new NdTreeModule();
+		module.ads = [ndTreeAdvertisement()];
+		db.registerModule('ndtree', module);
+		registerNdTreeFixture(db);
+		await db.exec(`
+			create table Spatial (id integer primary key, coord integer not null) using ndtree;
+			insert into Spatial values (1, 100), (2, 200);
+			create materialized view Spatial_nd as select id, coord from Spatial;
+			declare logical schema x { table Spatial { id integer primary key, coord integer not null } }
+			apply schema x;
+		`);
+		const stmt = db.prepare('select id from x.Spatial where nd_contains(coord, 100) order by id');
+		expect(await readAll(stmt)).to.deep.equal([{ id: 1 }]);
+		expect(tablesRead(stmt)).to.include('Spatial_nd');
+
+		await foreignInsert('Spatial', [3, 100]);
+		db.markMaterializedViewBehind('main', 'Spatial_nd');
+		expect(await readAll(stmt)).to.deep.equal([{ id: 1 }, { id: 3 }]);
+		await db.exec('refresh materialized view Spatial_nd');
+		expect(await readAll(stmt)).to.deep.equal([{ id: 1 }, { id: 3 }]);
+		expect(tablesRead(stmt), 'routed again').to.include('Spatial_nd');
+		await stmt.finalize();
 	});
 
 	it('a refresh whose rows break the view\'s own CHECK or foreign key fails and leaves it behind', async () => {

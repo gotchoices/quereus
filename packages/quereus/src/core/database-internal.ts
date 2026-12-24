@@ -207,6 +207,9 @@ export interface DatabaseInternal {
 	 * PK(s) (excluding `newSourcePk`, the row being written). Reads-own-writes through
 	 * the backing table's coordinated connection; the caller validates each candidate
 	 * against its live source row and applies IGNORE/ABORT/REPLACE.
+	 *
+	 * Await nothing between {@link _findRowTimeCoveringStructure} and this call: a host can mark
+	 * `mv` behind its sources at any await, and this answers "no conflict" for a view with no plan.
 	 */
 	_lookupCoveringConflicts(
 		mv: MaintainedTableSchema,

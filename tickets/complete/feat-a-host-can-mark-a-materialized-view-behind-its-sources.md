@@ -1,5 +1,4 @@
 description: A storage plugin whose tables change on other machines now has a public way to say that a materialized view is behind its source tables, so that queries compute the answer from the sources until the view is refreshed.
-prereq: prepared-query-follows-a-view-the-optimizer-chose
 architecture: docs/mv-ingestion.md
 files:
   - packages/quereus/src/schema/derivation.ts                                     # BehindMark, isBehindSources, storedRowsMayDiffer
@@ -17,6 +16,7 @@ files:
   - packages/quereus/src/schema/constraint-builder.ts
   - packages/quereus/src/runtime/emit/materialized-view.ts                        # refreshMaintainedTable
   - packages/quereus/src/runtime/emit/materialized-view-helpers.ts                # attachMaintainedDerivation, concludeBehindMark, assertDetachKeepsNotNullTrue
+  - packages/quereus/src/planner/building/lens-auxiliary-access.ts                # review: an auxiliary view that is stale or behind is not routed through
   - packages/quereus/test/mv-behind.spec.ts
   - docs/mv-ingestion.md
   - docs/mv-schema-change.md
@@ -27,6 +27,7 @@ files:
   - docs/mv-constraints.md
   - docs/mv-backing-host.md
   - docs/usage.md
+  - docs/lens-default-mapper.md
 difficulty: hard
 ----
 # A host can mark a materialized view behind its sources
@@ -71,15 +72,30 @@ Requested by Optimystic (its GitHub #58), whose tables are also written by other
 | a watch on the view survives… | the mark fires nothing; `notifyExternalChange` on the source fires it |
 | refuses a name that is not a materialized view | both messages |
 
-All pass: the test script of every package (the `quereus` suite was run as four parallel shards rather than through `yarn test`), `yarn test:scripts`, `yarn typecheck`, the `quereus` lint, `yarn build` and `yarn docs:check`. After that `yarn build` the only source change was a comment, compiled with `tsc -b`.
+Review added two tests to that file: a mark set while a write is being maintained, and a lens predicate over an auxiliary view that is behind.
 
-## Known gaps and places to look
+## Known limits
 
-- **Checked by reading only:** a mark during a multi-row source write; UNIQUE enforced through a view (no await between finding the view and the lookup, in the memory and the store module; a comment records it in the memory module); repeated marks sending no second event; detach while behind; a view with a coarsened key.
-- **Tried by hand, no test:** `update` and `delete … returning` through a view that is behind, a rename while behind, and a refresh plus rename in one rolled-back transaction.
-- **`yarn test:store` was not run in full.** Of the logic tests, those with "materialized" or "maintained" in their name were run against the store module (18 pass). `mv-behind.spec.ts` uses the memory module only.
-- **The store still trusts a view that was behind when the database closed.** `store-reopen-refills-a-view-marked-behind`, already in `implement/`, covers it.
-- **`committed.<view>` reads the stored rows** even while the view is behind. Documented, not changed.
-- **A view still being created cannot be marked**, because it is not in the catalog until its rows are written. Documented as the host's job.
-- **An undone attach** still leaves a derivation that is live over the old rows when the view was not behind before. That is the open ticket `bug-undone-attach-leaves-derivation-live-over-old-rows`; the undo added here covers only the behind mark.
-- Found on the way and filed: `tickets/fix/bug-qualified-star-over-an-unaliased-view-fails.md`.
+- `committed.<view>` reads the stored rows even while the view is behind. Documented in `docs/mv-ingestion.md`.
+- A view still being created cannot be marked. Documented there as the host's job.
+- The store still trusts a view that was behind when the database closed: `store-reopen-refills-a-view-marked-behind`, in `implement/`.
+- An undone attach leaves a derivation live over old rows when the view was not behind before: `bug-undone-attach-leaves-derivation-live-over-old-rows`.
+
+## Review findings
+
+**Fixed in this pass**
+
+- **A mark could fail an unrelated write.** `flushDeferredMaintenance` compared its round count with the number of plans registered *at that moment*. A mark releases plans, so when a callback marked every view during the end-of-statement rebuild while a dependent view was still queued, the user's `insert` failed with an internal "dependency cycle" error. The limit is now taken when the flush starts. Reproduced first; the new test fails without the fix.
+- **A lens query could still read the old rows.** The lens read path that routes a predicate through an advertised auxiliary structure builds its scan directly, without the behind check in `select.ts`. With a materialized view as the auxiliary, the query lost the foreign row after the mark. `lens-auxiliary-access.ts` now declines an auxiliary that is stale or behind, and the query is routed again after a refresh. Reproduced first; new test. The stale half uses the same check and has no test of its own. `docs/lens-default-mapper.md` and `docs/mv-ingestion.md` say so.
+- **The no-await rule for `UNIQUE` through a view** was recorded only at the memory module's call. It is now also on `DatabaseInternal._lookupCoveringConflicts`, the contract every module calls through.
+
+**Checked, nothing found**
+
+- *By running, not kept as tests:* `rollback to savepoint` over a refresh of two stacked views; refresh with `foreign_keys` off (the view stays maintained); a foreign key, an assertion, a plain view and a subquery over a view that is behind; an update written through it; `UNIQUE` on the source while its covering view is behind.
+- *By reading:* order of undo actions against the end of the transaction (no point where an old row set is unmarked); attach and refresh failure paths; every listener of schema-change events, including the store and memory modules, for the new event; the other places that build a table scan directly (write targets and the rewrite rule, which has its own check); the store's `UNIQUE` lookup, which awaits nothing between finding the view and using it.
+- *Tests:* each existing test covers a separate behaviour; none cut.
+- *Docs:* the changed sections match the code.
+
+**New tickets:** none. The two defects were single sites and are fixed. **Tripwires:** none; nothing found was conditional on a later change.
+
+**Validation:** all pass: the `quereus` suite (11,500 tests), every other package's test script, `yarn test:scripts`, the `quereus` lint, `yarn typecheck`, `yarn docs:check`. `yarn build` ran on the final source. Against the store module only the 18 logic files named "materialized" or "maintained" were run, not the full `yarn test:store`; `mv-behind.spec.ts` uses the memory module only.
