@@ -298,8 +298,8 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * record of which materialized views have **logically** fallen out of date
  * (`derivation.stale` — row-time maintenance detached mid-session by a
  * body-relevant source schema change, so later source writes never reached the
- * backing — or a host's `Database.markMaterializedViewBehind`). Modeled on {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker,
- * it is **persistent current-truth, not single-use**: `StoreModule` overwrites it
+ * backing — or a host's `Database.markMaterializedViewBehind`, or a failed import at the
+ * last rehydrate). Modeled on {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker, it is **persistent current-truth, not single-use**: `StoreModule` overwrites it
  * (a `sync: true` point-write) whenever the stale set changes during a session and
  * at clean close, `rehydrateCatalog` only **reads** it (never deletes it), and a
  * crash leaves the last synced value intact.

@@ -1082,6 +1082,31 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			});
 		}
 
+		it('an MV one session could not import refills in the next, even if that session crashed', async () => {
+			const registerTwice = (db: Database): void =>
+				db.createScalarFunction('twice', { numArgs: 1, deterministic: true }, v => Number(v) * 2);
+			const { db, mod } = open();
+			registerTwice(db);
+			await db.exec('create table src (id integer primary key, v integer) using store');
+			await db.exec('insert into src values (1, 10)');
+			await db.exec('create materialized view mv using store as select id, v from src where twice(v) > 0');
+			await mod.closeAll();
+
+			const { db: db2, result: failed } = await reopen(); // `twice` is not registered
+			expect(failed.errors).to.have.lengthOf(1);
+			// Checked before any further await: the name is durable once rehydrate returns.
+			expect(await durableStaleValue()).to.equal('["main.mv"]');
+			await db2.exec('insert into src values (2, 20)'); // nothing maintains mv
+
+			const { db: db3, mod: mod3 } = open();
+			registerTwice(db3);
+			expect((await mod3.rehydrateCatalog(db3)).errors).to.have.lengthOf(0);
+			expect(await rows(db3, 'select id, v from mv order by id'))
+				.to.deep.equal([{ id: 1, v: 10 }, { id: 2, v: 20 }]);
+			await mod3.whenCatalogPersisted();
+			expect(await durableStaleValue(), 'imported again').to.equal('[]');
+		});
+
 		it('an MV marked behind and then refreshed adopts', async () => {
 			const { db, mod } = open();
 			await db.exec('create table src (id integer primary key, v integer) using store');

@@ -40,6 +40,13 @@ export interface RehydrationError {
 
 export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	/**
+	 * Qualified lowercased names of the materialized views the last rehydrate could not import.
+	 * Their rows are kept as a plain table that nothing maintains, so {@link computeStaleMvSet}
+	 * names them: a later session that can import one must refill it, not adopt it.
+	 */
+	private unimportedMvs: readonly string[] = [];
+
+	/**
 	 * Returns the connected StoreTable for `schemaName.tableName`, lazily
 	 * reconnecting from the engine's schema registry when absent.
 	 *
@@ -261,6 +268,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			}
 			pending = failed.map(f => f.entry);
 		}
+		this.unimportedMvs = pending.map(entry => entry.name);
 
 		// Refresh each connected StoreTable from the now-current registry. During
 		// import, `importTable` connects a StoreTable holding the table-only schema,
@@ -326,15 +334,18 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		}
 
 		// Recompute the durable stale-MV set from the now-current flags and compare-write
-		// it: refilled MVs are current, adopted MVs were never in the set, so the on-disk
+		// it: refilled MVs are current, adopted MVs were never in the set, and MVs that
+		// failed to import are named (see `unimportedMvs`), so the on-disk
 		// entry (which a crash may have left naming an MV this rehydrate just refilled)
 		// now reflects post-rehydrate truth — preventing a wasteful re-refill at the next
 		// open. Phase 3's `importCatalog` is silent (no schema-change events fire), so the
 		// listener never ran this rehydration; this explicit tail write establishes the
 		// session baseline (`lastPersistedStaleMvs`). It rides `persistQueue`, drained by
-		// the next `closeAll`/`whenCatalogPersisted`. (An optimization, not soundness: a
-		// crash before it lands leaves a stale-set that only over-names → a sound refill.)
+		// the next `closeAll`/`whenCatalogPersisted`. A crash before it lands leaves a
+		// stale-set that only over-names (a sound refill), except for an MV that failed to
+		// import: its name must be durable before this session can write to its sources.
 		this.persistStaleMvSetIfChanged();
+		if (this.unimportedMvs.length > 0) await this.persistQueue;
 
 		return result;
 	}
@@ -553,7 +564,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * a source, or a cascade backing-invalidation) — or a host's
 	 * `Database.markMaterializedViewBehind`. The single source of truth for both the
 	 * clean-shutdown marker payload and the durable stale-MV set. Neither state is itself
-	 * persisted: a named MV refills on reopen, which makes it current.
+	 * persisted: a named MV refills on reopen, which makes it current. Also names each MV
+	 * the last rehydrate failed to import, until something maintains a table of that name.
 	 *
 	 * No subscribed db ⇒ the empty set. Since `StoreModule.onRegister` subscribes at
 	 * `Database.registerModule`, that now means a module never registered on any
@@ -563,11 +575,14 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * backing), so withholding trust from them is a no-op.
 	 */
 	protected computeStaleMvSet(): string[] {
-		return this.subscribedDb
-			? this.subscribedDb.schemaManager.getAllMaintainedTables()
-				.filter(mv => storedRowsMayDiffer(mv.derivation))
-				.map(mv => `${mv.schemaName}.${mv.name}`.toLowerCase())
-			: [];
+		if (!this.subscribedDb) return [];
+		const maintained = this.subscribedDb.schemaManager.getAllMaintainedTables()
+			.map(mv => ({ name: `${mv.schemaName}.${mv.name}`.toLowerCase(), derivation: mv.derivation }));
+		const maintainedNames = new Set(maintained.map(mv => mv.name));
+		return [
+			...maintained.filter(mv => storedRowsMayDiffer(mv.derivation)).map(mv => mv.name),
+			...this.unimportedMvs.filter(name => !maintainedNames.has(name)),
+		];
 	}
 
 	/**
