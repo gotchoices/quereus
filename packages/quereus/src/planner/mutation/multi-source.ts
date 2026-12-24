@@ -10,7 +10,7 @@ import type { SqlValue } from '../../common/types.js';
 import { sqlValueIdentical } from '../../util/comparison.js';
 import { TableReferenceNode, ColumnReferenceNode } from '../nodes/reference.js';
 import { InternalRecursiveCTERefNode } from '../nodes/internal-recursive-cte-ref-node.js';
-import { analyzeBodyLineage } from './backward-body.js';
+import { analyzeBodyLineage, bodyThenStatementScope } from './backward-body.js';
 import { buildExpression } from '../building/expression.js';
 import { columnSchemaToScalarType } from '../type-utils.js';
 import { JoinNode, type ExistenceColumnSpec } from '../nodes/join-node.js';
@@ -287,11 +287,11 @@ export interface JoinViewAnalysis {
 	 */
 	readonly joinNode: JoinNode;
 	/**
-	 * The join's combined column scope (`ctx.outputScopes.get(joinNode)`), which
-	 * resolves both alias-qualified (`j1.id`) and unqualified base columns — the
-	 * exact scope `buildSelectStmt` used when planning the body. Reused to build the
-	 * identifying predicate / PK projections / RETURNING columns as `ScalarPlanNode`s
-	 * over {@link joinNode}, so resolution is byte-identical to the retired re-plan.
+	 * The join's combined column scope, which resolves both alias-qualified (`j1.id`)
+	 * and unqualified base columns as the body itself did, backed by the writing
+	 * statement's scope for its bound parameters (`bodyThenStatementScope`). Used to
+	 * build the identifying predicate / PK projections / RETURNING columns as
+	 * `ScalarPlanNode`s over {@link joinNode}.
 	 */
 	readonly joinScope: Scope;
 }
@@ -1180,16 +1180,15 @@ export function analyzeJoinView(ctx: PlanningContext, view: MutableViewLike): Jo
 	// top.
 	const { root, tableRefsById, viewColToBaseRef, columns } = analyzeBodyLineage(ctx, view);
 
-	// The raw JoinNode + its combined column scope, captured from the SINGLE plan of
+	// The raw JoinNode + the scope to resolve over it, captured from the SINGLE plan of
 	// the body above. The identity capture and RETURNING re-query build their
 	// identifying / projection plan nodes directly on top of these (no AST re-plan of
 	// the join body for row identification — § Round-Trip Laws and the Derived
-	// Backward Walk). `joinScope` is the exact scope `buildSelectStmt` resolved the
-	// body's own predicate/projections against (set into `ctx.outputScopes` during
-	// `buildJoin`), so reusing it makes base-term resolution byte-identical to the
-	// retired re-plan.
+	// Backward Walk). `joinScope` tries the column scope `buildJoin` registered for the
+	// join first, so base terms resolve exactly as they did in the body; the writing
+	// statement's scope behind it supplies the bound parameters.
 	const joinNode = findJoinNode(view, root);
-	const joinScope = ctx.outputScopes.get(joinNode);
+	const joinScope = bodyThenStatementScope(ctx, joinNode);
 	if (!joinScope) {
 		raiseMutationDiagnostic({
 			reason: 'no-base-lineage',

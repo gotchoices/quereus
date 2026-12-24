@@ -152,7 +152,7 @@ export interface DecompShape {
 	readonly memberByTableId: ReadonlyMap<number, DecompositionMember>;
 	/**
 	 * The planned get body's relational source (the `anchor ⋈ members` join for a columnar
-	 * body) + its combined column scope — the source/scope {@link buildDecompositionKeyCapture}
+	 * body) + the scope to resolve over it — the source/scope {@link buildDecompositionKeyCapture}
 	 * builds the single-identity value capture over, resolving the member-relationId-qualified
 	 * base columns the lowered captured values carry (the decomposition dual of
 	 * `analyzeJoinView`'s `joinNode` / `joinScope`). Threaded from the shared body lineage.

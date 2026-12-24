@@ -3717,6 +3717,19 @@ async function setupRowDerivedKey(db: Database): Promise<void> {
 }
 
 describe('lens decomposition put: UPDATE moves a row to a re-derived surrogate', () => {
+	it('moves the row when the new and old keys are bound parameters', async () => {
+		const db = new Database();
+		try {
+			await setupRowDerivedKey(db);
+			await db.exec("insert into x.RdProfile (userId, bio) values (1, 'a-bio')");
+			await db.exec('update x.RdProfile set userId = ? where userId = ?', [2, 1]);
+			expect(await rows(db, 'select rid, uid from main.RdProfile_core')).to.deep.equal([{ rid: 901, uid: 2 }]);
+			expect(await rows(db, 'select prid, bio from main.RdProfile_bio')).to.deep.equal([{ prid: 901, bio: 'a-bio' }]);
+		} finally {
+			await db.close();
+		}
+	});
+
 	it('re-derives the key and moves the row, in place when it is unchanged', async () => {
 		const db = new Database();
 		try {

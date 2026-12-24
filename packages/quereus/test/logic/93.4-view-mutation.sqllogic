@@ -4926,3 +4926,19 @@ update wcv set x = 20 where id in (with recursive r(id) as (select 2 union all s
 update wcv set x = 30 where exists (with a as (select 1 as q), c3 as (select x as z from a) select 1 from c3 where z = 2);
 select id, x, y from wc_b order by id;
 → [{"id":1,"x":5,"y":10},{"id":2,"x":-5,"y":20},{"id":3,"x":7,"y":30}]
+
+-- --- bound parameters in a write through a join view ---
+-- The affected-row capture (WHERE, and a SET value that reads the other side) and the
+-- RETURNING projection are built over the planned join body, whose own scope holds only
+-- columns; a parameter there used to fail "? isn't a parameter".
+create table jp_a (id integer primary key, x text);
+create table jp_b (aid integer primary key, y text);
+insert into jp_a values (1, 'a1'), (2, 'a2');
+insert into jp_b values (1, 'b1'), (2, 'b2');
+create view jpv as select a.id as id, a.x as x, b.y as y from jp_a a join jp_b b on b.aid = a.id;
+
+-- params: ["-set", "new", 2, "-ret"]
+update jpv set x = y || ?, y = ? where id = ? returning id, x || ? as z;
+→ [{"id":2,"z":"b2-set-ret"}]
+select a.id, a.x, b.y from jp_a a join jp_b b on b.aid = a.id order by a.id;
+→ [{"id":1,"x":"a1","y":"b1"},{"id":2,"x":"b2-set","y":"new"}]

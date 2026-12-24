@@ -3,6 +3,7 @@ import type { PlanningContext } from '../planning-context.js';
 import { isRelationalNode, type PlanNode, type RelationalComponentRef, type RelationalPlanNode } from '../nodes/plan-node.js';
 import { TableReferenceNode } from '../nodes/reference.js';
 import type { Scope } from '../scopes/scope.js';
+import { ShadowScope } from '../scopes/shadow.js';
 import { buildSelectStmt } from '../building/select.js';
 import { resolveBaseSite } from '../analysis/update-lineage.js';
 import { raiseMutationDiagnostic } from './mutation-diagnostic.js';
@@ -96,11 +97,11 @@ export interface BodyBackwardLineage {
 	 */
 	readonly bodySource: RelationalPlanNode;
 	/**
-	 * {@link bodySource}'s combined column scope (`ctx.outputScopes.get(bodySource)`) — the
-	 * exact scope `buildSelectStmt` resolved the body's own predicate/projections against,
-	 * so a capture built over it resolves the member-relationId-qualified base columns
-	 * byte-identically. `undefined` when the source exposes no registered scope (a defensive
-	 * miss the capture builder rejects).
+	 * {@link bodySource}'s combined column scope, backed by the writing statement's scope
+	 * ({@link bodyThenStatementScope}): a capture built over it resolves the
+	 * member-relationId-qualified base columns as the body itself did, and the statement's
+	 * bound parameters besides. `undefined` when the source exposes no registered scope (a
+	 * defensive miss the capture builder rejects).
 	 */
 	readonly bodyScope: Scope | undefined;
 }
@@ -132,6 +133,19 @@ export function findBodySource(root: RelationalPlanNode, outputScopes: ReadonlyM
 	};
 	visit(root);
 	return scoped ?? root;
+}
+
+/**
+ * The scope for expressions a write builds over an already-planned body source: the
+ * source's own columns first, then the writing statement's scope. A FROM source's scope is
+ * rooted at `EmptyScope`, so on its own it cannot resolve the statement's bound parameters.
+ *
+ * `ctx` is the writing statement's context, not the body's {@link bodyPlanningContext} one.
+ * `undefined` when `source` has no registered scope.
+ */
+export function bodyThenStatementScope(ctx: PlanningContext, source: RelationalPlanNode): Scope | undefined {
+	const bodyColumns = ctx.outputScopes.get(source);
+	return bodyColumns && new ShadowScope([bodyColumns, ctx.scope]);
 }
 
 /** Collect every `TableReferenceNode` in a planned body's relational spine, indexed by plan-node id. */
@@ -228,13 +242,13 @@ export function analyzeBodyLineage(ctx: PlanningContext, view: MutableViewLike):
 		});
 	});
 
-	// The relational source the lowered base-term columns resolve against + its combined
-	// column scope, captured from the SINGLE plan above (the body is planned once). The
+	// The relational source the lowered base-term columns resolve against + the scope to
+	// resolve them in, captured from the SINGLE plan above (the body is planned once). The
 	// decomposition value capture / the EAV follow-up build their `Project(Filter(source))`
 	// over these rather than re-planning a cloned body (multi-source layers its own typed
 	// `findJoinNode` accessor on `root`; the two find the same outermost join).
 	const bodySource = findBodySource(root, ctx.outputScopes);
-	const bodyScope = ctx.outputScopes.get(bodySource);
+	const bodyScope = bodyThenStatementScope(ctx, bodySource);
 
 	return { sel, root, tableRefsById, viewColToBaseRef, columns, bodySource, bodyScope };
 }
