@@ -65,6 +65,7 @@ import { maintainedTableCheckViolationError, maintainedTableFkViolationError } f
 import { buildConstraintChecks } from '../planner/building/constraint-builder.js';
 import { buildChildSideFKChecks } from '../planner/building/foreign-key-builder.js';
 import { schemaAuthoredContext } from '../planner/building/schema-authored-context.js';
+import { recordTablesRead } from '../planner/analysis/plan-table-dependencies.js';
 import type { ConstraintCheck } from '../planner/nodes/constraint-check-node.js';
 import { PlanNode, type RowDescriptor, type ScalarPlanNode } from '../planner/nodes/plan-node.js';
 import { GlobalScope } from '../planner/scopes/global.js';
@@ -120,8 +121,9 @@ export interface DerivedRowConstraintValidator {
 	readonly foreignKeys: ReadonlyArray<ReferencingForeignKey>;
 	/**
 	 * Lowercased `schema.table` names of the **constraint-only** dependency tables
-	 * this validator's compiled checks resolve against — the FK parent(s) and any
-	 * table inside a subquery-bearing CHECK — EXCLUDING the derivation's own source
+	 * this validator's compiled checks resolve against — the FK parent(s), any
+	 * table inside a subquery-bearing CHECK, and any materialized view the optimizer
+	 * answers such a subquery from — EXCLUDING the derivation's own source
 	 * tables (handled by the source-change path) and the maintained table's own name.
 	 * The maintenance manager's schema-change subscription rebuilds the validator when
 	 * a `table_removed`/`table_modified`/`table_added` names one of these, so a
@@ -178,12 +180,14 @@ function freshPlanningContext(db: Database): PlanningContext {
  */
 function compileDerivedRowCheck(
 	db: Database,
+	dependencies: BuildTimeDependencyTracker,
 	plan: ConstraintCheck,
 	kind: 'check' | 'fk-child',
 	constraintName: string,
 	violation: () => QuereusError,
 ): CompiledDerivedRowCheck {
 	const optimized = db.optimizer.optimize(plan.expression, db) as ScalarPlanNode;
+	recordTablesRead(optimized, dependencies);
 	const scheduler = new Scheduler(emitPlanNode(optimized, new EmissionContext(db)));
 	const evaluator = async (rctx: RuntimeContext): Promise<SqlValue> => {
 		const value = await scheduler.run(rctx) as SqlValue;
@@ -273,7 +277,7 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 			const { constraint, origIndex } = declaredChecks[i];
 			const constraintName = constraint.name ?? `_check_${origIndex}`;
 			const exprHint = expressionToString(constraint.expr);
-			checks.push(compileDerivedRowCheck(db, plan, 'check', constraintName,
+			checks.push(compileDerivedRowCheck(db, ctx.schemaDependencies, plan, 'check', constraintName,
 				() => maintainedTableCheckViolationError(mv.schemaName, mv.name, constraintName, exprHint)));
 		});
 	}
@@ -293,7 +297,7 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 		if (plans.length > 0) checkedForeignKeys.push({ childTable: mv, fk });
 		for (const plan of plans) {
 			const constraintName = fk.name ?? `_fk_${mv.name}`;
-			checks.push(compileDerivedRowCheck(db, plan, 'fk-child', constraintName,
+			checks.push(compileDerivedRowCheck(db, ctx.schemaDependencies, plan, 'fk-child', constraintName,
 				() => maintainedTableFkViolationError(mv.schemaName, mv.name, constraintName,
 					fk.referencedSchema ?? mv.schemaName, fk.referencedTable)));
 		}
@@ -315,7 +319,9 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
  * The constraint-only dependency set carried on the validator (see
  * {@link DerivedRowConstraintValidator.dependencyTables}): the union of every
  * `type:'table'` dependency the builders resolved through `ctx.schemaDependencies`
- * (the FK-parent EXISTS subquery and any subquery-CHECK target) and each FK parent
+ * (the FK-parent EXISTS subquery and any subquery-CHECK target), every table the
+ * optimizer put in their place (a materialized view answering a CHECK's subquery,
+ * recorded there by {@link compileDerivedRowCheck}), and each FK parent
  * named explicitly (belt-and-suspenders — the absent-parent fallback resolves no
  * parent through the tracker, so a dropped FK parent would otherwise be missing),
  * MINUS the derivation's own sources (the source-change path already rebuilds those)

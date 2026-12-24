@@ -2,6 +2,8 @@ import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
 import { DEFAULT_TUNING } from '../../src/planner/optimizer.js';
 import { serializePlanTree } from '../../src/planner/debug.js';
+import { collectTableReferences } from '../../src/planner/analysis/relation-key.js';
+import type { Statement } from '../../src/core/statement.js';
 
 /**
  * Golden plan shapes for automatic materialized-view query rewrite (read side).
@@ -149,5 +151,41 @@ describe('Materialized-view query rewrite — aggregate rollup golden plans', ()
 		} finally {
 			await db2.close();
 		}
+	});
+});
+
+describe('Materialized-view query rewrite — a cached plan follows the view it reads', () => {
+	const query = 'select g, sum(v) as s from t group by g order by g';
+	let db: Database;
+	let stmt: Statement;
+
+	/** Names of the tables the statement's current plan reads. */
+	const tablesRead = () => [...collectTableReferences(stmt.compile()).values()].map(ref => ref.base);
+
+	beforeEach(async () => {
+		db = new Database();
+		await db.exec(`
+			create table t (id integer primary key, g integer not null, v integer not null);
+			insert into t values (1,1,10),(2,1,20),(3,2,5),(4,2,7),(5,3,1);
+			create materialized view a as select g, sum(v) as s from t group by g;
+		`);
+		stmt = db.prepare(query);
+		expect(tablesRead(), 'the first plan reads the view').to.deep.equal(['main.a']);
+	});
+	afterEach(async () => {
+		await stmt.finalize();
+		await db.close();
+	});
+
+	it('dropping the view re-plans over the source and returns its current rows', async () => {
+		await db.exec('drop materialized view a; insert into t values (6,3,100)');
+		const rows = [];
+		for await (const row of stmt.all()) rows.push(row);
+		expect(rows).to.deep.equal([{ g: 1, s: 30 }, { g: 2, s: 12 }, { g: 3, s: 101 }]);
+	});
+
+	it('an event naming only the view drops the plan, and the stale view is declined', () => {
+		db.markMaterializedViewStale(db.schemaManager.getMaintainedTable('main', 'a')!);
+		expect(new Set(tablesRead())).to.deep.equal(new Set(['main.t']));
 	});
 });

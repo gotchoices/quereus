@@ -735,6 +735,11 @@ write whose CHECK reads the view through a subquery. A tag change (`view_modifie
 not, since tags cannot change what a read returns. A write through the view records
 `'view'`, which a tag change does recompile, so the mutation tags are validated again.
 
+After optimization, `recordTablesRead` adds a `'table'` dependency for every table the
+optimized plan reads, which covers a table the optimizer introduced and the SQL never named
+([Query resolution](mv-query-rewrite.md#automatic-query-rewrite-read-side)). Dependencies recorded
+during the build are kept even when the optimizer removed the table from the plan.
+
 ## Attribute-Based Context System
 
 Column references resolve through stable attribute IDs rather than node references, so

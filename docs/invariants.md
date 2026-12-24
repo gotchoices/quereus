@@ -934,7 +934,7 @@ carry no `OR` clause, so `IGNORE` / `REPLACE` can never mask one.
 - doc: [Derived-Row Constraints § Derived-row constraint validation](mv-constraints.md#derived-row-constraint-validation-declared-check--fk--secondary-unique)
 
 A compiled validator bakes in the live incarnations of the tables its checks reference — an
-FK parent, a subquery-CHECK target. These are not derivation *sources*, so no source-change
+FK parent, a subquery-CHECK target, a substituted view. These are not derivation *sources*, so no source-change
 path rebuilds them; the validator records them on `dependencyTables` and is rebuilt when one
 is renamed, dropped, or re-created. Rebuilding touches the validator only: no staleness, no
 maintenance interruption. A target that cannot recompile installs a *poisoned* validator that

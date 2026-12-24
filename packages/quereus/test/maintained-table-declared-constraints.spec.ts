@@ -419,6 +419,25 @@ describe('Maintained-table declared-constraint validation', () => {
 			});
 		});
 
+		describe('materialized view the optimizer answers a CHECK subquery from', () => {
+			it('dropping the view leaves the CHECK validating against its source', async () => {
+				await db.exec(`
+					create table t (id integer primary key, g integer not null, v integer not null);
+					insert into t values (1, 1, 10), (2, 1, 20), (3, 2, 5);
+					create materialized view a as select g, sum(v) as s from t group by g;
+					create table src (k integer primary key);
+					create table m (k integer primary key, check ((select sum(v) from t) > 0))
+						maintained as select k from src;
+					drop materialized view a;
+					insert into src values (1);
+				`);
+				expect(await readAll('select * from m')).to.deep.equal([{ k: 1 }]);
+				await db.exec('delete from t');
+				await db.exec('insert into t values (4, 1, -1)');
+				await expectError('insert into src values (2)', `row derived into maintained table 'main.m'`);
+			});
+		});
+
 		describe('shared dependency across plans', () => {
 			// The rebuild scans every registered plan; the other cases only ever have a
 			// single matching plan. Two maintained tables sharing one FK parent exercise

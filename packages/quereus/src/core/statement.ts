@@ -28,6 +28,7 @@ import { ANY_TYPE } from '../types/builtin-types.js';
 import type { CombinedAbortSignal } from '../util/abort-signal.js';
 import { ensureAsyncGeneratorCleanupSupported } from '../util/async-generator-support.js';
 import { InterruptibleIteration } from './interruptible-iteration.js';
+import { recordTablesRead } from '../planner/analysis/plan-table-dependencies.js';
 import { analyzeChangeScope, type ChangeScope } from '../planner/analysis/change-scope.js';
 import { analyzeWriteScope, bindWriteParameters, type WriteScope } from '../planner/analysis/write-scope.js';
 import { collectScalarRequiredParams } from '../planner/analysis/scalar-param-usage.js';
@@ -377,6 +378,8 @@ export class Statement {
 			// seeks (which erases the comparison node). See validateParameterTypes.
 			this.scalarRequiredParams = collectScalarRequiredParams(rawPlan);
 			plan = this.db.optimizer.optimize(rawPlan, this.db) as BlockNode;
+			// Must precede everything below that reads `dependencies`.
+			recordTablesRead(plan, dependencies);
 			this.planTableKeys = tableDependencyKeys(dependencies);
 			this.reportedSizes = ReportedSizeSnapshot.capture(this.db, dependencies.getDependencies());
 
