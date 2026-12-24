@@ -145,9 +145,9 @@ class InvalidProbeModule extends IdxStrCapturingModule {
 
 const MULTI_SEEK_RE = /^idx=idx_v\(0\);plan=5;inCount=(\d+)$/;
 
-async function allRows<T>(db: Database, sql: string): Promise<T[]> {
+async function allRows<T>(db: Database, sql: string, params?: SqlValue[]): Promise<T[]> {
 	const rows: T[] = [];
-	for await (const r of db.eval(sql)) rows.push(r as T);
+	for await (const r of db.eval(sql, params)) rows.push(r as T);
 	return rows;
 }
 
@@ -816,6 +816,42 @@ describe('KeySetSemiJoin runtime', () => {
 					[{ pk: 1 }, { pk: 3 }]);
 			} finally {
 				await winsDb.close();
+			}
+		});
+	});
+
+	describe('joins above a key list over a table of unknown size', () => {
+		it('look up the listed rows on the first run instead of reading whole tables', async () => {
+			const db = new Database();
+			const module = new CountingMemoryModule();
+			db.registerModule('countmem', module);
+			try {
+				await db.exec('create table E (id integer primary key, name text) using countmem()');
+				await db.exec('create table I (entity_id integer primary key, prototype_id integer) using countmem()');
+				await db.exec('create table S (entity_id integer primary key) using countmem()');
+				const ids = Array.from({ length: 500 }, (_v, i) => 100 + i);
+				await db.exec(`insert into E values (2, 'Template'), ${ids.map(id => `(${id}, 'n${id}')`).join(', ')}`);
+				await db.exec(`insert into I values ${ids.map(id => `(${id}, 2)`).join(', ')}`);
+				await db.exec('insert into S values (2)');
+
+				// Must be the first read of these tables: a whole read (or `analyze`) teaches
+				// the engine their size, and the plan is then good for a different reason.
+				module.rowCounts.clear();
+				const rows = await allRows(db, `
+					select e.id as id, t.name as template
+					  from E e
+					  join I i on i.entity_id = e.id
+					  join E t on t.id = i.prototype_id
+					  join S s on s.entity_id = t.id
+					 where e.id in (select value from json_each(?))
+					   and t.name in (select value from json_each(?))
+					 order by e.id`, ['[103,250,390]', '["Template"]']);
+
+				expect(rows).to.deep.equal([103, 250, 390].map(id => ({ id, template: 'Template' })));
+				expect(module.rowCounts.get('e'), '3 listed rows, plus their template once each').to.equal(6);
+				expect(module.rowCounts.get('i'), 'one row per listed id').to.equal(3);
+			} finally {
+				await db.close();
 			}
 		});
 	});

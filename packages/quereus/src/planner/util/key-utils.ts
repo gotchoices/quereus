@@ -360,8 +360,11 @@ export interface JoinKeyCoverageResult {
  * value-discriminating (see `equiPairs`): under NOCASE a probe column unique on finer
  * bytes bounds nothing, and the cap would claim a bound the join exceeds.
  *
- * The result is clamped against the heuristic rather than replacing it, so the number
- * can only move DOWN against what this join reported before the cap existed.
+ * The bound does not depend on the probe side's count. When that count is known the
+ * result is clamped against the half-the-probe heuristic, so the cap can only lower
+ * the estimate. When it is unknown the key count stands alone: a large key side then
+ * gives a large estimate (5,000 keys → 5,000), still a sound upper bound and the only
+ * number available.
  *
  * `anti` is excluded deliberately: an anti join emits the rows NOT found in the key
  * side, which the key side's size does not bound at all (an empty key side yields
@@ -369,8 +372,8 @@ export interface JoinKeyCoverageResult {
  *
  * A key side measured at 0 rows yields a cap of 0, and that is kept: `undefined` is
  * this file's only spelling of "unknown", and a numeric 0 is a measurement (an
- * ANALYZEd empty table). A never-analyzed table reports `undefined` and the clamp
- * simply does not apply.
+ * ANALYZEd empty table). A never-analyzed table reports `undefined`: on the key side
+ * that means no cap, on the probe side that the key count stands alone.
  */
 function semiJoinRowCap(
 	joinType: JoinType,
@@ -379,10 +382,10 @@ function semiJoinRowCap(
 	keyRows: number | undefined,
 ): number | undefined {
 	if (joinType !== 'semi' || !probeKeyCovered) return undefined;
-	if (typeof probeRows !== 'number' || typeof keyRows !== 'number') return undefined;
+	if (keyRows === undefined) return undefined;
+	const cap = Math.floor(keyRows);
 	const heuristic = estimateJoinRows(probeRows, keyRows, 'semi');
-	if (heuristic === undefined) return undefined;
-	return Math.min(Math.floor(keyRows), heuristic);
+	return heuristic === undefined ? cap : Math.min(cap, heuristic);
 }
 
 /**

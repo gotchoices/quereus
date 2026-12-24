@@ -145,7 +145,7 @@ describe('analyzeJoinKeyCoverage: the semi-join cap (unit)', () => {
 		rowConstraints: [],
 	});
 
-	const semiCoverage = (probeKeyed: boolean, probeRows: number, keyRows: number) =>
+	const semiCoverage = (probeKeyed: boolean, probeRows: number | undefined, keyRows: number | undefined) =>
 		analyzeJoinKeyCoverage(
 			'semi', undefined, undefined, rel(probeKeyed), rel(false),
 			[{ left: 0, right: 0 }], probeRows, keyRows, 1,
@@ -169,9 +169,8 @@ describe('analyzeJoinKeyCoverage: the semi-join cap (unit)', () => {
 		expect(joinPhysicalRows('semi', uncapped.estimatedRows, 301, 3))
 			.to.equal(estimateJoinRows(301, 3, 'semi'));
 
-		// Clamped against the heuristic, never substituted for it: a key side larger than
-		// half the probe side leaves the heuristic in charge, so the number can only move
-		// DOWN against what this join reported before the cap existed.
+		// With both counts known the cap is clamped against the heuristic: a key side larger
+		// than half the probe side leaves the heuristic in charge.
 		expect(semiCoverage(true, 10, 1000).estimatedRows).to.equal(estimateJoinRows(10, 1000, 'semi'));
 
 		// ANTI emits the rows NOT found in the key side — an empty key side yields every
@@ -181,6 +180,14 @@ describe('analyzeJoinKeyCoverage: the semi-join cap (unit)', () => {
 			[{ left: 0, right: 0 }], 301, 3, 1,
 		);
 		expect(anti.estimatedRows).to.be.undefined;
+	});
+
+	it('caps at the key side alone when the probe size is unknown', () => {
+		// The bound does not depend on the probe side, so a never-analyzed probe keeps it.
+		expect(semiCoverage(true, undefined, 10).estimatedRows).to.equal(10);
+
+		expect(semiCoverage(false, undefined, 10).estimatedRows, 'probe column not unique').to.be.undefined;
+		expect(semiCoverage(true, 301, undefined).estimatedRows, 'key side unknown').to.be.undefined;
 	});
 });
 
