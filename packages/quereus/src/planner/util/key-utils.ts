@@ -173,6 +173,19 @@ function joinPairsCoverKey(
 	return keys.some(k => k.every(c => eqIndices.has(c.index)));
 }
 
+/**
+ * The left columns that can prove "the right side's keys survive this join": the
+ * equi-pairs' left columns, which prove it by covering a left key. None when the right
+ * side is evaluated per left row, so that only a ≤1-row left side (whose empty key is
+ * covered by no columns at all) still proves it.
+ */
+function leftColumnsProvingRightKeys(
+	equiPairs: ReadonlyArray<{ left: number; right: number }>,
+	rightPerLeftRow: boolean,
+): Set<number> {
+	return new Set(rightPerLeftRow ? [] : equiPairs.map(p => p.left));
+}
+
 /** Drop structurally-duplicate keys (e.g. two `[]` entries from both sides being ≤1-row). */
 function dedupeKeys(keys: ColRef[][]): ColRef[][] {
 	const seen = new Set<string>();
@@ -245,23 +258,31 @@ function selectLexMinKey<K>(
  * This is the logical-key layer only; FD-provable ≤1-row-ness flows through the
  * physical path (`analyzeJoinKeyCoverage` → `propagateJoinFds`).
  *
- * `equiPairs` is optional; when omitted, the LEFT/RIGHT and inner/cross branches
- * only preserve keys via an empty-key (≤1-row) side, since no equi-pair coverage
- * can be proven.
+ * **Right side evaluated per left row** (`rightPerLeftRow`, from
+ * `factsHoldPerLeftRowOnly`). Right's keys then hold only among the rows of one left
+ * row, so equi-pairs covering a left key no longer preserve them: two left rows'
+ * evaluations can produce the same key value. Only a ≤1-row left side does, since it
+ * leaves a single evaluation. Left keys are unaffected ("each left row meets ≤ 1 right
+ * row" is a claim about one left row), and so is the product key, which names the left
+ * row. See {@link leftColumnsProvingRightKeys}.
+ *
+ * With no `equiPairs`, the LEFT/RIGHT and inner/cross branches only preserve keys via
+ * an empty-key (≤1-row) side, since no equi-pair coverage can be proven.
  */
 export function combineJoinKeys(
 	leftKeys: ReadonlyArray<ReadonlyArray<ColRef>>,
 	rightKeys: ReadonlyArray<ReadonlyArray<ColRef>>,
 	joinType: JoinType,
 	leftColumnCount: number,
-	equiPairs?: ReadonlyArray<{ left: number; right: number }>,
+	equiPairs: ReadonlyArray<{ left: number; right: number }>,
+	rightPerLeftRow: boolean,
 ): ColRef[][] {
+	const leftEqSet = leftColumnsProvingRightKeys(equiPairs, rightPerLeftRow);
+	const rightEqSet = new Set<number>(equiPairs.map(p => p.right));
 	switch (joinType) {
 		case 'inner':
 		case 'cross': {
 			const result: ColRef[][] = [];
-			const leftEqSet = new Set<number>((equiPairs ?? []).map(p => p.left));
-			const rightEqSet = new Set<number>((equiPairs ?? []).map(p => p.right));
 			// Left's keys survive only when each left row matches ≤ 1 right row,
 			// i.e. the equi-pairs cover a right-side key (or right is ≤1-row).
 			const leftKeysSurvive = joinPairsCoverKey(rightKeys, rightEqSet);
@@ -308,14 +329,12 @@ export function combineJoinKeys(
 		case 'left': {
 			// No early-return on missing equiPairs: a ≤1-row right side covers
 			// regardless of equi-pairs (joinPairsCoverKey recognizes the empty key).
-			const rightEqSet = new Set<number>((equiPairs ?? []).map(p => p.right));
 			if (!joinPairsCoverKey(rightKeys, rightEqSet)) return [];
 			// left's keys survive; if left is also ≤1-row its empty key carries here,
 			// advertising the join's ≤1-row-ness when both sides are ≤1-row.
 			return dedupeKeys(leftKeys.map(key => key.map(c => ({ index: c.index, desc: c.desc }))));
 		}
 		case 'right': {
-			const leftEqSet = new Set<number>((equiPairs ?? []).map(p => p.left));
 			if (!joinPairsCoverKey(leftKeys, leftEqSet)) return [];
 			return dedupeKeys(rightKeys.map(key => key.map(c => ({ index: c.index + leftColumnCount, desc: c.desc }))));
 		}
@@ -417,6 +436,10 @@ function semiJoinRowCap(
  *                       `computePhysical` runs.
  * @param rightRows      Estimated rows from the right child (same rule)
  * @param leftColumnCount Number of columns on the left side (for shifting right key indices)
+ * @param rightPerLeftRow The right side's keys hold only among the rows of one left row
+ *                       (`factsHoldPerLeftRowOnly`). Equi-pairs then neither preserve a
+ *                       right key nor cap the output at `rightRows`, which counts one
+ *                       evaluation; see {@link combineJoinKeys}.
  */
 export function analyzeJoinKeyCoverage(
 	joinType: JoinType,
@@ -428,6 +451,7 @@ export function analyzeJoinKeyCoverage(
 	leftRows: number | undefined,
 	rightRows: number | undefined,
 	leftColumnCount: number,
+	rightPerLeftRow: boolean,
 ): JoinKeyCoverageResult {
 	const leftColCount = leftType?.columns.length ?? leftColumnCount;
 	const rightColCount = rightType?.columns.length ?? 0;
@@ -473,7 +497,7 @@ export function analyzeJoinKeyCoverage(
 		return { leftKeyCovered: false, rightKeyCovered: false, preservedKeys: [], estimatedRows: undefined };
 	}
 
-	const leftEqSet = new Set<number>(equiPairs.map(p => p.left));
+	const leftEqSet = leftColumnsProvingRightKeys(equiPairs, rightPerLeftRow);
 	const rightEqSet = new Set<number>(equiPairs.map(p => p.right));
 
 	function coversLogicalKey(keys: ReadonlyArray<ReadonlyArray<number>>, eqSet: Set<number>): boolean {
@@ -489,7 +513,7 @@ export function analyzeJoinKeyCoverage(
 	// must never mint a preserved key, since `withKeyFds` turns preserved keys
 	// into 'unique' FDs downstream.
 	const leftKeyCovered = leftRel
-		? isUnique(equiPairs.map(p => p.left), leftRel)
+		? isUnique([...leftEqSet], leftRel)
 		: coversLogicalKey(leftLogicalKeys, leftEqSet) || isUniqueDeterminant(leftEqSet, leftPhys?.fds, leftColCount, false);
 	const rightKeyCovered = rightRel
 		? isUnique(equiPairs.map(p => p.right), rightRel)

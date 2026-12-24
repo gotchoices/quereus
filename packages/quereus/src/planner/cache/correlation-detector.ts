@@ -26,7 +26,7 @@ export function isCorrelatedSubquery(subqueryNode: RelationalPlanNode): boolean 
  * correlated. Used by rules that need to know *which* outer attributes a
  * correlation depends on, not merely that it is correlated.
  */
-export function collectExternalReferences(subqueryNode: RelationalPlanNode): Set<number> {
+export function collectExternalReferences(subqueryNode: PlanNode): Set<number> {
 	// Each walk gets its own `seen` set — see {@link isCorrelatedSubquery}.
 	const definedAttributes = new Set<number>();
 	collectDefinedAttributes(subqueryNode, definedAttributes, new Set());
@@ -48,8 +48,9 @@ export function collectExternalReferences(subqueryNode: RelationalPlanNode): Set
  *
  * `producer`'s whole subtree counts, not merely the attributes it exposes at its
  * top, so the answer cannot hinge on which of them survived to its output list.
+ * `reader` may also be a scalar expression.
  */
-export function readsColumnsOf(reader: RelationalPlanNode, producer: RelationalPlanNode): boolean {
+export function readsColumnsOf(reader: PlanNode, producer: RelationalPlanNode): boolean {
 	const external = collectExternalReferences(reader);
 	if (external.size === 0) return false;
 	const produced = new Set<number>();

@@ -65,6 +65,13 @@ export class MergeJoinNode extends PlanNode implements BinaryRelationalNode, Joi
 		return this.attributesCache.value;
 	}
 
+	/**
+	 * This join reads each side once, so the right side's facts hold across the whole
+	 * output. The selection rules never build it over a side that reads its sibling
+	 * (`readsColumnsOf`).
+	 */
+	private static readonly rightPerLeftRow = false;
+
 	/** Pairs this join may mint value-level facts from — see {@link valueFactPairs}. */
 	private factPairs(): readonly EquiJoinPair[] {
 		return valueFactPairs(this.equiPairs);
@@ -79,7 +86,7 @@ export class MergeJoinNode extends PlanNode implements BinaryRelationalNode, Joi
 			left: leftIndex.get(p.leftAttrId) ?? -1,
 			right: rightIndex.get(p.rightAttrId) ?? -1,
 		})).filter(p => p.left >= 0 && p.right >= 0);
-		const keys = combineJoinKeys(leftType.keys, rightType.keys, this.joinType, leftType.columns.length, indexPairs);
+		const keys = combineJoinKeys(leftType.keys, rightType.keys, this.joinType, leftType.columns.length, indexPairs, MergeJoinNode.rightPerLeftRow);
 		return buildJoinRelationType(leftType, rightType, this.joinType, keys);
 	}
 
@@ -107,7 +114,7 @@ export class MergeJoinNode extends PlanNode implements BinaryRelationalNode, Joi
 			this.joinType, leftPhys, rightPhys,
 			this.left.getType(), this.right.getType(),
 			indexPairs, leftRows, rightRows,
-			leftAttrs.length,
+			leftAttrs.length, MergeJoinNode.rightPerLeftRow,
 		);
 
 		// Merge join preserves left-side ordering
@@ -118,7 +125,7 @@ export class MergeJoinNode extends PlanNode implements BinaryRelationalNode, Joi
 		const totalCols = this.getAttributes().length;
 		const fdResult = propagateJoinFds(
 			this.joinType, leftPhys, rightPhys, indexPairs,
-			leftAttrs.length, totalCols, result.preservedKeys,
+			leftAttrs.length, totalCols, result.preservedKeys, MergeJoinNode.rightPerLeftRow,
 		);
 
 		return {

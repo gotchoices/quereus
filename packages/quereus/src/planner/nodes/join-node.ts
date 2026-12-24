@@ -15,6 +15,7 @@ import { ColumnReferenceNode } from './reference.js';
 import { buildJoinAttributes, buildJoinRelationType, estimateJoinRows, joinPhysicalRows, propagateJoinMonotonicOn, propagateJoinFds, propagateJoinInds } from './join-utils.js';
 import { physicalSourceRows } from '../util/row-estimates.js';
 import { isValueDiscriminatingEquality } from '../analysis/comparison-collation.js';
+import { factsHoldPerLeftRowOnly } from '../analysis/call-local-facts.js';
 import { deriveJoinUpdateLineage, type JoinExistenceSite } from '../analysis/update-lineage.js';
 import { semanticOrderingsAgree } from '../../util/comparison.js';
 
@@ -115,6 +116,8 @@ export class JoinNode extends PlanNode implements BinaryRelationalNode, JoinCapa
 	readonly isJoinCapable = true as const;
 	readonly isPredicateSourceCapable = true as const;
 	private attributesCache: Cached<Attribute[]>;
+	/** See {@link factsHoldPerLeftRowOnly}. Cached because the test walks both subtrees and `getType()` is hot. */
+	private readonly rightPerLeftRow: Cached<boolean>;
 
 	constructor(
 		scope: Scope,
@@ -152,6 +155,7 @@ export class JoinNode extends PlanNode implements BinaryRelationalNode, JoinCapa
 		super(scope, joinCost);
 
 		this.attributesCache = new Cached(() => this.buildAttributes());
+		this.rightPerLeftRow = new Cached(() => factsHoldPerLeftRowOnly(this.right, this.left));
 	}
 
 	computePhysical(childrenPhysical: PhysicalProperties[]): Partial<PhysicalProperties> {
@@ -176,7 +180,7 @@ export class JoinNode extends PlanNode implements BinaryRelationalNode, JoinCapa
 		const result = analyzeJoinKeyCoverage(
 			this.joinType, leftPhys, rightPhys, leftType, rightType,
 			pairs, leftRows, rightRows,
-			leftType.columns.length,
+			leftType.columns.length, this.rightPerLeftRow.value,
 		);
 
 		// Map column-index equi-pairs to attribute-id pairs for monotonicOn propagation.
@@ -189,7 +193,7 @@ export class JoinNode extends PlanNode implements BinaryRelationalNode, JoinCapa
 		const totalCols = this.getAttributes().length;
 		const fdResult = propagateJoinFds(
 			this.joinType, leftPhys, rightPhys, pairs,
-			leftType.columns.length, totalCols, result.preservedKeys,
+			leftType.columns.length, totalCols, result.preservedKeys, this.rightPerLeftRow.value,
 		);
 
 		// Backward update-lineage: compose per-source lineage along the join FDs
@@ -272,7 +276,9 @@ export class JoinNode extends PlanNode implements BinaryRelationalNode, JoinCapa
 		const pairs = extractEquiPairsFromCondition(
 			this.condition, this.left.getAttributes(), this.right.getAttributes(),
 		);
-		const keys = combineJoinKeys(leftType.keys, rightType.keys, this.joinType, leftType.columns.length, pairs);
+		const keys = combineJoinKeys(
+			leftType.keys, rightType.keys, this.joinType, leftType.columns.length, pairs, this.rightPerLeftRow.value,
+		);
 		return buildJoinRelationType(leftType, rightType, this.joinType, keys, this.existence);
 	}
 

@@ -284,7 +284,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 		it('FULL OUTER JOIN drops both sides keys (combineJoinKeys)', () => {
 			const leftKeys: ColRef[][] = [[{ index: 0 }]];
 			const rightKeys: ColRef[][] = [[{ index: 0 }]];
-			const out = combineJoinKeys(leftKeys, rightKeys, 'full', 2, [{ left: 0, right: 0 }]);
+			const out = combineJoinKeys(leftKeys, rightKeys, 'full', 2, [{ left: 0, right: 0 }], false);
 			expect(out).to.deep.equal([]);
 		});
 
@@ -296,7 +296,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 			it('LEFT + equiPairs covering right key → returns left keys', () => {
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'left', 2, [{ left: 0, right: 0 }]);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'left', 2, [{ left: 0, right: 0 }], false);
 				expect(indices(out)).to.deep.equal([[0]]);
 			});
 
@@ -304,21 +304,21 @@ describe('Key propagation and estimatedRows reduction', () => {
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				// right's key is on column 0, but the pair binds right column 1
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'left', 2, [{ left: 0, right: 1 }]);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'left', 2, [{ left: 0, right: 1 }], false);
 				expect(out).to.deep.equal([]);
 			});
 
 			it('LEFT without equiPairs → returns [] (back-compat)', () => {
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'left', 2);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'left', 2, [], false);
 				expect(out).to.deep.equal([]);
 			});
 
 			it('RIGHT + equiPairs covering left key → returns right keys shifted', () => {
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'right', 2, [{ left: 0, right: 0 }]);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'right', 2, [{ left: 0, right: 0 }], false);
 				expect(indices(out)).to.deep.equal([[2]]);
 			});
 
@@ -327,7 +327,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
 				// Equi-pair {0,0} covers both the left key {0} and the right key {0},
 				// so each side matches ≤ 1 row on the other — both keys survive.
-				const out = combineJoinKeys(leftKeys, rightKeys, 'inner', 2, [{ left: 0, right: 0 }]);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'inner', 2, [{ left: 0, right: 0 }], false);
 				expect(indices(out)).to.deep.equal([[0], [2]]);
 			});
 
@@ -339,7 +339,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 				// the covered side already accounts for. Result is the survivor alone.
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'inner', 2, [{ left: 1, right: 0 }]);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'inner', 2, [{ left: 1, right: 0 }], false);
 				expect(indices(out)).to.deep.equal([[0]]);
 			});
 
@@ -352,7 +352,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 				// shifted by 2) is sound.
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'inner', 2, [{ left: 1, right: 1 }]);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'inner', 2, [{ left: 1, right: 1 }], false);
 				expect(indices(out)).to.deep.equal([[0, 2]]);
 			});
 
@@ -363,7 +363,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 				// (2). Full-row set-ness is *additionally* carried by RelationType.isSet.
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 2);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 2, [], false);
 				expect(indices(out)).to.deep.equal([[0, 2]]);
 			});
 
@@ -372,7 +372,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 				// the only key on each side is picked; right's col 0 shifts to 3.
 				const leftKeys: ColRef[][] = [[{ index: 0 }, { index: 1 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 3);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 3, [], false);
 				expect(indices(out)).to.deep.equal([[0, 1, 3]]);
 			});
 
@@ -381,7 +381,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 				// first-column index ⇒ picks {0}; right {0} shifts to 2.
 				const leftKeys: ColRef[][] = [[{ index: 1 }], [{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 2);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 2, [], false);
 				expect(indices(out)).to.deep.equal([[0, 2]]);
 			});
 
@@ -390,7 +390,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 				// shifts to 3.
 				const leftKeys: ColRef[][] = [[{ index: 0 }, { index: 1 }], [{ index: 2 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 3);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 3, [], false);
 				expect(indices(out)).to.deep.equal([[2, 3]]);
 			});
 
@@ -400,20 +400,20 @@ describe('Key propagation and estimatedRows reduction', () => {
 				// survivor-branch output ([[0]]), not a composite.
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 2);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'cross', 2, [], false);
 				expect(indices(out)).to.deep.equal([[0]]);
 			});
 
 			it('SEMI returns left keys unchanged', () => {
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, [], 'semi', 2, [{ left: 0, right: 0 }]);
+				const out = combineJoinKeys(leftKeys, [], 'semi', 2, [{ left: 0, right: 0 }], false);
 				expect(indices(out)).to.deep.equal([[0]]);
 			});
 
 			it('FULL always returns []', () => {
 				const leftKeys: ColRef[][] = [[{ index: 0 }]];
 				const rightKeys: ColRef[][] = [[{ index: 0 }]];
-				const out = combineJoinKeys(leftKeys, rightKeys, 'full', 2, [{ left: 0, right: 0 }]);
+				const out = combineJoinKeys(leftKeys, rightKeys, 'full', 2, [{ left: 0, right: 0 }], false);
 				expect(out).to.deep.equal([]);
 			});
 
@@ -423,44 +423,44 @@ describe('Key propagation and estimatedRows reduction', () => {
 				it('INNER with ≤1-row left (empty key) and no equiPairs → right keys survive (shifted)', () => {
 					// left is ≤1-row, so it caps the right side at one matching row per
 					// left row; right's key survives even without equi-pairs.
-					const out = combineJoinKeys([emptyKey], [[{ index: 0 }]], 'inner', 1);
+					const out = combineJoinKeys([emptyKey], [[{ index: 0 }]], 'inner', 1, [], false);
 					expect(indices(out)).to.deep.equal([[1]]);
 				});
 
 				it('CROSS with ≤1-row right (empty key) and no equiPairs → left keys survive', () => {
-					const out = combineJoinKeys([[{ index: 0 }]], [emptyKey], 'cross', 2);
+					const out = combineJoinKeys([[{ index: 0 }]], [emptyKey], 'cross', 2, [], false);
 					expect(indices(out)).to.deep.equal([[0]]);
 				});
 
 				it('INNER both ≤1-row → output advertises the empty key (deduped)', () => {
-					const out = combineJoinKeys([emptyKey], [emptyKey], 'inner', 1);
+					const out = combineJoinKeys([emptyKey], [emptyKey], 'inner', 1, [], false);
 					expect(indices(out)).to.deep.equal([[]]);
 				});
 
 				it('LEFT with ≤1-row right (empty key) and no equiPairs → left keys survive', () => {
 					// The early-return-on-empty-equiPairs guard is gone: a ≤1-row right
 					// covers regardless of equi-pairs.
-					const out = combineJoinKeys([[{ index: 0 }]], [emptyKey], 'left', 2);
+					const out = combineJoinKeys([[{ index: 0 }]], [emptyKey], 'left', 2, [], false);
 					expect(indices(out)).to.deep.equal([[0]]);
 				});
 
 				it('LEFT both ≤1-row → output advertises the empty key', () => {
-					const out = combineJoinKeys([emptyKey], [emptyKey], 'left', 1);
+					const out = combineJoinKeys([emptyKey], [emptyKey], 'left', 1, [], false);
 					expect(indices(out)).to.deep.equal([[]]);
 				});
 
 				it('RIGHT with ≤1-row left (empty key) and no equiPairs → right keys survive (shifted)', () => {
-					const out = combineJoinKeys([emptyKey], [[{ index: 0 }]], 'right', 2);
+					const out = combineJoinKeys([emptyKey], [[{ index: 0 }]], 'right', 2, [], false);
 					expect(indices(out)).to.deep.equal([[2]]);
 				});
 
 				it('SEMI with ≤1-row left → empty key passes through', () => {
-					const out = combineJoinKeys([emptyKey], [], 'semi', 1, [{ left: 0, right: 0 }]);
+					const out = combineJoinKeys([emptyKey], [], 'semi', 1, [{ left: 0, right: 0 }], false);
 					expect(indices(out)).to.deep.equal([[]]);
 				});
 
 				it('FULL both ≤1-row → still [] (two non-matching ≤1-row sides → two rows)', () => {
-					const out = combineJoinKeys([emptyKey], [emptyKey], 'full', 1, [{ left: 0, right: 0 }]);
+					const out = combineJoinKeys([emptyKey], [emptyKey], 'full', 1, [{ left: 0, right: 0 }], false);
 					expect(out).to.deep.equal([]);
 				});
 			});

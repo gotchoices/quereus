@@ -127,7 +127,7 @@ describe('FD kind provenance (phase 1)', () => {
 		it('downgrades a non-preserved side (guarded FDs included) and preserves the preserved side', () => {
 			// Inner join keyed on the right side only: preserved key [3] ⇒ left is
 			// fanned out, right is preserved.
-			const { fds } = propagateJoinFds('inner', leftPhys, rightPhys, [], 3, 5, [[3]]);
+			const { fds } = propagateJoinFds('inner', leftPhys, rightPhys, [], 3, 5, [[3]], false);
 			const leftPlain = fds!.find(fd => fd.guard === undefined && fd.determinants.length === 1 && fd.determinants[0] === 0);
 			const leftGuarded = fds!.find(fd => fd.guard !== undefined);
 			const rightKey = fds!.find(fd => fd.determinants.length === 1 && fd.determinants[0] === 3);
@@ -140,7 +140,7 @@ describe('FD kind provenance (phase 1)', () => {
 		});
 
 		it('left outer join downgrades a non-preserved left side', () => {
-			const { fds } = propagateJoinFds('left', leftPhys, rightPhys, [], 3, 5, []);
+			const { fds } = propagateJoinFds('left', leftPhys, rightPhys, [], 3, 5, [], false);
 			for (const fd of fds ?? []) {
 				expect(fd.kind).to.equal('determination');
 			}
@@ -149,7 +149,7 @@ describe('FD kind provenance (phase 1)', () => {
 
 		it('semi/anti preserve left kinds verbatim', () => {
 			for (const joinType of ['semi', 'anti'] as const) {
-				const { fds } = propagateJoinFds(joinType, leftPhys, rightPhys, [], 3, 3, []);
+				const { fds } = propagateJoinFds(joinType, leftPhys, rightPhys, [], 3, 3, [], false);
 				const plain = fds!.find(fd => fd.guard === undefined && fd.determinants[0] === 0);
 				const guarded = fds!.find(fd => fd.guard !== undefined);
 				expect(plain!.kind, `${joinType}: plain kind preserved`).to.equal('unique');
@@ -171,6 +171,7 @@ describe('FD kind provenance (phase 1)', () => {
 				[{ left: 0, right: 0 }],
 				2, 3,
 				[[2]],
+				false,
 			);
 			const keyFd = fds!.find(fd => fd.determinants.length === 1 && fd.determinants[0] === 2 && fd.dependents.length === 2);
 			expect(keyFd, 'preserved-key FD present').to.not.equal(undefined);

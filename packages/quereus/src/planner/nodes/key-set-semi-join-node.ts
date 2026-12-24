@@ -278,6 +278,8 @@ export class KeySetSemiJoinNode extends PlanNode implements BinaryRelationalNode
 			this.target.getType(), this.keySource.getType(),
 			this.coveragePairs(), targetRows, keyRows,
 			this.target.getAttributes().length,
+			// A semi join reports no right-side key for this to qualify.
+			false,
 		);
 		return joinPhysicalRows('semi', coverage.estimatedRows, targetRows, keyRows);
 	}

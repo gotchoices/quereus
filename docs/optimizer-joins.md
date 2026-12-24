@@ -320,6 +320,12 @@ Policy and gating:
   key, which already trips a survivor branch and yields `undefined` from the
   lex-min selection, so the ≤1-row case keeps its existing behavior and never
   reaches the product key.
+- **Right side evaluated per left row** (a lateral function, a correlated `limit 1`,
+  a non-deterministic subquery: `factsHoldPerLeftRowOnly`). The right side's key holds
+  only among one left row's rows, so covering a left key does not trip the left-covered
+  survivor branch of gate (2): `P join lateral f(P.j) s on s.tag = P.id` is keyed on
+  `(P key, f key)`, never on f's key alone. A ≤1-row left side still trips it. See
+  [OPT-066](invariants.md#opt-066--a-right-side-evaluated-per-left-row-contributes-no-cross-row-facts).
 
 Equi-join (one-side-covered), `left`/`right`/`full` outer, `semi`/`anti`, and the
 ≤1-row (`∅ → all-cols`) paths are unchanged — the product key is confined to the

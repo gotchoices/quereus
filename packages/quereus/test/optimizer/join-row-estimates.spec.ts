@@ -148,7 +148,7 @@ describe('analyzeJoinKeyCoverage: the semi-join cap (unit)', () => {
 	const semiCoverage = (probeKeyed: boolean, probeRows: number | undefined, keyRows: number | undefined) =>
 		analyzeJoinKeyCoverage(
 			'semi', undefined, undefined, rel(probeKeyed), rel(false),
-			[{ left: 0, right: 0 }], probeRows, keyRows, 1,
+			[{ left: 0, right: 0 }], probeRows, keyRows, 1, false,
 		);
 
 	it('caps a semi join at the key side only when the probe column is unique', () => {
@@ -177,7 +177,7 @@ describe('analyzeJoinKeyCoverage: the semi-join cap (unit)', () => {
 		// probe row, so the key count is no bound at all and no cap is proven.
 		const anti = analyzeJoinKeyCoverage(
 			'anti', undefined, undefined, rel(true), rel(false),
-			[{ left: 0, right: 0 }], 301, 3, 1,
+			[{ left: 0, right: 0 }], 301, 3, 1, false,
 		);
 		expect(anti.estimatedRows).to.be.undefined;
 	});

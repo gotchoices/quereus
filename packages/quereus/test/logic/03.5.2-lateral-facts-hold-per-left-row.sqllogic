@@ -1,0 +1,48 @@
+-- A lateral right side is evaluated once per left row. What is unique or dependent within
+-- one evaluation (an array index, a group, the one row of a `limit 1`) is not so across the
+-- whole join, so grouping by it must keep the rows of different left rows apart.
+
+create table T (id integer primary key, j text null) using memory;
+insert into T values (1, '["Pole","East"]'), (2, '["Pole","West"]'), (3, '["Yard"]');
+create table P (id integer primary key, g integer) using memory;
+insert into P values (1, 7), (2, 7), (3, 8);
+create table U (tid integer, k integer, v text, primary key (tid, k)) using memory;
+insert into U values (1, 0, 'Pole'), (1, 1, 'East'), (2, 0, 'Pole'), (2, 1, 'West'), (3, 0, 'Yard');
+
+-- json_each numbers its rows from 0 in every call
+select s.value, s.id, count(*) as n from T cross join lateral json_each(T.j) s
+group by s.value, s.id order by s.id, s.value;
+→ [{"value":"Pole","id":0,"n":2},{"value":"Yard","id":0,"n":1},{"value":"East","id":1,"n":1},{"value":"West","id":1,"n":1}]
+
+select s.value, s.id, count(*) as n from T cross join lateral json_tree(T.j) s
+where s.type <> 'array'
+group by s.value, s.id order by s.id, s.value;
+→ [{"value":"Pole","id":2,"n":2},{"value":"Yard","id":2,"n":1},{"value":"East","id":3,"n":1},{"value":"West","id":3,"n":1}]
+
+-- `limit 1` gives one row per left row, not one row
+select P.g, s.v, count(*) as n
+from P cross join lateral (select v from U where tid = P.id order by k desc limit 1) s
+group by P.g, s.v order by P.g, s.v;
+→ [{"g":7,"v":"East","n":1},{"g":7,"v":"West","n":1},{"g":8,"v":"Yard","n":1}]
+
+-- `group by v` makes v unique per left row
+select s.v, s.c, count(*) as n
+from P cross join lateral (select v, max(tid) as c from U where tid = P.id group by v) s
+group by s.v, s.c order by s.v, s.c;
+→ [{"v":"East","c":1,"n":1},{"v":"Pole","c":1,"n":1},{"v":"Pole","c":2,"n":1},{"v":"West","c":2,"n":1},{"v":"Yard","c":3,"n":1}]
+
+-- A projection that reads the left row changes a stored table's rows: id does not determine k
+select s.id, s.k, count(*) as n
+from P cross join lateral (select T.id, P.g as k from T) s
+group by s.id, s.k order by s.id, s.k;
+→ [{"id":1,"k":7,"n":2},{"id":1,"k":8,"n":1},{"id":2,"k":7,"n":2},{"id":2,"k":8,"n":1},{"id":3,"k":7,"n":2},{"id":3,"k":8,"n":1}]
+
+-- A non-deterministic right side is evaluated again for each left row without reading it
+select count(*) as n from (
+	select s.id, s.r from P cross join (select id, random() as r from T) s group by s.id, s.r
+) q;
+→ [{"n":9}]
+
+drop table T;
+drop table P;
+drop table U;

@@ -23,10 +23,9 @@ specified once, in
 - doc: [Optimizer § Audit discipline](optimizer.md#audit-discipline-sideeffectmode)
 
 Every rule handed to `PassManager.addRuleToPass` declares `sideEffectMode: 'safe' | 'aware'`.
-Registration throws otherwise. The field is typed as required, but rule handles are built by
-spread and by generated registries where TypeScript cannot see through, so the runtime check
-is the load-bearing audit gate — not a belt over a proven property. This invariant is
-self-guarding: `validateSideEffectMode` raises `QuereusError(INTERNAL)` at registration.
+Otherwise `validateSideEffectMode` raises `QuereusError(INTERNAL)` at registration. The field
+is typed as required, but rule handles are built by spread and by generated registries where
+TypeScript cannot see through, so the runtime check is the audit gate.
 
 ### OPT-002 — An `'aware'` rule consults the side-effect signal
 
@@ -367,11 +366,9 @@ twin coexist.
 
 A join whose equi-predicate covers no key of the opposite side duplicates that side's rows.
 On the inner, cross, left, and right arms, `propagateJoinFds` rewrites every surviving FD of a
-non-preserved side from `kind: 'unique'` to `'determination'` — **guarded FDs included**, since
-a partial-unique key is no longer row-unique inside its own guard scope once fanned out. The
-value claims stay true and closure consumers still want them, so the FD is downgraded, not
-deleted. Semi and anti pass left rows at most 1:1 and preserve kinds verbatim; full outer
-drops everything.
+non-preserved side from `kind: 'unique'` to `'determination'`, **guarded FDs included**. The
+value claims stay true, so the FD is downgraded, not deleted. Semi and anti pass left rows at
+most 1:1 and preserve kinds; full outer drops everything.
 
 ### OPT-042 — An outer join drops the null-padded side's facts
 
@@ -630,12 +627,10 @@ path, where a module asked for plain `s asc` would otherwise serve a NULLS LAST 
 
 When a scan's `FilterInfo` carries `requiredColumns`, nothing above the scan reads a column
 outside it, so a module that nulls those columns changes no answer. Every operator
-`childDemands` lists as passing rows through (`Filter`, `Sort`, `LimitOffset`, `Alias`,
-`Cache`, the joins) or as reading through expressions (`Project`, the aggregates) reads its
+`childDemands` lists as passing rows through or as reading through expressions reads its
 input rows only through `ColumnReferenceNode` children, plus the attribute-id fields the walk
-adds by hand (hash and merge join `equiPairs`). An operator that reads a column any other way
-stays off those lists and so reads its inputs whole. The stamp is relative to the plan root:
-a subtree emitted on its own is re-stamped first.
+adds by hand (join `equiPairs`). Any other operator reads its inputs whole. The stamp is
+relative to the plan root: a subtree emitted on its own is re-stamped first.
 
 ### OPT-065 — A rewrite that permutes output positions restores them
 
@@ -643,17 +638,26 @@ a subtree emitted on its own is re-stamped first.
 - guard: `packages/quereus/test/optimizer/join-reorder-column-order.spec.ts` — `join reordering preserves result column order`
 - doc: [Optimizer § Attribute ID Preservation](optimizer.md#attribute-id-preservation)
 
-OPT-012 is about attribute *identity*; this is its companion about attribute *position*. A
-rewrite may re-mint a relation's output positions, but it must republish the original order
+A rewrite may re-mint a relation's output positions, but it must republish the original order
 before handing the plan on, by capping the rewritten node with `restoreOutputOrder`.
 
-Three consumers bind by position, not ID: a statement's result columns
-whenever no `ProjectNode` sits above the rewritten node, `insert ... select`, and a set
-operation's branches. Every other consumer resolves by ID, which is what makes a violation
-quiet — the values are right, the columns they arrive in are not.
+Three consumers bind by position, not attribute ID (OPT-012): a statement's result columns
+when no `ProjectNode` sits above the rewritten node, `insert ... select`, and a set
+operation's branches.
 
-A physical join's advertised attribute order must stay equal to its emitted row layout, so
-the restoration goes *above* the rewritten node, never by un-permuting what it advertises.
+A physical join's advertised attribute order must equal its emitted row layout, so the
+restoration goes *above* the rewritten node, never by un-permuting what it advertises.
+
+### OPT-066 — A right side evaluated per left row contributes no cross-row facts
+
+- code: `packages/quereus/src/planner/analysis/call-local-facts.ts` — `factsHoldPerLeftRowOnly`
+- guard: `packages/quereus/test/lateral-per-left-row-facts.spec.ts` — `facts of a right side evaluated per left row`
+- doc: [Functional Dependencies § kind: uniqueness provenance](optimizer-fd.md#kind-uniqueness-provenance)
+
+Keys and FDs compare pairs of rows. When a join's right side may return different rows for
+different left rows, they hold only within one evaluation, so the join drops them unless the
+left side has at most one row. Claims about a single row survive. Rows always drawn from one
+fixed relation (an index-nested-loop seek) are exempt.
 
 ## MV — Materialized views
 

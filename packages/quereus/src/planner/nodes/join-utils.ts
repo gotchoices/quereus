@@ -6,6 +6,7 @@ import { BOOLEAN_TYPE } from '../../types/builtin-types.js';
 import {
 	addEquivalence, addFd,
 	closeConstantBindingsOverEcs,
+	hasSingletonFd,
 	mergeConstantBindings,
 	mergeDomainConstraints,
 	mergeEquivClasses, mergeFds,
@@ -310,6 +311,11 @@ function downgradeUniqueFds(
  *   FDs, guarded ones included, are downgraded `'unique'` → `'determination'`
  *   via `downgradeUniqueFds` so the kind invariant holds before any reader
  *   trusts it.
+ * - Right side evaluated per left row (`rightPerLeftRow`, from
+ *   `factsHoldPerLeftRowOnly`): right's FDs are dropped, not downgraded — even the
+ *   value claim fails between two left rows' evaluations. They stay when left is
+ *   ≤1-row, which leaves a single evaluation. ECs, bindings, domains and equi-pair
+ *   FDs are claims about one row and stay either way.
  */
 export function propagateJoinFds(
 	joinType: JoinType,
@@ -319,6 +325,7 @@ export function propagateJoinFds(
 	leftColumnCount: number,
 	totalColumnCount: number,
 	preservedKeys: ReadonlyArray<ReadonlyArray<number>>,
+	rightPerLeftRow: boolean,
 ): {
 	fds?: ReadonlyArray<FunctionalDependency>;
 	equivClasses?: ReadonlyArray<ReadonlyArray<number>>;
@@ -326,7 +333,8 @@ export function propagateJoinFds(
 	domainConstraints?: ReadonlyArray<DomainConstraint>;
 } {
 	const leftFds = leftPhys?.fds ?? [];
-	const rightFds = rightPhys?.fds ?? [];
+	const rightFdsHold = !rightPerLeftRow || hasSingletonFd(leftFds, leftColumnCount, false);
+	const rightFds = rightFdsHold ? rightPhys?.fds ?? [] : [];
 	const leftEC = leftPhys?.equivClasses ?? [];
 	const rightEC = rightPhys?.equivClasses ?? [];
 	const leftBindings = leftPhys?.constantBindings ?? [];

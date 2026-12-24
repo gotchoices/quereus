@@ -15,6 +15,7 @@ import type { Scope } from '../scopes/scope.js';
 import { Cached } from '../../util/cached.js';
 import { StatusCode } from '../../common/types.js';
 import { quereusError } from '../../common/errors.js';
+import { factsHoldPerLeftRowOnly } from '../analysis/call-local-facts.js';
 import { nullSuppliedColumn, propagateJoinFds, propagateJoinInds } from './join-utils.js';
 import { physicalSourceRows } from '../util/row-estimates.js';
 
@@ -144,6 +145,8 @@ export interface FanOutBranchSpec {
 export class FanOutLookupJoinNode extends PlanNode implements RelationalPlanNode {
 	override readonly nodeType = PlanNodeType.FanOutLookupJoin;
 	private readonly attributesCache: Cached<readonly Attribute[]>;
+	/** Per branch: see {@link factsHoldPerLeftRowOnly}, with the outer as the left side. */
+	private readonly branchPerOuterRow: Cached<readonly boolean[]>;
 
 	constructor(
 		scope: Scope,
@@ -159,6 +162,7 @@ export class FanOutLookupJoinNode extends PlanNode implements RelationalPlanNode
 		// overhead is negligible (it forks child sub-plans; no per-row work of its own).
 		super(scope, 0.01);
 		this.attributesCache = new Cached(() => this.buildAttributes());
+		this.branchPerOuterRow = new Cached(() => this.branches.map(b => factsHoldPerLeftRowOnly(b.child, this.outer)));
 	}
 
 	private static validateConstruction(
@@ -289,6 +293,7 @@ export class FanOutLookupJoinNode extends PlanNode implements RelationalPlanNode
 				leftColCount,
 				totalCols,
 				[],
+				this.branchPerOuterRow.value[i],
 			);
 
 			fds = merged.fds ?? [];
