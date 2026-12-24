@@ -2383,10 +2383,8 @@ export function buildMultiSourceKeyCapture(
 	captureRelationName: string = MS_UPDATE_KEYS_CTE,
 ): MultiSourceKeyCapture {
 	// The identifying predicate (user WHERE → base terms ∧ the body's own WHERE), built
-	// as a ScalarPlanNode over the planned join body's own scope — the exact scope
-	// `buildSelectStmt` resolved the body against. The body WHERE is conjoined
-	// explicitly (the source is the raw `joinNode`, before the body's σ), so the
-	// captured set is byte-identical to the retired re-plan over the cloned FROM.
+	// as a ScalarPlanNode over the planned join body. The body WHERE is conjoined
+	// explicitly because the source is the raw `joinNode`, before the body's σ.
 	const idPredicateAst = buildIdentifyingPredicate(ctx, analysis, where, view);
 	const predicate = idPredicateAst
 		? buildExpression({ ...ctx, scope: analysis.joinScope }, idPredicateAst)
