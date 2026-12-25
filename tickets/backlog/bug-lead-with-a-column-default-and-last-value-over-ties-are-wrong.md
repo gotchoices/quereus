@@ -22,3 +22,28 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**`lead` with a column as its default**
+
+```sql
+create table t (id integer primary key, val integer);
+insert into t values (1, 10), (2, 20), (3, 30);
+select id, lead(val, 1, val) over (order by id) as n from t;
+-- today: 20, 30, 20
+-- expected: 20, 30, 30
+select id, lead(val, 3, val) over (order by id) as n from t;
+-- today: No row context found for column val
+-- expected: 10, 20, 30
+```
+
+**`last_value` over equal sort values**
+
+```sql
+create table t (k integer, id integer, primary key (k, id));
+insert into t values (1, 1), (1, 2), (2, 3);
+select id, last_value(id) over (order by k) as lv from t;
+-- today: 1, 2, 3
+-- expected: 2, 2, 3
+```

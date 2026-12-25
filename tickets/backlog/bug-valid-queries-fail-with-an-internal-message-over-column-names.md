@@ -24,3 +24,52 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**Sorting by a joined column that is not selected**
+
+```sql
+create table category (id integer primary key, name text);
+create table item (id integer primary key, name text, category_id integer not null references category(id));
+insert into category values (1, 'zeta'), (2, 'alpha');
+insert into item values (1, 'a', 1), (2, 'b', 2);
+select i.id, i.name from item i join category c on c.id = i.category_id order by c.name, i.name;
+-- today: No row context found for column name
+-- expected: (2, 'b'), (1, 'a')
+```
+
+**Two table functions over one table**
+
+```sql
+create table t (id integer primary key, tags text, refs text);
+insert into t values (1, '[10,20]', '[7]');
+select t.id from t cross join lateral json_each(t.tags) cross join lateral json_tree(t.refs);
+-- today: No row context found for column tags
+-- expected: four rows with 1, as when both functions have an alias
+```
+
+**A counting subquery over a join**
+
+```sql
+create table o (id integer primary key, k integer not null);
+create table d (id integer primary key, k integer not null, cid integer not null);
+create table c (id integer primary key, fk integer not null);
+insert into o values (1, 10);
+insert into c values (5, 10);
+insert into d values (7, 10, 5);
+select o.id, (select count(*) from (select d.cid from d where d.k = o.k) x join c on c.id = x.cid where c.fk = o.k) as n from o;
+-- today: No row context found for column fk
+-- expected: (1, 1)
+```
+
+**`select *` over `(…) as s(x, y)`**
+
+```sql
+create table t (id integer primary key, name text);
+insert into t values (1, 'p');
+select * from (select id, name from t) as s(x, y);
+select * from (values (1, 'p')) as v(a, b);
+-- today: columns id, name; then column_0, column_1
+-- expected: columns x, y; then a, b
+```

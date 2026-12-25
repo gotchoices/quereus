@@ -22,3 +22,33 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**A recursive query that tests its own rows with `in (…)`**
+
+```sql
+with recursive c(n, hit) as (
+  select 1, 0
+  union all
+  select c.n + 1, c.n in (select n from c) from c where c.n < 4
+)
+select hit from c order by n;
+-- today: 0, true, false, false
+-- expected: 0, true, true, true
+```
+
+**A recursive query that names itself twice in one step**
+
+```sql
+create table e (a integer, b integer, primary key (a, b));
+insert into e values (1, 2), (2, 3);
+with recursive r(a, b) as (
+  select a, b from e
+  union
+  select x.a, y.b from r x join r y on x.b = y.a
+)
+select * from r;
+-- today: (1, 2), (2, 3)
+-- expected: also (1, 3), or a refusal
+```

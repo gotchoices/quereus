@@ -23,3 +23,64 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**`not between` with one limit NULL**
+
+```sql
+select 0 between 1 and null as a, 0 not between 1 and null as b, 20 between null and 10 as c;
+-- today: null, null, null
+-- expected: false, true, false
+
+create table t (id integer primary key, v integer, lo integer null, hi integer null, check (v between lo and hi));
+insert into t values (1, 0, 1, null);
+-- today: accepted
+-- expected: refused
+```
+
+**A count for each row shows the row twice**
+
+```sql
+create table p (id integer primary key, name text collate nocase);
+create table c (id integer primary key, pname text);
+insert into p values (1, 'bob');
+insert into c values (1, 'Bob'), (2, 'bob');
+select p.id, (select count(*) from c where c.pname = p.name) as n from p;
+-- today: (1, 1), (1, 1)
+-- expected: (1, 2)
+```
+
+**A join on a bare text column**
+
+```sql
+create table a (id integer primary key);
+create table b (id integer primary key, flag text);
+insert into a values (1);
+insert into b values (1, '0');
+select a.id from a join b on b.flag;
+-- today: 1
+-- expected: no rows, as for `select a.id from a cross join b where b.flag`
+```
+
+**Changing a JSON value from 1 to true**
+
+```sql
+create table t (id integer primary key, v json);
+insert into t values (5, '1');
+create materialized view mv as select id, v from t;
+update t set v = 'true' where id = 5;
+select v from mv;
+-- today: 1
+-- expected: true
+```
+
+**A `collate` on the value side of a comparison**
+
+```sql
+create table t (id integer primary key, x text check (x in ('Open', 'Closed')));
+insert into t values (1, 'Open');
+select id from t where x = 'open' collate nocase;
+-- today: no rows
+-- expected: 1
+```

@@ -19,3 +19,35 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**In a column default**
+
+```sql
+declare schema main { table t { id integer primary key, lim integer default 9007199254740992 } };
+apply schema main;
+apply schema main;
+-- today, at the second apply, and at `diff schema main`: Do not know how to serialize a BigInt
+-- expected: nothing to do; a tag with such a value does the same
+```
+
+**Inside `over (…)`**
+
+```sql
+create table t (k integer primary key);
+insert into t values (1);
+select row_number() over (order by k + 9007199254740993) as rn from t;
+-- today: Planning error: Do not know how to serialize a BigInt
+-- expected: 1
+```
+
+**In a row that breaks an assertion**
+
+```sql
+create table t (id integer primary key, qty integer not null);
+create assertion no_neg check (not exists (select 1 from (select id, sum(qty) as s from t group by id) where s < 0));
+insert into t values (9007199254740993, -1);
+-- today: Do not know how to serialize a BigInt
+-- expected: Integrity assertion failed: no_neg [(9007199254740993)]
+```

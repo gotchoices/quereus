@@ -21,3 +21,19 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**A constant on the left of `like`**
+
+```sql
+create table t (id integer primary key, pat text);
+insert into t values (1, '%'), (2, 'a%'), (3, 'abc%'), (4, 'A%'), (5, 'AB%'), (6, 'ABC%'), (7, '1%'), (8, '12%'), (9, 'zzz');
+select pat from t where 'abc%' like pat;
+select pat from t where 'ABC%' like pat;
+select pat from t where '12%' like pat;
+-- today, on a storage module that turns a `like` constraint into a range on an index of pat: 'a%', 'abc%'; then 'ABC%'; then '12%'
+-- expected: '%', 'a%', 'abc%'; then '%', 'A%', 'AB%', 'ABC%'; then '%', '1%', '12%'
+```
+
+The in-memory module gives the right rows, so a test of the constraint itself is shorter: by reading, `extractConstraints` over `'abc%' like pat` returns a `LIKE` constraint on `pat` with the value `'abc%'`; it should return none.

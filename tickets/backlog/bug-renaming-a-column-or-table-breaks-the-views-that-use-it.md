@@ -24,3 +24,62 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**A new column name that another table in the same check also has**
+
+```sql
+create table u (k integer primary key, y integer);
+create table t (id integer primary key, x integer, check (exists (select 1 from u where u.k = x)));
+insert into u values (1, 99);
+alter table t rename column x to y;
+insert into t values (2, 1);
+insert into u values (7, 7);
+insert into t values (4, 5);
+-- today: (2, 1) is refused and (4, 5) is accepted, because the check now compares u.k with u.y
+-- expected: (2, 1) is accepted and (4, 5) is refused
+```
+
+**A column that is named only in `using (…)`**
+
+```sql
+create table a (id integer primary key, k integer null);
+create table b (id integer primary key, k integer null, w integer null);
+create table other (id integer primary key);
+insert into a values (1, 10);
+insert into b values (1, 10, 5);
+create view v as select a.id, b.w from a join b using (k);
+create assertion chk check (not exists (select 1 from a join b using (k) where b.w < 0));
+alter table a rename column k to k2;
+select * from v;
+insert into other values (1);
+-- today: the select fails with `USING column not found on left side of join: k`, and so does every later insert, also into other tables
+-- expected: (1, 5), and the insert succeeds
+```
+
+**`t.*` after the table is renamed**
+
+```sql
+create table t (id integer primary key, uid integer);
+insert into t values (1, 10);
+create view v as select t.* from t;
+alter table t rename to t2;
+select * from v;
+-- today: Table 't' not found in FROM clause for qualified SELECT *
+-- expected: (1, 10)
+-- an assertion with `select t.* from t` makes every later insert fail in the same way
+```
+
+**An `order by` that means a result name**
+
+```sql
+create table t (id integer primary key, x integer);
+insert into t values (1, 1), (2, 2), (3, 3);
+create view v as select id, -x as x from t order by x limit 1;
+select id from v;
+alter table t rename column x to y;
+select id from v;
+-- today: 3 before the rename, 1 after it
+-- expected: 3 both times
+```

@@ -20,3 +20,37 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**Two NULLs count as equal in `on conflict (email)`**
+
+```sql
+create table u (id integer primary key, email text null unique, name text);
+insert into u values (1, null, 'Ann');
+insert into u values (1, null, 'Bob') on conflict (email) do update set name = excluded.name;
+select * from u;
+-- today: (1, null, 'Bob'), no error; with `do nothing` the new row is dropped without an error
+-- expected: UNIQUE error on the primary key, and (1, null, 'Ann') unchanged
+```
+
+```sql
+create table t (id integer primary key, a text null unique, b text unique);
+insert into t values (1, null, 'x');
+insert into t values (2, null, 'x') on conflict (a) do update set b = 'changed';
+select * from t;
+-- today: (1, null, 'changed'); row 2 is not stored
+-- expected: UNIQUE error on b, and (1, null, 'x') unchanged
+```
+
+**`insert or replace` of a row that is its own parent**
+
+```sql
+create table node (id integer primary key, pid integer null references node(id) on delete cascade, name text);
+insert into node values (1, 1, 'old');
+insert or replace into node values (1, 1, 'new');
+select * from node;
+-- today: no rows
+-- expected: (1, 1, 'new')
+-- with `on delete set null` or `on delete set default`, today: pid is NULL
+```

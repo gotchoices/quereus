@@ -24,3 +24,52 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**A join to a grouped query whose group key is read from high to low**
+
+```sql
+create table days (day integer primary key);
+create table log (day integer, id integer, primary key (day desc, id));
+insert into days values (1), (2), (3);
+insert into log values (1, 1), (2, 1), (3, 1);
+select d.day, g.n from days d left join (select day, count(*) as n from log group by day) g on g.day = d.day;
+-- today: (1, null), (2, null), (3, 1)
+-- expected: (1, 1), (2, 1), (3, 1)
+```
+
+**A child row that waits for its parent**
+
+```sql
+pragma foreign_keys = true;
+create table parent (id integer primary key, v text null);
+create table child (id integer primary key, pid integer not null references parent(id));
+begin;
+insert into child values (1, 77);
+select c.pid from child c where not exists (select 1 from parent p where p.id = c.pid);
+select c.pid from child c join parent p on p.id = c.pid;
+-- today: the first query finds nothing, the second gives 77
+-- expected: the first gives 77, the second nothing
+```
+
+**`distinct` over the rows returned by an update or delete**
+
+```sql
+create table t (id integer primary key, category text, n integer);
+insert into t values (1, 'a', 0), (2, 'a', 0), (3, 'b', 0);
+with d as (delete from t returning category) select distinct category from d;
+-- today: a, a, b
+-- expected: a, b
+```
+
+**A filter on a group runs before the grouping**
+
+```sql
+create table t (id integer primary key, b text collate nocase);
+insert into t values (1, 'abc'), (2, 'ABC');
+select b, count(*) as n from t group by b;
+select b, count(*) as n from t group by b having b = 'ABC' collate binary;
+-- today: the first query gives one group with n = 2, the second gives ('ABC', 1)
+-- expected: the second gives that group with n = 2, or no row; `having b like 'A%'` does the same
+```

@@ -24,3 +24,81 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**Assertions are treated as always true: inside the transaction**
+
+```sql
+create table t (id integer primary key, x integer not null);
+create assertion pos check (not exists (select 1 from t where x < 0));
+begin;
+insert into t values (1, -5);
+select count(*) from t where x < 0;
+delete from t where x < 0;
+commit;
+-- today: the count is 0, the delete removes nothing, and the commit fails
+-- expected: the count is 1, the delete removes the row, and the commit succeeds
+```
+
+**Assertions are treated as always true: after the assertion is dropped**
+
+```js
+await db.exec('create table t (id integer primary key, a real)');
+await db.exec('create assertion nn check (not exists (select 1 from t where a < 0))');
+const stmt = db.prepare('select id, a from t where a < 0');
+for await (const r of stmt.iterateRows()) { /* run it once */ }
+await db.exec('drop assertion nn');
+await db.exec('insert into t values (1, -1)');
+for await (const r of stmt.iterateRows()) console.log(r);
+// today: no row (a newly prepared copy gives the row)
+// expected: [1, -1]
+```
+
+**Assertions are treated as always true: a table of the same name in another schema**
+
+```sql
+create table main.t (id integer primary key, x integer);
+create table temp.t (id integer primary key, x integer);
+create assertion a check (not exists (select 1 from t where x < 0 with schema "temp"));
+insert into main.t values (1, -5);
+select * from main.t where x < 0;
+-- today: no rows
+-- expected: (1, -5)
+```
+
+**An assertion that counts groups**
+
+```sql
+create table t (id integer primary key, x integer);
+insert into t values (1, 10), (2, 10), (3, 10), (4, 10), (5, 10), (6, 10), (7, 10), (8, 10), (9, 10), (10, 10);
+create assertion a check ((select count(*) from (select id from t group by id)) <= 10);
+insert into t values (11, 10);
+-- today: accepted
+-- expected: refused
+-- with `>= 10` in place of `<= 10`, today: refused; expected: accepted
+```
+
+**The first commit after an assertion is created can skip it**
+
+```js
+await db.exec('create table acct (id integer primary key, code text not null unique, bal integer not null)');
+await db.exec('insert into acct values ' + Array.from({ length: 50 }, (_, i) => `(${i + 100}, 'c${i}', 10)`).join(','));
+await db.exec(`create assertion no_overdraft check (not exists (
+	select 1 from (select code, sum(bal) as s from acct group by code) where s < 0))`);
+await db.exec('update acct set bal = -5 where id = 107');
+// today: stored without an error; later updates of this kind are refused
+// expected: Integrity assertion failed
+```
+
+**Each commit plans every assertion over a whole table again**
+
+```js
+await db.exec('create table stock (id integer primary key, qty integer not null)');
+await db.exec('insert into stock values ' + Array.from({ length: 200 }, (_, i) => `(${i}, 10)`).join(','));
+for (const i of [0, 1, 2, 3, 4]) await db.exec(`create assertion a${i} check ((select sum(qty) from stock) >= ${-i})`);
+const stmt = db.prepare('update stock set qty = ? where id = ?');
+for (let i = 0; i < 400; i++) await stmt.run([11, i % 200]);
+// today: 6.98 ms per update; 1.76 ms with one assertion and 0.12 ms with none; the query of each assertion is planned at each commit
+// expected: planned once
+```

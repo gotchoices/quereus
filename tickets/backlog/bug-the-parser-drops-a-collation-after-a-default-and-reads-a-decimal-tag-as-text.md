@@ -20,3 +20,25 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**`default 'x' collate nocase` loses the collation**
+
+```sql
+create table u (id integer primary key, name text default 'x' collate nocase unique);
+insert into u values (1, 'Bob');
+select count(*) from u where name = 'BOB';
+insert into u values (2, 'bob');
+-- today: 0, and the second insert is accepted
+-- expected: 1, and a UNIQUE error, as with `collate nocase default 'x'`
+```
+
+**A positive decimal tag is stored as text**
+
+```sql
+create table t (id integer primary key) with tags (scale = 1.5, offset_x = -1.5);
+select tags from schema() where name = 't';
+-- today: {"scale":"1.5","offset_x":-1.5}
+-- expected: {"scale":1.5,"offset_x":-1.5}
+```

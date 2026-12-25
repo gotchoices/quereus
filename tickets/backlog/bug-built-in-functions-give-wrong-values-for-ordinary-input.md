@@ -23,3 +23,55 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**`trim` with a hyphen in its list of characters**
+
+```sql
+select trim('BOLT-12', ' -_');  -- today: ''       expected: 'BOLT-12'
+select trim(',x.', '+-/');      -- today: 'x'      expected: ',x.'
+select trim('--x--', '_- ');    -- today: '--x--'  expected: 'x'
+```
+
+**Variance and standard deviation**
+
+```sql
+create table t (id integer primary key, v real);
+insert into t values (1, 0.1), (2, 0.1), (3, 0.1);
+select var_pop(v), stddev_pop(v) from t;
+-- today: -1.734723475976807e-18, null
+-- expected: 0, 0
+delete from t;
+insert into t values (1, 1000000000), (2, 1000000001), (3, 1000000002);
+select var_pop(v), var_samp(v) from t;
+-- today: 0, 0
+-- expected: 0.6666666666666666, 1
+```
+
+**A duration that is not a whole number of seconds**
+
+```sql
+select timespan('PT1H') / 7;      -- today: null  expected: about PT514.285714S
+select timespan('PT1S') * 0.5;    -- today: null  expected: PT0.5S
+select timespan('PT0.5S') * 1;    -- today: null  expected: PT0.5S
+```
+
+**Text functions over an emoji**
+
+```sql
+select length('😀 ab');                                 -- today: 5       expected: 4
+select instr('😀 ab', ' ');                             -- today: 3       expected: 2
+select substr('😀 ab', instr('😀 ab', ' ') + 1);        -- today: 'b'     expected: 'ab'
+select lpad('😀', 3, '.');                              -- today: '.😀'   expected: '..😀'
+```
+
+**The last day of the year 9999**
+
+```sql
+create table t (id integer primary key, d date);
+insert into t values (1, '9999-12-31');
+select id from t where date(d) = '9999-12-31';
+-- today: no rows
+-- expected: 1
+```

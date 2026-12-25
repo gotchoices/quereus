@@ -20,3 +20,47 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
 A fix that changes the rows a query returns needs the semantics edition of `bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them`.
+
+# Reproduction
+
+**Another schema first in the search path**
+
+```sql
+create table main.t (id integer primary key, x integer null);
+create table temp.t (id integer primary key, x integer null);
+insert into main.t values (1, 10);
+insert into temp.t values (2, 20);
+pragma schema_path = 'temp,main';
+declare schema main { table t { id integer primary key } };
+apply schema main;
+select * from main.t;
+select * from temp.t;
+-- today: main.t still has x, and temp.t has lost x with its data
+-- expected: main.t loses x, and temp.t is unchanged
+```
+
+```sql
+pragma foreign_keys = true;
+create table main.parent (id integer primary key, v integer null);
+create table main.child (id integer primary key, pid integer null, foreign key (pid) references parent(id) on delete restrict);
+create table temp.child (id integer primary key, pid integer null);
+insert into main.parent values (1, 0);
+insert into main.child values (10, 1);
+pragma schema_path = 'temp,main';
+delete from main.parent where id = 1;
+-- today: accepted, and row 10 has no parent
+-- expected: refused
+```
+
+**A colon in the name of the table or schema**
+
+```js
+await db.exec('create table "a:b" (id integer primary key, v1 text, v2 text)');
+await db.exec(`insert into "a:b" values (1, 'x', 'y')`);
+const stmt = db.prepare('select v1 from "a:b"');
+for await (const r of stmt.iterateRows()) console.log(r);  // ['x']
+await db.exec('alter table "a:b" drop column v1');
+for await (const r of stmt.iterateRows()) console.log(r);
+// today: ['y'], the value of v2
+// expected: an error, because v1 is gone
+```
