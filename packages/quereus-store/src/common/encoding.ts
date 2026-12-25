@@ -175,7 +175,7 @@ export function encodeValue(value: SqlValue, options?: EncodeOptions): Uint8Arra
  * mirroring how every comparator handles NULL outside the type's `compare`.
  */
 export function encodeCompositeKey(
-  values: SqlValue[],
+  values: readonly SqlValue[],
   options?: EncodeOptions,
   directions?: ReadonlyArray<boolean>,
   collations?: ReadonlyArray<string | undefined>,

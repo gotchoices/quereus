@@ -412,8 +412,8 @@ is a violated invariant (the merged-view pre-checks should have resolved it befo
 is thrown as an INTERNAL error rather than silently swallowed.
 
 **Phase-1 invariant — the flush must not read an underlying table once it has begun writing
-that table.** Deciding insert-vs-update for a live overlay row is a read: a full-PK point lookup
-that drives the underlying's primary index (`rowExistsInUnderlying`). Every one of those probes
+that table.** Deciding insert-vs-update for a live overlay row is a read: a full-PK lookup that
+drives the underlying's primary index (`findEntriesInUnderlying`). Every one of those lookups
 is therefore resolved **up front**, before the first `update()` of that table's flush lands. An
 underlying module is under no obligation to serve reads — least of all index-driven ones — over
 its own uncommitted writes: a module that only authors its compound/secondary index entries when
@@ -422,8 +422,30 @@ silently stale index (lamina's staged collection does exactly this). Probing inl
 loop consequently failed every probe after the first, breaking any transaction that wrote two or
 more rows to one table with a compound primary key. Hoisting the probes is answer-preserving
 because each PK appears at most once in the overlay, so no write in the flush can change another
-entry's existence answer — and it costs one fewer read per written row. The invariant is
+entry's existence answer. The invariant is
 per table, not per commit: Phase 1 may legitimately probe table B after writing table A.
+
+**How the flush looks the rows up.** An underlying table that offers the optional
+`VirtualTable.getRowsByPrimaryKeys(pks)` is asked for 256 keys at a time, so the lookups for
+N rows take about N / 256 storage round trips rather than N. The store offers it.
+The memory module does not, since its lookups make no round trip, and a module without it gets
+one `probeRowByPk` per key. The method's contract is exact and positional, which `query()`'s is
+not, so a result of the wrong length or a row under another key throws an INTERNAL error: read as
+"no such row", it would make the flush insert over a row that exists. `IsolatedTable` does not
+forward the method, because the underlying table's answer leaves out the staged rows. Declined
+alternative: a list-of-keys `FilterInfo` through `query()`. The layer cannot tell whether a module
+serves an un-negotiated one correctly, and the store does not serve one for `TIMESPAN` or `JSON`
+keys.
+
+**An inserted row costs two storage reads, one of them batched.** The first is the staging-time
+conflict check, which has to answer at the row that causes the conflict. The second is the
+flush's lookup, which cannot reuse the first because another connection may commit in between.
+The store's `trustedWrite` insert does not read the key a third time; it checks only this
+transaction's pending writes, where an entry already at the key means two overlay rows share one
+stored key, and throws. An updated row costs one more single read, for the old row that index
+upkeep and the change event need. Not detected: another *process* writing the same key between
+the flush's lookup and its commit (two browser tabs on one IndexedDB database). A third read never
+closed that gap, because the write could land after it too.
 
 **Phase 2 — commit all.** Once **every** overlay has applied, `commit()` the affected
 underlying tables. For a `quereus-store` underlying (whose tables share one module-wide
@@ -760,8 +782,9 @@ scans. Two families of read inside this layer hit that case, and each re-checks 
 *Hand-built FilterInfo* — the scans above call `VirtualTable.query()` directly, bypassing the
 planner, so no negotiation happened at all and no engine sits above the call:
 
-- The three primary-key probes (`getUnderlyingRow`, `getOverlayRow`, the commit flush's
-  `rowExistsInUnderlying`) go through `probeRowByPk` in `pk-probe.ts`, which compares each row's
+- The three primary-key probes (`getUnderlyingRow`, `getOverlayRow`, and the commit flush's
+  lookup when the underlying has no `getRowsByPrimaryKeys`) go through `probeRowByPk` in
+  `pk-probe.ts`, which compares each row's
   key to the requested one under the PK's declared collations and semantic-ordering comparators —
   the same `PkEquals` the write path's "same logical key" test uses. The check runs over the
   **whole** iteration, not just row #1: stopping early would turn a false positive ("some row came

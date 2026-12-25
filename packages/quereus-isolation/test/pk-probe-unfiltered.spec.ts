@@ -13,7 +13,7 @@ import { IsolationModule } from '../src/index.js';
  * Two families of read reach a module with constraints it never claimed:
  *
  * 1. The three primary-key probes (`getUnderlyingRow`, `getOverlayRow`, and the commit
- *    flush's `rowExistsInUnderlying`) call `VirtualTable.query()` directly with a FilterInfo
+ *    flush's single-key `probeExistingPks` path) call `VirtualTable.query()` directly with a FilterInfo
  *    they built themselves — no `getBestAccessPlan` ran at all.
  * 2. The merged primary-key read hands the OVERLAY the FilterInfo negotiated with the
  *    UNDERLYING. The engine dropped the residual on the underlying's claim; the overlay

@@ -1,8 +1,9 @@
 import { describe, it, beforeEach, afterEach } from 'mocha';
 import { expect } from 'chai';
 import { Database, MemoryTableModule, QuereusError, StatusCode, asyncIterableToArray } from '@quereus/quereus';
-import type { FilterInfo, RowOp, SqlValue, UpdateArgs } from '@quereus/quereus';
+import type { FilterInfo, Row, RowOp, SqlValue, UpdateArgs } from '@quereus/quereus';
 import { IsolationModule } from '../src/index.js';
+import { makePkEquals, probeRowByPk } from '../src/pk-probe.js';
 
 /**
  * Pins the commit flush's read/write ordering invariant:
@@ -10,8 +11,10 @@ import { IsolationModule } from '../src/index.js';
  * **The flush must not read an underlying table after it has begun writing that
  * table.** An underlying module is not obliged to serve reads — least of all
  * index-driven ones — over its own uncommitted writes. So every insert-vs-update
- * probe (`rowExistsInUnderlying`, a full-PK point lookup driving the underlying's
- * primary index) has to be resolved BEFORE the first write of that flush lands.
+ * probe (`findEntriesInUnderlying`, a full-PK lookup driving the underlying's primary
+ * index) has to be resolved BEFORE the first write of that flush lands. That holds for
+ * both of its paths: one `query()` per key, and `getRowsByPrimaryKeys` in groups where
+ * the underlying offers it (the memory module does not, so a test supplies it).
  *
  * The regression this guards: the probes used to run inline in the write loop, so
  * row 1's insert staged a draft and row 2's probe read straight into it. Lamina's
@@ -34,6 +37,7 @@ type ReadPolicy = 'after-first-write' | 'always';
 
 type FlushOp =
 	| { kind: 'read' }
+	| { kind: 'batch-read'; keys: number }
 	| { kind: 'write'; operation: RowOp; pk: SqlValue[] };
 
 /**
@@ -52,6 +56,8 @@ class ReadRefusingMemoryModule extends MemoryTableModule {
 	readonly ops: FlushOp[] = [];
 	/** Column indices of the PK, in PK order — decodes an insert's row into its key. */
 	pkIndices: number[] = [];
+	/** When set, tables offer `getRowsByPrimaryKeys`, passing its answer through this. */
+	batchAnswer: ((rows: (Row | undefined)[]) => (Row | undefined)[]) | null = null;
 
 	arm(policy: ReadPolicy): void {
 		this.policy = policy;
@@ -63,7 +69,7 @@ class ReadRefusingMemoryModule extends MemoryTableModule {
 		this.policy = null;
 	}
 
-	private onRead(tableName: string): void {
+	private onRead(tableName: string, op: FlushOp = { kind: 'read' }): void {
 		if (this.policy === null) return;
 		if (this.policy === 'always' || this.written.has(tableName)) {
 			throw new QuereusError(
@@ -71,7 +77,17 @@ class ReadRefusingMemoryModule extends MemoryTableModule {
 				StatusCode.INTERNAL,
 			);
 		}
-		this.ops.push({ kind: 'read' });
+		this.ops.push(op);
+	}
+
+	private async rowsByPrimaryKeys(
+		target: UnderlyingTable,
+		pks: readonly (readonly SqlValue[])[],
+	): Promise<(Row | undefined)[]> {
+		this.onRead(target.tableName, { kind: 'batch-read', keys: pks.length });
+		const pkEquals = makePkEquals(target.tableSchema, target.db.getCollationResolver());
+		const rows = await Promise.all(pks.map(pk => probeRowByPk(target, this.pkIndices, pk, pkEquals)));
+		return this.batchAnswer!(rows);
 	}
 
 	private onWrite(tableName: string, args: UpdateArgs): void {
@@ -94,6 +110,11 @@ class ReadRefusingMemoryModule extends MemoryTableModule {
 						module.onRead(target.tableName);
 						yield* target.query!(filterInfo);
 					};
+				}
+				if (prop === 'getRowsByPrimaryKeys') {
+					return module.batchAnswer === null
+						? undefined
+						: (pks: readonly (readonly SqlValue[])[]) => module.rowsByPrimaryKeys(target, pks);
 				}
 				if (prop === 'update') {
 					return (args: UpdateArgs) => {
@@ -165,31 +186,64 @@ describe('commit flush — probes resolve before any write', () => {
 		]);
 	});
 
-	it('resolves every probe before the first write, and classifies insert vs update correctly', async () => {
+	/** Commits the mixed transaction; returns the flush's reads, then its writes by PK. */
+	async function flushOps(): Promise<{ reads: FlushOp[]; writes: SqlValue[][] }> {
 		await stageMixedTransaction();
 		underlying.arm('after-first-write');
 		await db.exec('commit');
 		underlying.disarm();
 
-		const kinds = underlying.ops.map(op => op.kind);
-		const firstWrite = kinds.indexOf('write');
+		const firstWrite = underlying.ops.findIndex(op => op.kind === 'write');
 		expect(firstWrite, 'the flush wrote something').to.be.greaterThan(-1);
-		expect(kinds.lastIndexOf('read'), 'every read precedes every write').to.be.lessThan(firstWrite);
-
-		// One probe per LIVE row; a tombstone needs no insert-vs-update answer.
-		expect(kinds.slice(0, firstWrite), 'one probe per live overlay row').to.deep.equal(['read', 'read', 'read']);
+		const afterFirstWrite = underlying.ops.slice(firstWrite);
+		expect(afterFirstWrite.every(op => op.kind === 'write'), 'every read precedes every write').to.be.true;
 
 		// Sorted by PK so the assertion states the classification, not the flush's
 		// tombstones-first write order (covered elsewhere).
-		const writes = underlying.ops
+		const writes = afterFirstWrite
 			.filter((op): op is Extract<FlushOp, { kind: 'write' }> => op.kind === 'write')
 			.map(op => [op.operation, ...op.pk])
 			.sort((x, y) => Number(x[1]) - Number(y[1]) || Number(x[2]) - Number(y[2]));
-		expect(writes).to.deep.equal([
-			['update', 1, 1],   // pre-existing PK → update
-			['delete', 1, 2],   // tombstone
-			['insert', 2, 1],   // fresh PK → insert
-			['insert', 2, 2],
+		return { reads: underlying.ops.slice(0, firstWrite), writes };
+	}
+
+	const EXPECTED_WRITES = [
+		['update', 1, 1],   // pre-existing PK → update
+		['delete', 1, 2],   // tombstone
+		['insert', 2, 1],   // fresh PK → insert
+		['insert', 2, 2],
+	];
+
+	it('resolves every probe before the first write, and classifies insert vs update correctly', async () => {
+		const { reads, writes } = await flushOps();
+		// One probe per LIVE row; a tombstone needs no insert-vs-update answer.
+		expect(reads, 'one probe per live overlay row').to.deep.equal([{ kind: 'read' }, { kind: 'read' }, { kind: 'read' }]);
+		expect(writes).to.deep.equal(EXPECTED_WRITES);
+	});
+
+	it('asks an underlying with getRowsByPrimaryKeys once for all live rows, before the first write', async () => {
+		underlying.batchAnswer = answer => answer;
+		const { reads, writes } = await flushOps();
+		expect(reads, 'one group of the three live rows, no single-key probe').to.deep.equal([{ kind: 'batch-read', keys: 3 }]);
+		expect(writes).to.deep.equal(EXPECTED_WRITES);
+	});
+
+	it('aborts the commit when getRowsByPrimaryKeys answers a key with another key\'s row', async () => {
+		// Read as "no such row", this answer would make the flush insert over (1, 1).
+		underlying.batchAnswer = answer => answer.map(row => row && [1, 2, 'seed-1-2']);
+		await stageMixedTransaction();
+
+		let message = '';
+		try {
+			await db.exec('commit');
+		} catch (e) {
+			message = (e as Error).message;
+		}
+
+		expect(message).to.match(/answered pk=\[1, 1\] with the row at pk=\[1, 2\]/);
+		expect(await rows(), 'the aborted commit leaves the committed base intact').to.deep.equal([
+			[1, 1, 'seed-1-1'],
+			[1, 2, 'seed-1-2'],
 		]);
 	});
 

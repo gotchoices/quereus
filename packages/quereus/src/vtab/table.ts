@@ -60,6 +60,10 @@ export interface UpdateArgs {
 	 * isolation overlay→underlying flush, where the merged-view pre-checks are the
 	 * sole authority and a value-swap cycle cannot be applied row-by-row without a
 	 * transient duplicate that logical UNIQUE enforcement would wrongly reject.
+	 *
+	 * The caller has also already decided insert or update by looking the key up in
+	 * this transaction: an `insert` names a key with no row, an `update` a key with
+	 * one. The vtab need not read storage again to confirm an insert's key is free.
 	 */
 	trustedWrite?: boolean;
 }
@@ -408,4 +412,19 @@ export abstract class VirtualTable {
 	 * The method's presence is the capability: a module without it gets a full scan.
 	 */
 	getUniqueConstraintIndex?(uc: UniqueConstraintSchema): IndexSchema | undefined;
+
+	/**
+	 * The rows currently stored under each of `pks` (values in primary-key order), as this
+	 * transaction sees them: `result[i]` answers `pks[i]`, undefined when there is no such
+	 * row. Exact, unlike {@link query}: never a superset. The caller bounds `pks.length`.
+	 *
+	 * The isolation layer's commit flush uses it to decide insert or update for a group of
+	 * rows in one storage round trip, always before it writes any row of this table.
+	 *
+	 * The method's presence is the capability; without it the caller looks keys up one at a
+	 * time. Omit it when a key lookup makes no storage round trip. A wrapper that holds
+	 * staged rows of its own must not forward it to the table it wraps: the answer would
+	 * leave those rows out.
+	 */
+	getRowsByPrimaryKeys?(pks: readonly (readonly SqlValue[])[]): Promise<(Row | undefined)[]>;
 }

@@ -1,6 +1,8 @@
 import type { CollationFunction, CollationResolver, Row, SqlValue, TableSchema, VirtualTable } from '@quereus/quereus';
 import {
 	BINARY_COLLATION,
+	QuereusError,
+	StatusCode,
 	compareSqlValuesFast,
 	createTypedComparator,
 	hasSemanticOrdering,
@@ -121,4 +123,73 @@ export async function probeRowByPk(
 		if (pkEquals(pkIndices.map(i => row[i]), pk)) return row;
 	}
 	return undefined;
+}
+
+/**
+ * Keys per {@link VirtualTable.getRowsByPrimaryKeys} call, which leaves the bound to its
+ * caller. The value is the store's own `ROW_RESOLUTION_BATCH`; this package does not
+ * depend on the store, so it is restated here.
+ */
+const PK_LOOKUP_BATCH = 256;
+
+/**
+ * Whether `table` holds a row under each of `pks`: `result[i]` answers `pks[i]`.
+ *
+ * Asks in groups of {@link PK_LOOKUP_BATCH} when the module offers
+ * `getRowsByPrimaryKeys`, else one {@link probeRowByPk} per key. Only the yes/no answers
+ * are kept, so at most one group of decoded rows is held at a time.
+ */
+export async function probeExistingPks(
+	table: VirtualTable,
+	pkIndices: readonly number[],
+	pks: readonly (readonly SqlValue[])[],
+	pkEquals: PkEquals,
+): Promise<boolean[]> {
+	const exists: boolean[] = [];
+	if (!table.getRowsByPrimaryKeys) {
+		for (const pk of pks) {
+			exists.push((await probeRowByPk(table, pkIndices, pk, pkEquals)) !== undefined);
+		}
+		return exists;
+	}
+	for (let start = 0; start < pks.length; start += PK_LOOKUP_BATCH) {
+		const batch = pks.slice(start, start + PK_LOOKUP_BATCH);
+		const rows = await table.getRowsByPrimaryKeys(batch);
+		assertRowsAnswerPks(table, pkIndices, batch, rows, pkEquals);
+		for (const row of rows) exists.push(row !== undefined);
+	}
+	return exists;
+}
+
+/**
+ * Throws unless `rows` is an exact positional answer to `pks`, which
+ * `getRowsByPrimaryKeys` promises and `query()` does not.
+ *
+ * A row under another key is an error here, never "no such row": the caller would then
+ * insert over whatever row the module does hold at that key.
+ */
+function assertRowsAnswerPks(
+	table: VirtualTable,
+	pkIndices: readonly number[],
+	pks: readonly (readonly SqlValue[])[],
+	rows: readonly (Row | undefined)[],
+	pkEquals: PkEquals,
+): void {
+	if (rows.length !== pks.length) {
+		throw new QuereusError(
+			`getRowsByPrimaryKeys on '${table.tableName}' answered ${pks.length} keys with ${rows.length} results`,
+			StatusCode.INTERNAL,
+		);
+	}
+	for (let i = 0; i < rows.length; i++) {
+		const row = rows[i];
+		if (row === undefined) continue;
+		const rowPk = pkIndices.map(col => row[col]);
+		if (!pkEquals(rowPk, pks[i])) {
+			throw new QuereusError(
+				`getRowsByPrimaryKeys on '${table.tableName}' answered pk=[${pks[i].join(', ')}] with the row at pk=[${rowPk.join(', ')}]`,
+				StatusCode.INTERNAL,
+			);
+		}
+	}
 }

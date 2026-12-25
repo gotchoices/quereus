@@ -1526,6 +1526,61 @@ describe('Isolated Store Module', () => {
 		}
 	});
 
+	describe('storage reads per row written', () => {
+		const SEEDED = 100;
+		const INSERTED = 600;
+		// The flush asks in groups of 256 keys, so the live rows below need this many.
+		const LOOKUP_BATCHES = Math.ceil((SEEDED + INSERTED) / 256);
+
+		// `timespan` keys cannot be seeked through `query()` (the store scans for them), so
+		// that arm also shows the grouped lookup does not go that way.
+		const arms = [
+			{ keyType: 'integer', keyOf: (i: number) => `${i}` },
+			{ keyType: 'timespan', keyOf: (i: number) => `'PT${i + 1}S'` },
+		];
+
+		for (const { keyType, keyOf } of arms) {
+			it(`${keyType} key: one single read per staged insert, then one grouped lookup at commit`, async () => {
+				const dataStores = new Map<string, CountingKVStore>();
+				const cprovider = createCountingProvider(dataStores);
+				const cdb = new Database();
+				const cmod = createIsolatedStoreModule({ provider: cprovider });
+				cdb.registerModule('store', cmod);
+				const valuesList = (from: number, count: number): string =>
+					Array.from({ length: count }, (_, i) => `(${keyOf(from + i)}, ${from + i})`).join(', ');
+				try {
+					await cdb.exec(`create table t (id ${keyType} primary key, v integer) using store`);
+					await cdb.exec(`insert into t values ${valuesList(0, SEEDED)}`);
+
+					const data = dataStores.get('main.t')!;
+					const singleReads = (): number => data.getCount - data.getManyKeyCount;
+
+					await cdb.exec('begin');
+					await cdb.exec('update t set v = v + 10000');
+					data.reset();
+					await cdb.exec(`insert into t values ${valuesList(SEEDED, INSERTED)}`);
+					expect(singleReads(), 'the staging conflict check: one read per inserted row').to.equal(INSERTED);
+
+					data.reset();
+					await cdb.exec('commit');
+					expect(data.getManyCalls, 'lookups at commit').to.equal(LOOKUP_BATCHES);
+					expect(data.getManyKeyCount, 'keys they carried').to.equal(SEEDED + INSERTED);
+					expect(singleReads(), 'the old image of each updated row; none per inserted row').to.equal(SEEDED);
+
+					// A wrong insert-vs-update answer shows up here as a lost or stale row.
+					const stored = await asyncIterableToArray(cdb.eval('select v from t order by v'));
+					expect(stored.map(r => r.v)).to.deep.equal([
+						...Array.from({ length: INSERTED }, (_, i) => SEEDED + i),
+						...Array.from({ length: SEEDED }, (_, i) => 10000 + i),
+					]);
+				} finally {
+					await cmod.closeAll();
+					await cprovider.closeAll();
+				}
+			});
+		}
+	});
+
 	describe('INSERT OR REPLACE co-occurrence: PK collision AND secondary-UNIQUE collision', () => {
 		// Regression for the isolation-layer commit-flush ordering bug
 		// (isolation-replace-pk-and-unique-cooccurrence): an INSERT OR REPLACE whose

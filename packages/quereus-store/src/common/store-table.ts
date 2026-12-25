@@ -419,40 +419,27 @@ export class StoreTable extends StoreTableConstraints {
 				// Resolve PK-conflict action: statement OR > per-constraint default > ABORT.
 				const pkEffective = args.onConflict ?? resolvePkDefaultConflict(schema) ?? ConflictResolution.ABORT;
 
-				// Trusted-flush safety analysis — why this arm diverges from the others.
-				// The insert arm's probe stays committed-only on the trusted-flush path,
-				// while the update/delete arms below read the effective
-				// (pending-over-committed) image UNCONDITIONALLY. That divergence is
-				// safe: `flushOverlayToUnderlying` (isolation, isolated-table.ts) wraps
-				// the flush in its own coordinator mini-transaction, the overlay holds
-				// at most ONE entry per PK, and tombstone deletes are ordered before
-				// inserts/updates — so when any flush write probes its own key, no
-				// pending op exists at that key yet in the mini-transaction and the
-				// effective read equals the committed read on every trusted probe. The
-				// committed-only read kept here is therefore NOT a read-correctness
-				// requirement but a pinned INTERNAL invariant: the flush routes existing
-				// PKs to update, so a row present here is an isolation-layer violation we
-				// must surface loudly (store-backing-host-substrate analysis).
-				let existingRow: Row | null;
-				if (args.trustedWrite) {
-					const committed = await store.get(key);
-					existingRow = committed ? deserializeRow(committed) : null;
-				} else {
-					existingRow = await this.readEffectiveRowByKey(key);
+				// A trusted flush insert reads no storage: the flush has just looked this key
+				// up (`getRowsByPrimaryKeys`, same key bytes, same transaction), found no
+				// row, and would have sent an update otherwise. What that lookup could not
+				// see is the flush's own earlier writes, so only those are checked. The
+				// overlay holds one entry per PK, so a put already pending at this key means
+				// two of its rows encode to one stored key; fail rather than let the second
+				// overwrite the first. A pending delete leaves the key free.
+				//
+				// NOTE: another process writing this key between the flush's lookup and this
+				// write (two browser tabs on one IndexedDB database, say) is not detected, and
+				// this write replaces that row. A read here would not close that gap, because the same
+				// write could land after it and before the commit. Closing it takes a
+				// conflict check inside the backend's own atomic commit.
+				if (args.trustedWrite && this.pendingRowFor(this.pendingDataOps(store), key)) {
+					throw new QuereusError(
+						`Trusted flush insert on '${this.tableName}' hit a key this flush has already written; the overlay holds one row per PK. This indicates an isolation-layer invariant violation.`,
+						StatusCode.INTERNAL,
+					);
 				}
-				if (args.trustedWrite) {
-					// Trusted flush insert: the overlay flush routes existing PKs to
-					// update (via rowExistsInUnderlying), so a row already present here
-					// is an isolation-layer invariant violation. Fail loudly rather than
-					// silently overwrite — the flush try/catch rolls back and rethrows
-					// (isolation-merged-unique-stale-underlying-false-positive).
-					if (existingRow) {
-						throw new QuereusError(
-							`Trusted flush insert on '${this.tableName}' hit an existing PK; the overlay flush should route existing PKs to update. This indicates an isolation-layer invariant violation.`,
-							StatusCode.INTERNAL,
-						);
-					}
-				} else if (existingRow) {
+				const existingRow = args.trustedWrite ? null : await this.readEffectiveRowByKey(key);
+				if (existingRow) {
 					if (pkEffective === ConflictResolution.IGNORE) {
 						return { status: 'ok', row: undefined };
 					}
@@ -526,9 +513,9 @@ export class StoreTable extends StoreTableConstraints {
 				// (pending-over-committed) image UNCONDITIONALLY — including the trusted
 				// flush path — so an old image written earlier in the same transaction is
 				// visible. This fixes index cleanup, the `uniqueColumnsChanged` gate, and
-				// the event's `oldRow`. Trusted is safe here (see the insert-arm comment):
-				// deletes-first ordering + one-entry-per-PK ⇒ effective ≡ committed on a
-				// flush write probing its own key.
+				// the event's `oldRow`. Trusted is safe here: the overlay holds one entry per
+				// PK, so no op of the flush is pending at this key yet and the effective read
+				// equals the committed one.
 				const oldRow = await this.readEffectiveRowByKey(oldKey);
 
 				// A PK "change" only relocates the row when the ENCODED key differs.
@@ -659,9 +646,9 @@ export class StoreTable extends StoreTableConstraints {
 				// transaction is seen: this fixes index cleanup, the `-1` stats delta
 				// (netting an insert+delete to zero), and the event's `oldRow`.
 				// `coordinator.delete(key)` cancels a pending put; a commit-batch delete
-				// of a never-committed key is a harmless no-op. The trusted flush delete
-				// arm does NOT pass `trustedWrite`, but deletes-first ordering +
-				// one-entry-per-PK keep effective ≡ committed there too (see insert arm).
+				// of a never-committed key is a harmless no-op. The isolation flush's
+				// deletes do NOT pass `trustedWrite`, but one overlay entry per PK keeps
+				// effective ≡ committed there too (see the update arm).
 				const oldRow = await this.readEffectiveRowByKey(key);
 
 				if (inTransaction) {

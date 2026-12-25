@@ -691,8 +691,9 @@ through own counted `get`, so `getCount` not what name suggest:
 (point `put`/`delete`, plus `WriteBatch.write()` commits and operations they carried),
 so write workload's block say both what its writes COST and what they PROVOKED in reads
 — index maintenance, uniqueness probes, read-modify-write. `bulk-insert-10k@store-mem`
-reporting 30 000 `singleGets` for 10 000 inserted rows is three reads per row; its
-`batchWrites` / `batchOps` are other half of story.
+reporting 10 000 `singleGets` for 10 000 inserted rows is one read per row (conflict check
+as row is staged), and 10 000 `getManyKeys` over 40 `getManyCalls` is second read per row,
+grouped at commit; its `batchWrites` / `batchOps` are other half of story.
 
 Write side answer question no read count can. Whether committing N queued operations
 cost flat number of round trips or one per operation is claim about `batchWrites`, and

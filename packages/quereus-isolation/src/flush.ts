@@ -1,6 +1,6 @@
 import type { SqlValue, UpdateResult, RowOp, VirtualTable } from '@quereus/quereus';
 import { QuereusError, StatusCode, isConstraintViolation } from '@quereus/quereus';
-import { type PkEquals, makePkEquals, probeRowByPk } from './pk-probe.js';
+import { makePkEquals, probeExistingPks } from './pk-probe.js';
 import { type OverlayEntry, collectOverlayEntries } from './overlay-rows.js';
 
 /**
@@ -58,24 +58,9 @@ export async function applyOverlayToUnderlying(
 	const ordered = [...overlayEntries].sort((a, b) =>
 		(a.isTombstone === b.isTombstone ? 0 : a.isTombstone ? -1 : 1));
 
-	// Resolve insert-vs-update for every live row BEFORE any write of this flush
-	// lands. `rowExistsInUnderlying` drives the underlying's PK index, and a
-	// module whose read path cannot serve an index-driven scan over its own
-	// uncommitted writes fails every probe after the first (lamina's
-	// staged-overlay wrapper refuses a compound-index scan once the episode holds
-	// staged drafts). Each PK appears at most once in the overlay, so no write in
-	// this flush can change another entry's existence answer — hoisting the
-	// probes is answer-preserving as well as one fewer read per written row.
-	//
-	// The equality test is built once per flush: the probe verifies each returned row's
-	// key rather than trusting the seek, and that comparison must be the collation-aware
-	// / semantic-ordering one the rest of the layer keys rows by.
-	const pkEquals = makePkEquals(underlyingSchema, underlyingTable.db.getCollationResolver());
-	const existsInUnderlying = new Map<OverlayEntry, boolean>();
-	for (const entry of ordered) {
-		if (entry.isTombstone) continue;
-		existsInUnderlying.set(entry, await rowExistsInUnderlying(underlyingTable, pkIndices, entry.pk, pkEquals));
-	}
+	// Before the first write below: see findEntriesInUnderlying.
+	const existsInUnderlying = await findEntriesInUnderlying(
+		underlyingTable, pkIndices, ordered.filter(entry => !entry.isTombstone));
 
 	for (const entry of ordered) {
 		if (entry.isTombstone) {
@@ -87,7 +72,7 @@ export async function applyOverlayToUnderlying(
 			assertFlushWriteOk(result, 'delete', entry.pk, tableName);
 		} else {
 			// Insert vs update decided by the pre-write probe above.
-			if (existsInUnderlying.get(entry) === true) {
+			if (existsInUnderlying.has(entry)) {
 				const result = await underlyingTable.update({
 					operation: 'update',
 					values: entry.dataRow,
@@ -110,20 +95,27 @@ export async function applyOverlayToUnderlying(
 }
 
 /**
- * Checks if a row with the given primary key exists in the underlying table.
+ * The subset of `liveEntries` whose primary key already has a row in the underlying table —
+ * the ones the flush writes as updates; it inserts the rest.
  *
- * Drives the PK index for an O(log n) lookup where the module can serve one, but
- * verifies the key of every row it gets back — see {@link probeRowByPk}. Believing an
- * unverified first row here classifies a fresh PK as an `update`, which writes against a
- * key that does not exist and silently loses the row.
+ * Must run BEFORE any write of the flush lands. The lookup drives the underlying's PK
+ * index, and a module whose read path cannot serve an index-driven scan over its own
+ * uncommitted writes fails every probe after the first write (lamina's staged-overlay
+ * wrapper refuses a compound-index scan once the episode holds staged drafts). Each PK
+ * appears at most once in the overlay, so no write in the flush can change another entry's
+ * answer.
+ *
+ * The staging-time conflict check read the same keys, but its answers cannot be reused:
+ * another connection may have committed in between.
  */
-async function rowExistsInUnderlying(
+async function findEntriesInUnderlying(
 	underlyingTable: VirtualTable,
-	pkIndices: number[],
-	pk: SqlValue[],
-	pkEquals: PkEquals,
-): Promise<boolean> {
-	return (await probeRowByPk(underlyingTable, pkIndices, pk, pkEquals)) !== undefined;
+	pkIndices: readonly number[],
+	liveEntries: readonly OverlayEntry[],
+): Promise<Set<OverlayEntry>> {
+	const pkEquals = makePkEquals(underlyingTable.tableSchema, underlyingTable.db.getCollationResolver());
+	const exists = await probeExistingPks(underlyingTable, pkIndices, liveEntries.map(entry => entry.pk), pkEquals);
+	return new Set(liveEntries.filter((_, i) => exists[i]));
 }
 
 /**

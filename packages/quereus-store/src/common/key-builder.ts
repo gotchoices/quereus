@@ -141,7 +141,7 @@ export function buildStatsKey(schemaName: string, tableName: string): Uint8Array
  * semantic-ordering member ('PT1H' / 'PT60M') land on one key.
  */
 export function buildDataKey(
-	pkValues: SqlValue[],
+	pkValues: readonly SqlValue[],
 	options?: EncodeOptions,
 	directions?: ReadonlyArray<boolean>,
 	collations?: ReadonlyArray<string | undefined>,

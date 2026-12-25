@@ -1,12 +1,12 @@
 {
 	"suite": "store",
 	"accepted": {
-		"by": "Nathan Allan <nate@digithought.com>",
-		"commit": "a8999c107",
-		"date": "2026-08-20T02:59:19.630Z",
+		"by": "n8allan <3095770+n8allan@users.noreply.github.com>",
+		"commit": "87b8ba79c",
+		"date": "2026-12-25T07:35:51.093Z",
 		"node": "v24.2.0",
 		"platform": "win32",
-		"reason": "initial reference set (bench-gate-reference ticket)"
+		"reason": "isolation commit flush looks rows up in groups of 256 keys and the store no longer re-reads each inserted key: one single read per written row moves to getMany, one per inserted row is gone"
 	},
 	"benchmarks": {
 		"catalog-rehydrate-54t": {
@@ -855,10 +855,10 @@
 						"batchWrites": 1,
 						"directDeletes": 0,
 						"directPuts": 0,
-						"getManyCalls": 0,
-						"getManyKeys": 0,
+						"getManyCalls": 1,
+						"getManyKeys": 1,
 						"iterateEntries": 1,
-						"singleGets": 2
+						"singleGets": 1
 					},
 					"main.bench_t_idx_bench_t_val": {
 						"batchOps": 2,
@@ -1056,10 +1056,10 @@
 						"batchWrites": 1,
 						"directDeletes": 0,
 						"directPuts": 0,
-						"getManyCalls": 0,
-						"getManyKeys": 0,
+						"getManyCalls": 1,
+						"getManyKeys": 10,
 						"iterateEntries": 10,
-						"singleGets": 20
+						"singleGets": 10
 					},
 					"main.bench_t_idx_bench_t_val": {
 						"batchOps": 20,
@@ -1257,10 +1257,10 @@
 						"batchWrites": 1,
 						"directDeletes": 0,
 						"directPuts": 0,
-						"getManyCalls": 0,
-						"getManyKeys": 0,
+						"getManyCalls": 1,
+						"getManyKeys": 100,
 						"iterateEntries": 100,
-						"singleGets": 200
+						"singleGets": 100
 					},
 					"main.bench_t_idx_bench_t_val": {
 						"batchOps": 200,
@@ -1458,10 +1458,10 @@
 						"batchWrites": 1,
 						"directDeletes": 0,
 						"directPuts": 0,
-						"getManyCalls": 0,
-						"getManyKeys": 0,
+						"getManyCalls": 4,
+						"getManyKeys": 1000,
 						"iterateEntries": 1000,
-						"singleGets": 2000
+						"singleGets": 1000
 					},
 					"main.bench_t_idx_bench_t_val": {
 						"batchOps": 2000,

@@ -992,7 +992,7 @@ export abstract class StoreTableBase extends VirtualTable {
 	// the table's own read/write paths.
 
 	/** Encode `pkValues` (in PK-definition order) exactly as the data store keys rows. */
-	encodeDataKey(pkValues: SqlValue[]): Uint8Array {
+	encodeDataKey(pkValues: readonly SqlValue[]): Uint8Array {
 		return buildDataKey(pkValues, this.encodeOptions, this.pkDirections, this.pkKeyCollations, this.pkKeyTransforms);
 	}
 
@@ -1019,9 +1019,9 @@ export abstract class StoreTableBase extends VirtualTable {
 	 *
 	 * The precedence both effective reads below implement, in one place — a pending
 	 * delete must never fall through to a committed value, and a pending put must win
-	 * over one.
+	 * over one. A trusted flush insert asks it alone (see `StoreTable.update`).
 	 */
-	private pendingRowFor(pending: PendingStoreOps | null, key: Uint8Array): Row | null | undefined {
+	protected pendingRowFor(pending: PendingStoreOps | null, key: Uint8Array): Row | null | undefined {
 		if (!pending) return undefined;
 		const hex = bytesToHex(key);
 		if (pending.deletes.has(hex)) return null;
@@ -1030,7 +1030,7 @@ export abstract class StoreTableBase extends VirtualTable {
 	}
 
 	/** Pending ops for THIS table's data store handle — see findUniqueConflict. */
-	private pendingDataOps(store: KVStore): PendingStoreOps | null {
+	protected pendingDataOps(store: KVStore): PendingStoreOps | null {
 		return this.coordinator?.isInTransaction()
 			? this.coordinator.getPendingOpsForStore(store)
 			: null;
@@ -1091,6 +1091,15 @@ export abstract class StoreTableBase extends VirtualTable {
 			}
 		}
 		return rows;
+	}
+
+	/**
+	 * {@link readEffectiveRowsByKeys} addressed by primary-key values; the contract is
+	 * `VirtualTable.getRowsByPrimaryKeys`.
+	 */
+	async getRowsByPrimaryKeys(pks: readonly (readonly SqlValue[])[]): Promise<(Row | undefined)[]> {
+		const rows = await this.readEffectiveRowsByKeys(pks.map(pk => this.encodeDataKey(pk)));
+		return rows.map(row => row ?? undefined);
 	}
 
 	/**

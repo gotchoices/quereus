@@ -219,6 +219,12 @@ export interface IsolationCapableTable {
 	getUniqueConstraintIndex?(uc: UniqueConstraintSchema): IndexSchema | undefined;
 
 	/**
+	 * The rows stored under each of `pks`, answered positionally in one round trip. See
+	 * `VirtualTable.getRowsByPrimaryKeys` for the contract.
+	 */
+	getRowsByPrimaryKeys?(pks: readonly (readonly SqlValue[])[]): Promise<(Row | undefined)[]>;
+
+	/**
 	 * Get the primary key column indices in the row.
 	 * Used to extract PK values from rows.
 	 */
