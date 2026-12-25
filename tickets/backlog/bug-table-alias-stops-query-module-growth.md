@@ -34,6 +34,8 @@ select q.id from qt q;
 
 `select id from qt limit 1` shows the same difference: the Project reaches the module without an alias and stays local with one. A Filter still reaches the module in both forms, because `rule-predicate-pushdown` carries it across the Alias first.
 
+A view read without an alias will show the same difference once `bug-a-star-on-a-view-without-an-alias-fails-or-returns-too-many-columns` lands. If its body passes the rows of a table of another name through (`create view v as select * from qt`), the engine then puts an Alias node with the view's name above it. Today it does so only when the query gives the view an alias.
+
 ## Cause
 
 `ruleGrowRetrieve` looks for a Retrieve only among a node's direct children (`findRetrieveChild`). With an alias, a Project's child is the Alias, so it finds nothing. `Alias` is also absent from `GROW_RETRIEVE_NODE_TYPES`, so the Alias itself is never offered to the module.

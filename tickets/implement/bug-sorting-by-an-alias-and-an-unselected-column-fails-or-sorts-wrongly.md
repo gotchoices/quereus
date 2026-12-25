@@ -46,6 +46,8 @@ The sort stays below the projection. Only the lookup of names changes.
 
 Rejected: always sort above the projection. The missing column would be read through the projection's live source row, and pruning can remove it. Queries that work today would fail.
 
+**The same decision misses expressions.** `shouldApplyOrderByBeforeProjection` looks only at sort keys that are a plain column. With `create view v as select id, name, name || '!' as label from tasks`, the query `select name from v order by lower(label)` keeps its sort above the projection. `ruleProjectionPruning` then removes `label` from the view's projection, because it looks at the outer select list and not at the sort above it, and the sort key has no row to read from. A key that contains any input column missing from the output has to move the sort below the projection, not only one that is such a column. Decide it on the built key (its column references against the attributes of the output), so that names inside functions and subqueries count. Found by reading v6.4.0; not run.
+
 # Edge cases
 
 - `order by t.a` is still the table's column.
@@ -64,6 +66,7 @@ Nothing in the stored layout changes. A query with `limit`, or an aggregate that
 - `test/logic/28.2-orderby-expression-extras.sqllogic`, last section: the three queries above (they fail today), order of the keys, qualified name, expression, `collate`, correlated subquery, position, `distinct`, derived table, join, unknown name.
 - `test/order-by-output-column.spec.ts` (new): a non-deterministic item is computed once for each row and sorted by the value returned; `?` in a sort key keeps its own value.
 - `docs/sql-select.md` § 3.5 states the rule.
+- `28.2-orderby-expression-extras.sqllogic`: `select name from v order by lower(label)` with the view above. Try it before the change. If it does not fail, leave this part out and say why.
 
 # Related
 
