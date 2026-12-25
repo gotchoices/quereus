@@ -81,6 +81,6 @@ A table-driven test that runs each kind of schema change against an in-memory pr
 
 ## Related
 
-- `bug-uncommitted-attach-is-adopted-with-old-rows` and `bug-source-written-while-its-view-is-not-loaded` are about the same record of stale views.
+- `bug-uncommitted-attach-is-adopted-with-old-rows` and `bug-source-written-while-its-view-is-not-loaded` are about the same record of stale views. The first has landed. It added `TransactionCallbacks.beforeWrite`, which lets a commit wait until a doubt is durable, and uses it for attaches. The attach that changes a column's type or collation, listed above, is still open: it commits its rows early, before the view is on the record.
 - `debt-store-atomic-batch-bounded-memory` limits how large one atomic row rewrite may grow.
 - `bug-schema-change-lost-when-app-closes-without-closing-the-store` is about writes still queued at an ordinary exit.

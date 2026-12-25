@@ -77,6 +77,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	protected override createCoordinator(): TransactionCoordinator {
 		const coordinator = super.createCoordinator();
 		coordinator.registerCallbacks({
+			beforeWrite: () => this.persistAwaitingMvsFirst(),
 			onCommit: () => this.releaseCommittedStaleMvs(),
 			onRollback: () => { /* see staleMvsAwaitingCommit */ },
 		});
@@ -675,6 +676,18 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		this.staleMvsAwaitingCommit.delete(name);
 	}
 
+	/**
+	 * Coordinator callback, run before the batch is written: the list naming an attached view has to
+	 * be durable before its rows are. The writes queued ahead of it can outlast the statement, and
+	 * a crash would then leave the new rows under the view's earlier definition.
+	 *
+	 * NOTE: a `persistQueue` task that commits on the coordinator would wait here for itself. Every
+	 * task today only reads and writes the catalog.
+	 */
+	private async persistAwaitingMvsFirst(): Promise<void> {
+		if (this.staleMvsAwaitingCommit.size > 0) await this.persistQueue;
+	}
+
 	/** Coordinator commit callback, run once the batch is written: every pending row is stored. */
 	private releaseCommittedStaleMvs(): void {
 		if (this.staleMvsAwaitingCommit.size === 0) return;
@@ -707,9 +720,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * this `sync` behind the triggering event's own source-DDL compare-write, so the
 	 * stale-set becomes durable no-later-than the source DDL that caused the staleness —
 	 * the ordering the adopt soundness argument depends on. For an attach the order is the
-	 * reverse, list before catalog entry (see {@link recordUncommittedAttach}). A name is removed
-	 * only after the rows that made its view current are written, so a crash between the two costs
-	 * one refill.
+	 * reverse, list before catalog entry (see {@link recordUncommittedAttach}) and before the rows
+	 * (see {@link persistAwaitingMvsFirst}). A name is removed only after the rows that made its
+	 * view current are written, so a crash between the two costs one refill.
 	 *
 	 * Before the seed has landed, the write waits for it in the queue and adds the names it found.
 	 * It uses the names as they are now plus those, not the record as it stands when the write runs:

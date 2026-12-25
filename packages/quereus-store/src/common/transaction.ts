@@ -105,6 +105,11 @@ function orderedView(bucket: PendingBucket | undefined): OrderedPendingOps {
 
 /** Callback for transaction lifecycle events. */
 export interface TransactionCallbacks {
+  /**
+   * Awaited before a commit writes its batch, for something that must be durable first. It must
+   * not commit on this coordinator. A rejection fails the commit.
+   */
+  beforeWrite?: () => Promise<void>;
   onCommit: () => void;
   onRollback: () => void;
 }
@@ -273,6 +278,10 @@ export class TransactionCoordinator {
     // double-counted in the NEXT transaction on this module-wide coordinator.
     let notified = false;
     try {
+      for (const cb of this.callbacks) {
+        if (cb.beforeWrite) await cb.beforeWrite();
+      }
+
       // Group pending operations by target store handle. Each physical store
       // appears once, so the atomic path never double-opens a store and the
       // fallback path writes one batch per store.

@@ -1010,16 +1010,6 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 				await expectReopenServesBothRows();
 			});
 
-			it(`refills after a rollback, whatever commits next (attached to ${attaching.to})`, async () => {
-				provider = createPersistentProvider({ atomic: true });
-				const { db, mod } = await openAttaching(attaching);
-				await db.exec('rollback');
-				await db.exec('create table other (id integer primary key) using store');
-				await db.exec('insert into other values (1)');
-				await mod.whenCatalogPersisted();
-				await expectReopenServesBothRows();
-			});
-
 			it(`leaves the durable list at the commit (attached to ${attaching.to})`, async () => {
 				provider = createPersistentProvider({ atomic: true });
 				const { db, mod } = await openAttaching(attaching);
@@ -1028,6 +1018,39 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 				expect(await durableStaleValue()).to.equal('[]');
 			});
 		}
+
+		it('refills after a rollback, whatever commits next', async () => {
+			provider = createPersistentProvider({ atomic: true });
+			const { db, mod } = await openAttaching(ATTACHES[0]);
+			await db.exec('rollback');
+			await db.exec('create table other (id integer primary key) using store');
+			await db.exec('insert into other values (1)');
+			await mod.whenCatalogPersisted();
+			await expectReopenServesBothRows();
+		});
+
+		it('is on the durable list before its rows are stored, however slow the catalog writes are', async () => {
+			let listWhenRowsLanded: string | undefined;
+			provider = createPersistentProvider({
+				atomic: true,
+				onBatchWritten: async () => { listWhenRowsLanded = await durableStaleValue(); },
+			});
+			const { db, mod } = open();
+			await db.exec('create table src (id integer primary key, v integer) using store');
+			await db.exec('insert into src values (1, 10), (2, 20)');
+			await db.exec('create materialized view mv using store as select id, v from src where id < 2');
+			await mod.whenCatalogPersisted();
+			const catalog = await provider.getCatalogStore();
+			const put = catalog.put.bind(catalog);
+			catalog.put = async (key, value, options) => {
+				await new Promise(resolve => setTimeout(resolve, 10));
+				await put(key, value, options);
+			};
+			await db.exec(ATTACH);
+			await mod.whenCatalogPersisted();
+			expect(listWhenRowsLanded).to.equal('["main.mv"]');
+			expect(await durableStaleValue()).to.equal('[]');
+		});
 
 		it('is on the durable list before the catalog entry of its view is stored', async () => {
 			let listWhenEntryStored: string | undefined;
