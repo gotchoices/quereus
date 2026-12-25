@@ -108,3 +108,51 @@ Keep the committed row of each updated row in memory and compare at commit. It c
 
 - About 20 tests build overlay rows by hand with one private value at the end. Reading a missing second value as null should keep them valid. If the in-memory module refuses the short row, give them a helper.
 - That comparing old and new row costs nothing noticeable in a bulk update. Measure 100,000 rows. If it shows, compute the list only for modules that ask for it.
+
+# Reproduction
+
+The second writer here is a sync process that writes to the store below the isolation layer. In `packages/quereus-sync/test/sync`, with two helpers of `_peer-harness.ts`.
+
+```js
+import { Database } from '@quereus/quereus';
+import { IsolationModule } from '@quereus/isolation';
+import { InMemoryKVStore, StoreEventEmitter, StoreModule } from '@quereus/store';
+import { createStoreAdapter, createSyncModule } from '../../src/index.js';
+import { createInMemoryProvider, settle } from './_peer-harness.js';
+
+async function peer() {
+	const events = new StoreEventEmitter();
+	const db = new Database();
+	const storeModule = new StoreModule(createInMemoryProvider().provider, events);
+	db.registerModule('store', new IsolationModule({ underlying: storeModule }));
+	const { syncManager } = await createSyncModule(new InMemoryKVStore(), {
+		transactionSource: db,
+		applyToStore: createStoreAdapter({ db, storeModule, events }),
+		getTableSchema: (s, t) => db.schemaManager.getTable(s, t),
+		keyNormalizerResolver: db.getKeyNormalizerResolver(),
+	});
+	await db.exec('create table tasks (id integer primary key, a integer, b integer) using store');
+	return { db, syncManager };
+}
+async function relay(from, to) {
+	await settle();
+	const sets = await from.syncManager.getChangesSince(to.syncManager.getSiteId());
+	await to.syncManager.applyChanges(sets.map(cs => ({ ...cs, schemaMigrations: [] })));
+	await settle();
+}
+
+const A = await peer(), B = await peer();
+await A.db.exec('insert into tasks values (1, 0, 0)');
+await relay(A, B);
+await B.db.exec('update tasks set b = 9 where id = 1');
+
+await A.db.exec('begin');
+await A.db.exec('update tasks set a = 1 where id = 1');
+await relay(B, A);  // writes b = 9 to the store
+await A.db.exec('commit');
+for await (const r of A.db.eval('select a, b from tasks')) console.log(r);
+// today: a = 1, b = 0
+// expected: a = 1, b = 9
+```
+
+Once `bug-a-synced-edit-that-arrives-during-an-open-transaction-is-lost` is fixed, the incoming edit waits for the commit, and this no longer shows the fault. Two databases over one shared module, as described under Tests, still do.

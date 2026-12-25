@@ -14,7 +14,7 @@ files:
   - packages/quoomb-web/src/worker/quereus.worker.ts   # `close` (1009-1060)
   - packages/quereus-sync-client/test/sync-client.spec.ts   # `MockSyncManager` (122) needs the new method
   - docs/sync-transactions.md, docs/sync.md, docs/usage-events.md, docs/stability.md, docs/.stability.json, packages/quereus-sync/README.md
-repro: read in the source at v6.4.0. Nothing was run.
+repro: shown by a run on the v6.4.0 source; the cause was read there.
 severity: data-loss
 likelihood: normal-use
 difficulty: hard
@@ -105,3 +105,49 @@ The catalog must be loaded before the sync manager is created. The web worker do
 - The web worker's `close()` right after a write, then a reopen: the change is there.
 
 `packages/quereus/test/database-events.spec.ts`: the hook runs before any connection commits, gets the keys, can refuse the commit, and learns the outcome.
+
+# Reproduction
+
+`dir` is a new, empty folder. `packages/sync-coordinator` depends on all four packages.
+
+```js
+import { Database } from '@quereus/quereus';
+import { StoreEventEmitter, StoreModule } from '@quereus/store';
+import { LevelDBProvider, LevelDBStore } from '@quereus/plugin-leveldb';
+import { createStoreAdapter, createSyncModule, generateSiteId } from '@quereus/sync';
+
+async function open() {
+	const db = new Database();
+	const provider = new LevelDBProvider({ basePath: `${dir}/data` });
+	const events = new StoreEventEmitter();
+	const storeModule = new StoreModule(provider, events);
+	db.registerModule('store', storeModule);
+	const kv = await LevelDBStore.open({ path: `${dir}/sync_meta` });
+	await storeModule.rehydrateCatalog(db);
+	const { syncManager } = await createSyncModule(kv, {
+		transactionSource: db,
+		applyToStore: createStoreAdapter({ db, storeModule, events }),
+		getTableSchema: (s, t) => db.schemaManager.getTable(s, t),
+		keyNormalizerResolver: db.getKeyNormalizerResolver(),
+	});
+	// the order of `close()` in the web worker
+	return { db, syncManager, close: async () => { await kv.close(); await db.close(); await provider.closeAll(); } };
+}
+
+let s = await open();
+await s.db.exec('create table tasks (id integer primary key, title text) using store');
+await s.db.exec("insert into tasks values (1, 'old')");
+await s.syncManager.whenCommitsSettled();
+await s.close();
+
+s = await open();
+await s.db.exec("update tasks set title = 'new' where id = 1");  // committed
+await s.close();                                                  // or process.kill(process.pid, 'SIGKILL')
+
+s = await open();
+for await (const r of s.db.eval('select title from tasks')) console.log(r.title);
+const sets = await s.syncManager.getChangesToPush(generateSiteId());
+console.log(sets.flatMap(cs => cs.changes).filter(c => c.column === 'title').map(c => c.value));
+// today: new, ['old']
+// expected: new, ['new'], as with `await s.syncManager.whenCommitsSettled()` before the second close
+```

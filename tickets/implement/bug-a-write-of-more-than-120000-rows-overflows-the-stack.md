@@ -63,3 +63,58 @@ Nothing stored changes, and no query result does. `BUILTIN_SEMANTICS_EDITION` do
 
 - The time and memory of the 150,000-row cases in the ordinary test run. If one takes more than a few seconds, move it to the slow set.
 - The case with the listener and the open savepoint, which was only read.
+
+# Reproduction
+
+Each block starts from a new database with these tables.
+
+```sql
+create table parent (id integer primary key);
+insert into parent values (1);
+create table child (id integer primary key, pid integer not null, foreign key (pid) references parent(id));
+```
+
+**One large insert**
+
+```sql
+insert into child select value, 1 from generate_series(1, 200000);
+select count(*) from child;
+-- today: RangeError: Maximum call stack size exceeded, and 0 rows
+-- expected: 200000
+```
+
+**Smaller inserts in one transaction**
+
+```js
+await db.exec('begin');
+for (let i = 0; i < 200000; i += 10000) {
+	await db.exec(`insert into child select value, 1 from generate_series(${i + 1}, ${i + 10000})`);
+}
+await db.exec('commit');
+// today: every insert succeeds, and `commit` fails with the RangeError
+// expected: committed
+```
+
+**A listener and no foreign key**
+
+```js
+await db.exec('create table plain (id integer primary key, pid integer not null)');
+db.onDataChange(() => {});
+await db.exec('insert into plain select value, 1 from generate_series(1, 200000)');
+// today: the RangeError; without the listener the insert succeeds
+// expected: 200000 rows
+```
+
+**A row that breaks the foreign key is stored**
+
+```sql
+begin;
+savepoint s1;
+insert into child values (-1, 999);
+insert into child select value, 1 from generate_series(1, 200000);  -- fails with the RangeError
+release s1;
+commit;
+select * from child;
+-- today: the commit succeeds, and (-1, 999) is stored
+-- expected: the commit is refused, as it is when the large insert has only 1,000 rows
+```

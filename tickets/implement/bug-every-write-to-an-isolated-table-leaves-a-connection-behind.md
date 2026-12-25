@@ -62,3 +62,29 @@ Not part of this ticket: a write, then `alter table … rename to`, then `rollba
 - `isolation-layer.spec.ts`: the registered connections are the same before and after a series of single writes, a failed write, a commit and a rollback over two tables, a rollback to an older savepoint, and `drop table`; the rows are right each time. Written first, it must fail today.
 - `connection-lifecycle-check.spec.ts`: a connection removed during another one's commit gets neither a commit nor a rollback.
 - `savepoint-broadcast.spec.ts`: a connection removed during a rollback-to is skipped.
+
+# Reproduction
+
+```js
+import { Database, MemoryTableModule } from '@quereus/quereus';
+import { IsolationModule } from '@quereus/isolation';
+
+const db = new Database();
+db.registerModule('isolated', new IsolationModule({ underlying: new MemoryTableModule() }));
+await db.exec('create table t (id integer primary key, v integer) using isolated');
+await db.exec('insert into t values (1, 0)');
+console.log(db.getAllConnections().length);
+
+for (let i = 0; i < 20; i++) await db.exec(`update t set v = ${i} where id = 1`);
+console.log(db.getAllConnections().length);
+
+for (let i = 0; i < 20; i++) {
+	await db.exec('begin');
+	await db.exec('update t set v = -1 where id = 1');
+	await db.exec('rollback');
+}
+console.log(db.getAllConnections().length);
+console.log(db.getAllConnections().slice(-2).map(c => c.tableName));
+// today: 3, 23, 43; the last two are main._overlay_t_40 and main._overlay_t_41
+// expected: the same number three times
+```

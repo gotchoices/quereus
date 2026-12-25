@@ -12,7 +12,7 @@ files:
   - packages/sync-coordinator/test/s3-coverage.spec.ts   # new
   - packages/sync-coordinator/test/store-manager.spec.ts
   - packages/sync-coordinator/README.md   # § S3 Durable Storage (103)
-repro: read in the source at v6.4.0. Nothing was run.
+repro: shown by a run on the v6.4.0 source; the cause was read there.
 severity: data-loss
 likelihood: edge-case
 difficulty: hard
@@ -99,3 +99,66 @@ Nothing changes in the store, in the objects in the bucket or in messages. No qu
 `s3-coverage.spec.ts`: a batch that is applied while a snapshot reads is not covered by it.
 
 `store-manager.spec.ts`: a store opened during the answer keeps its folder; an `acquire` during the deletion waits and then opens a new store; two `acquire` calls at the limit of open stores share one open.
+
+# Reproduction
+
+`dataDir` is a new, empty folder. The bucket is a `Map` behind the S3 client that the batch store and the snapshot store share. Some members used here are private, so TypeScript needs a cast.
+
+```js
+import { CoordinatorService, DEFAULT_CONFIG } from '@quereus/sync-coordinator';
+
+process.env.DISK_EVICTION_IDLE_MS = '1';  // read by the constructor
+const service = new CoordinatorService({
+	config: { ...DEFAULT_CONFIG, dataDir },
+	s3Config: { bucket: 'b', region: 'x', credentials: { accessKeyId: 'x', secretAccessKey: 'x' } },
+});
+const bucket = new Map();
+let failBatches = false;
+service.s3BatchStore.client.send = async cmd => {
+	const i = cmd.input;
+	switch (cmd.constructor.name) {
+		case 'PutObjectCommand':
+			if (failBatches && i.Key.includes('/batches/')) throw new Error('503 SlowDown');
+			bucket.set(i.Key, Buffer.from(i.Body));
+			return {};
+		case 'GetObjectCommand': {
+			const body = bucket.get(i.Key);
+			return { Body: { transformToString: async () => body.toString(), transformToByteArray: async () => body } };
+		}
+		case 'ListObjectsV2Command': {
+			const keys = [...bucket.keys()].filter(k => k.startsWith(i.Prefix) && (!i.StartAfter || k > i.StartAfter)).sort();
+			return { Contents: keys.map(Key => ({ Key })), KeyCount: keys.length };
+		}
+	}
+};
+
+const site = n => new Uint8Array(16).fill(n);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let n = 0;
+const push = async value => {
+	const hlc = { wallTime: BigInt(Date.now()), counter: ++n, siteId: site(7), opSeq: 0 };
+	const { applied } = await service.applyChanges('demo', { siteId: site(7) }, [{
+		siteId: site(7), transactionId: `t${n}`, hlc, schemaMigrations: [],
+		changes: [{ type: 'column', schema: 'main', table: 'item', pk: [n], column: 'v', value, hlc }],
+	}]);
+	await sleep(300);  // the uploads run in the background
+	return applied;
+};
+const served = async () => (await service.getChangesSince('demo', { siteId: site(9) }))
+	.changeSets.flatMap(cs => cs.changes).map(c => c.value).sort();
+
+await push('first');                // uploaded, with the first snapshot
+failBatches = true;
+console.log(await push('second'));  // 1: confirmed to the client, and the upload fails
+failBatches = false;                // the bucket is healthy again
+console.log(await served());
+
+const stores = service.storeManager;
+stores.get('demo').lastAccess = 0;  // idle for long
+await stores.cleanup();             // closes the store
+await sleep(10);
+await stores.cleanup();             // deletes the folder
+console.log(await served());        // opens again, from the bucket
+// today: ['first', 'second'], then ['first']
+// expected: ['first', 'second'] both times
+```

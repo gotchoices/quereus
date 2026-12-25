@@ -7,7 +7,7 @@ files:
   - packages/quereus/src/planner/mutation/set-op.ts   # `viewColScope` already builds the same scope with a parent
   - packages/quereus/test/logic/28.1-compound-limit-offset.sqllogic
   - docs/sql-select.md
-repro: read in the source at v6.4.0. Nothing was run.
+repro: shown by a run on v6.3.0 (sync: the v6.4.0 source). The cause was read in the source at v6.4.0.
 severity: wrong-result
 likelihood: normal-use
 difficulty: easy

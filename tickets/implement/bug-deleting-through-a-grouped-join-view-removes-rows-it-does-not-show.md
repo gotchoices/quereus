@@ -6,7 +6,7 @@ files:
   - packages/quereus/src/planner/mutation/cte-flatten.ts   # `assertInlinableInner` (159; the grouping test at 176)
   - packages/quereus/test/logic/93.2-view-mutation-pending.sqllogic, packages/quereus/test/logic/93.4-view-mutation.sqllogic
   - docs/vu-operators.md
-repro: read in the source at v6.4.0. Nothing was run.
+repro: shown by a run on v6.3.0 (sync: the v6.4.0 source). The cause was read in the source at v6.4.0.
 severity: corruption
 likelihood: unusual
 difficulty: easy

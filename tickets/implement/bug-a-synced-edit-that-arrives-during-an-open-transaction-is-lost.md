@@ -10,7 +10,7 @@ files:
   - packages/quereus/src/core/database-transaction.ts   # where a transaction ends (~415)
   - packages/quereus-store/src/common/store-table.ts   # `applyExternalRowChanges` writes committed storage
   - docs/sync-transactions.md, docs/mv-ingestion.md, docs/usage.md
-repro: read in the source at v6.4.0. Nothing was run.
+repro: shown by a run on v6.3.0 (sync: the v6.4.0 source). The cause was read in the source at v6.4.0.
 severity: corruption
 likelihood: normal-use
 difficulty: medium
@@ -82,3 +82,35 @@ Nothing stored or sent changes, and no query result does. `BUILTIN_SEMANTICS_EDI
 
 - That no caller in this repository awaits `applyChanges` inside a transaction. A search found none.
 - That the browser client never keeps a transaction open while the user is idle. If it does, incoming changes stop until it ends.
+
+# Reproduction
+
+In `packages/quereus-sync/test/sync`, with the helpers of `_peer-harness.ts`.
+
+```js
+import { makePeer, localWrite, relay, settle, collect } from './_peer-harness.js';
+
+async function run(end) {
+	const ordersDdl = 'create table orders (id integer primary key, a integer, b integer) using store';
+	const A = await makePeer('A', { createOrders: true, ordersDdl });
+	const B = await makePeer('B', { createOrders: true, ordersDdl });
+	await localWrite(A, 'insert into orders values (1, 0, 0)');
+	await relay(A, B);
+	await localWrite(B, 'update orders set b = 9 where id = 1');
+
+	await A.db.exec('begin');
+	await A.db.exec('update orders set a = 1 where id = 1');
+	await relay(B, A);  // B's edit arrives while A's transaction is open
+	await A.db.exec(end);
+	await settle();
+	return collect(A.db, 'select a, b from orders');
+}
+
+await run('commit');
+// today: a = 1, b = 0 on A, although A's sync record for b says 9; B keeps b = 9
+// expected: a = 1, b = 9 on both
+await run('rollback');
+// today: a = 1, b = 9: the value that was rolled back is stored
+// expected: a = 0, b = 9
+// both are right when `relay(B, A)` comes before `begin`
+```

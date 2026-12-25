@@ -9,7 +9,7 @@ files:
   - packages/quereus-plugin-indexeddb/test/write-abort.spec.ts   # new
   - packages/quereus-store/test/stats-persistence.spec.ts
   - docs/store.md   # § IndexedDB Backend (614)
-repro: read in the source at v6.4.0. Nothing was run.
+repro: shown by a run on the v6.4.0 source; the cause was read there.
 severity: crash
 likelihood: edge-case
 difficulty: easy
@@ -78,3 +78,40 @@ The Node stand-in for IndexedDB has no quota, so the tests inject the abort: a w
 `stats-persistence.spec.ts`, with a provider whose statistics store rejects every write: 200 inserts succeed and each failed save is logged; `select` succeeds; `drop table` succeeds.
 
 The browser's own quota error is not covered by this. `feat-indexeddb-real-browser-smoke` (blocked) is the place for it.
+
+# Reproduction
+
+`fake-indexeddb` has no quota, so the abort is injected through its private `_start` and `_abort`: all requests have succeeded, then the transaction aborts at commit and fires only `abort`, as Chromium does when the quota is used up.
+
+```js
+import 'fake-indexeddb/auto';
+import { Database } from '@quereus/quereus';
+import { StoreModule } from '@quereus/store';
+import { createIndexedDBProvider } from '@quereus/plugin-indexeddb';
+
+let failCommit = false;
+const start = IDBTransaction.prototype._start;
+IDBTransaction.prototype._start = function () {
+	if (failCommit && this.mode === 'readwrite' && this._started && this._requests.length === 0 && this._state !== 'finished') {
+		return this._abort('QuotaExceededError');
+	}
+	return start.call(this);
+};
+const settles = p => Promise.race([
+	p.then(() => 'resolved', e => `rejected: ${e?.name}`),
+	new Promise(r => setTimeout(r, 2000, 'never settled')),
+]);
+
+const db = new Database();
+db.registerModule('store', new StoreModule(createIndexedDBProvider({ databaseName: 'quota' })));
+await db.exec('create table t (id integer primary key, b text) using store');
+await db.exec("insert into t values (1, 'ok')");
+await db.exec("begin; insert into t values (2, 'x')");
+failCommit = true;
+console.log(await settles(db.exec('commit')));
+failCommit = false;
+console.log(await settles(db.exec('select 1')));
+console.log(await settles(db.close()));
+// today: never settled, three times
+// expected: rejected: QuotaExceededError; resolved; resolved; and before the close, t holds only row 1
+```

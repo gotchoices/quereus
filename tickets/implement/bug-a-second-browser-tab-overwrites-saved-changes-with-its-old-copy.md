@@ -80,3 +80,35 @@ No result of a query changes for the same stored rows, so `BUILTIN_SEMANTICS_EDI
 - `quereus-store/test/read-cache-drop.spec.ts` (new): the caches are dropped exactly once for each transaction, explicit or implicit, also behind the isolation wrapper, and not again for each table read.
 - Node keeps a process alive while a `BroadcastChannel` is open. Call `unref` on it where that exists, close it with the provider, and check that the test run ends.
 - Once by hand in two real browser tabs, since the test "tabs" share one connection manager.
+
+# Reproduction as a script
+
+The four steps above in Node. Each "tab" is a database with its own `IndexedDBProvider`, and so its own cache, over one simulated IndexedDB.
+
+```js
+import 'fake-indexeddb/auto';
+import { Database } from '@quereus/quereus';
+import { StoreEventEmitter, StoreModule } from '@quereus/store';
+import { IndexedDBProvider } from '@quereus/plugin-indexeddb';
+
+async function openTab() {
+	const db = new Database();
+	const store = new StoreModule(new IndexedDBProvider({ databaseName: 'tabs' }), new StoreEventEmitter());
+	db.registerModule('store', store);
+	await store.rehydrateCatalog(db);
+	return db;
+}
+const row = async db => { for await (const r of db.eval('select * from tasks where id = 1')) return r; };
+
+const A = await openTab();
+await A.exec('create table tasks (id integer primary key, a integer, b integer) using store');
+await A.exec('insert into tasks values (1, 0, 0)');
+const B = await openTab();
+await row(B);
+await A.exec('update tasks set a = 1 where id = 1');
+console.log(await row(B));
+await B.exec('update tasks set b = 1 where id = 1');
+console.log(await row(await openTab()));  // a third tab reads what is stored
+// today: (1, 0, 0), then (1, 0, 1)
+// expected: (1, 1, 0), then (1, 1, 1), as with `cache: { enabled: false }` in the provider's options
+```
