@@ -56,7 +56,7 @@ import { buildDerivedRowValidator, makePoisonedDerivedRowValidator, type Derived
 import type { BackingRowChange } from '../vtab/backing-host.js';
 import type { VirtualTableConnection } from '../vtab/connection.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../util/comparison.js';
-import { isBehindSources, splitQualifiedSourceName, storedRowsMayDiffer, type BehindMark, type MaintainedTableSchema } from '../schema/derivation.js';
+import { isBehindSources, splitQualifiedSourceName, storedRowsMayDiffer, type MaintainedTableSchema } from '../schema/derivation.js';
 import type { FunctionSchema } from '../schema/function.js';
 import type { TableSchema, UniqueConstraintSchema } from '../schema/table.js';
 import type { ViewSchema } from '../schema/view.js';
@@ -575,9 +575,6 @@ export class MaterializedViewManager {
 	 * made its stored rows match its definition (attach, refresh): a rollback takes the rows back
 	 * and leaves the catalog saying they match.
 	 *
-	 * The view is found again by its behind mark, which a rename keeps. A detach and re-attach
-	 * replaces the mark, so failing that the view now under the same name is marked.
-	 *
 	 * Work done by an `apply schema` that failed and put the schema back is exempt: the catalog
 	 * then holds the earlier definition again and the rollback restores the rows that go with it.
 	 * The apply itself marks the views that were already out of date (`throwFailedApply`). The
@@ -589,19 +586,25 @@ export class MaterializedViewManager {
 	// already committed still runs the action, and the name may by then belong to another view.
 	// If any shows up as refresh churn, re-stale only when the written connection rolled back.
 	markStaleIfUndone(mv: MaintainedTableSchema, rowsCommitted: boolean): void {
-		const { schemaName, name, derivation: { behind } } = mv;
+		const findUndone = this.finderAfterUndo(mv);
 		const migration = this.ctx._getSchemaMigration();
 		this.ctx._onTransactionUndo(() => {
 			if (migration?.restored && !rowsCommitted) return;
-			const current = this.findByBehindMark(behind) ?? this.ctx.schemaManager.getMaintainedTable(schemaName, name);
+			const current = findUndone();
 			if (current) this.markMaterializedViewStale(current, 'the work that filled it was undone');
 		});
 	}
 
-	/** The registered view holding this very {@link BehindMark} object, which a rename keeps and a
-	 *  drop and create does not. */
-	private findByBehindMark(behind: BehindMark): MaintainedTableSchema | undefined {
-		return this.ctx.schemaManager.getAllMaintainedTables().find(view => view.derivation.behind === behind);
+	/**
+	 * How an undo action registered now finds `mv` again when it runs: by its `derivation.behind`
+	 * object, which a rename keeps. A detach and re-attach replaces that object, so failing that,
+	 * the view then under the name `mv` has now.
+	 */
+	private finderAfterUndo(mv: MaintainedTableSchema): () => MaintainedTableSchema | undefined {
+		const { schemaName, name, derivation: { behind } } = mv;
+		const { schemaManager } = this.ctx;
+		return () => schemaManager.getAllMaintainedTables().find(view => view.derivation.behind === behind)
+			?? schemaManager.getMaintainedTable(schemaName, name);
 	}
 
 	/* ──────────────────── behind its sources ──────────────────── */
@@ -650,8 +653,9 @@ export class MaterializedViewManager {
 		}
 		behind.mark = undefined;
 		behind.endedInTransaction = this.ctx._openTransactionId();
+		const findUndone = this.finderAfterUndo(mv);
 		this.ctx._onTransactionUndo(() => {
-			const current = this.findByBehindMark(behind);
+			const current = findUndone();
 			if (current) this.markMaterializedViewBehind(current);
 		});
 		this.announceBehind([mv], false);

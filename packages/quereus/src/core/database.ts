@@ -3516,6 +3516,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			.map(view => ({ schemaName: view.schemaName, name: view.name }));
 	}
 
+	/** @internal {@link markMaterializedViewBehind} for a caller that holds the record. */
+	public _markMaterializedViewBehind(mv: MaintainedTableSchema): void {
+		this.materializedViewManager.markMaterializedViewBehind(mv);
+	}
+
 	/** @internal See `MaterializedViewManager.settleBehindMark`. */
 	public _settleBehindMark(mv: MaintainedTableSchema, noted: number | undefined): boolean {
 		return this.materializedViewManager.settleBehindMark(mv, noted);

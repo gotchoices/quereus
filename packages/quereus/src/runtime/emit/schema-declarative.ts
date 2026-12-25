@@ -8,7 +8,7 @@ import { collectSchemaCatalog } from '../../schema/catalog.js';
 import { renderCatalogForComparison, renderCatalogForRestoreCheck } from '../../schema/catalog-rendering.js';
 import { computeSchemaDiff, generateMigrationDDL, generateMigrationPlan, objectsRecreatedByDiff, objectsReleasedByDiff, type DestroyedData, type MigrationStep, type SchemaDiff } from '../../schema/schema-differ.js';
 import { describeDependentTable, findChecksReachingObjects, findTableExpressionDependent, type CheckReachingObjects } from '../../schema/expression-dependents.js';
-import { storedRowsMayDiffer } from '../../schema/derivation.js';
+import { isBehindSources, storedRowsMayDiffer } from '../../schema/derivation.js';
 import { objectRefKey } from '../../schema/rename-rewriter.js';
 import { describeReachPath } from '../../schema/object-dependency-closure.js';
 import { computeShortSchemaHash } from '../../schema/schema-hasher.js';
@@ -409,7 +409,12 @@ export function emitApplySchema(plan: PlanNode, _ctx: EmissionContext): Instruct
 						migration,
 						outOfDateViews: rctx.db.schemaManager.getAllMaintainedTables()
 							.filter(view => storedRowsMayDiffer(view.derivation))
-							.map(({ schemaName: viewSchema, name }) => ({ schemaName: viewSchema, name })),
+							.map(view => ({
+								schemaName: view.schemaName,
+								name: view.name,
+								stale: view.derivation.stale === true,
+								behind: isBehindSources(view.derivation),
+							})),
 					}, pace);
 				} finally {
 					rctx.db._setSchemaReleasedObjects(priorReleased);
@@ -709,7 +714,14 @@ interface RestoreContext {
 	/** The running migration, told when the restore is verified (`Database._setSchemaMigration`). */
 	readonly migration: SchemaMigration;
 	/** The maintained tables that were stale or behind their sources before the apply. */
-	readonly outOfDateViews: ReadonlyArray<{ readonly schemaName: string; readonly name: string }>;
+	readonly outOfDateViews: ReadonlyArray<OutOfDateView>;
+}
+
+interface OutOfDateView {
+	readonly schemaName: string;
+	readonly name: string;
+	readonly stale: boolean;
+	readonly behind: boolean;
 }
 
 /** A migration loop that stopped on a failing step. */
@@ -868,15 +880,17 @@ function throwFailedApply(db: Database, restore: RestoreContext, error: unknown,
 }
 
 /**
- * Marks stale again the views that were out of date before the apply. The unwind re-attached
- * such a view with freshly derived rows, which left it unmarked, and the rollback that follows
- * takes those rows back. A view that was only behind its sources ends stale: re-attaching it
- * after a detach lost the behind mark, and a refresh ends either state.
+ * Puts back the marks of the views that were out of date before the apply. The unwind
+ * re-attached such a view with freshly derived rows, which left it unmarked, and the rollback
+ * that follows takes those rows back. Each gets the mark it had, because the two are read
+ * differently: a stale view from its stored rows, one behind its sources through its body.
  */
 function remarkOutOfDateViews(db: Database, restore: RestoreContext): void {
-	for (const { schemaName, name } of restore.outOfDateViews) {
+	for (const { schemaName, name, stale, behind } of restore.outOfDateViews) {
 		const view = db.schemaManager.getMaintainedTable(schemaName, name);
-		if (view && !storedRowsMayDiffer(view.derivation)) db.markMaterializedViewStale(view);
+		if (!view) continue;
+		if (stale && !view.derivation.stale) db.markMaterializedViewStale(view);
+		if (behind && !isBehindSources(view.derivation)) db._markMaterializedViewBehind(view);
 	}
 }
 

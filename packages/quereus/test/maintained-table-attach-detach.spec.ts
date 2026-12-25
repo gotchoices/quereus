@@ -248,6 +248,22 @@ describe('Maintained-table attach/detach verbs', () => {
 			expect(maintained('m').derivation.stale).to.equal(true);
 		});
 
+		// Behind, not stale: a query then computes the body instead of reading the old rows.
+		for (const refreshed of [false, true]) {
+			it(`a view that was behind its sources is behind again${refreshed ? ', though the transaction had refreshed it' : ''}`, async () => {
+				await db.exec(`create materialized view m as ${body}; create materialized view z as select id, v from src`);
+				db.markMaterializedViewBehind('main', 'm');
+				await db.exec('insert into src (id, v) values (3, 3)');
+				if (refreshed) await db.exec('begin; refresh materialized view m');
+				await failingApply(plain);
+				if (refreshed) await db.exec('rollback');
+
+				expect(await readAll('select id from m order by id')).to.deep.equal([{ id: 1 }, { id: 2 }, { id: 3 }]);
+				await db.exec('refresh materialized view m; insert into src (id, v) values (4, 4)');
+				expect(await readAll('select id from m order by id')).to.deep.equal([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+			});
+		}
+
 		it('a view whose new rows had to commit early is stale over them', async () => {
 			// The new body makes `v` not null, a reshape step that validates committed rows.
 			await db.exec('create materialized view m as select id, n as v from src; create materialized view z as select id, v from src');
