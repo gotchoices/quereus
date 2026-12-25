@@ -1,3 +1,4 @@
+import { authorizeStatement } from '../authorization.js';
 import { BlockNode } from '../nodes/block.js';
 import * as AST from '../../parser/ast.js';
 import { isRelationalNode, type PlanNode, type TableDescriptor } from '../nodes/plan-node.js';
@@ -63,6 +64,7 @@ export function buildBlock(ctx: PlanningContext, statements: AST.Statement[]): B
 	const blockCtx: PlanningContext = { ...ctx, topLevelWithClauses: collectTopLevelWithClauses(statements) };
 
 	const plannedStatements = statements.map((stmt) => {
+		authorizeStatement(blockCtx, stmt);
 		const planned = buildStatement(blockCtx, stmt);
 		return planned === undefined ? undefined : attachUnreferencedDmlCtes(blockCtx, stmt, planned);
 	}).filter(p => p !== undefined) as PlanNode[]; // Ensure we only have valid PlanNodes and cast

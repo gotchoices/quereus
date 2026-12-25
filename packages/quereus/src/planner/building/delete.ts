@@ -1,3 +1,4 @@
+import { authorizeObject } from '../authorization.js';
 import type * as AST from '../../parser/ast.js';
 import type { PlanningContext } from '../planning-context.js';
 import { DeleteNode } from '../nodes/delete-node.js';
@@ -105,6 +106,7 @@ export function buildDeleteStmt(
   // An unqualified target resolves through the schema search path, exactly as an
   // unqualified read does (see `SchemaManager.findSchemaItem`).
   const deleteTarget = ctx.schemaManager.findSchemaItem(stmt.table.name, stmt.table.schema, contextWithSchemaPath.schemaPath);
+  if (deleteTarget) authorizeObject(ctx, { action: 'delete', schema: deleteTarget.schemaName, name: deleteTarget.name });
   const deleteView = isViewSchema(deleteTarget) ? deleteTarget
     : (isMaintainedTable(deleteTarget) ? maintainedTableViewLike(deleteTarget) : undefined);
   if (deleteView) {

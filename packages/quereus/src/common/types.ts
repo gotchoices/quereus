@@ -1,4 +1,5 @@
 import type { RuntimeContext } from '../runtime/types.js';
+import type { Authorizer } from '../planner/authorization.js';
 import type { JSONValue } from './json-types.js';
 import type { ConflictResolution } from './constants.js';
 
@@ -46,6 +47,16 @@ export type RuntimeValue = SqlValue | Row | AsyncIterable<Row> | SubProgram
 export type OutputValue = MaybePromise<RuntimeValue>;
 
 export type SqlParameters = Record<string, SqlValue> | SqlValue[];
+
+/** Options for `Database.prepare`, fixed for the life of the statement. */
+export interface PrepareOptions {
+	/**
+	 * Asked about every statement kind, relation and function the statement reaches, each time
+	 * it is planned; a refusal fails the statement with an `AuthorizationError`. Only this
+	 * statement is limited, not the database. See docs/authorization.md.
+	 */
+	authorizer?: Authorizer;
+}
 
 /**
  * Per-call options for statement execution. Accepted by the database-level

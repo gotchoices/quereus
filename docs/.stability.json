@@ -3,6 +3,7 @@
 	"tiers": ["Stable", "Beta", "Experimental", "Internal"],
 	"docs": {
 		"docs/aggregate-algebra.md": "Beta",
+		"docs/authorization.md": "Beta",
 		"docs/bundle.md": "Experimental",
 		"docs/change-scope.md": "Beta",
 		"docs/coordinator.md": "Experimental",

@@ -1,3 +1,4 @@
+import { authorizeObject } from '../authorization.js';
 import type * as AST from '../../parser/ast.js';
 import type { PlanningContext } from '../planning-context.js';
 import { UpdateNode, type UpdateAssignment } from '../nodes/update-node.js';
@@ -115,6 +116,7 @@ export function buildUpdateStmt(
   // An unqualified target resolves through the schema search path, exactly as an
   // unqualified read does (see `SchemaManager.findSchemaItem`).
   const updateTarget = ctx.schemaManager.findSchemaItem(stmt.table.name, stmt.table.schema, contextWithSchemaPath.schemaPath);
+  if (updateTarget) authorizeObject(ctx, { action: 'update', schema: updateTarget.schemaName, name: updateTarget.name });
   const updateView = isViewSchema(updateTarget) ? updateTarget
     : (isMaintainedTable(updateTarget) ? maintainedTableViewLike(updateTarget) : undefined);
   if (updateView) {
