@@ -1379,6 +1379,10 @@ let attachSavepointCounter = 0;
  * without `alterTable`) raises {@link inexpressibleReshapeError} with the table
  * untouched. An expressible plan splices around the verify-by-diff reconcile —
  * see the sequencing notes inside.
+ *
+ * The derivation is catalog state a rollback does not reach; the reconciled rows are not. If
+ * they are taken back, by a failure in here past the reconcile or by the transaction later, the
+ * table stays maintained and is marked stale (`MaterializedViewManager.markStaleIfUndone`).
  */
 // NOTE: this core does NOT re-assert {@link assertNoMutationContextOnMaintainedTable};
 // both of today's callers (createMaintainedTable, runSetMaintained) check before
@@ -1710,6 +1714,10 @@ export async function attachMaintainedDerivation(
 		}
 		throw e;
 	}
+
+	// Here because the savepoint is still open: a failure below rolls it back, which marks the
+	// table, and a release hands the registration on to the enclosing transaction.
+	db._markStaleIfUndone(live, reconcileCommitted);
 
 	try {
 		live = await linkAndPropagateAttach(db, prior, priorMaintained, live, bodySql, reshapePlan !== undefined, changes);

@@ -154,6 +154,121 @@ describe('Maintained-table attach/detach verbs', () => {
 		});
 	});
 
+	describe('an undone attach leaves the table stale', () => {
+		// The catalog switch survives a rollback and the rows do not, so the table holds rows its
+		// body does not derive. Marking it stale stops maintenance on top of them until a refresh.
+		const attach = 'alter table m set maintained as select id, v from src';
+
+		beforeEach(async () => {
+			await db.exec(`
+				create table src (id integer primary key, v integer);
+				insert into src values (1, 1), (2, 100);
+				create table m (id integer primary key, v integer);
+				insert into m values (1, 1);
+			`);
+		});
+
+		const cases: ReadonlyArray<{ name: string; setup?: string; sql: string; fails?: string; cleanup?: string; table?: string }> = [
+			{ name: 'an explicit rollback', sql: `begin; ${attach}; rollback` },
+			{ name: 'a rollback to a savepoint', sql: `begin; savepoint s; ${attach}; rollback to savepoint s; commit` },
+			{ name: 'a rollback after the table was renamed', sql: `begin; ${attach}; alter table m rename to m2; rollback`, table: 'm2' },
+			{
+				name: 'a failure while the rows cascade to a consumer',
+				setup: 'create table consumer (id integer primary key, v integer, check (v < 50)) maintained as select id, v from m',
+				sql: attach, fails: 'CHECK constraint failed', cleanup: 'drop table consumer',
+			},
+			{
+				name: 'an assertion rejecting the rows at commit',
+				setup: 'create assertion m_small check (not exists (select 1 from m where v > 50))',
+				sql: attach, fails: 'm_small', cleanup: 'drop assertion m_small',
+			},
+		];
+		for (const { name, setup, sql, fails, cleanup, table = 'm' } of cases) {
+			it(name, async () => {
+				if (setup) await db.exec(setup);
+				const error = await db.exec(sql).then(() => undefined, (e: Error) => e.message);
+				if (fails) expect(error).to.contain(fails);
+				else expect(error).to.equal(undefined);
+
+				expect(await readAll(`select id from ${table}`), 'the pre-attach rows are back').to.deep.equal([{ id: 1 }]);
+				expect(maintained(table).derivation.stale).to.equal(true);
+
+				if (cleanup) await db.exec(cleanup);
+				await db.exec(`refresh materialized view ${table}`);
+				expect(await readAll(`select id from ${table} order by id`)).to.deep.equal([{ id: 1 }, { id: 2 }]);
+				expect(maintained(table).derivation.stale).to.equal(false);
+			});
+		}
+	});
+
+	describe('an attach undone by a failed apply schema', () => {
+		// The unwind puts the earlier definition back and the rollback restores the rows that go
+		// with it, so the view ends as current, or as out of date, as it was before the apply.
+		const body = `select id, v from src where g <> 'skip'`;
+		const plain = 'table m { id integer primary key, v integer }';
+
+		/** Applies a schema whose last step, re-attaching `z`, throws after `m`'s steps have run. */
+		async function failingApply(m: string): Promise<void> {
+			await db.exec(`declare schema main {
+				table src { id integer primary key, v integer, n integer null, g text not null default 'keep' }
+				${m}
+				materialized view z as select id, boom(v) as v from src
+			}`);
+			const error = await db.exec('apply schema main').then(() => undefined, (e: Error) => e.message);
+			expect(error).to.contain('Function boom failed').and.not.contain('partially migrated');
+		}
+
+		beforeEach(async () => {
+			db.createScalarFunction('boom', { numArgs: 1, deterministic: true }, () => { throw new Error('boom'); });
+			await db.exec(`
+				create table src (id integer primary key, v integer, n integer null, g text not null default 'keep');
+				insert into src (id, v) values (1, 1), (2, 2);
+			`);
+		});
+
+		it('a view that was current is still maintained', async () => {
+			await db.exec(`create materialized view m as ${body}; create materialized view z as select id, v from src`);
+			await failingApply(`${plain} maintained as select id, v from src where id < 2`);
+
+			await db.exec('insert into src (id, v) values (3, 3)');
+			expect(await readAll('select id from m order by id')).to.deep.equal([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		});
+
+		it('a view that was stale is stale again, though the unwind re-derived it', async () => {
+			await db.exec(`create materialized view m as ${body}; create materialized view z as select id, v from src`);
+			await db.exec(`
+				alter table src alter column g set collate nocase;
+				insert into src (id, v) values (3, 3);
+				alter table src alter column g set collate binary;
+				refresh materialized view z;
+			`);
+			await failingApply(plain);
+
+			expect(await readAll('select id from m order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+			expect(maintained('m').derivation.stale).to.equal(true);
+		});
+
+		it('a view whose new rows had to commit early is stale over them', async () => {
+			// The new body makes `v` not null, a reshape step that validates committed rows.
+			await db.exec('create materialized view m as select id, n as v from src; create materialized view z as select id, v from src');
+			await failingApply('materialized view m as select id, v from src');
+
+			expect(await readAll('select v from m order by id')).to.deep.equal([{ v: 1 }, { v: 2 }]);
+			expect(maintained('m').derivation.stale).to.equal(true);
+		});
+
+		it('a rollback past the apply still marks a table attached before it', async () => {
+			await db.exec(`create table m (id integer primary key, v integer); create materialized view z as select id, v from src`);
+			await db.exec(`begin; alter table m set maintained as ${body}`);
+			await failingApply(plain);
+			expect(maintained('m').derivation.stale, 'current while the transaction is open').to.equal(false);
+			await db.exec('rollback');
+
+			expect(await readAll('select id from m')).to.deep.equal([]);
+			expect(maintained('m').derivation.stale).to.equal(true);
+		});
+	});
+
 	describe('cycle diagnostic', () => {
 		it('names the cycle path in data-flow order, closed on the target', async () => {
 			await db.exec(`

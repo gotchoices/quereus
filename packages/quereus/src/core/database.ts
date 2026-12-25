@@ -105,6 +105,13 @@ export interface ExistingRowScanPlanning {
 	readonly storedRowsOf?: string;
 }
 
+/** The migration of a running `apply schema`; see `Database._setSchemaMigration`. */
+export interface SchemaMigration {
+	/** Set when the migration failed and its unwind verifiably put the catalog back, before the
+	 *  statement's rollback runs. */
+	restored: boolean;
+}
+
 /** Options accepted by {@link Database.registerCollation}'s third argument. */
 export interface RegisterCollationOptions {
 	normalizer?: (s: string) => string;
@@ -853,7 +860,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *   `readCommittedSnapshot` (universal, not existential — one unqualified
 	 *   table makes the whole block serialize). Checked on the OPTIMIZED plan, so
 	 *   tables reached through views and materialized views are covered.
-	 * - No `apply schema` migration is running (see {@link _setSchemaMigrating}). It
+	 * - No `apply schema` migration is running (see {@link _setSchemaMigration}). It
 	 *   gives up the thread between its steps, so a read compiled then could see a
 	 *   table or column that a later failing step takes back, which is not a commit
 	 *   boundary. Same cost as an atomic `exec` batch: the read waits for the outcome.
@@ -882,7 +889,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * onto this path — see backlog/debt-concurrent-reads-schema-gate.
 	 */
 	_isConcurrentReadEligible(block: BlockNode): boolean {
-		if (!this.isOpen || this._schemaMigrating) return false;
+		if (!this.isOpen || this._schemaMigration) return false;
 		if (!this.transactionManager.getAutocommit() && !this.transactionManager.isImplicitTransaction()) {
 			return false;
 		}
@@ -3180,18 +3187,25 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		return this._schemaReleasedObjects;
 	}
 
-	/** @internal Migrating-apply flag — see {@link _setSchemaMigrating}. */
-	private _schemaMigrating = false;
+	/** @internal The running apply's migration — see {@link _setSchemaMigration}. */
+	private _schemaMigration: SchemaMigration | undefined;
 
 	/** @internal Marks that an `apply schema` is running its migration steps, so the catalog
 	 *  may be one that never officially exists, and {@link _isConcurrentReadEligible} refuses.
+	 *  Work done meanwhile can also ask later whether that migration was `restored`.
 	 *  Unlike the flags beside it this one is read outside the statement mutex, because
 	 *  committed reads are routed without it. Returns the prior value so the caller restores
 	 *  it in a `finally`. Docs: `docs/schema-declarative.md` § Yielding during an apply. */
-	public _setSchemaMigrating(value: boolean): boolean {
-		const prior = this._schemaMigrating;
-		this._schemaMigrating = value;
+	public _setSchemaMigration(migration: SchemaMigration | undefined): SchemaMigration | undefined {
+		const prior = this._schemaMigration;
+		this._schemaMigration = migration;
 		return prior;
+	}
+
+	/** @internal The migration steps being run or unwound now, if any — see
+	 *  {@link _setSchemaMigration}. */
+	public _getSchemaMigration(): SchemaMigration | undefined {
+		return this._schemaMigration;
 	}
 
 	/** @internal Rebuild refusal flag — see {@link _setPrimaryKeyRebuildRefused}. */
@@ -3561,6 +3575,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *  (ALTER … RENAME propagation failure path). */
 	public markMaterializedViewStale(mv: MaintainedTableSchema): void {
 		this.materializedViewManager.markMaterializedViewStale(mv);
+	}
+
+	/** @internal See `MaterializedViewManager.markStaleIfUndone`. */
+	public _markStaleIfUndone(mv: MaintainedTableSchema, rowsCommitted = false): void {
+		this.materializedViewManager.markStaleIfUndone(mv, rowsCommitted);
 	}
 
 	/** @internal Run `action` if the open transaction's work so far is undone (rollback,

@@ -757,6 +757,13 @@ describe('Maintained-table refresh re-validation', () => {
 			expect(isStale('mt'), 'a rolled-back refresh leaves mt stale').to.equal(true);
 		});
 
+		it('a table renamed after the refresh is still marked stale by the rollback', async () => {
+			await db.exec('begin; refresh materialized view mt; alter table mt rename to mt2; rollback');
+
+			expect(await readAll('select id from mt2 order by id')).to.deep.equal([{ id: 1 }]);
+			expect(isStale('mt2')).to.equal(true);
+		});
+
 		it('a later failed statement in the same transaction does not undo the refresh', async () => {
 			await db.exec('begin');
 			await db.exec('refresh materialized view mt');

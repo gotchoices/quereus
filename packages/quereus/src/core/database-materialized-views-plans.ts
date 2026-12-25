@@ -61,6 +61,8 @@ export interface MaterializedViewManagerContext {
 	_openTransactionId(): number | undefined;
 	/** See `TransactionManager.onUndo`. */
 	_onTransactionUndo(action: () => void): void;
+	/** See `Database._setSchemaMigration`. */
+	_getSchemaMigration: Database['_getSchemaMigration'];
 	/** Marks a resolved backing connection so the coordinated commit reaches it after its sources. */
 	_markBackingConnection(connection: VirtualTableConnection): void;
 

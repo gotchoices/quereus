@@ -8,13 +8,14 @@ import { collectSchemaCatalog } from '../../schema/catalog.js';
 import { renderCatalogForComparison, renderCatalogForRestoreCheck } from '../../schema/catalog-rendering.js';
 import { computeSchemaDiff, generateMigrationDDL, generateMigrationPlan, objectsRecreatedByDiff, objectsReleasedByDiff, type DestroyedData, type MigrationStep, type SchemaDiff } from '../../schema/schema-differ.js';
 import { describeDependentTable, findChecksReachingObjects, findTableExpressionDependent, type CheckReachingObjects } from '../../schema/expression-dependents.js';
+import { storedRowsMayDiffer } from '../../schema/derivation.js';
 import { objectRefKey } from '../../schema/rename-rewriter.js';
 import { describeReachPath } from '../../schema/object-dependency-closure.js';
 import { computeShortSchemaHash } from '../../schema/schema-hasher.js';
 import { deployLogicalSchema } from '../../schema/lens-compiler.js';
 import type * as AST from '../../parser/ast.js';
 import type { PlanNode } from '../../planner/nodes/plan-node.js';
-import type { Database } from '../../core/database.js';
+import type { Database, SchemaMigration } from '../../core/database.js';
 import type { AnyVirtualTableModule } from '../../vtab/module.js';
 import { columnTypeSubject, type ForeignKeyConstraintSchema, type TableSchema } from '../../schema/table.js';
 import { requireRegisteredTypeName } from '../../types/registry.js';
@@ -397,18 +398,23 @@ export function emitApplySchema(plan: PlanNode, _ctx: EmissionContext): Instruct
 				const refuseRebuild = !rebuildWouldBeOnlyEffect(rctx.db, schemaName, migrationStatements.length, applyStmt.withSeed);
 				if (refuseRebuild) refuseCertainRebuild(rctx.db, schemaName, diff);
 				const priorRefused = rctx.db._setPrimaryKeyRebuildRefused(refuseRebuild);
-				const priorMigrating = rctx.db._setSchemaMigrating(true);
+				const migration: SchemaMigration = { restored: false };
+				const priorMigration = rctx.db._setSchemaMigration(migration);
 				const priorRecreated = rctx.db._setSchemaRecreatedObjects(objectsRecreatedByDiff(diff, schemaName));
 				const priorReleased = rctx.db._setSchemaReleasedObjects(objectsReleasedByDiff(diff, schemaName));
 				try {
 					await runBatchedMigrationLoop(rctx.db, schemaName, migrationStatements, {
 						preApplyFingerprint: renderCatalogForRestoreCheck(actualCatalog),
 						eventWatermark,
+						migration,
+						outOfDateViews: rctx.db.schemaManager.getAllMaintainedTables()
+							.filter(view => storedRowsMayDiffer(view.derivation))
+							.map(({ schemaName: viewSchema, name }) => ({ schemaName: viewSchema, name })),
 					}, pace);
 				} finally {
 					rctx.db._setSchemaReleasedObjects(priorReleased);
 					rctx.db._setSchemaRecreatedObjects(priorRecreated);
-					rctx.db._setSchemaMigrating(priorMigrating);
+					rctx.db._setSchemaMigration(priorMigration);
 					rctx.db._setPrimaryKeyRebuildRefused(priorRefused);
 				}
 			}
@@ -700,6 +706,10 @@ interface RestoreContext {
 	readonly preApplyFingerprint: string;
 	/** The apply's schema-event watermark; everything since it is retracted on a verified restore. */
 	readonly eventWatermark: number;
+	/** The running migration, told when the restore is verified (`Database._setSchemaMigration`). */
+	readonly migration: SchemaMigration;
+	/** The maintained tables that were stale or behind their sources before the apply. */
+	readonly outOfDateViews: ReadonlyArray<{ readonly schemaName: string; readonly name: string }>;
 }
 
 /** A migration loop that stopped on a failing step. */
@@ -770,7 +780,7 @@ interface BatchEndRefusal {
  * `pace` yields to the event loop between steps and between undo statements, so a module whose
  * hooks do no real waiting cannot hold the thread for the whole apply. Nothing can damage the
  * apply during a yield: statements queue behind the execution mutex it holds for its whole
- * duration, committed reads are refused by `Database._setSchemaMigrating`, `close()` fails the
+ * duration, committed reads are refused by `Database._setSchemaMigration`, `close()` fails the
  * next statement through the open check in `_executeSingleStatement`, and the journal is a local
  * array whose SQL was rendered at plan time. The flags held across a yield are read only by
  * statements, which are behind the mutex; the committed-read flag above is the exception, by
@@ -850,9 +860,24 @@ async function runBatchedMigrationLoop(
 function throwFailedApply(db: Database, restore: RestoreContext, error: unknown, notRestored: string | undefined): never {
 	if (notRestored === undefined) {
 		db._getEventEmitter().discardSchemaEventsSince(restore.eventWatermark);
+		restore.migration.restored = true;
+		remarkOutOfDateViews(db, restore);
 		throw error;
 	}
 	throw new QuereusError(`${errorText(error)}\n${notRestored}`, StatusCode.ERROR, error instanceof Error ? error : undefined);
+}
+
+/**
+ * Marks stale again the views that were out of date before the apply. The unwind re-attached
+ * such a view with freshly derived rows, which left it unmarked, and the rollback that follows
+ * takes those rows back. A view that was only behind its sources ends stale: re-attaching it
+ * after a detach lost the behind mark, and a refresh ends either state.
+ */
+function remarkOutOfDateViews(db: Database, restore: RestoreContext): void {
+	for (const { schemaName, name } of restore.outOfDateViews) {
+		const view = db.schemaManager.getMaintainedTable(schemaName, name);
+		if (view && !storedRowsMayDiffer(view.derivation)) db.markMaterializedViewStale(view);
+	}
 }
 
 /**
