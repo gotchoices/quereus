@@ -443,8 +443,9 @@ flush's lookup, which cannot reuse the first because another connection may comm
 The store's `trustedWrite` insert does not read the key a third time; it checks only this
 transaction's pending writes, where an entry already at the key means two overlay rows share one
 stored key, and throws. An updated row costs one more single read, for the old row that index
-upkeep and the change event need. Not detected: another *process* writing the same key between
-the flush's lookup and its commit (two browser tabs on one IndexedDB database). A third read never
+upkeep and the change event need. Not detected: a second module instance on the same storage (two
+browser tabs on one IndexedDB database) writing the same key between the flush's lookup and its
+commit. The flush then replaces that row and leaves its index entries behind. A third read never
 closed that gap, because the write could land after it too.
 
 **Phase 2 — commit all.** Once **every** overlay has applied, `commit()` the affected

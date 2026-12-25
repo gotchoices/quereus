@@ -427,11 +427,12 @@ export class StoreTable extends StoreTableConstraints {
 				// two of its rows encode to one stored key; fail rather than let the second
 				// overwrite the first. A pending delete leaves the key free.
 				//
-				// NOTE: another process writing this key between the flush's lookup and this
-				// write (two browser tabs on one IndexedDB database, say) is not detected, and
-				// this write replaces that row. A read here would not close that gap, because the same
-				// write could land after it and before the commit. Closing it takes a
-				// conflict check inside the backend's own atomic commit.
+				// NOTE: a second module instance on the same storage (two browser tabs on one
+				// IndexedDB database, say) writing this key between the flush's lookup and its
+				// commit is not detected. This write then replaces that row, and the replaced
+				// row's index entries stay behind, since `oldRow` below is null. A read here
+				// would not close that gap, because the same write could land after it. Closing
+				// it takes a conflict check inside the backend's own atomic commit.
 				if (args.trustedWrite && this.pendingRowFor(this.pendingDataOps(store), key)) {
 					throw new QuereusError(
 						`Trusted flush insert on '${this.tableName}' hit a key this flush has already written; the overlay holds one row per PK. This indicates an isolation-layer invariant violation.`,
