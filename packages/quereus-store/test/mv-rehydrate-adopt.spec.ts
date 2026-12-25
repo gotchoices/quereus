@@ -1355,6 +1355,25 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			});
 		}
 
+		it('names a detached view when the lens view it reads is deployed again', async () => {
+			provider = createPersistentProvider({ atomic: true });
+			const { db, mod } = open();
+			await db.exec(DECLARE);
+			const deploy = (body: string): Promise<void> => db.exec(
+				`declare lens for app over main { view item as ${body} }; apply schema app`);
+			await db.exec('declare logical schema app { table item { id integer primary key, v text } }');
+			await deploy('select id, v from main.src');
+			db.schemaManager.addSchema('s');
+			await db.exec('create materialized view s.mv using store as select id, v from app.item');
+			db.schemaManager.removeSchema('s');
+			await mod.whenCatalogPersisted();
+			expect(await durableStaleValue()).to.equal('[]');
+
+			await deploy('select id, v from main.src where id > 1');
+			await mod.whenCatalogPersisted();
+			expect(await durableStaleValue()).to.equal('["s.mv"]');
+		});
+
 		const HARMLESS: UnloadedChange[] = [
 			{ what: 'its source is only declared' },
 			{ what: 'an insert into its source is rolled back', change: ({ db }) => db.exec(`begin; ${INSERT}; rollback`) },

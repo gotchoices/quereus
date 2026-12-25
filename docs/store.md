@@ -997,6 +997,7 @@ packages/quereus-store/                # Core (platform-agnostic)
       store-module-base.ts         # StoreModuleBase: module state, store handles, coordinator, name-collision guard
       store-module-catalog.ts      # StoreModuleCatalog: the catalog store (DDL entries, shutdown marker, stale-MV set)
       store-module-schema-sync.ts  # StoreModuleSchemaSync: rehydration + engine schema-change subscription
+      stored-view-reads.ts         # StoredViewReads: what each stored materialized view reads, from the catalog alone
       store-module-index.ts        # StoreModuleIndex: CREATE/DROP INDEX and the `_uc_*` store reconcile
       store-module-index-build.ts  # Index population + UNIQUE validation helpers (free functions)
       store-module-alter-column.ts # StoreModuleAlterColumn: ALTER COLUMN + its pure per-attribute sub-branches

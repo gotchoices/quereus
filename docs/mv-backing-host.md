@@ -146,7 +146,7 @@ An attach (`alter table … set maintained as`, `create table … maintained as`
 
 `rehydrateCatalog` names a view before refilling it because the refill drops the stored table and fills a new one. A crash in between can leave the table's catalog entry over a store without rows, which looks adoptable. Most views refilled are on the record already, but one can also be refilled because its body now yields another shape or because a view it reads was refilled. The engine announces each through `ImportCatalogOptions.beforeRefill` and waits, so on an atomic provider the name is durable before anything is dropped.
 
-A refill inside an open transaction is committed at once, but its body may have read rows that are not committed, such as those in the isolation wrapper's overlay. The name therefore waits for the coordinator's next commit, as after an attach, and if the transaction is rolled back the engine marks the view stale and the name stays.
+A refill inside an open transaction is committed at once, but its body may have read rows that are not committed, such as those in the isolation wrapper's overlay. The name therefore waits for the coordinator's next commit, as after an attach, and if the transaction is rolled back the engine marks the view stale and the name stays. One case is not covered: behind the isolation wrapper, a coordinator commit in the middle of the transaction (the refill of another view can cause one, and so can a schema change) already releases the name, and a crash before the transaction ends then leaves the view ahead of its source.
 
 ### A session that has not rehydrated
 

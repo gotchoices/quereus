@@ -39,6 +39,8 @@ Other forms of the same fault:
 - **Later writes.** Committing the coordinator clears its savepoint stack. If a savepoint was open at the schema change, a write made after it no longer rolls back: wrapped, `mv` keeps rows `src` lost; on a bare `StoreModule`, source and view can both keep them, or the source keeps rows the view lacks. A multi-row insert that fails partway then keeps its first rows.
 - **The record of stale views.** A refresh in the transaction followed by a schema change removes the view's name from the record, although the source rows it read are then rolled back.
 
+- **Loading the stored catalog inside the transaction.** `rehydrateCatalog` names each view it recomputes until the next coordinator commit, but the recompute itself makes such a commit (`replaceContents`) when view maintenance has already put rows in the coordinator. Found 2026-12-24 while reviewing `bug-source-written-while-its-view-is-not-loaded`, wrapped, on an in-memory atomic provider that saves a copy after every write: `up` and `s.mv` both read `src`; load everything, `removeSchema('s')`, `begin; insert into src …`, `addSchema('s')`, `rehydrateCatalog` again. While `s.mv` is being recomputed, the copies hold three rows of `up` and two of `src`, and the durable list names only `s.mv`. Reopening one of those copies serves the extra row from `up`. A rollback without a crash is handled: the engine marks both views stale.
+
 A crash after the schema change and before the transaction ends has the same result.
 
 ## What the documentation says
