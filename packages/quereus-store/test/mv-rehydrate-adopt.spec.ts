@@ -1128,6 +1128,21 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		await mod2.closeAll();
 	});
 
+	it('a non-atomic session that crashes leaves no durable set for a later atomic one to trust', async () => {
+		const stores = new Map<string, InMemoryKVStore>();
+		provider = createPersistentProvider({ atomic: true, stores });
+		await seedSession();
+		provider = createPersistentProvider({ stores });
+		expect((await reopen()).result.errors).to.have.lengthOf(0);
+		// What a commit torn by the crash leaves: a row in the backing that the source lacks.
+		await plantSentinel('main.mv', [99, 990]);
+
+		provider = createPersistentProvider({ atomic: true, stores });
+		const { db, result } = await reopen();
+		expect(result.errors).to.have.lengthOf(0);
+		expect(await rows(db, 'select id from mv order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+	});
+
 	describe('atomic-commit domain (gate 5 dropped for same-module backings)', () => {
 		// Override the shared provider with an atomic-capable one (exposes beginAtomicBatch).
 		// Mocha runs this AFTER the parent beforeEach, so it replaces the non-atomic default;
@@ -1297,6 +1312,23 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 				expect(await durableStaleValue()).to.equal('[]');
 			});
 		}
+
+		it('a list write that fails is made again at the next schema event', async () => {
+			await seedSession();
+			const { db, mod } = await reopen();
+			await mod.whenCatalogPersisted();
+			const catalog = await provider.getCatalogStore();
+			const put = catalog.put;
+			catalog.put = async () => { throw new Error('disk full'); };
+			db.markMaterializedViewBehind('main', 'mv');
+			await mod.whenCatalogPersisted();
+			catalog.put = put;
+			expect(await durableStaleValue()).to.equal('[]');
+
+			await db.exec('create table memt (a integer primary key)');
+			await mod.whenCatalogPersisted();
+			expect(await durableStaleValue()).to.equal('["main.mv"]');
+		});
 
 		it('an autocommit refresh shortens the durable list only after its rows are written', async () => {
 			let listWhenRowsLanded: string | undefined;

@@ -592,6 +592,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * The refill drops the stored table and fills a new one, and a crash in between can leave the
 	 * table's catalog entry over a store without rows. An MV not on the record gets here when its
 	 * definition or a view it reads made the engine decline to adopt it.
+	 *
+	 * NOTE: a memory-backed MV is always refilled, so it costs a synced write here at every open
+	 * although it has no stored rows to protect; if a catalog with many of them opens slowly, have
+	 * the engine pass the backing module's name and skip those.
 	 */
 	private async recordMvRefill(name: string): Promise<void> {
 		this.staleMvRecord.add(name);
@@ -692,13 +696,20 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// hazard (it could be trusted by a later atomic reopen).
 		if (!this.atomicProvider || json === this.lastPersistedStaleMvs) return;
 		this.lastPersistedStaleMvs = json;
-		if (this.staleMvsFound) {
-			this.enqueuePersist(() => this.writeDurableStaleMvSet(json));
-			return;
-		}
+		const seeded = this.staleMvsFound !== undefined;
 		this.enqueuePersist(async () => {
-			const found = await this.seedStaleMvRecord();
-			await this.writeDurableStaleMvSet(JSON.stringify([...new Set([...names, ...found])].sort()));
+			try {
+				await this.writeDurableStaleMvSet(seeded ? json : await this.withStaleMvsFound(names));
+			} catch (e) {
+				// The baseline names a set that is not on disk; without it the next event writes again.
+				this.lastPersistedStaleMvs = undefined;
+				throw e;
+			}
 		});
+	}
+
+	/** The durable set's value for `names` and those {@link seedStaleMvRecord} finds. */
+	private async withStaleMvsFound(names: readonly string[]): Promise<string> {
+		return JSON.stringify([...new Set([...names, ...await this.seedStaleMvRecord()])].sort());
 	}
 }

@@ -444,11 +444,22 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * The marker is deleted whichever of the two answers, because the caller is about to change
 	 * the store: it says that no crash followed the last close, and left in place it would still
 	 * say so after a crash of this session. A second call therefore finds less than the first.
+	 * A set found by a non-atomic provider is deleted for the same reason: this session can tear
+	 * a commit without naming the view it left behind, and a later atomic one would trust the set.
 	 */
 	protected async takeStaleMvNames(): Promise<ReadonlySet<string> | null> {
-		const durable = this.atomicProvider ? await this.readMvNames(STALE_MVS_META_NAME) : undefined;
+		let durable: ReadonlySet<string> | null | undefined;
+		if (this.atomicProvider) durable = await this.readMvNames(STALE_MVS_META_NAME);
+		else await this.discardDurableStaleMvSet();
 		const marked = await this.consumeCleanShutdownMarker();
 		return durable !== undefined ? durable : marked ?? null;
+	}
+
+	/** Delete the durable stale-MV set an atomic session left, if there is one. */
+	private async discardDurableStaleMvSet(): Promise<void> {
+		const catalogStore = await this.provider.getCatalogStore();
+		const key = buildMetaCatalogKey(STALE_MVS_META_NAME);
+		if (await catalogStore.get(key) !== undefined) await catalogStore.delete(key, { sync: true });
 	}
 
 	/** Read the clean-shutdown marker as {@link readMvNames} does and delete it if present. */
@@ -492,7 +503,8 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	/**
 	 * Write the durable stale-MV set (`\x00meta\x00stale_mvs`) with `sync: true`. Unlike
 	 * the clean-shutdown marker this entry is persistent current-truth — overwritten as
-	 * staleness changes, never deleted — so a crash leaves the last synced value intact.
+	 * staleness changes, never deleted by an atomic session — so a crash leaves the last synced
+	 * value intact.
 	 * The `sync` mirrors the marker-consume delete's durability discipline (and carries
 	 * the same documented backend caveat: a backend without a durability knob no-ops it).
 	 */

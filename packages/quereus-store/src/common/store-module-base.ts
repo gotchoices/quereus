@@ -201,7 +201,8 @@ export abstract class StoreModuleBase {
 	 * swap that changes no MV's staleness) costs no extra fsync. Reset to `undefined`
 	 * whenever a fresh `Database` is subscribed (`StoreModuleSchemaSync.ensureSchemaSubscription`)
 	 * and once the record has taken in what the last session left (`seedStaleMvRecord`), so the
-	 * next event (or the rehydrate tail) establishes the baseline.
+	 * next event (or the rehydrate tail) establishes the baseline; and when a write fails, so the
+	 * next event tries again.
 	 */
 	protected lastPersistedStaleMvs: string | undefined;
 
@@ -215,7 +216,8 @@ export abstract class StoreModuleBase {
 	 * from its same-module backing — ever writes the durable set, so the set a later atomic
 	 * session reads was necessarily written under that same no-tear guarantee. A persistent
 	 * non-atomic provider therefore can never leave a torn-but-"not-stale" set for an atomic
-	 * reopen to trust (it writes none); such a store falls back to the clean-shutdown marker.
+	 * reopen to trust (it writes none, and deletes the one an earlier atomic session left); such
+	 * a store falls back to the clean-shutdown marker.
 	 */
 	protected readonly atomicProvider: boolean;
 

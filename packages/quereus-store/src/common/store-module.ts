@@ -776,7 +776,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// attest the clean shutdown so the next open may take the materialized-view
 		// adopt fast path. The marker VALUE is the JSON stale-at-close set (`[]` when
 		// nothing is stale) — `rehydrateCatalog` excludes those MVs from the fast path
-		// so they refill. Consumed (single-use) by `rehydrateCatalog`. Written LAST,
+		// so they refill. Consumed (single-use) by the next session. Written LAST,
 		// immediately before the provider closes — anything that dies before this line
 		// leaves no marker and the next open refills everything.
 		const catalogStore = await this.provider.getCatalogStore();

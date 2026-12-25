@@ -304,8 +304,8 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * {@link CLEAN_SHUTDOWN_META_NAME} but, unlike the marker, it is **persistent
  * current-truth, not single-use**: `StoreModule` overwrites it (a `sync: true`
  * point-write) whenever the stale set changes during a session and at clean close, a new
- * session starts its own record from it and never deletes it, and a crash leaves the last
- * synced value intact.
+ * session starts its own record from it, and a crash leaves the last synced value intact.
+ * Only a session on a provider without {@link KVStoreProvider.beginAtomicBatch} deletes it.
  *
  * The **value** is a JSON array of lowercased qualified `schema.mv` names (e.g. `[]` or
  * `["main.mv","main.mv2"]`). In the atomic-commit domain (a
