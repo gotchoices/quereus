@@ -2,11 +2,11 @@
 	"suite": "store",
 	"accepted": {
 		"by": "n8allan <3095770+n8allan@users.noreply.github.com>",
-		"commit": "87b8ba79c",
-		"date": "2026-12-25T07:35:51.093Z",
+		"commit": "a3bba803e",
+		"date": "2026-12-25T07:58:01.746Z",
 		"node": "v24.2.0",
 		"platform": "win32",
-		"reason": "isolation commit flush looks rows up in groups of 256 keys and the store no longer re-reads each inserted key: one single read per written row moves to getMany, one per inserted row is gone"
+		"reason": "opening a store on a provider without atomic commits first checks for a stale-view list an atomic session left, and deletes it so a later atomic session cannot trust it: one more single read of the catalog per open"
 	},
 	"benchmarks": {
 		"catalog-rehydrate-54t": {
@@ -27,7 +27,7 @@
 						"getManyCalls": 0,
 						"getManyKeys": 0,
 						"iterateEntries": 68,
-						"singleGets": 1
+						"singleGets": 2
 					},
 					"__stats__": {
 						"batchOps": 0,

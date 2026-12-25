@@ -1047,7 +1047,6 @@ these are the claims a single code read can falsify.
 - code: `packages/quereus/src/planner/building/view-mutation-builder.ts` — `buildViewMutation`
 - code: `packages/quereus/src/planner/mutation/single-source.ts` — `rewriteViewInsert`
 - guard: `packages/quereus/test/logic/93.4-view-mutation.sqllogic`
-- guard: `packages/quereus/test/logic/93.4.8-view-mutation-cte-and-subquery-target.sqllogic`
 - doc: [View Updateability § The Update Site Model](view-updateability.md#the-update-site-model)
 
 An `insert` / `update` / `delete` targeting a view, a CTE name, or a subquery-in-`from` is

@@ -34,10 +34,17 @@ import {
 import { assertNoUnpairedSurrogate } from './encoding.js';
 import { StoreModuleBase } from './store-module-base.js';
 
-/** A catalog entry as it would be written: the store key and its persisted DDL text. */
-interface CatalogEntry {
+/** A catalog entry as it is or would be stored: the store key and its persisted DDL text. */
+export interface CatalogEntry {
 	key: Uint8Array;
 	ddl: string;
+}
+
+/** The qualified lowercased `schema.mv` names of the materialized views among `entries`. */
+export function materializedViewNames(entries: readonly CatalogEntry[]): string[] {
+	return entries
+		.filter(({ key }) => classifyCatalogKey(key) === 'materializedView')
+		.map(({ key }) => parseMaterializedViewCatalogKey(key));
 }
 
 /**
@@ -433,21 +440,14 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * only) this retains the key so `StoreModuleSchemaSync.rehydrateCatalog` can classify each entry
 	 * (table / view / materialized view) by its reserved key prefix.
 	 */
-	protected async loadCatalogEntries(): Promise<Array<{ key: Uint8Array; ddl: string }>> {
+	protected async loadCatalogEntries(): Promise<CatalogEntry[]> {
 		const catalogStore = await this.provider.getCatalogStore();
 		const decoder = new TextDecoder();
-		const entries: Array<{ key: Uint8Array; ddl: string }> = [];
+		const entries: CatalogEntry[] = [];
 		for await (const entry of catalogStore.iterate(buildCatalogScanBounds())) {
 			entries.push({ key: entry.key, ddl: decoder.decode(entry.value) });
 		}
 		return entries;
-	}
-
-	/** The qualified lowercased `schema.mv` names of the materialized views the catalog holds. */
-	protected async loadMaterializedViewNames(): Promise<string[]> {
-		return (await this.loadCatalogEntries())
-			.filter(({ key }) => classifyCatalogKey(key) === 'materializedView')
-			.map(({ key }) => parseMaterializedViewCatalogKey(key));
 	}
 
 	/**

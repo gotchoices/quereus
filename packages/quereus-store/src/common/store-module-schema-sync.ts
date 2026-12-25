@@ -14,7 +14,7 @@ import type { Database, SchemaChangeEvent as EngineSchemaChangeEvent, TableSchem
 import { isMaintainedTable, storedRowsMayDiffer } from '@quereus/quereus';
 import { StoreTable } from './store-table.js';
 import { buildCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey } from './key-builder.js';
-import { StoreModuleCatalog } from './store-module-catalog.js';
+import { StoreModuleCatalog, materializedViewNames, type CatalogEntry } from './store-module-catalog.js';
 import { StoredViewReads } from './stored-view-reads.js';
 import type { TransactionCoordinator } from './transaction.js';
 
@@ -200,16 +200,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// the subscription must exist before phase 3 can observe MV staleness.
 		this.ensureSchemaSubscription(db);
 
-		// A provider without an atomic commit is trusted for one rehydrate only: the marker spoke of
-		// the last close, and a commit that failed halfway since then would have left no trace on
-		// the record.
-		await this.ensureStaleMvRecordSeeded();
-		const trustStoredRows = this.atomicProvider || !this.rehydrated;
-		this.rehydrated = true;
-
 		// In the queue, behind the catalog writes and the names of earlier events.
 		const asOf = this.storedViewReadsForgotten;
-		const entries = await this.runOnPersistQueue(() => this.loadCatalogEntries());
+		const { entries, trustStoredRows } = await this.runOnPersistQueue(() => this.seedAndLoadCatalog());
 		this.keepStoredViewReads(new StoredViewReads(entries), asOf);
 		const result: RehydrationResult = { tables: [], indexes: [], views: [], materializedViews: [], errors: [] };
 		if (entries.length === 0) return result;
@@ -463,7 +456,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	private onEngineSchemaChange = (event: EngineSchemaChangeEvent): void => {
 		// Ahead of this event's own catalog writes: when nothing on disk vouches for the stored
 		// rows, the seed names every MV in the catalog, and one this event adds is not among them.
-		if (!this.staleMvRecordSeeded) this.enqueuePersist(() => this.seedStaleMvRecord());
+		if (!this.staleMvRecordSeeded) this.enqueuePersist(async () => { await this.seedStaleMvRecord(); });
 		this.dispatchSchemaChange(event);
 		// Every staleness SET transition is bracketed by an event observed here (a source
 		// `table_modified`/`table_removed`, or the synthetic backing-invalidation
@@ -650,11 +643,36 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * Runs only as a `persistQueue` task: events arrive while it reads, and its place in the queue
 	 * is what puts it ahead of the writes they cause. Not run at `registerModule`, so that a module
 	 * nobody uses never opens its catalog store. A failure leaves it to be tried again.
+	 *
+	 * @returns the catalog entries, if it had to read them, for a caller that needs them next
 	 */
-	private async seedStaleMvRecord(): Promise<void> {
-		if (this.staleMvRecordSeeded) return;
-		this.recordInQueue(await this.takeStaleMvNames() ?? await this.loadMaterializedViewNames());
+	private async seedStaleMvRecord(): Promise<CatalogEntry[] | undefined> {
+		if (this.staleMvRecordSeeded) return undefined;
+		const left = await this.takeStaleMvNames();
+		if (left) {
+			this.recordInQueue(left);
+			this.staleMvRecordSeeded = true;
+			return undefined;
+		}
+		const entries = await this.loadCatalogEntries();
+		this.recordInQueue(materializedViewNames(entries));
 		this.staleMvRecordSeeded = true;
+		return entries;
+	}
+
+	/**
+	 * Body of the `persistQueue` task that {@link rehydrateCatalog} starts with: seed the record,
+	 * decide whether stored rows may be trusted, and load the catalog, which is scanned once even
+	 * when the seed has to read it too.
+	 */
+	private async seedAndLoadCatalog(): Promise<{ entries: CatalogEntry[]; trustStoredRows: boolean }> {
+		const seedEntries = await this.seedStaleMvRecord();
+		// A provider without an atomic commit is trusted for one rehydrate only: the marker spoke of
+		// the last close, and a commit that failed halfway since then would have left no trace on
+		// the record.
+		const trustStoredRows = this.atomicProvider || !this.rehydrated;
+		this.rehydrated = true;
+		return { entries: seedEntries ?? await this.loadCatalogEntries(), trustStoredRows };
 	}
 
 	/** Resolve once {@link seedStaleMvRecord} has run; reject if the catalog cannot be read. */
