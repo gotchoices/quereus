@@ -55,4 +55,4 @@ Root-cause hypothesis: the file holds more work than one test's limit allows for
 
 ## Not covered
 
-`01.9-query-expr-dml.sqllogic` also timed out once in this pass, while three test processes ran on the saturated machine. It uses 3.7 s of CPU and passed when rerun, so its length is not the cause and it needs no change here.
+`01.9-query-expr-dml.sqllogic` has also timed out, for a different reason: one 2,500-row block waits on about 15,000 separate storage reads. `debt-isolated-insert-reads-storage-three-times-per-row` tracks it.
