@@ -20,19 +20,43 @@ type IndexEntry = { rowGetter: RowGetter; columnIndex: number };
  */
 export type ContextInstaller = { nodeType: string; id: string } | string;
 
+type DescriptorEntries = ReadonlyArray<readonly [attrId: number, columnIndex: number]>;
+
+const descriptorEntriesCache = new WeakMap<RowDescriptor, DescriptorEntries>();
+
 /**
- * Iterate the attribute IDs in a descriptor, yielding [attrId, columnIndex].
+ * The [attrId, columnIndex] pairs of a descriptor, in ascending attribute-ID order.
+ *
+ * Computed once per descriptor: the aggregates install and remove their source
+ * descriptor for every row, and enumerating a sparse array costs about 1 us. A
+ * descriptor must therefore be complete before it is first installed in a context.
+ */
+export function descriptorEntries(descriptor: RowDescriptor): DescriptorEntries {
+	let entries = descriptorEntriesCache.get(descriptor);
+	if (!entries) {
+		entries = enumerateDescriptor(descriptor);
+		descriptorEntriesCache.set(descriptor, entries);
+	}
+	return entries;
+}
+
+/**
  * Uses for...in to handle both sparse arrays and plain objects (e.g. spread-created
  * descriptors in aggregate.ts).
  */
-export function* descriptorEntries(descriptor: RowDescriptor): Generator<[number, number]> {
+function enumerateDescriptor(descriptor: RowDescriptor): DescriptorEntries {
+	const entries: Array<readonly [number, number]> = [];
 	for (const key in descriptor) {
 		const attrId = +key;
 		const columnIndex = descriptor[attrId];
-		if (columnIndex !== undefined) {
-			yield [attrId, columnIndex];
-		}
+		if (columnIndex !== undefined) entries.push([attrId, columnIndex]);
 	}
+	return entries;
+}
+
+/** Comma-separated attribute IDs of a descriptor, for trace logging. */
+export function describeDescriptorAttrs(descriptor: RowDescriptor): string {
+	return descriptorEntries(descriptor).map(([attrId]) => attrId).join(',');
 }
 
 /**
@@ -78,21 +102,19 @@ export class RowContextMap {
 	}
 
 	delete(descriptor: RowDescriptor): boolean {
-		// Collect affected attribute IDs before removing
-		const affectedAttrIds: number[] = [];
-		for (const [attrId] of descriptorEntries(descriptor)) {
-			affectedAttrIds.push(attrId);
+		const affected = descriptorEntries(descriptor);
+		for (const [attrId] of affected) {
 			this.attributeIndex[attrId] = undefined;
 		}
 		const result = this.map.delete(descriptor);
-		if (affectedAttrIds.length > 0) {
+		if (affected.length > 0) {
 			// Rebuild affected index entries from remaining contexts.
 			// Map preserves insertion order; iterating forward means the last
 			// (newest) matching entry wins — matching original newest→oldest semantics.
 			// Must iterate ALL remaining entries (no early termination) so newer
 			// entries correctly overwrite older ones.
 			for (const [desc, getter] of this.map) {
-				for (const attrId of affectedAttrIds) {
+				for (const [attrId] of affected) {
 					const colIdx = desc[attrId];
 					if (colIdx !== undefined) {
 						this.attributeIndex[attrId] = { rowGetter: getter, columnIndex: colIdx };
@@ -187,8 +209,7 @@ export function createRowSlot(
 		rctx.contextTracker.addContext(descriptor, 'createRowSlot');
 	}
 
-	const attrs = Object.keys(descriptor).filter(k => descriptor[parseInt(k)] !== undefined);
-	ctxLog('CREATE slot with attrs=[%s]', attrs.join(','));
+	if (ctxLog.enabled) ctxLog('CREATE slot with attrs=[%s]', describeDescriptorAttrs(descriptor));
 
 	return {
 		set(row: Row) {
@@ -215,7 +236,7 @@ export function createRowSlot(
 			if (ctxLog.enabled && rctx.contextTracker) {
 				rctx.contextTracker.removeContext(descriptor);
 			}
-			ctxLog('CLOSE slot with attrs=[%s]', attrs.join(','));
+			if (ctxLog.enabled) ctxLog('CLOSE slot with attrs=[%s]', describeDescriptorAttrs(descriptor));
 		}
 	};
 }
@@ -318,8 +339,7 @@ export async function withAsyncRowContext<T>(
 	fn: () => T | Promise<T>,
 	installer?: ContextInstaller
 ): Promise<T> {
-	const attrs = Object.keys(descriptor).filter(k => descriptor[parseInt(k)] !== undefined);
-	ctxLog('PUSH async context with attrs=[%s]', attrs.join(','));
+	if (ctxLog.enabled) ctxLog('PUSH async context with attrs=[%s]', describeDescriptorAttrs(descriptor));
 
 	rctx.context.set(descriptor, rowGetter, installer);
 	if (ctxLog.enabled && rctx.contextTracker) {
@@ -332,7 +352,7 @@ export async function withAsyncRowContext<T>(
 		if (ctxLog.enabled && rctx.contextTracker) {
 			rctx.contextTracker.removeContext(descriptor);
 		}
-		ctxLog('POP async context with attrs=[%s]', attrs.join(','));
+		if (ctxLog.enabled) ctxLog('POP async context with attrs=[%s]', describeDescriptorAttrs(descriptor));
 	}
 }
 
@@ -349,8 +369,7 @@ export function withRowContext<T>(
 	fn: () => T,
 	installer?: ContextInstaller
 ): T {
-	const attrs = Object.keys(descriptor).filter(k => descriptor[parseInt(k)] !== undefined);
-	ctxLog('PUSH context with attrs=[%s]', attrs.join(','));
+	if (ctxLog.enabled) ctxLog('PUSH context with attrs=[%s]', describeDescriptorAttrs(descriptor));
 
 	rctx.context.set(descriptor, rowGetter, installer);
 	if (ctxLog.enabled && rctx.contextTracker) {
@@ -363,6 +382,6 @@ export function withRowContext<T>(
 		if (ctxLog.enabled && rctx.contextTracker) {
 			rctx.contextTracker.removeContext(descriptor);
 		}
-		ctxLog('POP context with attrs=[%s]', attrs.join(','));
+		if (ctxLog.enabled) ctxLog('POP context with attrs=[%s]', describeDescriptorAttrs(descriptor));
 	}
 }

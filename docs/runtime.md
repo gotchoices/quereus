@@ -381,6 +381,9 @@ two tiers (see `resolveAttribute` in `context-helpers.ts`):
    "newest scope wins". Note `slot.set(row)` is a cheap field write that does
    **not** touch the index; only slot creation, `RowSlot.reactivate()`, or a
    direct `context.set` re-claims an attribute ID.
+   A descriptor must be complete before it is first installed: `RowContextMap` reads
+   its entries once and reuses them, because aggregates install and remove their source
+   descriptor for every row.
 2. **Fallback — newest → oldest scan.** Used only when the indexed entry's row is
    not yet populated (e.g. a slot created but not yet `set`). `resolveAttribute`
    then walks the remaining contexts newest → oldest and returns the first whose

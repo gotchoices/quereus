@@ -531,6 +531,10 @@ describe('Performance sentinels', function () {
 	// bound (not absolute time) keeps the sentinel stable across CI hardware; 12× gives
 	// ~4× headroom over the batched cost while still tripping well below the per-row
 	// regression class.
+	// Each arm is the fastest of SAMPLES alternating runs. Interference from other load
+	// only ever adds time, and with one run per arm a pause in either one moved the ratio
+	// past the bound (13.3× seen) or hid part of a regression (per-row maintenance, forced,
+	// read as low as 15×). Fastest-of-3 read 2-3× batched against 25× or more per-row.
 	describe('Materialized-view bulk-insert maintenance (statement batching)', function () {
 		this.timeout(120_000);
 
@@ -565,8 +569,13 @@ describe('Performance sentinels', function () {
 				return elapsed;
 			}
 
-			const plain = await run(false);
-			const withMvs = await run(true);
+			const SAMPLES = 3;
+			let plain = Infinity;
+			let withMvs = Infinity;
+			for (let i = 0; i < SAMPLES; i++) {
+				plain = Math.min(plain, await run(false));
+				withMvs = Math.min(withMvs, await run(true));
+			}
 			expect(withMvs).to.be.below(Math.max(plain, 10) * 12,
 				`bulk insert with 2 aggregate MVs took ${withMvs.toFixed(1)} ms vs ${plain.toFixed(1)} ms plain (ratio ${(withMvs / plain).toFixed(1)}×)`);
 		});

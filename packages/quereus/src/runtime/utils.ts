@@ -7,6 +7,7 @@ import type { VirtualTableConnection } from '../vtab/connection.js';
 import { createLogger } from '../common/logger.js';
 import type { RowDescriptor, Attribute } from '../planner/nodes/plan-node.js';
 import { assertCatalogMatchesModule } from './stale-catalog-guard.js';
+import { describeDescriptorAttrs } from './context-helpers.js';
 
 const log = createLogger('runtime:utils');
 const errorLog = log.extend('error');
@@ -173,18 +174,19 @@ export async function disconnectVTable(ctx: RuntimeContext, vtab: VirtualTable):
 }
 
 /**
- * Helper function to log context push operations
+ * Helper function to log context push operations. Called per row by the aggregates, so
+ * the message arguments are built only when the namespace is enabled.
  */
 export function logContextPush(descriptor: RowDescriptor, note: string, attributes?: readonly Attribute[]) {
-	const attrs = Object.keys(descriptor).filter(k => descriptor[parseInt(k)] !== undefined);
+	if (!ctxLog.enabled) return;
 	const attrNames = attributes ? attributes.map(attr => `${attr.name}(#${attr.id})`).join(',') : 'unknown';
-	ctxLog('PUSH context %s: attrs=[%s] names=[%s]', note, attrs.join(','), attrNames);
+	ctxLog('PUSH context %s: attrs=[%s] names=[%s]', note, describeDescriptorAttrs(descriptor), attrNames);
 }
 
 /**
- * Helper function to log context pop operations
+ * Helper function to log context pop operations; per row, like {@link logContextPush}.
  */
 export function logContextPop(descriptor: RowDescriptor, note: string) {
-	const attrs = Object.keys(descriptor).filter(k => descriptor[parseInt(k)] !== undefined);
-	ctxLog('POP context %s: attrs=[%s]', note, attrs.join(','));
+	if (!ctxLog.enabled) return;
+	ctxLog('POP context %s: attrs=[%s]', note, describeDescriptorAttrs(descriptor));
 }
