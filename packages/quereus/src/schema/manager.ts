@@ -3806,7 +3806,9 @@ export class SchemaManager {
 
 		await options?.beforeRefill?.(`${targetSchemaName}.${viewName}`.toLowerCase());
 		if (preExisting) await this.dropTable(targetSchemaName, viewName, /*ifExists*/ true);
-		await materializeView(this.db, def, shape);
+		const refilled = await materializeView(this.db, def, shape);
+		// The fill is committed at once, but it may have read rows the open transaction wrote.
+		this.db._markStaleIfUndone(refilled, /*rowsCommitted*/ true);
 		log(`Imported materialized view %s.%s`, targetSchemaName, viewName);
 
 		return { type: 'materializedView', name: `${targetSchemaName}.${viewName}` };
@@ -3837,6 +3839,8 @@ export class SchemaManager {
 	 *    (The caller's pending-derivations gate guarantees every maintained
 	 *    source's own entry has already imported, so derivation presence is
 	 *    decidable here.)
+	 *    Nor may a source, or the backing itself, have a write in the open
+	 *    transaction: maintenance starts with the adopt and would never see it.
 	 *
 	 * A throw from `adoptMaterializedView` itself (the row-time eligibility gate
 	 * in registration) propagates — per-entry error, backing left registered as
@@ -3850,6 +3854,7 @@ export class SchemaManager {
 		shape: BackingShape,
 	): Promise<boolean> {
 		if (!backingShapeMatches(preExisting, shape)) return false;
+		if (this.db._transactionWroteTable(def.schemaName, def.viewName)) return false;
 
 		for (const qualified of shape.sourceTables) {
 			const dot = qualified.indexOf('.');
@@ -3858,6 +3863,7 @@ export class SchemaManager {
 			const source = this.getTable(sourceSchema, sourceName);
 			if (!source) return false;
 			if ((source.vtabModuleName ?? '').toLowerCase() !== backingModuleName) return false;
+			if (this.db._transactionWroteTable(source.schemaName, source.name)) return false;
 			// A maintained-table source is another MV's backing; require it was
 			// adopted, not refilled, this session.
 			if (isMaintainedTable(source) && !adoptedBackings?.has(qualified)) return false;

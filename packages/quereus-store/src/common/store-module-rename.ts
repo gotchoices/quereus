@@ -101,6 +101,9 @@ export abstract class StoreModuleRename extends StoreModuleAlter {
 			);
 		}
 
+		// A view can read either name: the rename takes the rows from one and gives them to the other.
+		await this.nameUnloadedReaders([oldName, newName]);
+
 		// Flush buffered writes before the old store's handle is closed: once the
 		// on-disk directory moves, prior buffered ops address stores that no longer
 		// exist under those names. See `StoreModuleBase.ddlCommitPendingOps`.

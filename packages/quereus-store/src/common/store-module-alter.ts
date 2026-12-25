@@ -49,6 +49,27 @@ import { StoreModuleAlterColumn } from './store-module-alter-column.js';
 import { effectiveDdlRows, judgeRollbackStates, validateUniqueOverExistingRows } from './store-module-index-build.js';
 import { buildColumnRemap, renameColumnInSelfForeignKeys } from './store-module-schema-rewrite.js';
 
+/** Whether an ALTER TABLE can change what a view over the table yields; a constraint only checks rows. */
+function canChangeViewRows(change: SchemaChangeInfo): boolean {
+	switch (change.type) {
+		case 'addColumn':
+		case 'dropColumn':
+		case 'renameColumn':
+		case 'alterPrimaryKey':
+		case 'alterColumn':
+			return true;
+		case 'addConstraint':
+		case 'dropConstraint':
+		case 'renameConstraint':
+			return false;
+		default: {
+			const _exhaustive: never = change;
+			void _exhaustive;
+			return true;
+		}
+	}
+}
+
 export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 	/**
 	 * Alters an existing store table's structure. Resolves the table, captures the
@@ -82,6 +103,8 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		// stores for any constraint-set change.
 		const oldSchema = table.getSchema();
 		const defaultNotNull = db.options.getStringOption('default_column_nullability') === 'not_null';
+
+		if (canChangeViewRows(change)) await this.nameUnloadedReaders([tableName]);
 
 		let updated: TableSchema;
 		switch (change.type) {

@@ -24,8 +24,10 @@
 import { describe, it, beforeEach, afterEach } from 'mocha';
 import { expect } from 'chai';
 import {
-	Database, INTEGER_TYPE, TEXT_TYPE, asyncIterableToArray, createScalarFunction, scalarReturn, type SqlValue,
+	Database, INTEGER_TYPE, MemoryTableModule, TEXT_TYPE, asyncIterableToArray, createScalarFunction, scalarReturn,
+	type SqlValue,
 } from '@quereus/quereus';
+import { IsolationModule } from '@quereus/isolation';
 import {
 	StoreModule,
 	InMemoryKVStore,
@@ -182,10 +184,12 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 	afterEach(() => { provider._hardClose(); });
 
 	/** A fresh db + module over the shared provider (first session). */
-	function open(): { db: Database; mod: StoreModule } {
+	function open({ isolated = false } = {}): { db: Database; mod: StoreModule } {
 		const db = new Database();
 		const mod = new StoreModule(provider);
-		db.registerModule('store', mod);
+		db.registerModule('store', isolated
+			? new IsolationModule({ underlying: mod, overlay: new MemoryTableModule() })
+			: mod);
 		return { db, mod };
 	}
 
@@ -194,6 +198,19 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		const { db, mod } = open();
 		const result = await mod.rehydrateCatalog(db);
 		return { db, mod, result };
+	}
+
+	/** What a crash after each write that `act` makes would leave, and then what `act` itself leaves. */
+	async function crashesDuring(act: () => Promise<void>): Promise<Map<string, InMemoryKVStore>[]> {
+		const crashes: Map<string, InMemoryKVStore>[] = [];
+		provider = createPersistentProvider({
+			atomic: true,
+			stores: await copyStores(provider.stores),
+			onStoreChanged: async now => { crashes.push(await copyStores(now)); },
+		});
+		await act();
+		crashes.push(await copyStores(provider.stores));
+		return crashes;
 	}
 
 	/** Plant a sentinel row directly in a backing's physical data store. */
@@ -1080,8 +1097,7 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			));
 			return session;
 		};
-		const stores = new Map<string, InMemoryKVStore>();
-		provider = createPersistentProvider({ atomic: true, stores });
+		provider = createPersistentProvider({ atomic: true });
 		const { db, mod } = openWithLabel(INTEGER_TYPE);
 		await db.exec('create table src (id integer primary key) using store');
 		await db.exec('insert into src values (1)');
@@ -1097,15 +1113,11 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		await mod.whenCatalogPersisted();
 		expect(await durableStaleValue()).to.equal('["main.a1","main.a2"]');
 
-		const crashes: Map<string, InMemoryKVStore>[] = [];
-		provider = createPersistentProvider({
-			atomic: true,
-			stores: await copyStores(stores),
-			onStoreChanged: async now => { crashes.push(await copyStores(now)); },
+		const crashes = await crashesDuring(async () => {
+			const rehydrating = openWithLabel();
+			expect((await rehydrating.mod.rehydrateCatalog(rehydrating.db)).errors).to.have.lengthOf(0);
+			await rehydrating.mod.whenCatalogPersisted();
 		});
-		const rehydrating = openWithLabel();
-		expect((await rehydrating.mod.rehydrateCatalog(rehydrating.db)).errors).to.have.lengthOf(0);
-		await rehydrating.mod.whenCatalogPersisted();
 		expect(await durableStaleValue()).to.equal('[]');
 
 		for (const [i, left] of crashes.entries()) {
@@ -1116,6 +1128,253 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 				expect(await rows(next.db, `select id from ${name} order by id`), `${name} after crash ${i}`)
 					.to.deep.equal([{ id: 1 }, { id: 2 }]);
 			}
+		}
+	});
+
+	it('a crash after any write of a rehydrate leaves a chain of MVs correct, though only its first was named', async () => {
+		provider = createPersistentProvider({ atomic: true });
+		const first = open();
+		await first.db.exec('create table src (id integer primary key) using store');
+		await first.db.exec('create table src2 (id integer primary key) using store');
+		await first.db.exec('create materialized view a1 using store as select id from src');
+		await first.db.exec('create materialized view b3 using store as select id from src2');
+		await first.db.exec('create materialized view c2 using store as select id from a1');
+		await first.db.exec('create materialized view d4 using store as select id from c2');
+		await first.mod.closeAll();
+		const writing = open();
+		for (const name of ['src', 'src2']) {
+			await writing.db.exec(`create table if not exists ${name} (id integer primary key) using store`);
+			await writing.db.exec(`insert into ${name} values (1)`);
+		}
+		await writing.mod.whenCatalogPersisted();
+		expect(await durableStaleValue()).to.equal('["main.a1","main.b3"]');
+
+		const crashes = await crashesDuring(async () => {
+			const { mod, result } = await reopen();
+			expect(result.errors).to.have.lengthOf(0);
+			await mod.whenCatalogPersisted();
+		});
+		expect(await durableStaleValue()).to.equal('[]');
+
+		for (const [i, left] of crashes.entries()) {
+			provider = createPersistentProvider({ atomic: true, stores: left });
+			const { db, result } = await reopen();
+			expect(result.errors, `crash ${i}`).to.have.lengthOf(0);
+			for (const name of ['a1', 'b3', 'c2', 'd4']) {
+				expect(await rows(db, `select id from ${name}`), `${name} after crash ${i}`).to.deep.equal([{ id: 1 }]);
+			}
+		}
+	});
+
+	describe('something a stored view reads changes while the view is not loaded', () => {
+		interface Session { db: Database; mod: StoreModule }
+		interface UnloadedChange {
+			what: string;
+			/** Views the first session creates before the materialized view. */
+			views?: string;
+			/** Body of the materialized view; `select id, v from main.src` if not given. */
+			body?: string;
+			/**
+			 * The view is `s.mv`, and a session that has loaded it detaches schema `s`. Otherwise it is
+			 * `main.mv`, and the session opens `src` with `create table if not exists`, never rehydrating.
+			 */
+			detached?: true;
+			/** How the session opens the stored table, if not with {@link DECLARE}. */
+			declare?: string;
+			isolated?: true;
+			change?: (session: Session) => Promise<void>;
+		}
+
+		const DECLARE = 'create table if not exists src (id integer primary key, v text) using store;'
+			+ ' create index if not exists src_v on src (v)';
+		const INSERT = "insert into src values (3, 'c')";
+		const UPSTREAM = 'create materialized view up using store as select id, v from src';
+		const insert = ({ db }: Session): Promise<void> => db.exec(INSERT);
+
+		/** Insert in a transaction, rehydrate inside it, and end it with `end`. */
+		const rehydrateInTransaction = (end: string) => async ({ db, mod }: Session): Promise<void> => {
+			await db.exec(`begin; ${INSERT}`);
+			expect((await mod.rehydrateCatalog(db)).errors).to.have.lengthOf(0);
+			await db.exec(end);
+		};
+
+		const OPENED: UnloadedChange = { what: 'an insert into a table declared again', change: insert };
+		const DETACHED: UnloadedChange = { what: 'an insert after its schema was detached', detached: true, change: insert };
+		const CHANGES: UnloadedChange[] = [
+			OPENED,
+			{
+				what: 'an insert it reads through two plain views',
+				views: 'create view p1 as select id, v from src; create view p2 as select id, v from p1',
+				body: 'select id, v from p2',
+				change: insert,
+			},
+			{
+				what: 'an insert it reads inside a with clause',
+				body: 'with x as (select id, v from src) select id, v from x',
+				change: insert,
+			},
+			{
+				what: 'rows applied past the transaction coordinator',
+				change: async ({ db, mod }) => {
+					await mod.getTableForExternalWrite(db, 'main', 'src')!
+						.applyExternalRowChanges([{ op: 'upsert', row: [3, 'c'] }]);
+				},
+			},
+			{
+				what: 'its source dropped and created empty',
+				change: ({ db }) => db.exec(`drop table src; ${DECLARE}`),
+			},
+			{
+				what: 'another table renamed to the name of its source',
+				change: ({ db }) => db.exec('create table other (id integer primary key, v text) using store;'
+					+ " insert into other values (9, 'z'); alter table src rename to gone; alter table other rename to src"),
+			},
+			{
+				what: 'a collation set on a column it only filters on',
+				body: "select id from src where v = 'A'",
+				change: ({ db }) => db.exec('alter table src alter column v set collate nocase'),
+			},
+			{
+				what: 'its source declared with another collation',
+				body: "select id from src where v = 'A'",
+				declare: 'create table if not exists src (id integer primary key, v text collate nocase) using store',
+			},
+			{
+				what: 'the materialized view it reads created with another body',
+				views: UPSTREAM,
+				body: 'select id, v from up',
+				change: ({ db }) => db.exec(`${UPSTREAM} where id > 1`),
+			},
+			{
+				what: 'the plain view it reads created with another body',
+				views: 'create view p1 as select id, v from src',
+				body: 'select id, v from p1',
+				change: ({ db }) => db.exec('create view p1 as select id, v from src where id > 1'),
+			},
+			{
+				what: 'a delete from its own stored table',
+				declare: 'create table if not exists mv (id integer primary key, v text) using store',
+				change: ({ db }) => db.exec('delete from mv'),
+			},
+			{ what: 'an insert committed after a rehydrate', change: rehydrateInTransaction('commit') },
+			{ what: 'an insert committed after a rehydrate (isolated)', isolated: true, change: rehydrateInTransaction('commit') },
+			{
+				what: 'an insert rolled back after a rehydrate, whatever commits next (isolated)',
+				isolated: true,
+				change: rehydrateInTransaction('rollback; insert into unread values (1)'),
+			},
+			DETACHED,
+			{
+				what: 'an insert after a detach, then attached again',
+				detached: true,
+				change: async ({ db, mod }) => {
+					await db.exec(INSERT);
+					db.schemaManager.addSchema('s');
+					expect((await mod.rehydrateCatalog(db)).errors).to.have.lengthOf(0);
+				},
+			},
+			{
+				what: 'an insert that reaches it through a loaded view',
+				detached: true,
+				views: UPSTREAM,
+				body: 'select id, v from main.up',
+				change: insert,
+			},
+			{
+				what: 'the plain view it reads dropped and created with another body after a detach',
+				detached: true,
+				views: 'create view p1 as select id, v from src',
+				body: 'select id, v from main.p1',
+				change: ({ db }) => db.exec('drop view p1; create view p1 as select id, v from src where id > 1'),
+			},
+		];
+
+		const viewName = ({ detached }: UnloadedChange): string => (detached ? 's.mv' : 'main.mv');
+
+		async function seed(setup: UnloadedChange): Promise<void> {
+			const { db, mod } = open(setup);
+			if (setup.detached) db.schemaManager.addSchema('s');
+			await db.exec(`${DECLARE}; insert into src values (1, 'a'), (2, 'b')`);
+			await db.exec('create table unread (id integer primary key) using store');
+			if (setup.views) await db.exec(setup.views);
+			await db.exec(`create materialized view ${viewName(setup)} using store as ${setup.body ?? 'select id, v from main.src'}`);
+			await mod.closeAll();
+		}
+
+		/** Run the change in a session over the seeded store that does not have the view loaded. */
+		async function changeUnloaded(setup: UnloadedChange): Promise<Session> {
+			const session = open(setup);
+			if (setup.detached) {
+				expect((await session.mod.rehydrateCatalog(session.db)).errors).to.have.lengthOf(0);
+				session.db.schemaManager.removeSchema('s');
+			} else {
+				await session.db.exec(setup.declare ?? DECLARE);
+			}
+			await setup.change?.(session);
+			await session.mod.whenCatalogPersisted();
+			return session;
+		}
+
+		async function reopenUnloaded(setup: UnloadedChange): Promise<{ db: Database; errors: RehydrationResult['errors'] }> {
+			const { db, mod } = open(setup);
+			if (setup.detached) db.schemaManager.addSchema('s');
+			return { db, errors: (await mod.rehydrateCatalog(db)).errors };
+		}
+
+		/** Check that the view serves what a refresh of it yields. */
+		async function expectCurrent(db: Database, setup: UnloadedChange, when: string): Promise<void> {
+			const read = `select * from ${viewName(setup)} order by 1`;
+			const served = await rows(db, read);
+			await db.exec(`refresh materialized view ${viewName(setup)}`);
+			expect(served, when).to.deep.equal(await rows(db, read));
+		}
+
+		for (const setup of CHANGES) {
+			it(`recomputes the view after a crash at any write: ${setup.what}`, async () => {
+				provider = createPersistentProvider({ atomic: true });
+				await seed(setup);
+				const crashes = await crashesDuring(async () => { await changeUnloaded(setup); });
+				for (const [i, left] of crashes.entries()) {
+					provider = createPersistentProvider({ atomic: true, stores: left });
+					const { db, errors } = await reopenUnloaded(setup);
+					// Halfway through a drop or rename the view has no source, so it is not loaded.
+					const finished = i === crashes.length - 1;
+					if (finished) expect(errors).to.have.lengthOf(0);
+					if (errors.length === 0) await expectCurrent(db, setup, `crash ${i} of ${crashes.length}`);
+				}
+			});
+		}
+
+		for (const setup of [OPENED, DETACHED]) {
+			it(`recomputes the view after a clean close without an atomic provider: ${setup.what}`, async () => {
+				await seed(setup);
+				await (await changeUnloaded(setup)).mod.closeAll();
+				const { db, errors } = await reopenUnloaded(setup);
+				expect(errors).to.have.lengthOf(0);
+				await expectCurrent(db, setup, 'after the close');
+			});
+		}
+
+		const HARMLESS: UnloadedChange[] = [
+			{ what: 'its source is only declared' },
+			{ what: 'an insert into its source is rolled back', change: ({ db }) => db.exec(`begin; ${INSERT}; rollback`) },
+			{
+				what: 'a table it does not read is written',
+				declare: 'create table if not exists unread (id integer primary key) using store',
+				change: ({ db }) => db.exec('insert into unread values (1)'),
+			},
+		];
+		for (const setup of HARMLESS) {
+			it(`still adopts the view after a crash when ${setup.what}`, async () => {
+				provider = createPersistentProvider({ atomic: true });
+				await seed(setup);
+				await changeUnloaded(setup);
+				const stored = provider.stores.get('main.mv')!;
+				await stored.put(buildDataKey([99]), serializeRow([99, 'sentinel']));
+				const { db, errors } = await reopenUnloaded(setup);
+				expect(errors).to.have.lengthOf(0);
+				expect(await rows(db, 'select v from mv where id = 99')).to.deep.equal([{ v: 'sentinel' }]);
+			});
 		}
 	});
 

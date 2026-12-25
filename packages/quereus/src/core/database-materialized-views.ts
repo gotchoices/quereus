@@ -572,8 +572,9 @@ export class MaterializedViewManager {
 
 	/**
 	 * Mark `mv` stale if the open transaction's work so far is undone. For a writer that just
-	 * made its stored rows match its definition (attach, refresh): a rollback takes the rows back
-	 * and leaves the catalog saying they match.
+	 * made its stored rows match its definition (attach, refresh, the fill of a catalog import): a
+	 * rollback takes back the rows, or those they were computed from, and leaves the catalog saying
+	 * they match.
 	 *
 	 * Work done by an `apply schema` that failed and put the schema back is exempt: the catalog
 	 * then holds the earlier definition again and the rollback restores the rows that go with it.

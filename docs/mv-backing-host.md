@@ -114,7 +114,7 @@ With the backing in module **B** and the body's sources in module **A**, one sou
 1. a derivation-less table exists at `<name>` — the MV's own name — whose module equals the entry's declared backing module (a different-module table fails the entry with CONSTRAINT — not ours to drop; a maintained table already at the name likewise fails the entry; absence just creates+fills);
 2. the persisted backing's shape matches the re-planned body (`backingShapeMatches` over `deriveBackingShape` — names, logical types, not-null, collation, physical PK). Both sides are compared **after** the backing module's own create-time normalization: `deriveBackingShape` runs the shape through [`VirtualTableModule.normalizeCreateSchema`](module-authoring.md#normalizecreateschema--what-would-this-schema-become), so an attribute the module owns physically (the store's implicit text-PK key collation) is not read as a shape change. Where the module would override an attribute the body left **implicit**, the persisted backing's own value wins if it is what the body itself declares — explicitness does not survive a catalog round-trip, so an implicit attribute is compatible with either reading; anything matching neither is still a genuine mismatch and still refills;
 3. the body hash agrees — automatic by construction: the catalog persists DDL and import re-parses it, recomputing the hash from the same canonical definition, so there is no independent persisted hash to diverge;
-4. every source the body reads lives in the **same module** as the backing, and every source that is itself a maintained table (MV-over-MV) was itself **adopted** this rehydration — the shared adopt ledger is keyed by lowercased qualified `schema.<tablename>` (a refilled upstream may hold new content — its dependents refill too; an adopted upstream is unchanged, so trust composes through the fixpoint rounds);
+4. every source the body reads lives in the **same module** as the backing, and every source that is itself a maintained table (MV-over-MV) was itself **adopted** this rehydration — the shared adopt ledger is keyed by lowercased qualified `schema.<tablename>` (a refilled upstream may hold new content — its dependents refill too; an adopted upstream is unchanged, so trust composes through the fixpoint rounds). Nor may the open transaction have written to a source or to the backing itself: the stored rows then lack changes that only the engine can see, because the isolation wrapper keeps them from the store until the commit;
 5. **trust basis, capability-dependent** (`importCatalog`'s `trustBackings` option, decided per-entry — see below):
    - **Non-atomic provider** (no `beginAtomicBatch`): the host attested a **clean shutdown** *and* this MV was not **stale-at-close**.
    - **Atomic provider** (`beginAtomicBatch` present — LevelDB shared-root, IndexedDB single-db): gate 5 is **dropped for same-module backings** — gate 4 alone governs — so a non-stale backing adopts after a crash too. Logical staleness is excluded instead by the crash-durable stale-MV set (`!durableStale.has(name)`).
@@ -136,7 +136,7 @@ The store module's coordinator is **module-wide** (one `TransactionCoordinator` 
 
 `StoreModule` holds the names of the views whose **committed** rows may lack source changes, on every provider. It updates the record in the engine schema-change listener, which runs *after* the engine's own MV manager has flipped `derivation.stale`, since the engine subscribes first; a behind mark and its end each announce `materialized_view_behind` once the flag is set. A name:
 
-- **enters** when its maintained table is stale or behind, when an attach has written its rows in a transaction that is still open, when the last session left it on disk ([below](#a-session-that-has-not-rehydrated)), or when `rehydrateCatalog` is about to refill it or could not import it;
+- **enters** when its maintained table is stale or behind, when an attach has written its rows in a transaction that is still open, when the last session left it on disk ([below](#a-session-that-has-not-rehydrated)), when `rehydrateCatalog` is about to refill it or could not import it, or when something it reads is about to change while it [is not loaded](#a-view-that-is-not-loaded);
 - **leaves** when its maintained table is neither and the rows that made it current are committed, or when the view is dropped or detached (`materialized_view_removed`);
 - **stays** while the database holds no maintained table of that name. A detached schema, a failed import and a `Database` closed before its module all take the view out of the in-memory catalog, and none of them brings its stored rows up to date.
 
@@ -145,6 +145,8 @@ A refresh stages its rows in the module's coordinator before the engine clears t
 An attach (`alter table … set maintained as`, `create table … maintained as`) stages its rows the same way, but the view's catalog entry is written at once, outside the transaction. Until the commit, that entry describes rows that are not stored. So the attach event puts the name on the record, waiting for the commit like a refreshed view's. If the attach is undone, the engine marks the view stale and the name stays. `create materialized view` commits its fill before it announces the view, and a tag change writes no rows, so neither puts a name on the record. Nor does a view stored by another module, which has no rows here.
 
 `rehydrateCatalog` names a view before refilling it because the refill drops the stored table and fills a new one. A crash in between can leave the table's catalog entry over a store without rows, which looks adoptable. Most views refilled are on the record already, but one can also be refilled because its body now yields another shape or because a view it reads was refilled. The engine announces each through `ImportCatalogOptions.beforeRefill` and waits, so on an atomic provider the name is durable before anything is dropped.
+
+A refill inside an open transaction is committed at once, but its body may have read rows that are not committed, such as those in the isolation wrapper's overlay. The name therefore waits for the coordinator's next commit, as after an attach, and if the transaction is rolled back the engine marks the view stale and the name stays.
 
 ### A session that has not rehydrated
 
@@ -158,6 +160,36 @@ The names then leave by the rules above: a view this session creates, refills or
 
 Taking the names also deletes the marker, even when no rehydrate follows. The marker says that no crash came after the last close, and the session is about to change the store; if it then crashed, a marker left in place would vouch for rows it never saw.
 
+### A view that is not loaded
+
+A view can be in the persisted catalog while the database holds no maintained table for it: the session has not rehydrated and has opened the source with `create table if not exists`, the view's schema was detached with `removeSchema`, or its import failed. Nothing maintains such a view, and it has no flags that a change to its source could set. So before a stored table or a plain view changes, `StoreModule.nameUnloadedReaders` puts every unloaded view that reads it on the record. The next session that loads the view recomputes it, and a view whose sources were left alone is still adopted.
+
+What a view reads is worked out from the catalog entries alone (`StoredViewReads` in `stored-view-reads.ts`), because nothing has planned its body. It is the tables and views the body names, those named by the plain views it reaches, and the view's own name, since its stored table can be written like any other. It errs towards reading too much, which costs a recompute:
+
+- Names are compared without their schema, because the schemas an unqualified name resolves through may not be loaded.
+- A view whose body does not parse, or which names something the catalog does not hold (a lens view, for example), is taken to read everything.
+
+Another materialized view is not followed. What the view reads is that one's stored table, and every way of changing that table names the view in turn. For the same reason the naming stays active during `rehydrateCatalog`: refilling one view of a chain names the next before the first's stored table is dropped. Otherwise a crash after the first had left the durable set, and before the second was refilled, would leave the second with old rows and nothing on the record.
+
+| Change | Where its readers are named |
+| --- | --- |
+| Rows written through the coordinator | its `beforeWrite` callback, for the tables with pending operations; a transaction that rolls back names nothing |
+| Rows written directly: `applyExternalRowChanges`, `replaceContents`, an `update` with no transaction open | `StoreTableBase.beforeDirectWrite` |
+| `alter table`, except its constraint arms | `alterTable` |
+| `alter table … rename to` | `renameTable`, for the old name and the new one |
+| `drop table`, or storage reclaimed from a detached table | `tearDownTableStorage` |
+| `create table`, unless the catalog already holds the same definition | `create` |
+| A plain view created with another definition than the catalog holds, or dropped; a lens view replaced or dropped | the schema-change listener |
+
+The reading is kept until an event may have changed what a stored view reads or which are loaded. `rehydrateCatalog` supplies it from the entries it has read anyway, so a session that starts by rehydrating does not scan the catalog again. While every stored view is loaded, naming costs one comparison of the two lists of names per change.
+
+Known limits:
+
+- If the catalog cannot be read, the change is refused; a commit fails and can be retried.
+- If the durable set cannot be written, the failure is logged and the change goes ahead, as for every other name on the record.
+- An unqualified reference to a lens view is taken for a table or view of the same name when the catalog holds one in some schema, so replacing that lens view does not name the reader's other sources.
+- A lens view deployed for the first time in a session that has not rehydrated announces nothing, even if its body differs from the one the stored rows came from.
+
 ### Order of the durable writes
 
 **Durability ordering (soundness).** Two unsound cases have to be prevented, one for each direction.
@@ -167,6 +199,8 @@ Taking the names also deletes the marker, even when no rehydrate follows. The ma
 An uncommitted attach needs the opposite order, because it is the view's own catalog entry that must not be durable alone. The list naming the view is queued *before* that entry. A crash between the two leaves a list naming a view that is not in the catalog yet, or is there with its earlier definition, which costs at most one refill.
 
 The list must also be durable before the attach's rows are. Otherwise a crash could leave the new rows under the view's earlier definition, with nothing on the list. Catalog writes queued by earlier statements can still be running when the attach commits, so the coordinator waits for the queue before it writes a batch while any view waits for a commit. An attach that also changes the type or collation of a column commits its rows before it announces the view, and this order does not hold for it.
+
+A view that is not loaded needs that order too: its name must be durable before the change to what it reads. Every site in [the table above](#a-view-that-is-not-loaded) waits for the queue before it changes anything, and the coordinator waits before it writes a batch. A plain view changes through an event, which cannot wait, so the names are written by a queue task ahead of the one that writes or removes the plain view's own entry.
 
 *Leaving:* the shortened set being durable while the rows that made the view current are not. The coordinator reports a commit only after its batch is written, and the shortened set is queued from that report. A crash between the two leaves a set that still names a current view, which costs one refill. A refresh that is never committed — a crash, a rollback, or `closeAll` with the transaction still open — leaves the name in place.
 

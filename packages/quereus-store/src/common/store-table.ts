@@ -404,6 +404,7 @@ export class StoreTable extends StoreTableConstraints {
 		const store = await this.ensureStore();
 		const coordinator = await this.ensureCoordinator();
 		const inTransaction = coordinator.isInTransaction();
+		if (!inTransaction) await this.beforeDirectWrite();
 		const schema = this.tableSchema!;
 		const { operation, values, oldKeyValues } = args;
 
@@ -729,6 +730,11 @@ export class StoreTable extends StoreTableConstraints {
 		// Route through the lazy store-open path so the first external write to a
 		// freshly created table persists its DDL exactly like a first vtab write.
 		const store = await this.ensureStore();
+		let written = false;
+		const beforeWrite = async (): Promise<void> => {
+			if (!written) await this.beforeDirectWrite();
+			written = true;
+		};
 
 		for (const op of ops) {
 			switch (op.op) {
@@ -736,6 +742,7 @@ export class StoreTable extends StoreTableConstraints {
 					const key = this.encodeDataKey(op.pk);
 					const existing = await this.readEffectiveRowByKey(key);
 					if (!existing) break; // absent key → no storage/index/stats op, nothing reported
+					await beforeWrite();
 					await store.delete(key);
 					const change: BackingRowChange = { op: 'delete', oldRow: existing };
 					await this.maintainIndexesForChange(change, DIRECT_INDEX_SINK);
@@ -752,6 +759,7 @@ export class StoreTable extends StoreTableConstraints {
 						// index touch, no stats delta, nothing reported (echo-prevention seam).
 						break;
 					}
+					await beforeWrite();
 					await store.put(key, serializeRow(op.row));
 					const change: BackingRowChange = existing
 						? { op: 'update', oldRow: existing, newRow: op.row }

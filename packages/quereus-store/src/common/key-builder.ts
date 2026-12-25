@@ -266,6 +266,16 @@ export function parseMaterializedViewCatalogKey(key: Uint8Array): string {
 	return decoder.decode(key.subarray(MVIEW_KEY_PREFIX_BYTES.length));
 }
 
+/** Inverse of {@link buildViewCatalogKey}: the qualified lowercased `schema.view` name. */
+export function parseViewCatalogKey(key: Uint8Array): string {
+	return decoder.decode(key.subarray(VIEW_KEY_PREFIX_BYTES.length));
+}
+
+/** Inverse of {@link buildCatalogKey}: the qualified lowercased `schema.table` name. */
+export function parseTableCatalogKey(key: Uint8Array): string {
+	return decoder.decode(key);
+}
+
 /**
  * Build a catalog key for a store-internal meta entry (not DDL). Format:
  * `\x00meta\x00{name}` — same reserved leading-`0x00` scheme as the view/MV

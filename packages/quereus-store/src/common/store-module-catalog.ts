@@ -348,10 +348,30 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * itself fires no view/MV events at all — `importCatalog` is silent.)
 	 */
 	private async persistObjectCatalogEntryIfChanged(key: Uint8Array, newDDL: string): Promise<void> {
+		if (await this.readCatalogDDL(key) === newDDL) return;
 		const catalogStore = await this.provider.getCatalogStore();
-		const existing = await catalogStore.get(key);
-		if (existing !== undefined && new TextDecoder().decode(existing) === newDDL) return;
 		await catalogStore.put(key, this.encodeCatalogDDL(newDDL));
+	}
+
+	/**
+	 * Whether the catalog already holds `table` as defined here. Its indexes are not compared: a
+	 * table being created has none yet, and an index changes no row.
+	 */
+	protected async holdsTableDefinition(table: TableSchema): Promise<boolean> {
+		const stored = await this.readCatalogDDL(buildCatalogKey(table.schemaName, table.name));
+		// `buildCatalogEntry` puts the table's own statement first and a line break after it.
+		return stored !== undefined && `${stored}\n`.startsWith(`${generateTableDDL(table)}\n`);
+	}
+
+	/** Whether the catalog already holds `view` as defined here. */
+	protected async holdsViewDefinition(view: ViewSchema): Promise<boolean> {
+		const { key, ddl } = viewCatalogEntry(view);
+		return await this.readCatalogDDL(key) === ddl;
+	}
+
+	private async readCatalogDDL(key: Uint8Array): Promise<string | undefined> {
+		const stored = await (await this.provider.getCatalogStore()).get(key);
+		return stored && new TextDecoder().decode(stored);
 	}
 
 	/**
@@ -368,9 +388,8 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 *   propagated rewrite of a dependent store table).
 	 */
 	protected async persistCatalogIfChanged(key: Uint8Array, newObject: TableSchema): Promise<void> {
-		const catalogStore = await this.provider.getCatalogStore();
-		const existing = await catalogStore.get(key);
-		if (existing === undefined) return; // not store-backed in this catalog — skip
+		const existingDDL = await this.readCatalogDDL(key);
+		if (existingDDL === undefined) return; // not store-backed in this catalog — skip
 
 		// Regenerate the full bundle (table DDL + index DDL + exposed-implicit-index
 		// tag DDL): a SET TAGS on an index fires `table_modified` on the OWNING table
@@ -380,9 +399,9 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		// index-specific plumbing. An identical bundle is what makes a structural
 		// ALTER (and the createIndex follow-up event) a no-op — no double-write.
 		const newDDL = this.buildCatalogEntry(newObject);
-		const existingDDL = new TextDecoder().decode(existing);
 		if (existingDDL === newDDL) return; // identical — no redundant write
 
+		const catalogStore = await this.provider.getCatalogStore();
 		await catalogStore.put(key, this.encodeCatalogDDL(newDDL));
 	}
 

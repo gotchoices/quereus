@@ -380,6 +380,7 @@ export class StoreBackingHost implements BackingHost {
 			entries.set(hex, { key, value: serializeRow(row), row });
 		}
 
+		await this.table.beforeDirectWrite();
 		const store = await this.table.openDataStore();
 		if (this.replicates || this.table.hasSecondaryIndexes()) {
 			await this.replaceByDiff(store, entries);

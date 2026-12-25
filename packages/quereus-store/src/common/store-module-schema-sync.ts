@@ -15,6 +15,7 @@ import { isMaintainedTable, storedRowsMayDiffer } from '@quereus/quereus';
 import { StoreTable } from './store-table.js';
 import { buildCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey } from './key-builder.js';
 import { StoreModuleCatalog } from './store-module-catalog.js';
+import { StoredViewReads } from './stored-view-reads.js';
 import type { TransactionCoordinator } from './transaction.js';
 
 /**
@@ -47,6 +48,11 @@ function sharesDerivation(before: TableSchema, after: TableSchema): boolean {
 	return isMaintainedTable(before) && isMaintainedTable(after) && before.derivation === after.derivation;
 }
 
+/** The name under which the record of stale views and the catalog keys hold a materialized view. */
+function recordName(mv: TableSchema): string {
+	return `${mv.schemaName}.${mv.name}`.toLowerCase();
+}
+
 export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	/**
 	 * Qualified lowercased `schema.mv` names of the materialized views whose committed rows may
@@ -58,18 +64,35 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	/**
 	 * The names in {@link staleMvRecord} whose view was seen to be current while the coordinator
 	 * held uncommitted writes, which may be the rows that made it current: those of a refresh, or
-	 * of an attach ({@link recordUncommittedAttach}). Only a commit lets them leave the record. An
-	 * idle coordinator does not: a rollback has emptied it before the engine marks the views whose
-	 * refresh or attach it undid stale, one event at a time.
+	 * of an attach ({@link recordUncommittedAttach}); or whose refill may have read uncommitted rows
+	 * ({@link recordMvRefill}). Only a commit lets them leave the record. An idle coordinator does
+	 * not: a rollback has emptied it before the engine marks the views whose refresh, attach or
+	 * refill it undid stale, one event at a time.
 	 */
 	private readonly staleMvsAwaitingCommit = new Set<string>();
 
 	/**
-	 * The names {@link seedStaleMvRecord} found on disk; `undefined` until it has run for the
-	 * current subscription. Until then {@link staleMvRecord} holds only what this session's events
-	 * put there and must not be written on its own.
+	 * Whether {@link seedStaleMvRecord} has run for the current subscription. Until then
+	 * {@link staleMvRecord} holds only what this session's events put there and must not be written
+	 * on its own.
 	 */
-	private staleMvsFound: ReadonlySet<string> | undefined;
+	private staleMvRecordSeeded = false;
+
+	/**
+	 * Every name a `persistQueue` task has put on the record, in order. A write of the durable set
+	 * that was queued before such a task has to include what the task added
+	 * ({@link writeStaleMvNames}).
+	 */
+	private readonly staleMvsNamedInQueue: string[] = [];
+
+	/**
+	 * What the catalog says each stored materialized view reads; `undefined` until it is needed, and
+	 * again once an event may have changed it ({@link forgetStoredViewReads}).
+	 */
+	private storedViewReads: StoredViewReads | undefined;
+
+	/** Counts {@link forgetStoredViewReads}: a reading asked for before the last one is not kept. */
+	private storedViewReadsForgotten = 0;
 
 	/** Whether {@link rehydrateCatalog} has already run for the current subscription. */
 	private rehydrated = false;
@@ -77,7 +100,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	protected override createCoordinator(): TransactionCoordinator {
 		const coordinator = super.createCoordinator();
 		coordinator.registerCallbacks({
-			beforeWrite: () => this.persistAwaitingMvsFirst(),
+			beforeWrite: async () => {
+				await this.nameReadersOfPendingWrites();
+				await this.persistAwaitingMvsFirst();
+			},
 			onCommit: () => this.releaseCommittedStaleMvs(),
 			onRollback: () => { /* see staleMvsAwaitingCommit */ },
 		});
@@ -174,15 +200,17 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// the subscription must exist before phase 3 can observe MV staleness.
 		this.ensureSchemaSubscription(db);
 
-		// Taken before the first import, which starts changing the record. A provider without an
-		// atomic commit is trusted for one rehydrate only: the marker spoke of the last close, and
-		// a commit that failed halfway since then would have left no trace on the record.
+		// A provider without an atomic commit is trusted for one rehydrate only: the marker spoke of
+		// the last close, and a commit that failed halfway since then would have left no trace on
+		// the record.
 		await this.ensureStaleMvRecordSeeded();
-		const stale: ReadonlySet<string> = new Set(this.staleMvRecord);
 		const trustStoredRows = this.atomicProvider || !this.rehydrated;
 		this.rehydrated = true;
 
-		const entries = await this.loadCatalogEntries();
+		// In the queue, behind the catalog writes and the names of earlier events.
+		const asOf = this.storedViewReadsForgotten;
+		const entries = await this.runOnPersistQueue(() => this.loadCatalogEntries());
+		this.keepStoredViewReads(new StoredViewReads(entries), asOf);
 		const result: RehydrationResult = { tables: [], indexes: [], views: [], materializedViews: [], errors: [] };
 		if (entries.length === 0) return result;
 
@@ -255,8 +283,11 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 					// A withheld MV refills — recomputing content and re-arming maintenance
 					// (clearing `stale`) — and is never added to `adoptedBackings`, so the
 					// ledger gate forces its MV-over-MV dependents to refill too.
+					// The record is read here, not once at the start: a refill names the views that
+					// read what it refills. No name in `pending` can have left it, since its view
+					// is not loaded.
 					const imported = await db.schemaManager.importCatalog([entry.ddl], {
-						trustBackings: trustStoredRows && !stale.has(entry.name),
+						trustBackings: trustStoredRows && !this.staleMvRecord.has(entry.name),
 						adoptedBackings,
 						pendingDerivations,
 						beforeRefill: name => this.recordMvRefill(name),
@@ -386,7 +417,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// `seedStaleMvRecord`), not from the record of the `Database` this instance served before.
 		this.staleMvRecord.clear();
 		this.staleMvsAwaitingCommit.clear();
-		this.staleMvsFound = undefined;
+		this.staleMvRecordSeeded = false;
+		this.forgetStoredViewReads();
 		this.rehydrated = false;
 		this.lastPersistedStaleMvs = undefined;
 		this.schemaListenerUnsub = db.schemaManager.getChangeNotifier().addListener(this.onEngineSchemaChange);
@@ -431,7 +463,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	private onEngineSchemaChange = (event: EngineSchemaChangeEvent): void => {
 		// Ahead of this event's own catalog writes: when nothing on disk vouches for the stored
 		// rows, the seed names every MV in the catalog, and one this event adds is not among them.
-		if (!this.staleMvsFound) this.enqueuePersist(async () => { await this.seedStaleMvRecord(); });
+		if (!this.staleMvRecordSeeded) this.enqueuePersist(() => this.seedStaleMvRecord());
 		this.dispatchSchemaChange(event);
 		// Every staleness SET transition is bracketed by an event observed here (a source
 		// `table_modified`/`table_removed`, or the synthetic backing-invalidation
@@ -506,17 +538,31 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 				this.enqueuePersist(() => this.persistCatalogIfChanged(key, newObject));
 				return;
 			}
-			case 'view_added':
+			case 'view_added': {
+				// A session that has not rehydrated can create a view the catalog already holds,
+				// with another body.
+				const view = event.newObject;
+				this.nameReadersOfPlainView(view.name, () => this.holdsViewDefinition(view));
+				this.enqueuePersist(() => this.saveViewDDL(view));
+				return;
+			}
 			case 'view_modified': {
+				// Tags, or names a rename rewrote: the view yields the same rows.
+				this.forgetStoredViewReads();
 				const view = event.newObject;
 				this.enqueuePersist(() => this.saveViewDDL(view));
 				return;
 			}
 			case 'view_removed': {
 				const { schemaName, objectName } = event;
+				this.nameReadersOfPlainView(objectName);
 				this.enqueuePersist(() => this.removeViewDDL(schemaName, objectName));
 				return;
 			}
+			case 'lens_view_removed':
+			case 'lens_view_replaced':
+				this.nameReadersOfPlainView(event.objectName);
+				return;
 			case 'materialized_view_added':
 				// Unified model: the payload is the maintained table itself.
 				this.recordUncommittedAttach(event.newObject);
@@ -534,6 +580,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			case 'materialized_view_removed': {
 				const { schemaName, objectName } = event;
 				this.forgetStaleMv(`${schemaName}.${objectName}`.toLowerCase());
+				this.forgetStoredViewReads();
 				// DROP MAINTAINED detaches catalog-only: the engine has already swapped the
 				// catalog entry to a plain (derivation-less) schema before firing this event,
 				// but a connected `StoreTable` still caches the maintained schema. The store's
@@ -550,10 +597,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 				this.enqueuePersist(() => this.removeMaterializedViewDDL(schemaName, objectName));
 				return;
 			}
-			// NOTE: `schema_removed` falls through here deliberately and must keep doing so.
-			// Removing a schema is a host-side DETACH, not a drop: the schema's persisted
+			// NOTE: removing a schema is a host-side DETACH, not a drop: the schema's persisted
 			// catalog entries and view DDL have to survive it so the same store reopens with
-			// its tables and views intact. Do not add a forget path for that event.
+			// its tables and views intact. Do not remove any of them here.
+			case 'schema_removed':
+				this.forgetStoredViewReads();
+				return;
 			default:
 				return;
 		}
@@ -584,17 +633,17 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 */
 	private recordUncommittedAttach(mv: TableSchema): void {
 		if (!this.moduleCoordinator?.isInTransaction() || !this.ownsTableCatalogEntry(mv)) return;
-		const name = `${mv.schemaName}.${mv.name}`.toLowerCase();
+		const name = recordName(mv);
 		this.staleMvRecord.add(name);
 		this.staleMvsAwaitingCommit.add(name);
 		this.persistStaleMvSetIfChanged();
 	}
 
 	/**
-	 * Add to {@link staleMvRecord} what the last session left on disk, once per subscription, and
-	 * return the names found. Until this session has loaded a stored view it knows nothing about
-	 * that view's rows, so whatever it writes has to carry over the doubt it found: the names on
-	 * the durable set or in the marker, or every MV in the catalog when neither can be trusted
+	 * Add to {@link staleMvRecord} what the last session left on disk, once per subscription.
+	 * Until this session has loaded a stored view it knows nothing about that view's rows, so
+	 * whatever it writes has to carry over the doubt it found: the names on the durable set or in
+	 * the marker, or every MV in the catalog when neither can be trusted
 	 * (see {@link StoreModuleCatalog.takeStaleMvNames}). The names then leave by the ordinary
 	 * rules of {@link updateStaleMvRecord}.
 	 *
@@ -602,26 +651,154 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * is what puts it ahead of the writes they cause. Not run at `registerModule`, so that a module
 	 * nobody uses never opens its catalog store. A failure leaves it to be tried again.
 	 */
-	private async seedStaleMvRecord(): Promise<ReadonlySet<string>> {
-		if (this.staleMvsFound) return this.staleMvsFound;
-		const found = new Set(await this.takeStaleMvNames() ?? await this.loadMaterializedViewNames());
-		for (const name of found) this.staleMvRecord.add(name);
-		this.staleMvsFound = found;
-		// The sets queued so far were compared without these names; compare the next one afresh.
-		this.lastPersistedStaleMvs = undefined;
-		return found;
+	private async seedStaleMvRecord(): Promise<void> {
+		if (this.staleMvRecordSeeded) return;
+		this.recordInQueue(await this.takeStaleMvNames() ?? await this.loadMaterializedViewNames());
+		this.staleMvRecordSeeded = true;
 	}
 
 	/** Resolve once {@link seedStaleMvRecord} has run; reject if the catalog cannot be read. */
 	protected async ensureStaleMvRecordSeeded(): Promise<void> {
-		if (!this.staleMvsFound) await this.runOnPersistQueue(() => this.seedStaleMvRecord());
+		if (!this.staleMvRecordSeeded) await this.runOnPersistQueue(() => this.seedStaleMvRecord());
+	}
+
+	/** Put `names` on the record from within a `persistQueue` task. */
+	private recordInQueue(names: Iterable<string>): void {
+		for (const name of names) {
+			this.staleMvRecord.add(name);
+			this.staleMvsNamedInQueue.push(name);
+		}
+		// The sets queued so far were compared without these names; compare the next one afresh.
+		this.lastPersistedStaleMvs = undefined;
+	}
+
+	/**
+	 * Put on the record every stored view that the database does not hold and that may read a table
+	 * or plain view called one of `changed`, and resolve once an atomic provider's durable set holds
+	 * the names. A loaded view has its flags; nothing maintains or flags one that is only in the
+	 * catalog, because the session has not rehydrated, its schema was detached or its import failed.
+	 *
+	 * To be awaited before the change takes effect, so that no crash can leave the change without
+	 * the name. Naming too much costs a recompute at the next load: names are compared without
+	 * their schema, and a change that then fails has still named its readers.
+	 *
+	 * It waits for the `persistQueue`, so a task on that queue must never call it. A change
+	 * announced by an event cannot wait either; see {@link nameReadersOfPlainView}.
+	 *
+	 * @param unchanged asked only if there is a name to add; true when `changed` is not changing after all
+	 */
+	async nameUnloadedReaders(changed: Iterable<string>, unchanged?: () => Promise<boolean>): Promise<void> {
+		await this.ensureStaleMvRecordSeeded();
+		const reads = await this.loadStoredViewReads();
+		if (this.unloadedViews(reads).length === 0) return;
+		const readers = this.unrecordedReaders(reads, changed);
+		if (readers.length > 0 && !await unchanged?.()) {
+			for (const name of readers) this.staleMvRecord.add(name);
+		}
+		// Also for a name that was there already: its write may still be queued, or have failed.
+		this.persistStaleMvSetIfChanged();
+		await this.persistQueue;
+	}
+
+	/**
+	 * {@link nameUnloadedReaders} for the tables a commit is about to write. A rolled-back
+	 * transaction never gets here.
+	 *
+	 * NOTE: while any stored view is not loaded, each commit asks the coordinator about every open
+	 * table. If a session with many tables runs that way for long, have the coordinator list the
+	 * stores it holds writes for.
+	 */
+	private async nameReadersOfPendingWrites(): Promise<void> {
+		if (this.storedViewReads && this.unloadedViews(this.storedViewReads).length === 0) return;
+		const written = [...this.tables]
+			.filter(([key]) => this.hasPendingWrites(key))
+			.map(([, table]) => table.getSchema().name);
+		if (written.length > 0) await this.nameUnloadedReaders(written);
+	}
+
+	private hasPendingWrites(tableKey: string): boolean {
+		const store = this.stores.get(tableKey);
+		if (!store) return false;
+		const pending = this.getCoordinator().getPendingOpsForStore(store);
+		return pending.puts.size > 0 || pending.deletes.size > 0;
+	}
+
+	/**
+	 * {@link nameUnloadedReaders} for a plain or lens view that an event reports created, replaced or
+	 * dropped. The names go on the record, and on an atomic provider into the durable set, in a
+	 * `persistQueue` task, so call this before queueing the write of the view's own entry.
+	 */
+	private nameReadersOfPlainView(viewName: string, unchanged?: () => Promise<boolean>): void {
+		// With every stored view loaded or named, what they read is of no use until one is unloaded,
+		// and that discards the reading. So an ordinary session does not read the catalog again here.
+		if (this.storedViewReads && this.unrecordedViews(this.storedViewReads).length === 0) return;
+		this.forgetStoredViewReads();
+		const asOf = this.storedViewReadsForgotten;
+		const names = this.updateStaleMvRecord();
+		const since = this.staleMvsNamedInQueue.length;
+		this.enqueuePersist(async () => {
+			await this.seedStaleMvRecord();
+			// Read before this view's own entry is written, and kept all the same: a stored view
+			// that reads this one is on the record from here on, and the others do not depend on it.
+			const readers = this.unrecordedReaders(await this.readStoredViewReads(asOf), [viewName]);
+			if (readers.length === 0 || await unchanged?.()) return;
+			this.recordInQueue(readers);
+			if (this.atomicProvider) await this.writeStaleMvNames(names, since);
+		});
+	}
+
+	/** The stored views the database holds no maintained table for. */
+	private unloadedViews(reads: StoredViewReads): string[] {
+		if (reads.viewNames.length === 0) return [];
+		const loaded = new Set(this.subscribedDb?.schemaManager.getAllMaintainedTables().map(recordName));
+		return reads.viewNames.filter(name => !loaded.has(name));
+	}
+
+	private unrecordedViews(reads: StoredViewReads): string[] {
+		return this.unloadedViews(reads).filter(name => !this.staleMvRecord.has(name));
+	}
+
+	private unrecordedReaders(reads: StoredViewReads, changed: Iterable<string>): string[] {
+		const names = new Set([...changed].map(name => name.toLowerCase()));
+		return this.unrecordedViews(reads).filter(view => reads.mayRead(view, names));
+	}
+
+	/** {@link storedViewReads}, read from the catalog if necessary; rejects if that fails. */
+	private async loadStoredViewReads(): Promise<StoredViewReads> {
+		while (!this.storedViewReads) {
+			const asOf = this.storedViewReadsForgotten;
+			await this.runOnPersistQueue(() => this.readStoredViewReads(asOf));
+		}
+		return this.storedViewReads;
+	}
+
+	/**
+	 * Body of a `persistQueue` task, which the catalog writes of all earlier events have preceded.
+	 * @param asOf {@link storedViewReadsForgotten} when the task was queued
+	 */
+	private async readStoredViewReads(asOf: number): Promise<StoredViewReads> {
+		return this.storedViewReads ?? this.keepStoredViewReads(new StoredViewReads(await this.loadCatalogEntries()), asOf);
+	}
+
+	/** Keep `reads` unless an event since `asOf` may have made it out of date. */
+	private keepStoredViewReads(reads: StoredViewReads, asOf: number): StoredViewReads {
+		if (asOf === this.storedViewReadsForgotten) this.storedViewReads = reads;
+		return reads;
+	}
+
+	private forgetStoredViewReads(): void {
+		this.storedViewReads = undefined;
+		this.storedViewReadsForgotten++;
 	}
 
 	/**
 	 * Name an MV whose refill `rehydrateCatalog` is about to start, durably on an atomic provider.
 	 * The refill drops the stored table and fills a new one, and a crash in between can leave the
 	 * table's catalog entry over a store without rows. An MV not on the record gets here when its
-	 * definition or a view it reads made the engine decline to adopt it.
+	 * definition, a view it reads or an uncommitted write made the engine decline to adopt it.
+	 *
+	 * Inside a transaction the name stays until the commit. The refill is stored at once, but may
+	 * have read rows that are not, such as those the isolation wrapper holds back.
 	 *
 	 * NOTE: a memory-backed MV is always refilled, so it costs a synced write here at every open
 	 * although it has no stored rows to protect; if a catalog with many of them opens slowly, have
@@ -629,6 +806,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 */
 	private async recordMvRefill(name: string): Promise<void> {
 		this.staleMvRecord.add(name);
+		if (!(this.subscribedDb?.getAutocommit() ?? true)) this.staleMvsAwaitingCommit.add(name);
 		this.persistStaleMvSetIfChanged();
 		await this.persistQueue;
 	}
@@ -643,7 +821,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *   `table_modified`/`table_removed` on a source, or a cascade backing-invalidation) — or a
 	 *   host's `Database.markMaterializedViewBehind`. {@link recordUncommittedAttach} adds a view
 	 *   whose attach is not committed yet, {@link seedStaleMvRecord} the names the last session
-	 *   left, and `rehydrateCatalog` those it is about to refill or could not import;
+	 *   left, `rehydrateCatalog` those it is about to refill or could not import, and
+	 *   {@link nameUnloadedReaders} those that are not loaded while something they read changes;
 	 * - **leaves** when its maintained table is not flagged and the rows that made it current are
 	 *   committed (see {@link staleMvsAwaitingCommit}), or when the view is dropped or detached
 	 *   ({@link forgetStaleMv});
@@ -658,7 +837,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 */
 	private updateStaleMvRecord(uncommitted = this.moduleCoordinator?.isInTransaction() ?? false): string[] {
 		for (const mv of this.subscribedDb?.schemaManager.getAllMaintainedTables() ?? []) {
-			const name = `${mv.schemaName}.${mv.name}`.toLowerCase();
+			const name = recordName(mv);
 			if (storedRowsMayDiffer(mv.derivation)) {
 				this.staleMvRecord.add(name);
 				this.staleMvsAwaitingCommit.delete(name);
@@ -724,10 +903,6 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * (see {@link persistAwaitingMvsFirst}). A name is removed only after the rows that made its
 	 * view current are written, so a crash between the two costs one refill.
 	 *
-	 * Before the seed has landed, the write waits for it in the queue and adds the names it found.
-	 * It uses the names as they are now plus those, not the record as it stands when the write runs:
-	 * a name that has left by then may have left for an event whose catalog writes come later.
-	 *
 	 * NOTE: every behind mark, and every refresh that ends one, costs one synced write; if a
 	 * host marks and refreshes at high frequency and this write shows up, batch it.
 	 */
@@ -741,10 +916,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// hazard (it could be trusted by a later atomic reopen).
 		if (!this.atomicProvider || json === this.lastPersistedStaleMvs) return;
 		this.lastPersistedStaleMvs = json;
-		const seeded = this.staleMvsFound !== undefined;
+		const since = this.staleMvsNamedInQueue.length;
 		this.enqueuePersist(async () => {
 			try {
-				await this.writeDurableStaleMvSet(seeded ? json : await this.withStaleMvsFound(names));
+				await this.writeStaleMvNames(names, since);
 			} catch (e) {
 				// The baseline names a set that is not on disk; without it the next event writes again.
 				this.lastPersistedStaleMvs = undefined;
@@ -753,8 +928,16 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		});
 	}
 
-	/** The durable set's value for `names` and those {@link seedStaleMvRecord} finds. */
-	private async withStaleMvsFound(names: readonly string[]): Promise<string> {
-		return JSON.stringify([...new Set([...names, ...await this.seedStaleMvRecord()])].sort());
+	/**
+	 * Write the durable set from within a `persistQueue` task: `names`, the record when the task was
+	 * queued, and what tasks have put on it since then, the seed included. Not the record as it now
+	 * stands: a name that has left it may have left for an event whose catalog writes come later.
+	 *
+	 * @param since length of {@link staleMvsNamedInQueue} when the task was queued
+	 */
+	private async writeStaleMvNames(names: readonly string[], since: number): Promise<void> {
+		await this.seedStaleMvRecord();
+		const all = new Set([...names, ...this.staleMvsNamedInQueue.slice(since)]);
+		await this.writeDurableStaleMvSet(JSON.stringify([...all].sort()));
 	}
 }

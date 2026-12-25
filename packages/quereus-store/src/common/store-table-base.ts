@@ -100,6 +100,13 @@ export interface StoreTableModule {
 	saveTableDDL(tableSchema: TableSchema): Promise<void>;
 	/** Write table DDL only when the persisted entry is absent or differs. */
 	persistTableCatalogEntryIfChanged(tableSchema: TableSchema): Promise<void>;
+	/**
+	 * Durably name the stored materialized views that the database has not loaded and that may read
+	 * a table called one of `tableNames`, so that the next session recomputes them. The
+	 * coordinator's commit does this for the rows it writes; any other write to a data store has to
+	 * await it first (see `StoreModuleSchemaSync.nameUnloadedReaders`).
+	 */
+	nameUnloadedReaders(tableNames: Iterable<string>): Promise<void>;
 }
 
 /**
@@ -522,6 +529,11 @@ export abstract class StoreTableBase extends VirtualTable {
 
 		this.storeInitPromise = this.initializeStore();
 		return this.storeInitPromise;
+	}
+
+	/** To be awaited before a write to the data store that does not go through the coordinator. */
+	async beforeDirectWrite(): Promise<void> {
+		await this.storeModule.nameUnloadedReaders([this.tableName]);
 	}
 
 	/**

@@ -291,6 +291,10 @@ export {
 	objectRefKey, singleSchemaObjectRefResolver,
 } from './schema/rename-rewriter.js';
 export type { ResolveColumnInSource, ResolveObjectRef, TableRenameTarget } from './schema/rename-rewriter.js';
+// The read-only sibling of the walkers above: every table or view a stored body names, with the
+// same scoping rules (a `with` name shadows a table). A persisting module uses it to tell what a
+// view reads from its DDL alone, before the view is loaded.
+export { collectTableRefsInAst } from './schema/rename-rewriter.js';
 // Planner-parity object-reference resolution for the rename walkers above: a
 // module rewriting stored bodies must resolve references the way the planner
 // does (home schema path), from a snapshot taken BEFORE the statement's first

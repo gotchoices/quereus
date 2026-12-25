@@ -22,10 +22,11 @@
  *   `store-module-rename.ts`       - ALTER TABLE ... RENAME TO (two-phase)
  *   `store-module.ts`              - this file: module lifecycle, capabilities, backing host
  *
- * Three groups read no module state and are free functions instead of layers:
+ * Four groups read no module state and stand beside the layers:
  *   `store-module-access-plan.ts`    - which access path this module advertises
  *   `store-module-index-build.ts`    - index population + UNIQUE validation over a row stream
  *   `store-module-schema-rewrite.ts` - pure schema-to-schema rewrites around DDL
+ *   `stored-view-reads.ts`           - which tables and views each stored materialized view reads
  *
  * A layer may call downward, never upward. Nothing enforces that explicitly — it holds
  * because a base class cannot name a subclass member, so an upward call fails to compile.
@@ -367,15 +368,6 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		this.ensureSchemaSubscription(db);
 		const tableKey = `${tableSchema.schemaName}.${tableSchema.name}`.toLowerCase();
 
-		if (this.tables.has(tableKey)) {
-			throw new QuereusError(
-				`Store table '${tableSchema.name}' already exists in schema '${tableSchema.schemaName}'`,
-				StatusCode.ERROR
-			);
-		}
-
-		const config = this.parseConfig(tableSchema.vtabArgs as Record<string, SqlValue> | undefined);
-
 		// Apply the store's default key collation K to any IMPLICIT-default text PK column
 		// (an explicit per-column PK collation is honored natively by the per-column key
 		// encoding — see reconcilePkCollations / StoreTable.pkKeyCollations). The reconciled
@@ -386,6 +378,20 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// this schema become?" when comparing a persisted backing against a re-derived
 		// materialized-view shape, and a second call site here could drift from that answer.
 		const reconciledSchema = this.normalizeCreateSchema(tableSchema);
+
+		// Declaring a stored table again opens its rows. With the same definition that changes
+		// nothing for a view over it; with another collation, say, the view can yield other rows.
+		// Ahead of the checks, so that nothing they rely on changes while this waits.
+		await this.nameUnloadedReaders([tableSchema.name], () => this.holdsTableDefinition(reconciledSchema));
+
+		if (this.tables.has(tableKey)) {
+			throw new QuereusError(
+				`Store table '${tableSchema.name}' already exists in schema '${tableSchema.schemaName}'`,
+				StatusCode.ERROR
+			);
+		}
+
+		const config = this.parseConfig(tableSchema.vtabArgs as Record<string, SqlValue> | undefined);
 
 		// Reject when this new table's physical data store name already names an
 		// existing store (the only real positive here is data-vs-index: a sibling
@@ -589,8 +595,9 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	}
 
 	/**
-	 * Tear down a table's in-memory handles and physical storage: evict the cached
-	 * StoreTable / store / coordinator (synchronously, before any await, so a
+	 * Tear down a table's in-memory handles and physical storage: name the views that
+	 * read it and are not loaded, evict the cached
+	 * StoreTable / store / coordinator (synchronously, before any further await, so a
 	 * concurrent reconnect cannot observe a stale instance mid-teardown), disconnect
 	 * the handle, delete the provider's data / index / stats stores (by the exact
 	 * index names — never a `{table}_idx_` prefix scan, which could clobber a sibling
@@ -606,6 +613,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		tableName: string,
 		indexNames: readonly string[],
 	): Promise<void> {
+		await this.nameUnloadedReaders([tableName]);
 		const tableKey = `${schemaName}.${tableName}`.toLowerCase();
 
 		const table = this.tables.get(tableKey);
@@ -747,6 +755,8 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// Both writes at the end replace what the last session left, so its names have to be in
 		// the record even if this session saw no event, or was never registered on a `Database`.
 		await this.ensureStaleMvRecordSeeded();
+		// A task queued by an earlier event may still be adding a name.
+		await this.persistQueue;
 
 		// Capture the stale-at-close MV names BEFORE the unsubscribe block clears
 		// `subscribedDb`: this last update catches a flag that cleared without an event.

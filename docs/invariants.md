@@ -1028,12 +1028,12 @@ stale until `REFRESH`.
 
 Coordinated commit is not two-phase commit: with the backing in one durable module and the
 sources in another, a crash between commit acknowledgements can leave them divergent.
-The answer is not to restrict module combinations but to make catalog rehydrate
-**refill from the body by default**, so any divergence self-heals at the next open. A
-pre-existing backing is adopted as-is only when five gates agree: a crash-durable trust
-basis, the derived backing shape, module identity, the body hash (re-derived from the
-persisted DDL), and same-module sourcing — which further requires that a maintained source
-was itself adopted, not refilled.
+So catalog rehydrate **refills from the body by default**, and any divergence self-heals
+at the next open. A pre-existing backing is adopted as-is only when five gates agree: a
+crash-durable trust basis, the derived backing shape, module identity, the body hash
+(re-derived from the persisted DDL), and same-module sourcing — which also needs a
+maintained source to have been adopted, not refilled, and no uncommitted write to a source
+or the backing.
 
 ## VU — View updateability
 
