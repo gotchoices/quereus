@@ -524,10 +524,14 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * entry per writing transaction (and one more per `alterPrimaryKey` overlay swap — the
 	 * only DDL path left that replaces an overlay rather than adopting in place), unbounded.
 	 *
+	 * The connection the overlay registered with the `Database` on its first write is evicted
+	 * too. Overlay names are never reused, so nothing could pick that connection up again, and
+	 * no `drop table` names it: left registered, one dead connection per writing transaction
+	 * would receive every later begin / savepoint / commit broadcast until the db closes.
+	 *
 	 * `MemoryTableManager.destroy` rolls back the overlay's own pending layer and clears its
-	 * connections; a later db-side teardown of the (now-detached) `MemoryVirtualTableConnection`
-	 * is tolerated by `MemoryTableManager.disconnect` (`!connection` → no-op), so destroying
-	 * here mid-commit/rollback does not throw when the connection is torn down afterwards.
+	 * connections. A commit, rollback or savepoint loop already under way iterates a snapshot,
+	 * so it may still call the evicted connection once, on storage nothing reads any more.
 	 *
 	 * Defensive on a missing schema: real overlays always carry one (`createOverlaySchema`),
 	 * so a schemaless state can only be a malformed/test-fabricated one — skip rather than throw.
@@ -542,6 +546,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 			overlaySchema.schemaName,
 			overlaySchema.name,
 		);
+		(state.db as DatabaseInternal).removeConnectionsForTable(overlaySchema.schemaName, overlaySchema.name);
 	}
 
 	/**

@@ -1810,6 +1810,62 @@ describe('IsolationModule', () => {
 			expect(preOverlaySavepointKeys()).to.deep.equal([]);
 		});
 
+		/** Registered connections belonging to overlay staging tables, live or dead. */
+		const overlayConnections = (): string[] => (db as unknown as DatabaseInternal).getAllConnections()
+			.map((connection: VirtualTableConnection) => connection.tableName)
+			.filter((name: string) => name.includes('_overlay_'));
+
+		// Each discarded overlay used to leave its connection registered for the life of the
+		// Database, so the registry — and with it the cost of every later begin / savepoint /
+		// commit broadcast — grew by one per writing transaction.
+		describe('a discarded overlay leaves no registered connection behind', () => {
+			beforeEach(async () => {
+				await db.exec(`create table widget (id integer primary key, name text) using isolated`);
+			});
+
+			it('after autocommit writes', async () => {
+				for (let id = 1; id <= 5; id++) await db.exec(`insert into widget values (${id}, 'a')`);
+				expect(overlayConnections()).to.deep.equal([]);
+				expect((await underlyingRows('widget')).length).to.equal(5);
+			});
+
+			it('after an explicit commit and an explicit rollback', async () => {
+				await db.exec(`begin`);
+				await db.exec(`insert into widget values (1, 'kept')`);
+				expect(overlayConnections().length, 'the open transaction stages through one').to.equal(1);
+				await db.exec(`commit`);
+				expect(overlayConnections()).to.deep.equal([]);
+
+				await db.exec(`begin`);
+				await db.exec(`insert into widget values (2, 'discarded')`);
+				await db.exec(`rollback`);
+				expect(overlayConnections()).to.deep.equal([]);
+				expect(await underlyingRows('widget')).to.deep.equal([[1, 'kept']]);
+			});
+
+			it('after a rollback to a savepoint older than the overlay, with writes following it', async () => {
+				await db.exec(`begin`);
+				await db.exec(`savepoint sp`);
+				await db.exec(`insert into widget values (1, 'discarded')`);
+				await db.exec(`rollback to savepoint sp`);
+				expect(overlayConnections()).to.deep.equal([]);
+
+				await db.exec(`insert into widget values (2, 'kept')`);
+				await db.exec(`release savepoint sp`);
+				await db.exec(`commit`);
+				expect(overlayConnections()).to.deep.equal([]);
+				expect(await underlyingRows('widget')).to.deep.equal([[2, 'kept']]);
+			});
+
+			it('after a mid-transaction drop table', async () => {
+				await db.exec(`begin`);
+				await db.exec(`insert into widget values (1, 'a')`);
+				await db.exec(`drop table widget`);
+				expect(overlayConnections()).to.deep.equal([]);
+				await db.exec(`commit`);
+			});
+		});
+
 		/**
 		 * Stages an overlay for `forDb` against `main.<table>` directly, exactly as the
 		 * cross-connection ALTER suite does. What is under test is `destroy()`'s per-key

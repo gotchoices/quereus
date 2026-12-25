@@ -668,7 +668,9 @@ The index is discarded on:
   changes the key encoding).
 
 Commit, rollback and the ALTER PRIMARY KEY overlay swap discard the overlay state, and the
-key index goes with it.
+key index goes with it. Every discard goes through `IsolationModule.releaseOverlayTable`, which
+destroys the staging table and removes its connection from the `Database`; a connection left
+registered would receive every later begin, savepoint and commit call.
 
 The set of PKs modified in the overlay (used to exclude shadowed underlying rows)
 is keyed with the engine's canonical `serializeRowKey` encoder — one string
