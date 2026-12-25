@@ -1,5 +1,6 @@
 ---
 description: Grouping the rows of `cross join lateral json_each(…)` by `value, id` puts rows with different values into one group and gives wrong counts, with no error. A fact that holds within one call of the function is applied across all of them.
+prereq: bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them
 architecture: docs/optimizer.md
 files:
   - packages/quereus/src/planner/nodes/join-utils.ts   # `propagateJoinFds`, the `inner` / `cross` arm: the right side's FDs survive as `'determination'`
@@ -44,6 +45,8 @@ A function registered by an application with `keys: [[{ index: 1 }]]` behaves as
 When the right side of an inner or cross join reads the left side's columns, its value claims hold only together with the left row. Either drop them, or add a key of the left side to the determinants (`(T.id, s.id) → s.value`), which keeps the composite key that a materialized view over such a join needs.
 
 The same question applies to what the same arm carries over beside the FDs: equivalence classes, constant bindings and domain constraints derived inside the right side. Pruning of `order by` keys reads the same facts; `order by s.id, s.value` came out in the right order on the data above, but that data does not separate the two cases.
+
+Raises `BUILTIN_SEMANTICS_EDITION` if no change since the last release did, and adds its name to the history line. A stored view that groups over such a join holds the merged groups. Its key can change as well.
 
 # Tests
 

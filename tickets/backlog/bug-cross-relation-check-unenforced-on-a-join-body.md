@@ -58,6 +58,8 @@ Two shapes satisfy that, in preference order:
 
 The second is the generalisation: the per-op gate currently has three outcomes (rides one op, rides the seam, rides nothing) and only the third is unobservable from SQL. Whatever fix lands, the "rides nothing" outcome should not be reachable for a constraint class that can change data.
 
+**Option 2 has its own ticket:** `bug-a-lens-rule-that-no-write-can-check-is-accepted-and-ignored`. After it, the deploy refuses a check over two relations of a hand-written join (`lens.unrealizable-constraint`), and the measured inserts above can no longer happen. What is left here is option 1: check the rule on the whole logical row, as the engine's own member join does, and remove the refusal for checks in the same change. The tests that expect the refusal then expect an enforced rule.
+
 ## Scope note
 
 The first bullet of `docs/lens-constraints.md` § Current limitations already records the non-enforcement and the reason the envelope fix was declined. This ticket exists because that record predates two facts: the decomposition path's seam demonstrates a fix the bullet does not weigh, and an override on an advertised table now reaches the per-op gate at all (it previously dropped every rule — the bug the review of `bug-override-on-advertised-table-drops-logical-rules` closed), so the asymmetry is now reachable with a storage module in play rather than only with two hand-picked tables.

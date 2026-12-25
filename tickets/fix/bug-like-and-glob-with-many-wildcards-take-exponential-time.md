@@ -25,11 +25,11 @@ Each further wildcard multiplies the time by about n/k. A JavaScript regular exp
 
 # Expected
 
-The time is at most proportional to the length of the text times the length of the pattern, for any pattern. Every answer stays as it is today.
+The time is at most proportional to the length of the text times the length of the pattern, for any pattern. Every answer is the one `bug-like-and-glob-wildcards-stop-at-a-line-break` expects: a wildcard matches any character, a line break included, and in a `like` pattern a question mark is an ordinary character. Every other answer stays as it is today. If this ticket lands first, it carries both corrections and their tests, raises `BUILTIN_SEMANTICS_EDITION` (`packages/quereus/src/schema/derivation-stamp.ts` line 32), and closes the other one.
 
 # Direction
 
-Match over code points with two positions and no regular expression. On a wildcard, remember its place in the pattern and the current place in the text. On a mismatch, go back to the last wildcard only and let it take one more character. A later wildcard makes an earlier one's choice final, so nothing further back is ever tried again. `_`, `?` and glob's character classes are single-character tests inside the same loop. Adjacent wildcards need no special case.
+Match over code points with two positions and no regular expression. On a wildcard, remember its place in the pattern and the current place in the text. On a mismatch, go back to the last wildcard only and let it take one more character. A later wildcard makes an earlier one's choice final, so nothing further back is ever tried again. `_` in a `like` pattern, and `?` and the character classes in a `glob` pattern, are single-character tests inside the same loop. A `?` in a `like` pattern is a literal, as is `*` and `[`: parse the two pattern languages separately and share only the loop. Adjacent wildcards need no special case.
 
 Two things to keep:
 

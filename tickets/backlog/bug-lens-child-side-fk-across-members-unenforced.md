@@ -25,3 +25,5 @@ Which of the two seams it should use — the deferred logical-row re-read the ro
 ## Expected behaviour
 
 An insert or update through a decomposition-backed logical table whose logical foreign key spans member tables is checked against the referenced logical parent, with the same gating (`foreign_keys`) and the same commit-time timing the single-member case already has; a shape that cannot be checked refuses loudly rather than admitting the row.
+
+After `bug-a-lens-rule-that-no-write-can-check-is-accepted-and-ignored` the deploy reports such a foreign key: a warning (`lens.unenforced-constraint`) when the storage module chose the split, an error (`lens.unrealizable-constraint`) when a hand-written join did. The fix here covers both cases and removes both messages for foreign keys.
