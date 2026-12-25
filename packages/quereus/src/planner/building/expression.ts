@@ -15,6 +15,7 @@ import { buildInsertStmt } from './insert.js';
 import { buildUpdateStmt } from './update.js';
 import { buildDeleteStmt } from './delete.js';
 import { resolveWindowFunction } from '../../schema/window-function.js';
+import { authorizeObject } from '../authorization.js';
 import { assertArgTypesAccepted, buildFunctionCall } from './function-call.js';
 import { createLogger } from '../../common/logger.js';
 import { classifyBinaryOperator } from '../analysis/binary-operator-class.js';
@@ -210,6 +211,9 @@ export function buildExpression(ctx: PlanningContext, expr: AST.Expression, allo
        if (!windowSchema) {
          throw new QuereusError(`Unknown window function: ${expr.function.name}`, StatusCode.ERROR, undefined, expr.loc?.start.line, expr.loc?.start.column);
        }
+       // Window functions have their own registry, not the catalog `resolveFunctionSchema`
+       // reads, so they are asked about here.
+       authorizeObject(ctx, { action: 'function', name: windowSchema.name, numArgs: expr.function.args.length });
 
        // Validate argument count (special case for COUNT(*))
        const isCountStar = expr.function.name.toLowerCase() === 'count' && expr.function.args.length === 0;

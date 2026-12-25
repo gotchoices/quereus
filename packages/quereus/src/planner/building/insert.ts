@@ -1,3 +1,4 @@
+import { authorizeObject } from '../authorization.js';
 import type * as AST from '../../parser/ast.js';
 import type { PlanningContext } from '../planning-context.js';
 import { InsertNode } from '../nodes/insert-node.js';
@@ -831,6 +832,7 @@ export function buildInsertStmt(
 	// An unqualified target resolves through the schema search path, exactly as an
 	// unqualified read does (see `SchemaManager.findSchemaItem`).
 	const insertTarget = ctx.schemaManager.findSchemaItem(stmt.table.name, stmt.table.schema, contextWithSchemaPath.schemaPath);
+	if (insertTarget) authorizeObject(ctx, { action: 'insert', schema: insertTarget.schemaName, name: insertTarget.name });
 	const insertView = isViewSchema(insertTarget) ? insertTarget
 		: (isMaintainedTable(insertTarget) ? maintainedTableViewLike(insertTarget) : undefined);
 	if (insertView) {

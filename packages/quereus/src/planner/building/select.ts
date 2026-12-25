@@ -7,6 +7,7 @@ import { SingleRowNode } from '../nodes/single-row.js';
 import { buildTableSource } from './table.js';
 import { isMaintainedTable } from '../../schema/derivation.js';
 import { isViewSchema } from '../../schema/view.js';
+import { authorizeObject } from '../authorization.js';
 import { AliasedScope } from '../scopes/aliased.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import type { Scope } from '../scopes/scope.js';
@@ -555,6 +556,9 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 			const maintainedTable = !isViewSchema(resolvedItem) && isMaintainedTable(resolvedItem) ? resolvedItem : undefined;
 
 			if (viewSchema) {
+				// Asked about the view itself here; the body's own tables and functions are asked
+				// about as the body plans below, so a view does not widen what a statement reaches.
+				authorizeObject(parentContext, { action: 'read', schema: viewSchema.schemaName, name: viewSchema.name });
 				// The plan inlines this body, so redefining the view has to invalidate it. The
 				// body's tables record their own dependencies, and they are not what changed.
 				parentContext.schemaDependencies.recordDependency(

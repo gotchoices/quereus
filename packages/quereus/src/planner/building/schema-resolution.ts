@@ -6,6 +6,7 @@ import type { CollationFunction } from '../../util/comparison.js';
 import { QuereusError, RelationNotFoundError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
 import { createLogger } from '../../common/logger.js';
+import { authorizeObject } from '../authorization.js';
 
 const log = createLogger('planner:schema-resolution');
 
@@ -18,16 +19,27 @@ export function isCommittedSchemaRef(schemaName?: string): boolean {
 }
 
 /**
- * Resolves a table schema at build time and records the dependency.
+ * Resolves a table schema at build time, records the dependency, and asks the statement's
+ * authorizer whether it may be read.
  */
 export function resolveTableSchema(
 	ctx: PlanningContext,
 	tableName: string,
 	schemaName?: string
 ): TableSchema {
+	const tableSchema = findTableSchema(ctx, tableName, schemaName);
+	authorizeObject(ctx, { action: 'read', schema: tableSchema.schemaName, name: tableSchema.name });
+	return tableSchema;
+}
+
+function findTableSchema(
+	ctx: PlanningContext,
+	tableName: string,
+	schemaName?: string
+): TableSchema {
 	// Intercept 'committed' pseudo-schema: resolve the real table from default search path
 	if (isCommittedSchemaRef(schemaName)) {
-		return resolveTableSchema(ctx, tableName, undefined);
+		return findTableSchema(ctx, tableName, undefined);
 	}
 
 	// If schema is explicitly provided, search only that schema
@@ -122,9 +134,20 @@ export function resolveTableSchema(
 }
 
 /**
- * Resolves a function schema at build time and records the dependency.
+ * Resolves a function schema at build time, records the dependency, and asks the statement's
+ * authorizer whether it may be called.
  */
 export function resolveFunctionSchema(
+	ctx: PlanningContext,
+	funcName: string,
+	numArgs: number
+): FunctionSchema {
+	const functionSchema = findFunctionSchema(ctx, funcName, numArgs);
+	authorizeObject(ctx, { action: 'function', name: functionSchema.name, numArgs });
+	return functionSchema;
+}
+
+function findFunctionSchema(
 	ctx: PlanningContext,
 	funcName: string,
 	numArgs: number

@@ -1,10 +1,11 @@
 import { createLogger } from '../common/logger.js';
 import { ensureAsyncGeneratorCleanupSupported } from '../util/async-generator-support.js';
 import { MisuseError, QuereusError, FailConflictError, RollbackConflictError, TransactionActiveError, throwIfAborted } from '../common/errors.js';
-import { StatusCode, type SqlParameters, type SqlValue, type Row, type OutputValue, type StatementOptions, type ExecOptions } from '../common/types.js';
+import { StatusCode, type SqlParameters, type SqlValue, type Row, type OutputValue, type StatementOptions, type ExecOptions, type PrepareOptions } from '../common/types.js';
 import type { ScalarType } from '../common/datatype.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import { Statement } from './statement.js';
+import type { Authorizer } from '../planner/authorization.js';
 import { InterruptibleIteration } from './interruptible-iteration.js';
 import { combineAbortSignals, type CombinedAbortSignal } from '../util/abort-signal.js';
 import { SchemaManager } from '../schema/manager.js';
@@ -695,6 +696,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *   - If SqlParameters: Parameter types are inferred from the values
 	 *   - If Map<string|number, ScalarType>: Explicit type hints for parameters
 	 *   - If undefined: Parameters default to TEXT type
+	 * @param options `authorizer` limits what this statement may reach; see {@link PrepareOptions}.
 	 * @returns A Statement object.
 	 * @throws QuereusError on failure (e.g., syntax error).
 	 *
@@ -710,12 +712,13 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * ]);
 	 * const stmt = db.prepare('INSERT INTO users (id, name) VALUES (?, ?)', types);
 	 */
-	prepare(sql: string, paramsOrTypes?: SqlParameters | SqlValue[] | Map<string | number, ScalarType>): Statement {
+	prepare(sql: string, paramsOrTypes?: SqlParameters | SqlValue[] | Map<string | number, ScalarType>, options?: PrepareOptions): Statement {
 		this.checkOpen();
 		log('Preparing SQL (new runtime): %s', sql);
 
 		// Statement constructor defers planning/compilation until first step or explicit compile()
 		const stmt = new Statement(this, sql, 0, paramsOrTypes);
+		if (options?.authorizer) stmt._authorizer = options.authorizer;
 
 		this.statements.add(stmt);
 		return stmt;
@@ -2813,7 +2816,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *
 	 * `scan` — see {@link ExistingRowScanPlanning}.
 	 */
-	_buildProbeContext(paramsOrTypes?: SqlParameters | SqlValue[] | Map<string | number, ScalarType>, schemaPathOverride?: string[], scan?: ExistingRowScanPlanning): PlanningContext {
+	_buildProbeContext(paramsOrTypes?: SqlParameters | SqlValue[] | Map<string | number, ScalarType>, schemaPathOverride?: string[], scan?: ExistingRowScanPlanning, authorizer?: Authorizer): PlanningContext {
 		const globalScope = new GlobalScope(this.schemaManager);
 
 		// If we received parameter values, infer their types
@@ -2841,12 +2844,13 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			outputScopes: new Map(),
 			schemaPath,
 			rowSourceOverrides: scan?.rowSourceOverrides,
+			authorizer,
 		};
 	}
 
-	/** @internal `schemaPathOverride` — see {@link getPlan} / {@link _homeSchemaPath}. `scan` — see {@link ExistingRowScanPlanning}. */
-	_buildPlan(statements: AST.Statement[], paramsOrTypes?: SqlParameters | SqlValue[] | Map<string | number, ScalarType>, schemaPathOverride?: string[], scan?: ExistingRowScanPlanning): BuildPlanResult {
-		const ctx = this._buildProbeContext(paramsOrTypes, schemaPathOverride, scan);
+	/** @internal `schemaPathOverride` — see {@link getPlan} / {@link _homeSchemaPath}. `scan` — see {@link ExistingRowScanPlanning}. `authorizer` — see {@link PrepareOptions.authorizer}. */
+	_buildPlan(statements: AST.Statement[], paramsOrTypes?: SqlParameters | SqlValue[] | Map<string | number, ScalarType>, schemaPathOverride?: string[], scan?: ExistingRowScanPlanning, authorizer?: Authorizer): BuildPlanResult {
+		const ctx = this._buildProbeContext(paramsOrTypes, schemaPathOverride, scan, authorizer);
 		const plan = buildBlock(ctx, statements);
 		return { plan, schemaDependencies: ctx.schemaDependencies };
 	}

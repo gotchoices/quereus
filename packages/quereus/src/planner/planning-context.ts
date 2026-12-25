@@ -1,3 +1,4 @@
+import type { Authorizer, AuthorizationOrigin } from './authorization.js';
 import type * as AST from '../parser/ast.js';
 import type { SqlParameters } from '../common/types.js';
 import type { Database } from '../core/database.js';
@@ -273,4 +274,19 @@ export interface PlanningContext {
    * (a different view) keeps its own definitions.
    */
   readonly storedBodyCTECache?: Map<AST.WithClause, Map<string, CTEScopeNode>>;
+
+	/**
+	 * The statement's authorizer, asked about every relation and function this build resolves
+	 * (planner/authorization.ts). Set by `Database._buildPlan` from `PrepareOptions.authorizer`;
+	 * inherited by every derived context through the usual spread, so a subquery, a view body or
+	 * a schema-authored expression is asked about too.
+	 */
+	readonly authorizer?: Authorizer;
+
+	/**
+	 * `'schema'` inside a schema-authored expression (`schemaAuthoredContext`), so the
+	 * authorizer can tell what the table's own definition reads from what the statement does.
+	 * Absent means `'statement'`.
+	 */
+	readonly authorizationOrigin?: AuthorizationOrigin;
 }

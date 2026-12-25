@@ -63,7 +63,8 @@ import type { PlanningContext } from '../planning-context.js';
  */
 export function schemaAuthoredContext(ctx: PlanningContext, schemaName: string): PlanningContext {
 	// Identity fast-path only when nothing would actually change: the CTE namespace is
-	// already empty AND the path is already exactly the owning schema.
-	if (!ctx.cteNodes && ctx.schemaPath?.length === 1 && ctx.schemaPath[0] === schemaName) return ctx;
-	return { ...ctx, cteNodes: undefined, schemaPath: [schemaName] };
+	// already empty, the path is already exactly the owning schema, and the context is
+	// already marked schema-authored for the authorizer.
+	if (!ctx.cteNodes && ctx.schemaPath?.length === 1 && ctx.schemaPath[0] === schemaName && ctx.authorizationOrigin === 'schema') return ctx;
+	return { ...ctx, cteNodes: undefined, schemaPath: [schemaName], authorizationOrigin: 'schema' };
 }

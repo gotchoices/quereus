@@ -1,4 +1,5 @@
 import { createLogger } from '../common/logger.js';
+import type { Authorizer } from '../planner/authorization.js';
 import { type SqlValue, StatusCode, type Row, type SqlParameters, type StatementOptions, type DeepReadonly, isSqlValue, describeSqlValueViolation } from '../common/types.js';
 import { MisuseError, QuereusError, throwIfAborted } from '../common/errors.js';
 import type { Database, ExistingRowScanPlanning } from './database.js';
@@ -163,6 +164,13 @@ export class Statement {
 	 * {@link _schemaPathOverride} documents.
 	 */
 	_emitUnfused?: boolean;
+	/**
+	 * @internal The statement's authorizer (`PrepareOptions.authorizer`), passed to every plan
+	 * build of this statement, so a re-plan after a schema change is asked again. Set by
+	 * `Database.prepare` right after construction, under the same deferred-compile reasoning as
+	 * {@link _schemaPathOverride}.
+	 */
+	_authorizer?: Authorizer;
 
 	/**
 	 * @internal - Use db.prepare().
@@ -371,7 +379,7 @@ export class Statement {
 			const parameterTypes = this.establishParameterTypes();
 
 			// Pass parameter types directly to planning
-			const { plan: rawPlan, schemaDependencies: dependencies } = this.db._buildPlan([currentAst], parameterTypes, this._schemaPathOverride, this.existingRowScanPlanning());
+			const { plan: rawPlan, schemaDependencies: dependencies } = this.db._buildPlan([currentAst], parameterTypes, this._schemaPathOverride, this.existingRowScanPlanning(), this._authorizer);
 			// Collect array-valued-scalar-param guard targets from the LOGICAL plan,
 			// before the access-path optimizer folds `col = ?` comparisons into index
 			// seeks (which erases the comparison node). See validateParameterTypes.
@@ -1204,7 +1212,7 @@ export class Statement {
 	 */
 	private getAnalysisPlan(): BlockNode {
 		const currentAst = this.getAstStatement();
-		const { plan: rawPlan } = this.db._buildPlan([currentAst], this.establishParameterTypes(), this._schemaPathOverride, this.existingRowScanPlanning());
+		const { plan: rawPlan } = this.db._buildPlan([currentAst], this.establishParameterTypes(), this._schemaPathOverride, this.existingRowScanPlanning(), this._authorizer);
 		return this.db.optimizer.optimizeForAnalysis(rawPlan, this.db) as BlockNode;
 	}
 
