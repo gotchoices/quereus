@@ -963,6 +963,90 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		});
 	});
 
+	describe('an attach whose transaction has not committed', () => {
+		const ATTACH = 'alter table mv set maintained as select id, v from src';
+		/** Each attaches a body yielding rows 1 and 2 to an `mv` that stores row 1 or nothing. */
+		const ATTACHES = [
+			{
+				to: 'a plain table',
+				before: 'create table mv (id integer primary key, v integer) using store; insert into mv values (1, 10)',
+				attach: ATTACH,
+			},
+			{
+				to: 'the table it creates',
+				before: undefined,
+				attach: 'create table mv (id integer primary key, v integer) using store maintained as select id, v from src',
+			},
+			{
+				to: 'a view with another body',
+				before: 'create materialized view mv using store as select id, v from src where id < 2',
+				attach: ATTACH,
+			},
+		];
+
+		/** A session that has run `attach` in a transaction it leaves open. */
+		async function openAttaching({ before, attach }: typeof ATTACHES[number]): Promise<{ db: Database; mod: StoreModule }> {
+			const { db, mod } = open();
+			await db.exec('create table src (id integer primary key, v integer) using store');
+			await db.exec('insert into src values (1, 10), (2, 20)');
+			if (before) await db.exec(before);
+			await db.exec('begin');
+			await db.exec(attach);
+			return { db, mod };
+		}
+
+		for (const attaching of ATTACHES) {
+			it(`refills after a crash (attached to ${attaching.to})`, async () => {
+				provider = createPersistentProvider({ atomic: true });
+				const { mod } = await openAttaching(attaching);
+				await mod.whenCatalogPersisted();
+				expect(await durableStaleValue()).to.equal('["main.mv"]');
+				await expectReopenServesBothRows();
+			});
+
+			it(`refills after a clean close without an atomic provider (attached to ${attaching.to})`, async () => {
+				const { mod } = await openAttaching(attaching);
+				await mod.closeAll();
+				await expectReopenServesBothRows();
+			});
+
+			it(`refills after a rollback, whatever commits next (attached to ${attaching.to})`, async () => {
+				provider = createPersistentProvider({ atomic: true });
+				const { db, mod } = await openAttaching(attaching);
+				await db.exec('rollback');
+				await db.exec('create table other (id integer primary key) using store');
+				await db.exec('insert into other values (1)');
+				await mod.whenCatalogPersisted();
+				await expectReopenServesBothRows();
+			});
+
+			it(`leaves the durable list at the commit (attached to ${attaching.to})`, async () => {
+				provider = createPersistentProvider({ atomic: true });
+				const { db, mod } = await openAttaching(attaching);
+				await db.exec('commit');
+				await mod.whenCatalogPersisted();
+				expect(await durableStaleValue()).to.equal('[]');
+			});
+		}
+
+		it('is on the durable list before the catalog entry of its view is stored', async () => {
+			let listWhenEntryStored: string | undefined;
+			let entryStored = false;
+			provider = createPersistentProvider({
+				atomic: true,
+				onStoreChanged: async () => {
+					const catalog = await provider.getCatalogStore();
+					if (entryStored || !await catalog.get(buildMaterializedViewCatalogKey('main', 'mv'))) return;
+					entryStored = true;
+					listWhenEntryStored = await durableStaleValue();
+				},
+			});
+			const { mod } = await openAttaching(ATTACHES[0]);
+			await mod.whenCatalogPersisted();
+			expect(listWhenEntryStored).to.equal('["main.mv"]');
+		});
+	});
+
 	it('a crash after any write of a rehydrate leaves every MV correct at the next open', async () => {
 		/** A session in which `label` returns text; it returned an integer in the first one. */
 		const openWithLabel = (returnType = TEXT_TYPE): { db: Database; mod: StoreModule } => {

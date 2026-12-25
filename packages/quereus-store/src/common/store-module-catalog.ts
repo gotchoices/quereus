@@ -310,7 +310,8 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 *
 	 * Also the self-filter for the `table_added` catalog write in
 	 * `StoreModuleSchemaSync.dispatchSchemaChange`, which is likewise handed every table the
-	 * engine registers regardless of who owns it.
+	 * engine registers regardless of who owns it, and for `recordUncommittedAttach` there, which
+	 * is handed every maintained table.
 	 *
 	 * Ownership is tested exactly as `StoreModule.resolveOwnedTable` tests it: a table this
 	 * session already touched (it is in `tables`), or one whose `vtabModule` is this module

@@ -39,6 +39,14 @@ export interface RehydrationError {
 	error: Error;
 }
 
+/**
+ * Whether a view's change left its derivation alone, as a tag change does. An attach always builds
+ * a new derivation object.
+ */
+function sharesDerivation(before: TableSchema, after: TableSchema): boolean {
+	return isMaintainedTable(before) && isMaintainedTable(after) && before.derivation === after.derivation;
+}
+
 export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	/**
 	 * Qualified lowercased `schema.mv` names of the materialized views whose committed rows may
@@ -49,9 +57,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 
 	/**
 	 * The names in {@link staleMvRecord} whose view was seen to be current while the coordinator
-	 * held uncommitted writes, which may be the rows that made it current. Only a commit lets them
-	 * leave the record. An idle coordinator does not: a rollback has emptied it before the engine
-	 * marks the views whose refresh it undid stale again, one event at a time.
+	 * held uncommitted writes, which may be the rows that made it current: those of a refresh, or
+	 * of an attach ({@link recordUncommittedAttach}). Only a commit lets them leave the record. An
+	 * idle coordinator does not: a rollback has emptied it before the engine marks the views whose
+	 * refresh or attach it undid stale, one event at a time.
 	 */
 	private readonly staleMvsAwaitingCommit = new Set<string>();
 
@@ -508,8 +517,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 				return;
 			}
 			case 'materialized_view_added':
-			case 'materialized_view_modified':
 				// Unified model: the payload is the maintained table itself.
+				this.recordUncommittedAttach(event.newObject);
+				this.refreshConnectedMaterializedView(event.schemaName, event.objectName, event.newObject);
+				return;
+			case 'materialized_view_modified':
+				if (!sharesDerivation(event.oldObject, event.newObject)) this.recordUncommittedAttach(event.newObject);
 				this.refreshConnectedMaterializedView(event.schemaName, event.objectName, event.newObject);
 				return;
 			case 'materialized_view_refreshed':
@@ -558,6 +571,22 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		const connected = this.tables.get(key);
 		if (connected) connected.updateSchema(payload);
 		this.enqueuePersist(() => this.saveMaterializedViewDDL(payload));
+	}
+
+	/**
+	 * Put a view on the record while the rows its attach wrote are uncommitted. Its catalog entry
+	 * is written at once, outside the transaction, and until the commit it describes rows that are
+	 * not stored. Called before that entry is queued, so that on an atomic provider the list naming
+	 * the view is durable first; a crash between the two costs at most one refill.
+	 *
+	 * A view stored by another module has no rows here to protect.
+	 */
+	private recordUncommittedAttach(mv: TableSchema): void {
+		if (!this.moduleCoordinator?.isInTransaction() || !this.ownsTableCatalogEntry(mv)) return;
+		const name = `${mv.schemaName}.${mv.name}`.toLowerCase();
+		this.staleMvRecord.add(name);
+		this.staleMvsAwaitingCommit.add(name);
+		this.persistStaleMvSetIfChanged();
 	}
 
 	/**
@@ -611,8 +640,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * - **enters** while its maintained table is flagged, for either reason: `derivation.stale` —
 	 *   row-time maintenance detached mid-session (a body-relevant
 	 *   `table_modified`/`table_removed` on a source, or a cascade backing-invalidation) — or a
-	 *   host's `Database.markMaterializedViewBehind`. {@link seedStaleMvRecord} adds the names the
-	 *   last session left, and `rehydrateCatalog` those it is about to refill or could not import;
+	 *   host's `Database.markMaterializedViewBehind`. {@link recordUncommittedAttach} adds a view
+	 *   whose attach is not committed yet, {@link seedStaleMvRecord} the names the last session
+	 *   left, and `rehydrateCatalog` those it is about to refill or could not import;
 	 * - **leaves** when its maintained table is not flagged and the rows that made it current are
 	 *   committed (see {@link staleMvsAwaitingCommit}), or when the view is dropped or detached
 	 *   ({@link forgetStaleMv});
@@ -676,8 +706,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * enqueued value. Riding `persistQueue` (rather than a bare `put`) also serializes
 	 * this `sync` behind the triggering event's own source-DDL compare-write, so the
 	 * stale-set becomes durable no-later-than the source DDL that caused the staleness —
-	 * the ordering the adopt soundness argument depends on. A name is removed only after the
-	 * rows that made its view current are written, so a crash between the two costs one refill.
+	 * the ordering the adopt soundness argument depends on. For an attach the order is the
+	 * reverse, list before catalog entry (see {@link recordUncommittedAttach}). A name is removed
+	 * only after the rows that made its view current are written, so a crash between the two costs
+	 * one refill.
 	 *
 	 * Before the seed has landed, the write waits for it in the queue and adds the names it found.
 	 * It uses the names as they are now plus those, not the record as it stands when the write runs:
