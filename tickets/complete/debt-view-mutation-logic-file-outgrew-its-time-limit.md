@@ -39,7 +39,29 @@ repro: verified
 
 To run only these files: `node --import ./packages/quereus/register.mjs node_modules/mocha/bin/mocha.js packages/quereus/test/logic.spec.ts --grep "File: 93\.4"`, with `QUEREUS_TEST_STORE=true` for store mode. The original is `git show f97675149:packages/quereus/test/logic/93.4-view-mutation.sqllogic`.
 
-## For the reviewer
+## Behaviour to know about
 
-- **One change of condition.** The original turned `foreign_keys` off partway through and never turned it back on, so later sections ran with enforcement off by accident. The sections now in `93.4.8`, `93.4.9` and at the end of `93.4.2` and `93.4.6` run with the default, which is on. They pass that way in both modes. This is deliberate; no pragma was added to restore the old state.
-- **Downstream projects.** The corpus ships in the npm package. A project that lists `93.4-view-mutation.sqllogic` by name, for example to skip it, will see nine additional files.
+- The original turned `foreign_keys` off partway through and never turned it back on. The sections now in `93.4.8`, `93.4.9` and at the end of `93.4.2` and `93.4.6` therefore ran with enforcement off by accident; they now run with the default, which is on.
+- The corpus ships in the npm package. A project that lists `93.4-view-mutation.sqllogic` by name, for example to skip it, will see nine additional files.
+
+## Review findings
+
+**Checked**
+
+- Content: a separate comparison mapped every run of lines in the ten files back to its line range in the original. The ranges cover the whole file, each block is in one file, and order within each file is preserved. The only changed lines are the headers and the five reworded comments the implementer listed.
+- State carried between sections: `pragma` statements and table dependencies. Each file runs on a fresh database and passes in both modes. The `foreign_keys` change above tests the default setting, which is the better condition, so no pragma was added.
+- Comments that refer to other places ("above", "below", lettered cases, `§`): all resolve in the file they are now in, or name the right file. `93.4.1` is still the only one of these files with index DDL, as its header says.
+- References elsewhere in the repository: every remaining mention of plain `93.4-view-mutation.sqllogic` (`53.1`, `view-dependency-invalidation.spec.ts`, `docs/invariants.md`) describes content still in that file. No harness or script skips it by name.
+- Docs: `packages/quereus/test/README.md`, `docs/invariants.md` VU-001 and `tickets/.pre-existing-known.md` match the result.
+
+**Validation run in review**
+
+- `yarn lint` and `yarn test` exit 0; the `packages/quereus` suite has 11,527 passing and none failing.
+- Store mode: all `93.*` files (17 passing) and the other edited files, `06.3.4`, `43.3` and `53*` (13 passing). Slowest `93.4.x` file: 2.0 s of the 30 s limit. The full `yarn test:store` was not repeated, because the change is limited to `.sqllogic` files and comments and those files were run here; the implement stage ran it in full.
+
+**Found and done**
+
+- Minor: none that needed an edit.
+- Major: none; no tickets filed. No engine code changed.
+- Tests: none added or cut. The blocks are the existing ones, moved.
+- Tripwires: no new one. Several other logic files are longer than the README's guideline of about 1,000 lines. The guideline applies when a file grows, and none of them failed or timed out here, so the README bullet already records this.
