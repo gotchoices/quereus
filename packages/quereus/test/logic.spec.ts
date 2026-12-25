@@ -19,6 +19,7 @@ import {
 } from './logic-capabilities.js';
 import { canonicalNumbers, parseExactJson } from './logic-exact-json.js';
 import { readSqllogicBlocks, splitBlockStatements, type SqllogicBlock } from './sqllogic-blocks.js';
+import { loadStoreModules, STORE_MODULE_LOAD_TIMEOUT_MS, type StoreModules } from './util/store-modules.js';
 
 config.truncateThreshold = 1000;
 config.includeStack = true;
@@ -443,18 +444,7 @@ function formatTraceEvents(events: any[]): string {
 	return lines.join('\n');
 }
 
-// Dynamically import store module only when needed (to avoid requiring LevelDB in memory-only tests)
-let createIsolatedStoreModule: any = null;
-let createLevelDBProvider: any = null;
-
-async function loadStoreModules() {
-	if (!createIsolatedStoreModule) {
-		const storePlugin = await import('@quereus/store');
-		createIsolatedStoreModule = storePlugin.createIsolatedStoreModule;
-		const leveldbPlugin = await import('@quereus/plugin-leveldb');
-		createLevelDBProvider = leveldbPlugin.createLevelDBProvider;
-	}
-}
+let storeModules: StoreModules | null = null;
 
 function createStoreTestDir(): string {
 	const dir = path.join(os.tmpdir(), `quereus-logic-store-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -477,19 +467,8 @@ describe('SQL Logic Tests' + (USE_STORE_MODULE ? ' (Store Mode)' : ''), () => {
 	// Setup/teardown for store mode at suite level
 	before(async function() {
 		if (USE_STORE_MODULE) {
-			// This hook is not a per-test budget: it imports two whole dependency
-			// graphs (@quereus/store pulls in the engine's built dist, then the
-			// LevelDB plugin). Those are pre-built JS, but every module in the graph
-			// still crosses the ts-node ESM loader thread, which dominates the cost:
-			// measured cold on Windows at ~12.5s under the loader vs ~3s without it,
-			// nearly all of it @quereus/store (the LevelDB plugin is ~0.1s). The old
-			// 10s here was the per-test convention copied onto a load that cannot fit
-			// in it, so store mode failed in registration and ran zero tests. 60s
-			// covers the measured cost plus headroom for a machine running concurrent
-			// suites, and still catches a genuine hang.
-			this.timeout(60000);
-			// Pre-load the store modules
-			await loadStoreModules();
+			this.timeout(STORE_MODULE_LOAD_TIMEOUT_MS);
+			storeModules = await loadStoreModules();
 			console.log('\n📦 Running logic tests in STORE MODE (LevelDB backend)\n');
 		}
 	});
@@ -552,8 +531,8 @@ describe('SQL Logic Tests' + (USE_STORE_MODULE ? ' (Store Mode)' : ''), () => {
 					// Create LevelDB provider and an isolated store module (StoreModule wrapped
 					// with the isolation layer for read-your-own-writes, rollback, and savepoints).
 					testStorePath = createStoreTestDir();
-					const provider = createLevelDBProvider({ basePath: testStorePath.replace(/\\/g, '/') });
-					leveldbModule = createIsolatedStoreModule({ provider });
+					const provider = storeModules!.createLevelDBProvider({ basePath: testStorePath.replace(/\\/g, '/') });
+					leveldbModule = storeModules!.createIsolatedStoreModule({ provider });
 					db.registerModule('store', leveldbModule);
 					db.setOption('default_vtab_module', 'store');
 				} else {

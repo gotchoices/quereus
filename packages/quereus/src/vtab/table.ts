@@ -47,7 +47,7 @@ export interface UpdateArgs {
 	 * coercion pass — conversion is not idempotent for every type (JSON scalar
 	 * strings double-parse to a different value or throw). Set by the DML executor
 	 * (whose emitters convert every write at the top of the pipeline, driven by
-	 * static expression types — docs/types.md § Where coercion happens) and by the
+	 * static expression types — docs/types-coercion.md § Where coercion happens) and by the
 	 * isolation layer's overlay→underlying flush and tombstone writes (rows built
 	 * from already-converted stored values). Direct API callers leave it unset and
 	 * the vtab converts raw values itself, as before.

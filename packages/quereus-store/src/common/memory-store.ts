@@ -20,17 +20,16 @@ import type { KVStore, KVEntry, WriteBatch, IterateOptions, WriteOptions } from 
  */
 const keyToHex = bytesToHex;
 
-/**
- * Compare two hex strings lexicographically.
- *
- * NOTE: `localeCompare` is ICU collation, which only coincides with the `memcmp` of the
- * underlying key bytes because `bytesToHex`'s alphabet is `[0-9a-f]` — every locale ranks
- * digits before letters and both ascending. Widening that alphabet (upper-case hex, base64,
- * any non-ASCII) would silently mis-order this store, and it is the oracle the whole store
- * test suite compares against. Use a code-unit/byte compare if the encoding ever changes.
- */
-function compareHex(a: string, b: string): number {
-  return a.localeCompare(b);
+/** Index of the first of `keys` (ascending) that is >= `bound`, or > `bound` when `after`. */
+function boundIndex(keys: readonly string[], bound: string, after: boolean): number {
+  let lo = 0;
+  let hi = keys.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (keys[mid] < bound || (after && keys[mid] === bound)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 /**
@@ -39,6 +38,12 @@ function compareHex(a: string, b: string): number {
  */
 export class InMemoryKVStore implements KVStore {
   private data = new Map<string, { key: Uint8Array; value: Uint8Array }>();
+  /**
+   * Every key of `data` in ascending order, or undefined when the key set has changed
+   * since it was last built. Built by the first `iterate` that needs it, so a run of
+   * scans between writes sorts once, and a run of writes between scans sorts not at all.
+   */
+  private sortedKeys: readonly string[] | undefined;
   private closed = false;
 
   async get(key: Uint8Array): Promise<Uint8Array | undefined> {
@@ -61,8 +66,10 @@ export class InMemoryKVStore implements KVStore {
   // has no crash window, so the durability hint is a no-op here.
   async put(key: Uint8Array, value: Uint8Array, _options?: WriteOptions): Promise<void> {
     this.checkOpen();
+    const keyHex = keyToHex(key);
+    if (!this.data.has(keyHex)) this.sortedKeys = undefined;
     // Store copies to prevent external mutation
-    this.data.set(keyToHex(key), {
+    this.data.set(keyHex, {
       key: new Uint8Array(key),
       value: new Uint8Array(value),
     });
@@ -70,7 +77,7 @@ export class InMemoryKVStore implements KVStore {
 
   async delete(key: Uint8Array, _options?: WriteOptions): Promise<void> {
     this.checkOpen();
-    this.data.delete(keyToHex(key));
+    if (this.data.delete(keyToHex(key))) this.sortedKeys = undefined;
   }
 
   async has(key: Uint8Array): Promise<boolean> {
@@ -81,59 +88,39 @@ export class InMemoryKVStore implements KVStore {
   async *iterate(options?: IterateOptions): AsyncIterable<KVEntry> {
     this.checkOpen();
 
-    // Sort entries by hex key for correct ordering.
-    // This materializes and sorts the WHOLE map on every call, so even a `limit: 1`
-    // scan is O(n log n) and allocates an n-entry array. That does not violate
-    // KVStore.iterate's bounded-peak requirement — the requirement bounds reads from
-    // backing storage and this store's dataset is already wholly resident — and it is
-    // fine while the memory store backs test-sized data and build-time seeds.
-    // NOTE: if the memory store ever backs large tables with frequent small-limit
-    // scans, keep a sorted key index (or a sorted-insert structure) instead of
-    // re-sorting per call.
-    const entries = Array.from(this.data.entries())
-      .sort((a, b) => compareHex(a[0], b[0]));
+    // Resolve the matching entries up front: the scan yields the state as of its first
+    // read, whatever the consumer writes while iterating.
+    // NOTE: a scan that follows a write adding or removing a key re-sorts the whole key
+    // set. If the memory store ever backs large tables that alternate single writes with
+    // small scans, keep the order in a sorted-insert structure instead.
+    const entries = this.keysInRange(options).map(keyHex => this.data.get(keyHex)!);
 
-    // Apply reverse if requested
-    if (options?.reverse) {
-      entries.reverse();
-    }
-
-    // Calculate bounds
-    const gteHex = options?.gte ? keyToHex(options.gte) : undefined;
-    const gtHex = options?.gt ? keyToHex(options.gt) : undefined;
-    const lteHex = options?.lte ? keyToHex(options.lte) : undefined;
-    const ltHex = options?.lt ? keyToHex(options.lt) : undefined;
-
-    let count = 0;
-    const limit = options?.limit;
-
-    const reverse = options?.reverse;
-    for (const [keyHex, { key, value }] of entries) {
-      if (reverse) {
-        // Reverse (descending): skip entries above upper bound, stop below lower bound
-        if (lteHex !== undefined && keyHex > lteHex) continue;
-        if (ltHex !== undefined && keyHex >= ltHex) continue;
-        if (gteHex !== undefined && keyHex < gteHex) break;
-        if (gtHex !== undefined && keyHex <= gtHex) break;
-      } else {
-        // Forward (ascending): skip entries below lower bound, stop above upper bound
-        if (gteHex !== undefined && keyHex < gteHex) continue;
-        if (gtHex !== undefined && keyHex <= gtHex) continue;
-        if (lteHex !== undefined && keyHex > lteHex) break;
-        if (ltHex !== undefined && keyHex >= ltHex) break;
-      }
-
-      // Check limit
-      if (limit !== undefined && count >= limit) break;
-
+    for (const { key, value } of entries) {
       // Yield COPIES so a consumer mutating a yielded key/value cannot corrupt the
       // store's internal buffers — same independent-buffer read contract as get().
       // NOTE: allocates two buffers per yielded entry; if a hot full-scan path over a
       // large in-memory store shows up as slow, hand out views and instead copy only
       // at the mutation boundary.
       yield { key: new Uint8Array(key), value: new Uint8Array(value) };
-      count++;
     }
+  }
+
+  /** The keys `options` selects, in the order and up to the limit it asks for. */
+  private keysInRange(options: IterateOptions | undefined): string[] {
+    // Default sort is by UTF-16 code unit, which on hex text is byte order.
+    const keys = this.sortedKeys ??= Array.from(this.data.keys()).sort();
+
+    let start = 0;
+    let end = keys.length;
+    if (options?.gte) start = Math.max(start, boundIndex(keys, keyToHex(options.gte), false));
+    if (options?.gt) start = Math.max(start, boundIndex(keys, keyToHex(options.gt), true));
+    if (options?.lte) end = Math.min(end, boundIndex(keys, keyToHex(options.lte), true));
+    if (options?.lt) end = Math.min(end, boundIndex(keys, keyToHex(options.lt), false));
+
+    const count = Math.max(0, Math.min(end - start, options?.limit ?? Infinity));
+    return options?.reverse
+      ? keys.slice(end - count, end).reverse()
+      : keys.slice(start, start + count);
   }
 
   batch(): WriteBatch {
@@ -166,6 +153,7 @@ export class InMemoryKVStore implements KVStore {
   async close(): Promise<void> {
     this.closed = true;
     this.data.clear();
+    this.sortedKeys = undefined;
   }
 
   /**
@@ -199,6 +187,7 @@ export class InMemoryKVStore implements KVStore {
   clear(): void {
     this.checkOpen();
     this.data.clear();
+    this.sortedKeys = undefined;
   }
 
   /**

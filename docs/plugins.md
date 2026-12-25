@@ -363,7 +363,7 @@ export default function register(db: Database, config: Record<string, SqlValue> 
 }
 ```
 
-**Text arguments.** A function that reads an argument as text should list its position in `textArgs` (`'all'` for a variadic function) instead of converting the value itself. The planner wraps each such argument whose type is not TEXT in `cast(<arg> as text)`, so the implementation receives a string or `NULL`, the value is spelled exactly as `cast(x as text)` spells it everywhere else ([types.md § Value to text](./types.md#value-to-text)), and `inferReturnType` sees the argument as TEXT. JavaScript's `String(x)` is not that conversion: it turns a BLOB into its comma-joined byte numbers and a JSON object into `[object Object]`. The field lives on the schema, so a hand-built schema passed to `Database.registerFunction` declares it the same way.
+**Text arguments.** A function that reads an argument as text should list its position in `textArgs` (`'all'` for a variadic function) instead of converting the value itself. The planner wraps each such argument whose type is not TEXT in `cast(<arg> as text)`, so the implementation receives a string or `NULL`, the value is spelled exactly as `cast(x as text)` spells it everywhere else ([types-coercion.md § Value to text](./types-coercion.md#value-to-text)), and `inferReturnType` sees the argument as TEXT. JavaScript's `String(x)` is not that conversion: it turns a BLOB into its comma-joined byte numbers and a JSON object into `[object Object]`. The field lives on the schema, so a hand-built schema passed to `Database.registerFunction` declares it the same way.
 
 #### Asynchronous scalar functions
 

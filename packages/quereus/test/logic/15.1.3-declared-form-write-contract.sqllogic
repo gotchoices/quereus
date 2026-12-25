@@ -8,7 +8,7 @@
 -- `ALTER TABLE ... ADD COLUMN` backfill.
 --
 -- Why it needs pinning: each of those sites converts the row at a different place
--- in its own pipeline (docs/types.md § Where coercion happens (and why exactly
+-- in its own pipeline (docs/types-coercion.md § Where coercion happens (and why exactly
 -- once) enumerates them), and they are easy to drift apart. INSERT used to
 -- evaluate DEFAULT and GENERATED expressions against the UNCONVERTED row while
 -- UPDATE evaluated them against the converted one, so the same value produced two

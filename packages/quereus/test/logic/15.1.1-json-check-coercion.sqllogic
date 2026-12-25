@@ -3,7 +3,7 @@
 -- compares the stored row.
 --
 -- The DML emitters convert the NEW row to declared column types at the top of
--- the pipeline (driven by static types — docs/types.md § Where coercion
+-- the pipeline (driven by static types — docs/types-coercion.md § Where coercion
 -- happens), so ConstraintCheckNode reads parsed JSON values, never the raw text
 -- the statement supplied. Before that held, an immediate CHECK compared two raw
 -- JSON texts letter-by-letter, so '{"a":10}' sorted before '{"a":2}' and a

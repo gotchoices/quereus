@@ -17,7 +17,7 @@
  * is NOT one of them — it produces ONE converted value, so it promotes separately
  * (see docs/types-inference.md § Binary operator result types).
  *
- * Rules, first match wins (see docs/types.md § Where coercion happens):
+ * Rules, first match wins (see docs/types-coercion.md § Where coercion happens):
  *  1. Identical logical types → that type (registry singletons, identity compare).
  *  2. Either side is NULL → the other side's type (a `select null` branch is a
  *     valid member of every type and must not poison a well-typed union).

@@ -1020,7 +1020,7 @@ from the new key left there. For a drained source the cut-off is the statement's
 
 The queued row is the same one the *immediate* CHECKs read: the DML emitters
 convert the NEW section to the declared column logical types at the top of the
-pipeline, driven by static types (see docs/types.md § Where coercion happens),
+pipeline, driven by static types (see docs/types-coercion.md § Where coercion happens),
 so the ConstraintCheck node holds declared-form values by the time either path
 runs. Deferred CHECK subqueries compare against rows already stored (and
 therefore converted) in other tables, so a logical type that rewrites its value

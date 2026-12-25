@@ -21,6 +21,8 @@ import { INTEGER_TYPE, NUMERIC_TYPE } from '../src/types/builtin-types.js';
 import { TIMESTAMP_TYPE } from '../src/types/temporal-types.js';
 import { canonicalizeInteger, canonicalizeSqlValue, isCanonicalNumeric } from '../src/util/numeric-canonical.js';
 import type { SqlValue } from '../src/common/types.js';
+import type { AnyVirtualTableModule } from '../src/vtab/module.js';
+import { loadStoreModules, STORE_MODULE_LOAD_TIMEOUT_MS, type StoreModules } from './util/store-modules.js';
 
 const USE_STORE_MODULE = process.env.QUEREUS_TEST_STORE === 'true' || process.env.QUEREUS_TEST_STORE === '1';
 
@@ -167,19 +169,24 @@ describe('Canonical numeric representation (R1/R2)', () => {
 	describe(`engine round-trips (${USE_STORE_MODULE ? 'store' : 'memory'} backend)`, () => {
 		let db: Database;
 		let testStorePath: string | null = null;
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		let leveldbModule: any = null;
+		let storeModules: StoreModules | null = null;
+		let leveldbModule: ReturnType<StoreModules['createIsolatedStoreModule']> | null = null;
+
+		before(async function () {
+			if (!USE_STORE_MODULE) return;
+			this.timeout(STORE_MODULE_LOAD_TIMEOUT_MS);
+			storeModules = await loadStoreModules();
+		});
 
 		beforeEach(async function () {
 			if (USE_STORE_MODULE) this.timeout(10000);
 			db = new Database();
 			if (USE_STORE_MODULE) {
-				const storePlugin = await import('@quereus/store');
-				const leveldbPlugin = await import('@quereus/plugin-leveldb');
 				testStorePath = fs.mkdtempSync(path.join(os.tmpdir(), 'quereus-canon-store-'));
-				const provider = leveldbPlugin.createLevelDBProvider({ basePath: testStorePath.replace(/\\/g, '/') });
-				leveldbModule = storePlugin.createIsolatedStoreModule({ provider });
-				db.registerModule('store', leveldbModule);
+				const provider = storeModules!.createLevelDBProvider({ basePath: testStorePath.replace(/\\/g, '/') });
+				leveldbModule = storeModules!.createIsolatedStoreModule({ provider });
+				// The store packages are typed against the engine's built dist, this spec against its src.
+				db.registerModule('store', leveldbModule as unknown as AnyVirtualTableModule);
 				db.setOption('default_vtab_module', 'store');
 			} else {
 				db.setOption('default_vtab_module', 'memory');

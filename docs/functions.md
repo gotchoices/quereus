@@ -14,7 +14,7 @@ Quereus uses conversion functions instead of the SQL `CAST` operator for explici
 |---|---|---|
 | `integer(X)` | INTEGER | Truncates reals, parses strings, booleans to 0/1 |
 | `real(X)` | REAL | Parses strings, integers to float, booleans to 0.0/1.0 |
-| `text(X)` | TEXT | The one value-to-text conversion (see [types.md § Value to text](types.md#value-to-text)): numbers stringified, booleans to `'true'`/`'false'`, blobs UTF-8-decoded, JSON documents to their own text. Never throws |
+| `text(X)` | TEXT | The one value-to-text conversion (see [types-coercion.md § Value to text](types-coercion.md#value-to-text)): numbers stringified, booleans to `'true'`/`'false'`, blobs UTF-8-decoded, JSON documents to their own text. Never throws |
 | `blob(X)` | BLOB | A string becomes its literal UTF-8 bytes — no hex sniffing. Use `unhex(X)` for a hex string. Throws on a JSON document; `cast(X as blob)` stays lenient there and yields the document's own text as bytes |
 | `boolean(X)` | BOOLEAN | 0/`'false'` is false; non-zero/`'true'` is true |
 | `date(X)` | TEXT | `YYYY-MM-DD` format. Accepts `'now'` for current UTC date |
@@ -125,7 +125,7 @@ to `1`, but `0` is never a result). Storage class survives too:
 | `hex(X)` | 1 | TEXT | Uppercase hex spelling of X's bytes, no separator. A non-blob argument converts to bytes first, the same path `cast(X as blob)` takes |
 | `unhex(X)` | 1 | BLOB | Parses a hex string into bytes. `NULL` (not an error) if X is not a whole number of hex digit pairs |
 
-Every string argument of these functions reads a non-text value through the one value-to-text conversion (see [types.md § Value to text](types.md#value-to-text)), so `f(x)` is `f(cast(x as text))`: `upper(x'6162')` is `'AB'`, `lpad(5, 3, 0)` is `'005'`. A number argument (`substr`'s start and length, the pad length) is not converted. The exceptions are deliberate: `length` reports bytes for a BLOB and characters for TEXT, which converting would erase; `hex`/`unhex` are on the one *blob* conversion (`hex` converts a non-blob argument through the same path `cast(X as blob)` takes; see [types.md § Binary types](types.md#binary-types)), and `unhex` returns `NULL` for a non-text argument.
+Every string argument of these functions reads a non-text value through the one value-to-text conversion (see [types-coercion.md § Value to text](types-coercion.md#value-to-text)), so `f(x)` is `f(cast(x as text))`: `upper(x'6162')` is `'AB'`, `lpad(5, 3, 0)` is `'005'`. A number argument (`substr`'s start and length, the pad length) is not converted. The exceptions are deliberate: `length` reports bytes for a BLOB and characters for TEXT, which converting would erase; `hex`/`unhex` are on the one *blob* conversion (`hex` converts a non-blob argument through the same path `cast(X as blob)` takes; see [types.md § Binary types](types.md#binary-types)), and `unhex` returns `NULL` for a non-text argument.
 
 ```sql
 select lower('Quereus');             -- 'quereus'
@@ -179,7 +179,7 @@ Aggregate functions compute a single result from multiple rows within a `GROUP B
 | `avg(X)` | 1 | REAL | Average. `NULL` for empty set. Same argument rule as `sum` |
 | `min(X)` | 1 | any | Minimum non-NULL value, in `order by` order. Text compares as text: over `'5'`, `'10'` it returns `'10'`. Use `min(cast(X as integer))` for numeric order |
 | `max(X)` | 1 | any | Maximum non-NULL value, in `order by` order. Text compares as text, as for `min` |
-| `group_concat(X, Y?)` | 1-2 | TEXT | Concatenate values, separated by Y (default `','`). Skips NULLs. Non-text values render through the one value-to-text conversion (see [types.md § Value to text](types.md#value-to-text)) — a BLOB is UTF-8-decoded, a JSON document keeps its own text |
+| `group_concat(X, Y?)` | 1-2 | TEXT | Concatenate values, separated by Y (default `','`). Skips NULLs. Non-text values render through the one value-to-text conversion (see [types-coercion.md § Value to text](types-coercion.md#value-to-text)) — a BLOB is UTF-8-decoded, a JSON document keeps its own text |
 | `var_pop(X)` | 1 | REAL | Population variance. `NULL` if fewer than 1 value |
 | `var_pop(X)` | 1 | REAL | Population variance. `NULL` for empty set |
 | `var_samp(X)` | 1 | REAL | Sample variance. `NULL` if fewer than 2 values |

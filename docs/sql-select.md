@@ -938,7 +938,7 @@ select null as no_value;
 **String Operators:**
 - Concatenation: `||` — NULL if either operand is NULL; a non-text operand is
   rendered through the one value-to-text conversion
-  ([types.md § Value to text](types.md#value-to-text)), so `b || ''` and
+  ([types-coercion.md § Value to text](types-coercion.md#value-to-text)), so `b || ''` and
   `cast(b as text)` always agree. `like` coerces its operands the same way.
 
 **JSON Path Operators:**

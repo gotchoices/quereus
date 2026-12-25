@@ -1161,7 +1161,7 @@ than silently widening the write onto the collapsed or windowed-away rows. The P
 - code: `packages/quereus/src/runtime/row-constraints.ts` — `NotNullDefaultRuntime`
 - code: `packages/quereus/src/planner/building/alter-table.ts` — `buildCellCoercion`
 - guard: `packages/quereus/test/logic/15.1.3-declared-form-write-contract.sqllogic`
-- doc: [Type System § Where coercion happens](types.md#where-coercion-happens-and-why-exactly-once)
+- doc: [Coercion § Where coercion happens](types-coercion.md#where-coercion-happens-and-why-exactly-once)
 
 Every expression evaluated against a row being written — a CHECK (immediate or deferred),
 a column DEFAULT including one reading `new.<column>`, and a `GENERATED ALWAYS AS` body —
