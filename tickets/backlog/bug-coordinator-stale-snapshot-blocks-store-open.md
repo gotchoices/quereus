@@ -42,6 +42,14 @@ This is not a one-time upgrade wrinkle. The format stamp is meant to be bumped o
 any future breaking change to snapshot contents, so the same wedge recurs at
 every bump.
 
+## Correction (2026-12-25, read at v6.4.0)
+
+"Every subsequent attempt repeats the same download and the same failure" is not what the code does today. The first failed attempt leaves the local folder behind. The next one finds it, takes the store for complete and serves it empty, without a restore and without the batches. The first change a device sends then triggers a snapshot, which uploads that nearly empty copy as the newest one.
+
+That is `bug-after-a-failed-restore-the-sync-server-opens-an-empty-database-as-complete`. Once it is fixed, the state described here becomes real: the database stays closed for as long as the bucket's newest snapshot cannot be read. So the policy below has to be decided together with that ticket, and this one should leave the backlog when that one is worked.
+
+For the choice: "log loudly and continue empty" would bring back the fault of the other ticket, because the next snapshot of the empty copy replaces the unreadable one. If that policy is chosen, move the unreadable snapshot aside first ("archive and continue"), or fall back to the newest older snapshot that can be read, and replay the batches since then.
+
 ## Why it matters
 
 A missing backup is already handled gracefully: the server logs "no snapshot
