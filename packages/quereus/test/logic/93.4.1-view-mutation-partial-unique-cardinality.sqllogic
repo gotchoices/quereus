@@ -2,8 +2,8 @@
 --
 -- requires-capability: standalone-index-ddl
 --
--- Carved out of 93.4-view-mutation: that ~4400-line file is multi-source view
--- write-through, and this was its only index DDL. A PARTIAL unique key has no
+-- Kept apart from the other 93.4.x view-mutation files because it is the only one of
+-- them that needs index DDL. A PARTIAL unique key has no
 -- declarative spelling in this engine — `create unique index … where …` is the only
 -- way to express one — so this adversarial case is the file's single dependency on
 -- standalone index DDL.
@@ -15,7 +15,7 @@
 -- scope pv>0), so the child cid=1 genuinely joins both parents — the proof correctly
 -- fails and the write is rejected at plan time rather than failing at runtime with
 -- "more than one row". The non-partial (plain UNIQUE column) counterpart it contrasts
--- with stays in 93.4.
+-- with is in 93.4.2.
 
 create table xs1pp_p (pid integer primary key, pcode integer, pv integer);
 create table xs1pp_c (cid integer primary key, cref integer, cv integer);

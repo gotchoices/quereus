@@ -6420,7 +6420,7 @@ describe('Property-Based Tests', () => {
 				expect(updByCol.get('cv'), 'cv updatable').to.equal('YES');
 				// pv (non-preserved) is now updatable through the matched-update / null-extended-
 				// insert materialization (a preserved anchor pins identity); the round-trip is
-				// covered by the LEFT dedicated non-preserved-update test + the 93.4 RIGHT block.
+				// covered by the LEFT dedicated non-preserved-update test + the 93.4.7 RIGHT block.
 				expect(updByCol.get('pv'), 'pv (non-preserved) now updatable via materialization').to.equal('YES');
 
 				// A non-preserved-only insert still defers (no preserved anchor to attach to);
@@ -6533,11 +6533,11 @@ describe('Property-Based Tests', () => {
 				expect(updByCol.get('cv'), 'cv updatable').to.equal('YES');
 				// pv (non-preserved) is now updatable through the matched-update / null-extended-
 				// insert materialization (a preserved anchor pins identity); the round-trip is
-				// covered by the LEFT dedicated non-preserved-update test + the 93.4 RIGHT block.
+				// covered by the LEFT dedicated non-preserved-update test + the 93.4.7 RIGHT block.
 				expect(updByCol.get('pv'), 'pv (non-preserved) now updatable via materialization').to.equal('YES');
 
 				// A non-preserved-only insert still defers (no preserved anchor to attach to);
-				// the non-preserved-side UPDATE is now supported (the 93.4 RIGHT block pins
+				// the non-preserved-side UPDATE is now supported (the 93.4.7 RIGHT block pins
 				// it), so only the insert rejects here.
 				await db.exec('insert into rj_parent values (1, 10)');
 				await db.exec('insert into rj_child values (1, 1, 100)');     // joined row

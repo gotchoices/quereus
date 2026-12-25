@@ -1,0 +1,532 @@
+-- Insert, update and delete through views over left and right outer joins. NULL key columns
+-- are in 93.4.7.1.
+-- The rest of the view-mutation corpus is in the other 93.4.x files.
+
+-- ===================================
+-- Outer joins (§ Outer Joins). A LEFT outer join is partially write-through-able:
+-- the PRESERVED side (left) updates / deletes / inserts normally; the NON-preserved
+-- (right) side is a presence-gated optional member of the insert fan-out and is
+-- read-only on UPDATE (deferred — `unsupported-outer-join-update`). The preserved
+-- anchor's partner declares the high-water-mark default the both-side insert mints
+-- the shared key from. FK off so an unmatched (null-extended) child can exist.
+-- ===================================
+pragma foreign_keys = false;
+create table ojp (pp integer primary key default (coalesce((select max(pp) from ojp), 0) + mutation_ordinal()), pv integer null);
+create table ojc (cc integer primary key, pr integer null references ojp(pp), cv integer null);
+create view ojv as select c.cc as cc, c.cv as cv, p.pv as pv from ojc c left join ojp p on p.pp = c.pr;
+
+insert into ojp values (1, 10);
+insert into ojc values (1, 1, 100);     -- joined row
+insert into ojc values (2, null, 200);  -- null-extended row (no parent)
+
+-- The view null-extends the unmatched child.
+select cc, cv, pv from ojv order by cc;
+→ [{"cc":1,"cv":100,"pv":10},{"cc":2,"cv":200,"pv":null}]
+
+-- Preserved-side update propagates to the child — including the null-extended row,
+-- which stays null-extended (the parent side is untouched).
+update ojv set cv = 111 where cc = 1;
+update ojv set cv = 222 where cc = 2;
+select cc, cv, pv from ojv order by cc;
+→ [{"cc":1,"cv":111,"pv":10},{"cc":2,"cv":222,"pv":null}]
+
+-- A non-preserved-side update now propagates per row (the matched-update / null-extended-
+-- insert materialization). cc=1 is matched (parent pp=1), so this updates the parent in
+-- place; the null-extended materialization branch is exercised in property.spec.ts.
+update ojv set pv = 99 where cc = 1;
+select cc, pv from ojv where cc = 1;
+→ [{"cc":1,"pv":99}]
+
+-- Both-side insert: child + (presence-gated) parent under the minted shared key.
+insert into ojv (cc, cv, pv) values (3, 33, 333);
+select cc, cv, pv from ojv where cc = 3;
+→ [{"cc":3,"cv":33,"pv":333}]
+
+-- Preserved-only insert: a single child insert; the row reads back null-extended.
+insert into ojv (cc, cv) values (4, 44);
+select cc, cv, pv from ojv where cc = 4;
+→ [{"cc":4,"cv":44,"pv":null}]
+
+-- A non-preserved-only insert has no preserved anchor row to attach to — rejected.
+insert into ojv (pv) values (999);
+-- error: only non-preserved-side columns
+
+-- Delete routes to the preserved (child) side: the joined row disappears and the
+-- parent survives; a null-extended row is deletable too.
+delete from ojv where cc = 1;
+delete from ojv where cc = 2;
+select cc, cv, pv from ojv order by cc;
+→ [{"cc":3,"cv":33,"pv":333},{"cc":4,"cv":44,"pv":null}]
+-- the parent of the deleted joined row survives (the delete hit only the child side),
+-- carrying the pv=99 written through the matched non-preserved-side update above.
+select pv from ojp order by pv;
+→ [{"pv":99},{"pv":333}]
+
+-- ===================================
+-- Outer (LEFT) join NON-PRESERVED-side UPDATE … RETURNING. The post-mutation re-query
+-- re-keys its identity off the stable PRESERVED-side (child) PK via a matched-OR-null
+-- disjunction (preserved side = exact PK equality; non-preserved side = matched OR
+-- captured-null), so a MATCHED row (parent updated in place), a freshly-MATERIALIZED
+-- null-extended row (parent minted), and a NULL-key no-op row all surface with their
+-- correct post-mutation NEW image. See docs/view-updateability.md § `returning` Clauses.
+-- ===================================
+pragma foreign_keys = false;
+create table ojrp (pp integer primary key, pv integer null);
+create table ojrc (cc integer primary key, pr integer null, cv integer null);
+create view ojrv as select c.cc as cc, c.cv as cv, p.pv as pv from ojrc c left join ojrp p on p.pp = c.pr;
+
+insert into ojrp values (10, 100);
+insert into ojrc values (1, 10, 1000);    -- matched
+insert into ojrc values (2, 99, 2000);    -- null-extended, dangling key (materializes)
+insert into ojrc values (3, null, 3000);  -- null-extended, NULL key (no-op)
+
+-- Matched-only: parent pp=10 updated in place; the matched disjunction branch identifies it.
+update ojrv set pv = 444 where cc = 1 returning cc, pv;
+→ [{"cc":1,"pv":444}]
+
+-- Null-extended materialization: the non-preserved PK was captured NULL, so the row is
+-- identified by the child PK alone (the null branch) and the freshly minted parent surfaces.
+update ojrv set pv = 555 where cc = 2 returning cc, cv, pv;
+→ [{"cc":2,"cv":2000,"pv":555}]
+
+-- Null-key no-op: nothing materializes, but the affected child row still returns its
+-- unchanged post-mutation image (pv null).
+update ojrv set pv = 666 where cc = 3 returning cc, pv;
+→ [{"cc":3,"pv":null}]
+
+-- Mixed batch over the (now all-joined cc=1,2 + null-key cc=3) view; `returning *` expands
+-- to the view's columns. Ascending child-PK scan order is deterministic.
+update ojrv set pv = 777 where cc in (1, 2, 3) returning *;
+→ [{"cc":1,"cv":1000,"pv":777},{"cc":2,"cv":2000,"pv":777},{"cc":3,"cv":3000,"pv":null}]
+
+-- Preserved-side (child cv) update over a batch including the null-extended cc=3 row +
+-- RETURNING: the captured-null parent PK is recovered by the null branch, so cc=3 is NOT
+-- dropped (the latent partial-set bug this fix closes).
+update ojrv set cv = 99 where cc in (1, 3) returning cc, cv, pv;
+→ [{"cc":1,"cv":99,"pv":777},{"cc":3,"cv":99,"pv":null}]
+
+-- ===================================
+-- Outer (LEFT) join NON-PRESERVED-side UPDATE — FAN-OUT (one non-preserved partner shared by
+-- several preserved rows). The matched read-back and the materialization INSERT de-dup per
+-- non-preserved partner (`min` read-back / `group by` join key), so a shared-partner write
+-- applies ONCE: a matched fan-out no longer errors `Scalar subquery returned more than one
+-- row`, and a materialization fan-out no longer double-inserts the partner PK
+-- (view-write-outer-join-nonpreserved-fanout-update). See docs/vu-operators.md § Outer Joins.
+-- ===================================
+pragma foreign_keys = false;
+create table fof_parent (pp integer primary key, pv integer null);
+create table fof_child (cc integer primary key, pr integer null, cv integer null);
+create view fofv as select c.cc as cc, c.cv as cv, p.pv as pv from fof_child c left join fof_parent p on p.pp = c.pr;
+
+-- Matched fan-out: cc=1 and cc=4 share ONE existing parent (pp = 10). The non-preserved pv
+-- update applies once to that parent; the unselected sibling cc=5 (also on parent 10) reads it.
+insert into fof_parent values (10, 100);
+insert into fof_child values (1, 10, 1000);
+insert into fof_child values (4, 10, 4000);
+insert into fof_child values (5, 10, 5000);
+update fofv set pv = 5 where cc in (1, 4);
+select cc, cv, pv from fofv order by cc;
+→ [{"cc":1,"cv":1000,"pv":5},{"cc":4,"cv":4000,"pv":5},{"cc":5,"cv":5000,"pv":5}]
+-- Exactly one parent row, updated once.
+select pp, pv from fof_parent order by pp;
+→ [{"pp":10,"pv":5}]
+
+-- Materialization fan-out: cc=6 and cc=7 null-extend on the SAME dangling key (pr = 99, no
+-- parent 99). The partner materializes ONCE (group by the join key); both children join it.
+delete from fof_parent;
+delete from fof_child;
+insert into fof_child values (6, 99, 6000);
+insert into fof_child values (7, 99, 7000);
+update fofv set pv = 7 where cc in (6, 7);
+select cc, cv, pv from fofv order by cc;
+→ [{"cc":6,"cv":6000,"pv":7},{"cc":7,"cv":7000,"pv":7}]
+select pp, pv from fof_parent order by pp;
+→ [{"pp":99,"pv":7}]
+
+-- Both fan-outs with RETURNING: each affected child surfaces once (ascending child-PK order).
+delete from fof_parent;
+delete from fof_child;
+insert into fof_parent values (10, 100);
+insert into fof_child values (1, 10, 1000);
+insert into fof_child values (4, 10, 4000);
+update fofv set pv = 5 where cc in (1, 4) returning cc, cv, pv;
+→ [{"cc":1,"cv":1000,"pv":5},{"cc":4,"cv":4000,"pv":5}]
+
+delete from fof_parent;
+delete from fof_child;
+insert into fof_child values (6, 99, 6000);
+insert into fof_child values (7, 99, 7000);
+update fofv set pv = 7 where cc in (6, 7) returning cc, cv, pv;
+→ [{"cc":6,"cv":6000,"pv":7},{"cc":7,"cv":7000,"pv":7}]
+
+-- ===================================
+-- Outer-join INSERT with FK ENFORCEMENT ON (the per-row conditional key thread).
+-- The preserved (FK-child) side threads the minted shared key into its join column
+-- only for rows whose non-preserved (FK-parent) partner is present that row; for a row
+-- whose pv is null the partner insert is dropped and the child's `pr` is nulled — so
+-- the FK never dangles (previously: `CHECK constraint failed: _fk_ojc2_pr`).
+-- ===================================
+pragma foreign_keys = true;
+create table ojp2 (pp integer primary key default (coalesce((select max(pp) from ojp2), 0) + mutation_ordinal()), pv integer null);
+create table ojc2 (cc integer primary key, pr integer null references ojp2(pp), cv integer null);
+create view ojv2 as select c.cc as cc, c.cv as cv, p.pv as pv from ojc2 c left join ojp2 p on p.pp = c.pr;
+
+-- Both-side insert with a NULL pv: the parent is dropped (presence-gated absent), the
+-- child's `pr` is nulled, no FK violation. The row reads back null-extended.
+insert into ojv2 (cc, cv, pv) values (5, 55, null);
+select cc, cv, pv from ojv2 where cc = 5;
+→ [{"cc":5,"cv":55,"pv":null}]
+-- ojc2.pr is null (no dangling FK), and no parent was minted.
+select pr from ojc2 where cc = 5;
+→ [{"pr":null}]
+select count(*) as n from ojp2;
+→ [{"n":0}]
+
+-- A non-null pv in the SAME multi-row insert still mints + threads the real key: the
+-- parent materializes and the child's `pr` points at it (null pv row stays null-extended).
+insert into ojv2 (cc, cv, pv) values (6, 66, null), (7, 77, 777);
+select cc, cv, pv from ojv2 where cc in (6, 7) order by cc;
+→ [{"cc":6,"cv":66,"pv":null},{"cc":7,"cv":77,"pv":777}]
+-- cc=6 (null pv) reads pr null; cc=7 (non-null pv) reads pr = the minted parent key.
+select cc, case when pr is null then 'null' else 'fk' end as pr_kind from ojc2 where cc in (6, 7) order by cc;
+→ [{"cc":6,"pr_kind":"null"},{"cc":7,"pr_kind":"fk"}]
+-- exactly one parent row materialized (for cc=7); its pv is the supplied 777.
+select pv from ojp2 order by pv;
+→ [{"pv":777}]
+
+-- ===================================
+-- Multi-parent shared key (one child FK column references TWO optional parents on the
+-- same value). A single shared key cannot reference one parent but not the other, so a
+-- partial-supply row would silently lose the supplied value AND orphan the present
+-- parent. The shape is rejected at plan time (was: silent wrong result + orphan).
+-- Two inline `references` clauses on one column parse into two FK constraints.
+-- ===================================
+pragma foreign_keys = true;
+create table mpp1 (pp integer primary key default (coalesce((select max(pp) from mpp1), 0) + mutation_ordinal()), pv integer null);
+create table mpp2 (qq integer primary key default (coalesce((select max(qq) from mpp2), 0) + mutation_ordinal()), qv integer null);
+create table mpc (c integer primary key, pr integer null references mpp1(pp) references mpp2(qq), cv integer null);
+create view mpv as
+    select x.c as c, x.cv as cv, a.pv as pv, b.qv as qv
+    from mpc x left join mpp1 a on a.pp = x.pr
+               left join mpp2 b on b.qq = x.pr;
+
+-- Partial supply (p1 only): rejected at plan time — no orphan, no silent loss.
+insert into mpv (c, cv, pv, qv) values (2, 200, 30, null);
+-- error: single shared key
+
+-- The reject is static (shape-based), so even an all-parents-supplied row still rejects
+-- (the v1 over-rejection tradeoff; per-parent key columns are the future generalization).
+insert into mpv (c, cv, pv, qv) values (3, 300, 30, 40);
+-- error: single shared key
+
+-- The single-PARENT-columns shape (qv omitted) is NOT caught by this reject — p2 is
+-- statically inactive, so groups.length == 1. Under FK enforcement the child's pr then
+-- dangles the (untouched) mpp2 FK and errors loudly at runtime — pre-existing behavior,
+-- out of scope here (it is not the silent-loss bug). Left unasserted to avoid coupling to
+-- the exact FK-violation message text.
+
+-- No parent (or child) row leaked from the rejected inserts above.
+select count(*) as n from mpp1;
+→ [{"n":0}]
+select count(*) as n from mpp2;
+→ [{"n":0}]
+select count(*) as n from mpc;
+→ [{"n":0}]
+pragma foreign_keys = false;
+
+-- The reject is shape-based (driven by the FK *schema*, via sideDeclaresFkOnto), not by
+-- runtime enforcement, so it still fires with foreign_keys OFF — pragma-independent.
+insert into mpv (c, cv, pv, qv) values (4, 400, 30, 40);
+-- error: single shared key
+
+-- ===================================
+-- σ (where-clause) constant-FD insert defaulting (multisource-insert-sigma-fd-defaulting):
+-- the join body's `where col = literal` equality constants are lifted as per-side insert
+-- defaults — the multi-source analog of the single-source rule (docs/vu-operators.md § Selection).
+-- An omitted σ-constrained column is supplied its σ constant, so the inserted row satisfies
+-- the view predicate and is visible THROUGH the view (matching the single-source path); an
+-- explicit value that contradicts the σ constant rejects at plan time (predicate-contradiction).
+-- ===================================
+pragma foreign_keys = false;
+
+-- --- (σ1) the repro: σ on a PROJECTED-AWAY column (`color` is not an SV output column), key
+--          supplied. The omitted `color` is defaulted to 'red' on sdj1, so the row is visible
+--          through SV — without the lift it would land NULL and be invisible. ---
+create table sdj1 (id integer primary key, x integer, color text null);
+create table sdj2 (id integer primary key, y integer null);
+insert into sdj1 values (1,10,'red');
+insert into sdj2 values (1,100);
+create view sdjv as select sdj1.id as id, sdj1.x as x from sdj1 join sdj2 on sdj1.id = sdj2.id where sdj1.color = 'red';
+
+insert into sdjv (id, x) values (5, 50);
+-- color DEFAULTED to the σ constant on sdj1 (the projected-away column).
+select id, x, color from sdj1 order by id;
+→ [{"id":1,"x":10,"color":"red"},{"id":5,"x":50,"color":"red"}]
+select id, y from sdj2 order by id;
+→ [{"id":1,"y":100},{"id":5,"y":null}]
+-- the inserted row is VISIBLE through the view (it satisfies `where color='red'`).
+select id, x from sdjv order by id;
+→ [{"id":1,"x":10},{"id":5,"x":50}]
+
+-- σ-defaulting also applies to a SELECT source — a strict capability gain over the single-
+-- source path (which defers σ-defaulting for SELECT sources). The σ constant rides the side
+-- projection, not the VALUES rows, so a SELECT-sourced insert defaults `color` too.
+insert into sdjv (id, x) select 11, 110;
+select id, x, color from sdj1 where id = 11;
+→ [{"id":11,"x":110,"color":"red"}]
+
+-- --- (σ2) σ on a PROJECTED column, supplied. The matching value succeeds (idempotent — no
+--          default, no reject); a contradicting value rejects at plan time. ---
+create table sdc1 (id integer primary key, x integer null, color text null);
+create table sdc2 (id integer primary key, y integer null);
+insert into sdc1 values (1,10,'red');
+insert into sdc2 values (1,100);
+create view sdjp as select sdc1.id as id, sdc1.x as x, sdc1.color as color from sdc1 join sdc2 on sdc1.id = sdc2.id where sdc1.color = 'red';
+
+insert into sdjp (id, x, color) values (6, 60, 'red');
+select id, x, color from sdc1 order by id;
+→ [{"id":1,"x":10,"color":"red"},{"id":6,"x":60,"color":"red"}]
+
+-- a supplied value CONTRADICTING the σ constant rejects at plan time.
+insert into sdjp (id, x, color) values (7, 70, 'blue');
+-- error: contradicts its selection predicate
+-- ...the statement never executed: sdc1 unchanged.
+select id, x, color from sdc1 order by id;
+→ [{"id":1,"x":10,"color":"red"},{"id":6,"x":60,"color":"red"}]
+
+-- a multi-row insert: the contradiction scan walks EVERY row and rejects if ANY cell
+-- contradicts the σ constant (here the second row's color='blue').
+insert into sdjp (id, x, color) values (10, 100, 'red'), (11, 110, 'blue');
+-- error: contradicts its selection predicate
+select count(*) as n from sdc1 where id in (10, 11);
+→ [{"n":0}]
+
+-- --- (σ2b) a RENAMED σ column (`color as hue`): the contradiction match is on the resolved
+--           BASE column, not the view spelling, so supplying `hue` contradicting the σ rejects;
+--           the matching value succeeds. ---
+create view sdjr as select sdc1.id as id, sdc1.color as hue from sdc1 join sdc2 on sdc1.id = sdc2.id where sdc1.color = 'red';
+insert into sdjr (id, hue) values (8, 'blue');
+-- error: contradicts its selection predicate
+insert into sdjr (id, hue) values (9, 'red');
+select id, color from sdc1 where id = 9;
+→ [{"id":9,"color":"red"}]
+
+-- --- (σ3) σ over a MINTED shared key: a σ-constrained non-key, non-projected column (`tier`,
+--          NOT NULL with no default) on the anchor side is defaulted while the key `rid` is
+--          still minted once per row from the anchor's high-water default. The σ default also
+--          legitimately covers the NOT-NULL-without-default column (no spurious `no-default`). ---
+create table sdmk_core (rid integer primary key default (coalesce((select max(rid) from sdmk_core), 0) + mutation_ordinal()), name text, tier text not null);
+create table sdmk_contact (rid integer primary key, email text);
+create view sdmkv as select c.name as name, k.email as email
+    from sdmk_core c join sdmk_contact k on k.rid = c.rid where c.tier = 'gold';
+
+insert into sdmkv (name, email) values ('Ada', 'ada@x.io');
+-- rid minted once (=1) and shared; tier defaulted to 'gold' on the anchor (sdmk_core).
+select rid, name, tier from sdmk_core order by rid;
+→ [{"rid":1,"name":"Ada","tier":"gold"}]
+select rid, email from sdmk_contact order by rid;
+→ [{"rid":1,"email":"ada@x.io"}]
+select name, email from sdmkv order by name;
+→ [{"name":"Ada","email":"ada@x.io"}]
+
+-- --- (σ4) OUTER join with σ on the NON-preserved side. A both-side insert makes that side
+--          active, so the σ default applies and the row is visible; a preserved-only insert
+--          leaves the side inactive (no base row to default into), so the row reads back null-
+--          extended/invisible — a documented structural residual — but the insert SUCCEEDS. ---
+create table sdop (pp integer primary key default (coalesce((select max(pp) from sdop), 0) + mutation_ordinal()), pv integer null, kind text not null);
+create table sdoc (cc integer primary key, pr integer null references sdop(pp), cv integer null);
+create view sdojv as select c.cc as cc, c.cv as cv, p.pv as pv
+    from sdoc c left join sdop p on p.pp = c.pr where p.kind = 'gold';
+
+-- both-side insert: the non-preserved side (sdop) is active, so its σ column `kind` defaults to
+-- 'gold' and the materialized parent satisfies `where p.kind='gold'` ⇒ the row is VISIBLE.
+insert into sdojv (cc, cv, pv) values (3, 33, 333);
+select cc, cv, pv from sdojv where cc = 3;
+→ [{"cc":3,"cv":33,"pv":333}]
+select pv, kind from sdop order by pv;
+→ [{"pv":333,"kind":"gold"}]
+
+-- preserved-only insert: sdop is INACTIVE (no base row), so no σ default — the row reads back
+-- null-extended and is INVISIBLE through the σ-constrained view, yet the insert SUCCEEDS (sdoc
+-- is written). This is the documented structural residual.
+insert into sdojv (cc, cv) values (4, 44);
+select cc, cv, pv from sdojv where cc = 4;
+→ []
+select cc, cv from sdoc where cc = 4;
+→ [{"cc":4,"cv":44}]
+
+-- --- (σ5) MULTIPLE σ columns on ONE side, both projected away (`color`, `region` — both NOT
+--          NULL with no default). The per-side σ-default loop appends BOTH constant projections
+--          (and both base columns to the side insert's column list), so both are defaulted and
+--          legitimately cover their NOT-NULL-without-default columns; the row is visible. ---
+create table sdm1 (id integer primary key, x integer, color text not null, region text not null);
+create table sdm2 (id integer primary key, y integer null);
+insert into sdm1 values (1,10,'red','west');
+insert into sdm2 values (1,100);
+create view sdmv as select sdm1.id as id, sdm1.x as x from sdm1 join sdm2 on sdm1.id = sdm2.id
+    where sdm1.color = 'red' and sdm1.region = 'west';
+
+insert into sdmv (id, x) values (5, 50);
+-- BOTH σ columns defaulted on sdm1 (the multi-default-per-side path); neither raises no-default.
+select id, x, color, region from sdm1 order by id;
+→ [{"id":1,"x":10,"color":"red","region":"west"},{"id":5,"x":50,"color":"red","region":"west"}]
+-- the inserted row is VISIBLE through the view (it satisfies both σ conjuncts).
+select id, x from sdmv order by id;
+→ [{"id":1,"x":10},{"id":5,"x":50}]
+pragma foreign_keys = false;
+
+-- ===================================
+-- SUPPLIED shared key (the join key is a writable view column, not minted): the per-row
+-- key gate must NOT fire. The user's explicit key may reference a PRE-EXISTING parent the
+-- insert never touches (pv left null because the parent already exists); nulling it would
+-- silently discard the supplied key and orphan the child. FK enforcement validates a bad
+-- reference instead. (Regression: the minted-key gate wrongly nulled the supplied key.)
+-- ===================================
+create table skp (pp integer primary key, pv integer null);
+create table skc (cc integer primary key, pr integer null references skp(pp), cv integer null);
+create view skv as select c.cc as cc, c.pr as k, c.cv as cv, p.pv as pv from skc c left join skp p on p.pp = c.pr;
+-- A parent that already exists; the child points at it via the supplied key with pv null.
+insert into skp (pp, pv) values (42, 4242);
+insert into skv (cc, k, cv, pv) values (7, 42, 99, null);
+-- The supplied key is preserved (pr = 42), so the child joins the pre-existing parent.
+select cc, k, cv, pv from skv where cc = 7;
+→ [{"cc":7,"k":42,"cv":99,"pv":4242}]
+select pr from skc where cc = 7;
+→ [{"pr":42}]
+pragma foreign_keys = false;
+
+-- ===================================
+-- RIGHT outer join (§ Outer Joins) — the mirror of the LEFT `ojv` block above. In
+-- `A right join B`, B (the right operand) is PRESERVED and A (left) is NON-preserved. With
+-- the child (the FK-key holder) on the right and the parent on the left, the preserved /
+-- non-preserved routing is identical to LEFT with the operands swapped: a preserved-side
+-- update / delete / insert works normally; a non-preserved-side update materializes per
+-- row via the EC join key; a both-side insert mints the shared key from the FK-parent's
+-- high-water default. The substrate keys off JoinSide.preserved, not source order, so the
+-- swap is transparent (view-write-right-join-readmit). FK off so an unmatched parent slot
+-- is fine.
+-- ===================================
+pragma foreign_keys = false;
+create table rojp (pp integer primary key default (coalesce((select max(pp) from rojp), 0) + mutation_ordinal()), pv integer null);
+create table rojc (cc integer primary key, pr integer null references rojp(pp), cv integer null);
+create view rojv as select p.pv as pv, c.cc as cc, c.cv as cv from rojp p right join rojc c on p.pp = c.pr;
+
+insert into rojp values (1, 10);
+insert into rojc values (1, 1, 100);     -- joined row
+insert into rojc values (2, null, 200);  -- null-extended row (no parent)
+insert into rojc values (5, 5, 500);     -- null-extended row with a CONCRETE dangling key
+
+-- The view null-extends every preserved (child) row whose parent is absent.
+select cc, cv, pv from rojv order by cc;
+→ [{"cc":1,"cv":100,"pv":10},{"cc":2,"cv":200,"pv":null},{"cc":5,"cv":500,"pv":null}]
+
+-- Preserved-side (child) update propagates to rojc — including the null-extended rows,
+-- which stay null-extended (the parent side is untouched).
+update rojv set cv = 111 where cc = 1;
+update rojv set cv = 222 where cc = 2;
+select cc, cv, pv from rojv order by cc;
+→ [{"cc":1,"cv":111,"pv":10},{"cc":2,"cv":222,"pv":null},{"cc":5,"cv":500,"pv":null}]
+
+-- Non-preserved-side (parent) update, MATCHED row: cc=1 has parent pp=1, so this updates
+-- the parent in place (no new parent row).
+update rojv set pv = 99 where cc = 1;
+select cc, pv from rojv where cc = 1;
+→ [{"cc":1,"pv":99}]
+
+-- Non-preserved-side update, NULL-EXTENDED row with a concrete dangling key (cc=5, pr=5,
+-- no parent yet): materializes rojp(pp=5, pv=555) via the EC join key (pp = pr = 5), so the
+-- child now joins it and the row reads back joined.
+update rojv set pv = 555 where cc = 5;
+select cc, pv from rojv where cc = 5;
+→ [{"cc":5,"pv":555}]
+
+-- Both-side insert: child + (presence-gated) parent under the minted shared key.
+insert into rojv (cc, cv, pv) values (3, 33, 333);
+select cc, cv, pv from rojv where cc = 3;
+→ [{"cc":3,"cv":33,"pv":333}]
+
+-- Preserved-only insert: a single child insert; the row reads back null-extended.
+insert into rojv (cc, cv) values (4, 44);
+select cc, cv, pv from rojv where cc = 4;
+→ [{"cc":4,"cv":44,"pv":null}]
+
+-- A non-preserved-only insert has no preserved anchor row to attach to — rejected.
+insert into rojv (pv) values (999);
+-- error: only non-preserved-side columns
+
+-- Delete routes to the preserved (child) side: the joined row disappears.
+delete from rojv where cc = 1;
+delete from rojv where cc = 2;
+select cc, cv, pv from rojv order by cc;
+→ [{"cc":3,"cv":33,"pv":333},{"cc":4,"cv":44,"pv":null},{"cc":5,"cv":500,"pv":555}]
+pragma foreign_keys = false;
+
+-- ===================================
+-- RIGHT join NON-PRESERVED-side UPDATE — FAN-OUT (the mirror of the LEFT `fofv` block). The
+-- parent (left operand) is NON-preserved and shared by several preserved children; the per-
+-- partner de-dup keys off JoinSide.preserved, not source order, so the swap is transparent.
+-- ===================================
+pragma foreign_keys = false;
+create table rfof_parent (pp integer primary key, pv integer null);
+create table rfof_child (cc integer primary key, pr integer null, cv integer null);
+create view rfofv as select p.pv as pv, c.cc as cc, c.cv as cv from rfof_parent p right join rfof_child c on p.pp = c.pr;
+
+-- Matched fan-out: cc=1 and cc=4 share one existing parent pp=10 — pv update applies once.
+insert into rfof_parent values (10, 100);
+insert into rfof_child values (1, 10, 1000);
+insert into rfof_child values (4, 10, 4000);
+insert into rfof_child values (5, 10, 5000);
+update rfofv set pv = 5 where cc in (1, 4);
+select cc, cv, pv from rfofv order by cc;
+→ [{"cc":1,"cv":1000,"pv":5},{"cc":4,"cv":4000,"pv":5},{"cc":5,"cv":5000,"pv":5}]
+select pp, pv from rfof_parent order by pp;
+→ [{"pp":10,"pv":5}]
+
+-- Materialization fan-out: cc=6 and cc=7 null-extend on the same dangling key pr=99 — the
+-- partner materializes once.
+delete from rfof_parent;
+delete from rfof_child;
+insert into rfof_child values (6, 99, 6000);
+insert into rfof_child values (7, 99, 7000);
+update rfofv set pv = 7 where cc in (6, 7);
+select cc, cv, pv from rfofv order by cc;
+→ [{"cc":6,"cv":6000,"pv":7},{"cc":7,"cv":7000,"pv":7}]
+select pp, pv from rfof_parent order by pp;
+→ [{"pp":99,"pv":7}]
+
+-- ===================================
+-- RIGHT join, PRESERVED-side PK HIDDEN by the projection: the preserved side is the right
+-- operand and its PK (hp_b.bid) is not projected, yet a preserved-side update reconstructs
+-- the row identity from the planned join body (the capture pins base PKs regardless of
+-- projection — the mirror of the inner-join tj2.id hidden-PK case).
+-- ===================================
+create table hp_a (aid integer primary key, av text);
+create table hp_b (bid integer primary key, bv text);
+insert into hp_b values (1, 'x');
+create view hpv as select a.av as av, b.bv as bv from hp_a a right join hp_b b on a.aid = b.bid;
+-- hp_b(1) is preserved with no hp_a match → av null-extends.
+select av, bv from hpv;
+→ [{"av":null,"bv":"x"}]
+-- Preserved-side update with the PK hidden: identity reconstructed from the body.
+update hpv set bv = 'y' where bv = 'x';
+select av, bv from hpv;
+→ [{"av":null,"bv":"y"}]
+
+-- ===================================
+-- Self-join RIGHT (alias-keyed preserved/non-preserved split): `rsj l right join rsj r`
+-- makes the RIGHT alias `r` preserved and the LEFT alias `l` non-preserved — routing is by
+-- alias, not table name. A read-back guards the right self-join variant; a preserved-side
+-- (right-alias) update routes by that alias's identity.
+-- ===================================
+create table rsj (id integer primary key, fk integer null, x text);
+insert into rsj values (1, null, 'r1');
+insert into rsj values (2, 1, 'r2');
+create view rsjv as select l.x as lx, r.id as rid, r.x as rx from rsj l right join rsj r on l.id = r.fk;
+-- Every r row is preserved; l matches where l.id = r.fk. r1(fk null) null-extends l; r2(fk 1)
+-- matches l = r1.
+select lx, rid, rx from rsjv order by rid;
+→ [{"lx":null,"rid":1,"rx":"r1"},{"lx":"r1","rid":2,"rx":"r2"}]
+-- Preserved-side (right-alias) update routes to rsj by the right alias's identity.
+update rsjv set rx = 'r2b' where rid = 2;
+select lx, rid, rx from rsjv order by rid;
+→ [{"lx":null,"rid":1,"rx":"r1"},{"lx":"r1","rid":2,"rx":"r2b"}]

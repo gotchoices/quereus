@@ -1,0 +1,914 @@
+-- A CTE name or an inline subquery as the target of insert, update or delete.
+-- The rest of the view-mutation corpus is in the other 93.4.x files.
+
+-- ===================================
+-- CTE name as a DML write target. A leading `with t as (…)` makes the CTE name a real
+-- DML target: update / insert / delete route the CTE body through the SAME view-mutation
+-- substrate a named view uses (an ephemeral view-like adapter). A single-source
+-- projection-and-filter CTE body produces a byte-identical base-op plan to the equivalent
+-- named view, so the observable base-table state matches. No grammar change — a CTE name
+-- already parses as a bare identifier; this is pure resolution + routing.
+-- See docs/vu-operators.md § Common Table Expressions and the CTE-name DML target.
+-- ===================================
+
+create table cte_base (id integer primary key, color text);
+insert into cte_base values (1,'red'),(2,'green'),(3,'blue');
+
+-- CTE Round-Trip Law — UPDATE through the CTE target lands on the base table.
+with t as (select id, color from cte_base) update t set color = 'x' where id = 1;
+select * from cte_base order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"green"},{"id":3,"color":"blue"}]
+
+-- INSERT through the CTE target.
+with t as (select id, color from cte_base) insert into t (id, color) values (4, 'k');
+select * from cte_base order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"green"},{"id":3,"color":"blue"},{"id":4,"color":"k"}]
+
+-- DELETE through the CTE target.
+with t as (select id, color from cte_base) delete from t where id = 2;
+select * from cte_base order by id;
+→ [{"id":1,"color":"x"},{"id":3,"color":"blue"},{"id":4,"color":"k"}]
+
+-- Parity: the equivalent named view, from the same starting rows and the same DML
+-- sequence, leaves byte-identical base-table state.
+create table cte_view_base (id integer primary key, color text);
+insert into cte_view_base values (1,'red'),(2,'green'),(3,'blue');
+create view cte_tv as select id, color from cte_view_base;
+update cte_tv set color = 'x' where id = 1;
+insert into cte_tv (id, color) values (4, 'k');
+delete from cte_tv where id = 2;
+select * from cte_view_base order by id;
+→ [{"id":1,"color":"x"},{"id":3,"color":"blue"},{"id":4,"color":"k"}]
+
+-- RETURNING through the CTE target (the OLD/NEW machinery the base op embeds).
+create table cte_ret (id integer primary key, color text);
+insert into cte_ret values (1,'red');
+with t as (select id, color from cte_ret) update t set color='ret' where id=1 returning id, color;
+→ [{"id":1,"color":"ret"}]
+
+-- RETURNING <q>.* qualifier validation against a CTE-name target: the only valid
+-- qualifier is the CTE name (`resolveCteTarget` sets `view.name = cte.name`).
+with t as (select id, color from cte_ret) update t set color='x2' where id=1 returning bogus.*;
+-- error: not found in FROM clause for qualified RETURNING *
+
+with t as (select id, color from cte_ret) update t set color='cret' where id=1 returning t.*;
+→ [{"id":1,"color":"cret"}]
+
+-- Shadow: a CTE named the same as a real table SHADOWS it as the write TARGET, but the
+-- CTE body's own `from sbase` reads the REAL table (a non-recursive CTE cannot reference
+-- itself), so the lowered base op writes the real `sbase`. This is the load-bearing
+-- self-reference case.
+create table sbase (id integer primary key, color text);
+insert into sbase values (1,'red'),(2,'green');
+with sbase as (select id, color from sbase) update sbase set color='x' where id=1;
+select * from sbase order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"green"}]
+
+-- Schema-qualified target never resolves to a CTE (a CTE is never schema-qualified):
+-- `main.sbase` writes the REAL table even with a same-named leading CTE in scope.
+with sbase as (select id, color from sbase) update main.sbase set color='q' where id=2;
+select * from sbase order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"q"}]
+
+-- Sibling CTE read in the SET value resolves: the statement's CTEs are threaded into
+-- scope; only the TARGET's own name is shadowed out of its body.
+create table sib_b (id integer primary key, color text);
+insert into sib_b values (1,'red');
+create table sib_vals (v text);
+insert into sib_vals values ('fromcte');
+with vv as (select v from sib_vals), t as (select id, color from sib_b)
+    update t set color = (select v from vv) where id = 1;
+select * from sib_b order by id;
+→ [{"id":1,"color":"fromcte"}]
+
+-- Read-gap closure: an ORDINARY base-table UPDATE may now read a CTE in its WHERE
+-- (update/delete previously ignored the leading WITH entirely).
+create table rg (id integer primary key, n integer);
+insert into rg values (1,10),(2,20);
+with keep as (select 1 as id) update rg set n=99 where id in (select id from keep);
+select * from rg order by id;
+→ [{"id":1,"n":99},{"id":2,"n":20}]
+
+-- Multi-source (join) CTE body: composes through the same join substrate as a join view.
+create table cj_p (pid integer primary key, label text);
+create table cj_c (cid integer primary key, pref integer, note text,
+    foreign key (pref) references cj_p(pid));
+insert into cj_p values (10,'P10');
+insert into cj_c values (1,10,'a');
+with j as (select c.cid as cid, c.note as note, p.label as label
+    from cj_c c join cj_p p on p.pid = c.pref)
+    update j set note='B' where cid=1;
+select cid, note from cj_c order by cid;
+→ [{"cid":1,"note":"B"}]
+
+-- A `with recursive` clause whose TARGET member is a plain non-self-referential body is
+-- still writable: the reject gates on actual self-reference, not the `recursive` keyword.
+create table nr (id integer primary key, color text);
+insert into nr values (1,'red'),(2,'green');
+with recursive r as (select 1 as n union all select n+1 from r where n<3),
+    t as (select id, color from nr) update t set color='ok' where id=2;
+select * from nr order by id;
+→ [{"id":1,"color":"red"},{"id":2,"color":"ok"}]
+
+-- Reject parity — a recursive CTE target raises the structured `recursive-cte` reason,
+-- never a generic table-not-found miss.
+with recursive r as (select 1 as n union all select n+1 from r where n<3) update r set n=0;
+-- error: recursive cte has no recoverable base operation
+
+-- Reject parity — an aggregate-bodied CTE target and the equivalent aggregate view both
+-- reject with the SAME body-shape diagnostic ("not updateable in phase 1").
+create table agg_t (id integer primary key, g integer, v integer);
+insert into agg_t values (1,1,10),(2,1,20);
+with cagg as (select g, sum(v) as s from agg_t group by g) update cagg set s=0 where g=1;
+-- error: is not updateable in phase 1
+create view vagg as select g, sum(v) as s from agg_t group by g;
+update vagg set s=0 where g=1;
+-- error: is not updateable in phase 1
+
+-- Reject parity — a DISTINCT-bodied CTE target and the equivalent DISTINCT view both reject.
+with cdist as (select distinct color from cte_base) update cdist set color='z';
+-- error: is not updateable in phase 1
+create view vdist as select distinct color from cte_base;
+update vdist set color='z';
+-- error: is not updateable in phase 1
+
+-- ===================================
+-- CTE-name DML target: transparent multi-level (CTE-over-CTE) body.
+-- A single-source projection-and-filter chain whose body reads ANOTHER (prior) sibling CTE
+-- is AST-flattened down to its terminal base table, so it writes through byte-identically to
+-- collapsing the chain into one CTE body. The flattener does pure syntactic substitution +
+-- filter conjunction; all lineage/inverse reasoning stays in the planner that re-plans the
+-- flat body. A non-updateable INTERMEDIATE rejects with that intermediate's body-shape reason.
+-- See docs/vu-operators.md § Common Table Expressions — multi-level CTE body.
+-- ===================================
+
+-- 2-level positive UPDATE write-through — `t` reads `a` reads base `ml`; the write lands on ml.
+create table ml (id integer primary key, color text);
+insert into ml values (1,'red'),(2,'green');
+with a as (select id, color from ml), t as (select * from a) update t set color='z' where id=1;
+select * from ml order by id;
+→ [{"id":1,"color":"z"},{"id":2,"color":"green"}]
+
+-- 3-level positive (ml3 ← a ← b ← t) — the recursion composes all three levels.
+create table ml3 (id integer primary key, color text);
+insert into ml3 values (1,'red'),(2,'green');
+with a as (select id, color from ml3), b as (select * from a), t as (select * from b)
+    update t set color='z' where id=2;
+select * from ml3 order by id;
+→ [{"id":1,"color":"red"},{"id":2,"color":"z"}]
+
+-- INSERT through a 2-level chain — the row lands on the terminal base table.
+create table mli (id integer primary key, color text);
+with a as (select id, color from mli), t as (select * from a) insert into t values (5,'blue');
+select * from mli order by id;
+→ [{"id":5,"color":"blue"}]
+
+-- DELETE through a 2-level chain.
+create table mld (id integer primary key, color text);
+insert into mld values (1,'red'),(2,'green'),(3,'blue');
+with a as (select id, color from mld), t as (select * from a) delete from t where id=2;
+select * from mld order by id;
+→ [{"id":1,"color":"red"},{"id":3,"color":"blue"}]
+
+-- RETURNING through a 2-level chain — returns the view-projected post-mutation row.
+create table mlr (id integer primary key, color text);
+insert into mlr values (1,'red');
+with a as (select id, color from mlr), t as (select * from a)
+    update t set color='z' where id=1 returning id, color;
+→ [{"id":1,"color":"z"}]
+
+-- Filter conjunction — the intermediate's WHERE survives into the flat body, so only red rows
+-- update; row 2 (green) is untouched even though the user predicate alone would match it.
+create table mlf (id integer primary key, color text);
+insert into mlf values (1,'red'),(2,'green');
+with a as (select id, color from mlf where color='red'), t as (select * from a)
+    update t set color='z';
+select * from mlf order by id;
+→ [{"id":1,"color":"z"},{"id":2,"color":"green"}]
+
+-- Projection narrowing — `t` exposes only `id`, so `set color=…` is unknown-view-column,
+-- exactly as for the collapsed single CTE `select id from mln`.
+create table mln (id integer primary key, color text);
+insert into mln values (1,'red');
+with a as (select id, color from mln), t as (select id from a) update t set color='z';
+-- error: is not a column of the view
+
+-- Computed / inverse across levels — `vp = v + 1` is inlined two levels; the planner recovers
+-- the inverse from the FLAT body (the flattener only substitutes syntactically), so vp=9 ⇒ v=8.
+create table ml2 (id integer primary key, v integer);
+insert into ml2 values (1,7);
+with a as (select id, v + 1 as vp from ml2), t as (select * from a) update t set vp=9 where id=1;
+select id, v from ml2 order by id;
+→ [{"id":1,"v":8}]
+
+-- Column rename — the inner CTE renames its outputs over a renamed prior CTE `a(p,q)`;
+-- substitution maps the renamed names back to the base columns.
+create table mlren (id integer primary key, color text);
+insert into mlren values (1,'red');
+with a(p,q) as (select id, color from mlren), t as (select p as id, q as color from a)
+    update t set color='z' where id=1;
+select * from mlren order by id;
+→ [{"id":1,"color":"z"}]
+
+-- Column rename over a `select *` inner — `a(p,q)` renames the star body's columns; the
+-- flattener resolves the base table's column list (the one schemaManager touch) to pair the
+-- renamed names with positions, so `set q=…` lowers to the base `color` column.
+create table mlrens (id integer primary key, color text);
+insert into mlrens values (1,'red');
+with a(p,q) as (select * from mlrens), t as (select * from a) update t set q='z' where p=1;
+select * from mlrens order by id;
+→ [{"id":1,"color":"z"}]
+
+-- Combined shadow + inline — `a` (defined before the `base2` CTE) inlines, while the target's
+-- own self-name `base2` does NOT (its same-named source stays the real `base2` table). The
+-- flattened body is `select id, color from base2`, re-planned target-excluded onto real base2.
+create table base2 (id integer primary key, color text);
+insert into base2 values (1,'red'),(2,'green');
+with a as (select id, color from base2), base2 as (select * from a)
+    update base2 set color='z' where id=1;
+select * from base2 order by id;
+→ [{"id":1,"color":"z"},{"id":2,"color":"green"}]
+
+-- Nested-subquery alias shadow of the inner CTE source name — a subquery in the consumer's WHERE
+-- re-binds the inner source `x` as a LOCAL FROM alias (`from nother x`), so the `x.note` there is
+-- that nested alias's column, NOT the inner CTE's renamed base term. The consumer-rewrite is now
+-- alias-shadow-aware, so it leaves the nested `x.note` alone → EXISTS sees nother.note='red' (true)
+-- → the write fires. (Blind substitution rewrote `x.note` → base `color`, binding nother.color
+-- ='blue' → EXISTS false → no write — the silent-wrong bug this fixes.)
+create table nbase (id integer primary key, color text);
+insert into nbase values (1,'red');
+create table nother (oid integer primary key, note text, color text);
+insert into nother values (1,'red','blue');
+with x as (select id, color as note from nbase),
+     t as (select id, note from x where exists (select 1 from nother x where x.note = 'red'))
+     update t set note='z';
+select * from nbase order by id;
+→ [{"id":1,"color":"z"}]
+
+-- Over-suppression guard — a GENUINE correlation: the nested subquery does NOT re-bind `x`, so
+-- `x.note` is a real outer correlation and MUST still be substituted to the inner base term.
+-- cother has a matching row → EXISTS true → the write fires (the fix must not over-suppress).
+create table cbase (id integer primary key, color text);
+insert into cbase values (1,'red');
+create table cother (oid integer primary key, color text);
+insert into cother values (1,'red');
+with x as (select id, color as note from cbase),
+     t as (select id, note from x where exists (select 1 from cother where cother.color = x.note))
+     update t set note='z';
+select * from cbase order by id;
+→ [{"id":1,"color":"z"}]
+
+-- Identity-strip path (benign) — a `select *` inner with no rename: the consumer-rewrite only
+-- drops the `sourceName.` qualifier, and a nested re-bind of the source name resolves the bare
+-- result to the same local column either way. Shadow-awareness changes nothing here; pin no-change.
+create table idbase (id integer primary key, color text);
+insert into idbase values (1,'red');
+create table idother (oid integer primary key, color text);
+insert into idother values (1,'red');
+with x as (select * from idbase),
+     t as (select id, color from x where exists (select 1 from idother x where x.color = 'red'))
+     update t set color='z';
+select * from idbase order by id;
+→ [{"id":1,"color":"z"}]
+
+-- Deeper nesting — the re-bind of the inner source name `x` sits TWO subquery levels down; the
+-- alias-shadow set must accumulate downward (the outer EXISTS adds nd_mid, the inner adds x), so
+-- the depth-2 `x.note` is local to `nd_inner` and stays unsubstituted → it binds nd_inner.note='red'
+-- → the EXISTS chain is true → write fires. (Blind substitution would bind nd_inner.color='blue'.)
+create table nd_base (id integer primary key, color text);
+insert into nd_base values (1,'red');
+create table nd_mid (mid integer primary key);
+insert into nd_mid values (1);
+create table nd_inner (iid integer primary key, note text, color text);
+insert into nd_inner values (1,'red','blue');
+with x as (select id, color as note from nd_base),
+     t as (select id, note from x where exists (
+        select 1 from nd_mid where exists (
+           select 1 from nd_inner x where x.note = 'red')))
+     update t set note='z';
+select * from nd_base order by id;
+→ [{"id":1,"color":"z"}]
+
+-- Compound (union) leg re-binds the inner source name — the shadowing re-bind sits in a UNION leg
+-- of a nested EXISTS subquery, exercising the `onLeg` descent (a leg's OWN FROM aliases shadow
+-- WITHIN that leg). `from lother2 x` re-binds `x`, so the leg's `x.note` is that local alias's
+-- column → binds lother2.note='red' → leg returns a row → EXISTS true → write fires. (Blind
+-- substitution rewrote `x.note` → bare base `color`, which then binds lother2.color='blue' inside
+-- the leg → both legs empty → EXISTS false → no write.)
+create table lbase (id integer primary key, color text);
+insert into lbase values (1,'red');
+create table lother (k integer primary key);
+create table lother2 (oid integer primary key, note text, color text);
+insert into lother2 values (1,'red','blue');
+with x as (select id, color as note from lbase),
+     t as (select id, note from x where exists (
+        select 1 from lother
+        union
+        select 1 from lother2 x where x.note = 'red'))
+     update t set note='z';
+select * from lbase order by id;
+→ [{"id":1,"color":"z"}]
+
+-- Forward reference write-through — the target `x` is the FIRST CTE and its body reads a sibling
+-- CTE `fwd` defined LATER whose name also shadows a real table. Per SQL definition-order scoping a
+-- non-recursive CTE is visible only to LATER siblings, so inside `x`'s body the later `fwd` CTE is
+-- out of scope and `from fwd` binds the REAL `fwd` table → write through. `contextForCteTarget`
+-- strips the target + every at-or-after sibling from the re-plan context (prior-sibling prefix),
+-- mirroring `buildCommonTableExpr`. The later `fwd` CTE is never the write target and is unused.
+create table fwd (id integer primary key, color text);
+insert into fwd values (1,'red'),(2,'green');
+with x as (select id, color from fwd), fwd as (select id, color from fwd)
+    update x set color='z' where id=1;
+select * from fwd order by id;
+→ [{"id":1,"color":"z"},{"id":2,"color":"green"}]
+
+-- Forward reference with NO real backing — the body reads a later sibling `later` whose name is
+-- NOT a real table. The later CTE is out of scope (prior-sibling-only visibility) and there is no
+-- real object to fall back to, so resolution is a clean table-not-found, never silently wrong.
+create table fwdr (id integer primary key, color text);
+insert into fwdr values (1,'red');
+with x as (select id, color from later), later as (select * from fwdr)
+    update x set color='z' where id=1;
+-- error: Table 'later' not found
+
+-- v1 boundary (documented) — a USER-clause read of a LATER-defined sibling. The body re-plan and
+-- the user `set` subquery share ONE re-plan context (`contextForCteTarget`), which strips later
+-- siblings, so the `set` subquery's `from ysib` binds the REAL table `ysib` (v=42), NOT the later
+-- CTE `ysib` (which would give 999). Per strict SQL the user clause is main-query scope and SHOULD
+-- see the later CTE; v1 instead resolves a real same-named table (deterministic, never silently
+-- the wrong relation). This pins the v1 behavior — if the faithful split-context fix lands, flip it.
+create table ysib (id integer primary key, v integer);
+insert into ysib values (1,42);
+create table ucbase (id integer primary key, c integer);
+insert into ucbase values (1,0);
+with x as (select id, c from ucbase), ysib as (select id, 999 as v from ucbase)
+    update x set c = (select v from ysib where id=1) where id=1;
+select c from ucbase order by id;
+→ [{"c":42}]
+
+-- Reject parity — a non-updateable INTERMEDIATE rejects with its own body-shape reason
+-- ("not updateable in phase 1"), the SAME diagnostic class a single-level CTE of that shape
+-- raises. Aggregate intermediate:
+create table mlagg (id integer primary key, g integer, v integer);
+insert into mlagg values (1,1,10),(2,1,20);
+with a as (select g, sum(v) as s from mlagg group by g), t as (select * from a)
+    update t set s=0 where g=1;
+-- error: is not updateable in phase 1
+
+-- Distinct intermediate:
+create table mldist (id integer primary key, color text);
+insert into mldist values (1,'red');
+with a as (select distinct color from mldist), t as (select * from a) update t set color='z';
+-- error: is not updateable in phase 1
+
+-- Set-op intermediate:
+create table mlsop (id integer primary key);
+insert into mlsop values (1),(2);
+with a as (select id from mlsop union select id from mlsop), t as (select * from a)
+    delete from t where id=1;
+-- error: is not updateable in phase 1
+
+-- Join intermediate:
+create table mljp (pid integer primary key, label text);
+create table mljc (cid integer primary key, pref integer, note text);
+insert into mljp values (10,'P10');
+insert into mljc values (1,10,'a');
+with a as (select c.cid as cid, c.note as note, p.label as label
+    from mljc c join mljp p on p.pid = c.pref), t as (select * from a)
+    update t set note='B' where cid=1;
+-- error: is not updateable in phase 1
+
+-- v1 boundary — a plain set-op-bodied CTE target reaches the existing set-op reject
+-- (structured, no crash).
+create table so (id integer primary key);
+insert into so values (1),(2);
+with s as (select id from so union select id from so) delete from s where id=1;
+-- error: is not updateable in phase 1
+
+-- ===================================
+-- CTE-name DML target: self-reference in the user predicate (Halloween).
+-- A user-clause self-read of the target CTE name (`with t as (…) update t … where id in
+-- (select id from t)`) resolves the self-read against an EAGER up-front capture of the
+-- whole CTE body, producing a Halloween-safe positive write (split context + eager
+-- capture via `ViewMutationNode.identityCapture`). The body is still planned
+-- target-EXCLUDED (so a same-named base FROM reaches the real table — the load-bearing
+-- shadow case), while the user `where`/`set`/`returning` self-read resolves `t` to the
+-- frozen snapshot. Mirrors the inline-subquery Halloween behavior (isq_hw / isq_hwk).
+-- See docs/vu-operators.md § Common Table Expressions — self-reference.
+-- ===================================
+
+-- Bare self-read — `from t` resolves to the captured snapshot; every captured row
+-- matches, so both rows update (a positive write, NOT the old clean reject).
+create table hw (id integer primary key, color text);
+insert into hw values (1,'red'),(2,'green');
+with t as (select id, color from hw) update t set color='x' where id in (select id from t);
+select * from hw order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"x"}]
+
+-- Key-mutating self-read (Halloween core) — the predicate column (`id`) is itself rewritten
+-- by the SET. The capture is materialized BEFORE the base op, so the frozen {1,2} drives the
+-- predicate and both rows mutate deterministically (1→11, 2→12) — never the feedback bug.
+create table hwk (id integer primary key, color text);
+insert into hwk values (1,'a'),(2,'b');
+with t as (select id, color from hwk) update t set id = id + 10 where id in (select id from t);
+select * from hwk order by id;
+→ [{"id":11,"color":"a"},{"id":12,"color":"b"}]
+
+-- Shadow case × self-read combo — the body FROM, the self-read FROM, and the target all
+-- name `base`. Body planned target-excluded reads the REAL base; capture snapshots real base;
+-- the lowered target is schema-qualified `main.base` → real base; the predicate `from base`
+-- → capture. All three resolve correctly and the write lands on real `base`.
+create table base (id integer primary key, color text);
+insert into base values (1,'red'),(2,'green');
+with base as (select id, color from base) update base set color='x' where id in (select id from base);
+select * from base order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"x"}]
+
+-- Self-read × later-sibling combo — the target `t` is the FIRST CTE; its body reads `hwls`,
+-- which is ALSO a later sibling that shadows the real table. `contextForCteTarget` strips the
+-- target + later sibling, so BOTH the body and the eager capture are planned over the REAL
+-- `hwls`; the user-clause self-read `from t` resolves to the capture. The self-capture path is
+-- untouched by later-sibling stripping (it re-adds only the target name) → Halloween-safe write.
+create table hwls (id integer primary key, color text);
+insert into hwls values (1,'red'),(2,'green');
+with t as (select id, color from hwls), hwls as (select id, color from hwls)
+    update t set color='x' where id in (select id from t);
+select * from hwls order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"x"}]
+
+-- DELETE variant — a self-read with a subquery WHERE (`id<>2`) deletes only the rows whose
+-- id is in the captured-and-filtered set {1,3}; row 2 survives.
+create table hwd (id integer primary key, color text);
+insert into hwd values (1,'red'),(2,'green'),(3,'blue');
+with t as (select id, color from hwd) delete from t where id in (select id from t where id<>2);
+select * from hwd order by id;
+→ [{"id":2,"color":"green"}]
+
+-- RETURNING self-read — `(select count(*) from t)` reads the frozen snapshot (2 rows)
+-- materialized before the base op, so the RETURNING re-projection returns the pre-mutation
+-- count even though the same statement writes a row.
+create table hwret (id integer primary key, color text);
+insert into hwret values (1,'red'),(2,'green');
+with t as (select id, color from hwret) update t set color='r' where id=1 returning (select count(*) from t) as cnt;
+→ [{"cnt":2}]
+select * from hwret order by id;
+→ [{"id":1,"color":"r"},{"id":2,"color":"green"}]
+
+-- View-name-qualified self-read (`select t.id from t`) — `t.id` is the CAPTURE's column
+-- (alias-shadow), NOT a de-correlated `__vm_self`-qualified base term. The discriminating
+-- probe is an aggregate: `sum(t.id)` over the frozen {1,2,3} is 6 (a silent de-correlation
+-- would correlate `t.id` to the single outer row and sum 1+1+1 = 3).
+create table hwq (id integer primary key, color text);
+insert into hwq values (1,'a'),(2,'b'),(3,'c');
+with t as (select id, color from hwq) update t set color = cast((select sum(t.id) from t) as text) where id = 1;
+select * from hwq order by id;
+→ [{"id":1,"color":"6"},{"id":2,"color":"b"},{"id":3,"color":"c"}]
+
+-- The same alias-shadow probe in a RETURNING subquery — `sum(t.id)` over the frozen capture
+-- is 6, not the de-correlated 3.
+create table hwq2 (id integer primary key, color text);
+insert into hwq2 values (1,'a'),(2,'b'),(3,'c');
+with t as (select id, color from hwq2) update t set color='r' where id=1 returning (select sum(t.id) from t) as s;
+→ [{"s":6}]
+
+-- Scalar-subquery self-read in the SET value — row 2 takes row 1's captured color.
+create table hwsc (id integer primary key, color text);
+insert into hwsc values (1,'red'),(2,'green');
+with t as (select id, color from hwsc) update t set color = (select color from t where id = 1) where id = 2;
+select * from hwsc order by id;
+→ [{"id":1,"color":"red"},{"id":2,"color":"red"}]
+
+-- exists-form self-read — `exists (select 1 from t where color='red')` over the capture is
+-- true (a red row exists), so every row updates. The capture + descend hold for the `exists`
+-- operand form, not just `in`.
+create table hwe (id integer primary key, color text);
+insert into hwe values (1,'red'),(2,'green');
+with t as (select id, color from hwe) update t set color='E' where exists (select 1 from t where color='red');
+select * from hwe order by id;
+→ [{"id":1,"color":"E"},{"id":2,"color":"E"}]
+
+-- Mixed self-read + genuine outer correlation in one statement — the WHERE `from t` is the
+-- self-read (→ capture), while the SET value `(select c from oth where oth.k = id)` is a
+-- genuine outer view-column correlation (the bare `id`, not shadowed by `oth`, binds to the
+-- target row). The descend keeps them distinct (shadow vs. not-shadowed).
+create table hwmix (id integer primary key, color text);
+insert into hwmix values (1,'red'),(2,'green');
+create table oth (k integer, c text);
+insert into oth values (1,'M1'),(2,'M2');
+with t as (select id, color from hwmix) update t set color = (select c from oth where oth.k = id) where id in (select id from t);
+select * from hwmix order by id;
+→ [{"id":1,"color":"M1"},{"id":2,"color":"M2"}]
+
+-- Sibling CTE read in the predicate alongside the self-read — `t` is the self-read (capture),
+-- `sv` is a sibling CTE (stays in `cteNodes` in BOTH contexts); only id in capture AND in
+-- `sv` {1} matches, so row 1 updates and row 2 is left.
+create table hwsib (id integer primary key, color text);
+insert into hwsib values (1,'red'),(2,'green');
+create table sibvals (filt integer);
+insert into sibvals values (1);
+with sv as (select filt from sibvals), t as (select id, color from hwsib)
+    update t set color='s' where id in (select id from t) and id in (select filt from sv);
+select * from hwsib order by id;
+→ [{"id":1,"color":"s"},{"id":2,"color":"green"}]
+
+-- Sibling CTE read in the SET value alongside the self-read in the WHERE — `cv` resolves
+-- (sibling), `t` resolves to the capture.
+create table hwss (id integer primary key, color text);
+insert into hwss values (1,'red'),(2,'green');
+create table cvtab (vv text);
+insert into cvtab values ('CV');
+with cv as (select vv from cvtab), t as (select id, color from hwss)
+    update t set color = (select vv from cv) where id in (select id from t);
+select * from hwss order by id;
+→ [{"id":1,"color":"CV"},{"id":2,"color":"CV"}]
+
+-- Composite-PK body self-read — the capture exposes all view columns; a self-read predicate
+-- over `note` (`note in (select note from t where a=1)`) resolves through the composite-PK body.
+create table hwcpk (a integer, b integer, note text, primary key (a,b));
+insert into hwcpk values (1,2,'x'),(3,4,'y');
+with t as (select a, b, note from hwcpk) update t set note='z' where note in (select note from t where a=1);
+select * from hwcpk order by a, b;
+→ [{"a":1,"b":2,"note":"z"},{"a":3,"b":4,"note":"y"}]
+
+-- `t(a,b)` column-rename CTE self-read — the capture honors the rename, so `from t` exposes
+-- the renamed names (`k`, `c`).
+create table hwren (id integer primary key, color text);
+insert into hwren values (1,'red'),(2,'green');
+with t(k,c) as (select id, color from hwren) update t set c='r' where k in (select k from t);
+select * from hwren order by id;
+→ [{"id":1,"color":"r"},{"id":2,"color":"r"}]
+
+-- Multiple self-reads in ONE statement — `from t` appears in BOTH the WHERE and the RETURNING.
+-- Both resolve through the single context-backed capture ref minted under the CTE name; the
+-- shared ref reads the same frozen snapshot from each position. Both rows update; the RETURNING
+-- count reads the pre-mutation snapshot (2). Exercises the shared-instance ref path that the
+-- single-position tests above do not.
+create table hwmr (id integer primary key, color text);
+insert into hwmr values (1,'red'),(2,'green');
+with t as (select id, color from hwmr) update t set color='x' where id in (select id from t) returning (select count(*) from t) as cnt;
+→ [{"cnt":2},{"cnt":2}]
+select * from hwmr order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"x"}]
+
+-- Two self-reads in ONE WHERE — `id in (select id from t where id<2)` ∪ `color in (select color
+-- from t where id>2)`. Both `from t` bind to the same frozen capture; row 1 (id<2) and row 3
+-- (color in {captured blue}) update, row 2 is left. Confirms two same-name refs co-resolve.
+create table hwmr2 (id integer primary key, color text);
+insert into hwmr2 values (1,'red'),(2,'green'),(3,'blue');
+with t as (select id, color from hwmr2)
+    update t set color='y' where id in (select id from t where id<2) or color in (select color from t where id>2);
+select * from hwmr2 order by id;
+→ [{"id":1,"color":"y"},{"id":2,"color":"green"},{"id":3,"color":"y"}]
+
+-- No-self-read CTE-target — a CTE-target UPDATE whose predicate does NOT self-read pays
+-- nothing (no capture built, byte-identical plan); a plain positive write lands.
+create table hwns (id integer primary key, color text);
+insert into hwns values (1,'red'),(2,'green');
+with t as (select id, color from hwns) update t set color='n' where id=1;
+select * from hwns order by id;
+→ [{"id":1,"color":"n"},{"id":2,"color":"green"}]
+
+-- Out of scope — INSERT-source self-read keeps current behavior (the target name is shadowed
+-- out of the INSERT source's scope, so `from t` is table-not-found). Not silently wrong; the
+-- new single-source capture path is INSERT-gated out. (Follow-up: cte-dml-insert-source-self-read.)
+create table hwins (id integer primary key, color text);
+insert into hwins values (1,'red');
+with t as (select id, color from hwins) insert into t (id, color) select id+10, color from t;
+-- error: Table 't' not found
+
+-- Out of scope — join-bodied (multi-source) CTE self-read keeps current behavior: the new
+-- single-source capture path is gated to single-source bodies, so the multi-source descend
+-- still rejects the self-read as unprovable-correlation (no silent-wrong plan).
+create table hwjp (pid integer primary key, label text);
+create table hwjc (cid integer primary key, pref integer, note text, foreign key (pref) references hwjp(pid));
+insert into hwjp values (10,'P10');
+insert into hwjc values (1,10,'a');
+with t as (select c.cid as cid, c.note as note, p.label as label
+    from hwjc c join hwjp p on p.pid = c.pref) update t set note='B' where cid in (select cid from t);
+-- error: cannot be proven correlated
+
+-- ===================================
+-- Review-added interaction probes (cte-name-dml-write-target review pass): the source
+-- sibling-read, composite-PK, and statement-level WITH CONTEXT cases the implement pass
+-- left to the reviewer. All route the CTE body through the ephemeral substrate.
+-- ===================================
+
+-- INSERT into a CTE target whose SELECT source reads a SIBLING CTE: the statement's CTEs
+-- thread into the source build, so `from s` (a sibling) resolves while `t` (the target)
+-- is shadowed out of its own body's scope.
+create table p_src (id integer primary key, color text);
+create table p_dst (id integer primary key, color text);
+insert into p_src values (1,'a'),(2,'b');
+with s as (select id, color from p_src), t as (select id, color from p_dst)
+    insert into t (id, color) select id, color from s;
+select * from p_dst order by id;
+→ [{"id":1,"color":"a"},{"id":2,"color":"b"}]
+
+-- Composite-PK CTE body: the multi-column key identifies the base row through the
+-- ephemeral substrate exactly as for a composite-PK base table / view.
+create table cpk (a integer, b integer, note text, primary key (a,b));
+insert into cpk values (1,2,'x'),(3,4,'y');
+with t as (select a, b, note from cpk) update t set note='z' where a=1 and b=2;
+select * from cpk order by a, b;
+→ [{"a":1,"b":2,"note":"z"},{"a":3,"b":4,"note":"y"}]
+
+-- Statement-level WITH CONTEXT on a CTE-targeted INSERT threads to the lowered base op:
+-- the base column default `now_ms` reads the supplied context value through the substrate.
+create table ectx (id integer primary key, created integer default now_ms) using memory with context (now_ms integer);
+with t as (select id from ectx) insert into t with context now_ms = 999 values (1);
+select * from ectx order by id;
+→ [{"id":1,"created":999}]
+
+-- ===================================
+-- Inline subquery as a DML write target. `update (select …) as v set …` and
+-- `delete from (select …) as v where …` make a parenthesized subquery a real write
+-- target: the subquery body routes through the SAME view-mutation substrate a named
+-- view / CTE target uses (an ephemeral view-like adapter). Per docs/view-updateability.md
+-- a subquery in `from` is structurally an inlined CTE, so a single-source
+-- projection-and-filter body produces a byte-identical base-op plan to the equivalent
+-- named view. The user `where`/`set` reference the body's columns via the mandatory
+-- alias (`v.col`) or the bare form. inline-subquery INSERT is deliberately rejected.
+-- See docs/vu-operators.md § Inline subquery DML target.
+-- ===================================
+
+create table isq_base (id integer primary key, color text);
+insert into isq_base values (1,'red'),(2,'green'),(3,'blue');
+
+-- Round-Trip Law — UPDATE through the inline subquery target lands on the base table.
+-- The `where` filters on the alias-qualified `v.id`; the `set` assigns the bare column.
+update (select id, color from isq_base) as v set color = 'x' where v.id = 1;
+select * from isq_base order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"green"},{"id":3,"color":"blue"}]
+
+-- DELETE through the inline subquery target (with the optional leading FROM).
+delete from (select id, color from isq_base) as v where v.id = 2;
+select * from isq_base order by id;
+→ [{"id":1,"color":"x"},{"id":3,"color":"blue"}]
+
+-- `delete (select …) as v` — no leading FROM — parses the same way (optional-FROM parity).
+delete (select id, color from isq_base) as v where v.id = 3;
+select * from isq_base order by id;
+→ [{"id":1,"color":"x"}]
+
+-- Alias-qualified `v.col` in the WHERE (an expression position): `v.id` binds to the
+-- body's `id` column through the substrate's alias-qualified view-column descend. (SET
+-- targets are bare column names — qualified `set v.col` is not SQL, here or in SQLite —
+-- so the SET assigns the bare `color`.)
+insert into isq_base values (2,'green'),(3,'blue');
+update (select id, color from isq_base) as v set color = 'q' where v.id = 2;
+select * from isq_base order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"q"},{"id":3,"color":"blue"}]
+
+-- `as v(a,b)` column rename list — the renamed names are what `set`/`where` reference;
+-- they map through to the right base column (`c` → base `color`, `k` → base `id`).
+update (select id, color from isq_base) as v(k, c) set c = 'renamed' where k = 3;
+select * from isq_base order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"q"},{"id":3,"color":"renamed"}]
+
+-- Parity: the equivalent named view, from the same starting rows and the same DML
+-- sequence, leaves byte-identical base-table state.
+create table isq_view_base (id integer primary key, color text);
+insert into isq_view_base values (1,'red'),(2,'green'),(3,'blue');
+create view isq_tv as select id, color from isq_view_base;
+update isq_tv set color = 'x' where id = 1;
+delete from isq_tv where id = 2;
+select * from isq_view_base order by id;
+→ [{"id":1,"color":"x"},{"id":3,"color":"blue"}]
+-- And the inline subquery against a fresh copy lands identically.
+create table isq_inline_base (id integer primary key, color text);
+insert into isq_inline_base values (1,'red'),(2,'green'),(3,'blue');
+update (select id, color from isq_inline_base) as v set color = 'x' where v.id = 1;
+delete from (select id, color from isq_inline_base) as v where v.id = 2;
+select * from isq_inline_base order by id;
+→ [{"id":1,"color":"x"},{"id":3,"color":"blue"}]
+
+-- RETURNING through the inline subquery target (the OLD/NEW machinery the base op embeds).
+create table isq_ret (id integer primary key, color text);
+insert into isq_ret values (1,'red');
+update (select id, color from isq_ret) as v set color='ret' where v.id=1 returning id, color;
+→ [{"id":1,"color":"ret"}]
+
+-- RETURNING <q>.* qualifier validation against an inline-subquery target: the only
+-- valid qualifier is the mandatory alias (`resolveSubqueryTarget` sets `view.name =
+-- source.alias`), so `v.*` expands and any other qualifier errors.
+update (select id, color from isq_ret) as v set color='x2' where v.id=1 returning bogus.*;
+-- error: not found in FROM clause for qualified RETURNING *
+
+update (select id, color from isq_ret) as v set color='vret' where v.id=1 returning v.*;
+→ [{"id":1,"color":"vret"}]
+
+-- Composite-PK body: the multi-column key identifies the base row through the ephemeral
+-- substrate exactly as for a composite-PK base table / view.
+create table isq_cpk (a integer, b integer, note text, primary key (a,b));
+insert into isq_cpk values (1,2,'x'),(3,4,'y');
+update (select a, b, note from isq_cpk) as v set note='z' where v.a=1 and v.b=2;
+select * from isq_cpk order by a, b;
+→ [{"a":1,"b":2,"note":"z"},{"a":3,"b":4,"note":"y"}]
+
+-- Join-bodied inline target (key-preserving inner join): composes through the same
+-- multi-source substrate as a join view — "works without special-casing" (L670).
+create table isq_jp (pid integer primary key, label text);
+create table isq_jc (cid integer primary key, pref integer, note text,
+    foreign key (pref) references isq_jp(pid));
+insert into isq_jp values (10,'P10');
+insert into isq_jc values (1,10,'a');
+update (select c.cid as cid, c.note as note, p.label as label
+    from isq_jc c join isq_jp p on p.pid = c.pref) as v set note='B' where v.cid=1;
+select cid, note from isq_jc order by cid;
+→ [{"cid":1,"note":"B"}]
+
+-- Sibling CTE read in the SET value resolves: the statement's CTEs thread into scope, and
+-- an inline subquery has NO own-name to shadow out of its body, so `cv` resolves.
+create table isq_sib_b (id integer primary key, color text);
+insert into isq_sib_b values (1,'red');
+create table isq_sib_vals (vv text);
+insert into isq_sib_vals values ('fromcte');
+with cv as (select vv from isq_sib_vals)
+    update (select id, color from isq_sib_b) as v set color = (select vv from cv) where v.id = 1;
+select * from isq_sib_b order by id;
+→ [{"id":1,"color":"fromcte"}]
+
+-- Halloween / self-reference — the inline body's `from base` and the user predicate's
+-- `from base` both read the REAL table; the substrate's eager-capture discipline holds, so
+-- this is a deterministic positive write (not a reject): every row whose id is in the
+-- captured set {1,2} updates. (Unlike the CTE-name target, whose own name is shadowed out
+-- of its body, so the equivalent CTE self-read rejects — here the predicate names the real
+-- table, which resolves.)
+create table isq_hw (id integer primary key, color text);
+insert into isq_hw values (1,'red'),(2,'green');
+update (select id, color from isq_hw) as v set color='x' where v.id in (select id from isq_hw);
+select * from isq_hw order by id;
+→ [{"id":1,"color":"x"},{"id":2,"color":"x"}]
+
+-- Key-mutating self-reference — the predicate column (`id`) is itself rewritten by the SET.
+-- Eager-capture must hold: the affected set {1,2} is captured from the ORIGINAL table BEFORE
+-- any write, so both rows mutate deterministically (1→11, 2→12) rather than the rewrite
+-- feeding back into the predicate (which would skip or re-match rows — the Halloween bug).
+create table isq_hwk (id integer primary key, color text);
+insert into isq_hwk values (1,'a'),(2,'b');
+update (select id, color from isq_hwk) as v set id = id + 10 where v.id in (select id from isq_hwk);
+select * from isq_hwk order by id;
+→ [{"id":11,"color":"a"},{"id":12,"color":"b"}]
+
+-- Reject — a subquery write target with NO explicit alias errors clearly at parse; the
+-- alias is user-meaningful (the where/set reference it), never a generated default. Both
+-- UPDATE and DELETE forms reject.
+update (select id, color from isq_base) set color='q';
+-- error: requires an alias
+delete from (select id, color from isq_base) where id=1;
+-- error: requires an alias
+
+-- Reject parity — a non-updatable body (aggregate / DISTINCT) reached through the inline
+-- subquery target raises the SAME body-shape diagnostic the equivalent view body raises.
+create table isq_agg (id integer primary key, g integer, v integer);
+insert into isq_agg values (1,1,10),(2,1,20);
+update (select g, sum(v) as s from isq_agg group by g) as v set s=0 where v.g=1;
+-- error: is not updateable in phase 1
+create view isq_vagg as select g, sum(v) as s from isq_agg group by g;
+update isq_vagg set s=0 where g=1;
+-- error: is not updateable in phase 1
+update (select distinct color from isq_base) as v set color='z';
+-- error: is not updateable in phase 1
+
+-- Reject — a DML-bodied inline target (a RETURNING DML body is admitted in a FROM position
+-- but is not a meaningful write target): rejected up front with a structured diagnostic.
+update (insert into isq_base values (9,'q') returning id, color) as v set color='z' where v.id=9;
+-- error: has no recoverable base operation
+
+-- Reject — a VALUES-bodied inline target has no base lineage; it rejects downstream in the
+-- view-shape analysis (not at the up-front DML-body guard) with the same no-base-lineage class.
+update (values (1,'a')) as v(id, color) set color='z' where v.id=1;
+-- error: has no recoverable base operation
+
+-- Reject — inline-subquery INSERT is deliberately NOT admitted in v1; `insert into (` falls
+-- through to the unchanged "Expected table name" parse error (an INSERT target needs a
+-- column-list mapping, not an aliased relation — the CTE-name INSERT covers the use case).
+insert into (select id from isq_base) values (9);
+-- error: Expected table name
+
+-- Inline-subquery target over a CTE — `update (select … from t) as v` where `t` is a CTE now
+-- writes through: the inline body's single-source chain is flattened to the terminal base
+-- table (the inline-subquery dual of the CTE-over-CTE multi-level inlining above).
+create table isq_ml (id integer primary key, color text);
+insert into isq_ml values (1,'red'),(2,'green');
+with t as (select id, color from isq_ml)
+    update (select id, color from t) as v set color='z' where v.id=1;
+select * from isq_ml order by id;
+→ [{"id":1,"color":"z"},{"id":2,"color":"green"}]
+
+-- DELETE inline-subquery over a CTE.
+create table isq_mld (id integer primary key, color text);
+insert into isq_mld values (1,'red'),(2,'green');
+with t as (select id, color from isq_mld)
+    delete from (select id, color from t) as v where v.id=2;
+select * from isq_mld order by id;
+→ [{"id":1,"color":"red"}]
+
+-- Reject parity — an inline body whose CTE chain has a non-updateable (aggregate) intermediate
+-- rejects with that intermediate's body-shape reason, same as the CTE-name target chain.
+create table isq_agg2 (id integer primary key, g integer, v integer);
+insert into isq_agg2 values (1,1,10),(2,1,20);
+with a as (select g, sum(v) as s from isq_agg2 group by g)
+    update (select g, s from a) as v set s=0 where v.g=1;
+-- error: is not updateable in phase 1
+
+-- ===================================
+-- `with defaults (…)` × CTE-name / inline-subquery DML write targets. The omitted-insert
+-- defaults clause lives on the body select (`SelectStmt.defaults`), so it rides for free
+-- onto a derived write target — no engine code beyond the clause-rehome + the write-target
+-- dispatch. Reachability matrix: it is ACTIVE on a CTE-name INSERT target (omitted columns
+-- fill through the ephemeral substrate, exactly as for a named view) and INERT on an inline
+-- subquery target (the only inline writes are UPDATE/DELETE, which never consult defaults;
+-- inline-subquery INSERT is rejected — so the CTE name is the only derived target that fires
+-- defaults). A body-shape reject (aggregate / set-op / SELECT-source-needing-append) fires
+-- regardless of the clause — `with defaults` never rescues a non-updateable body.
+-- See docs/vu-inverses.md § View defaults.
+-- ===================================
+
+-- (1) CTE-name INSERT: an omitted column is filled by the body's `with defaults` through the
+-- ephemeral substrate — the headline omitted-fires case (parity with the view df2_v case).
+create table p1 (id integer primary key, color text, created integer);
+with t as (select id, color from p1 with defaults (created = 111))
+    insert into t (id, color) values (1, 'red');
+select * from p1 order by id;
+→ [{"id":1,"color":"red","created":111}]
+
+-- (2) CTE-name INSERT: a supplied value wins over the default (no contradiction).
+create table p2 (id integer primary key, created integer);
+with t as (select id, created from p2 with defaults (created = 111))
+    insert into t (id, created) values (1, 999);
+select * from p2 order by id;
+→ [{"id":1,"created":999}]
+
+-- (3) CTE-name INSERT: the defaulted column is PROJECTED AWAY by the CTE body (it has no slot
+-- in the body's output) — the default still fills the base column (parity with df2_v / df3_v).
+create table p3 (id integer primary key, created integer);
+with t as (select id from p3 with defaults (created = 222))
+    insert into t (id) values (1);
+select * from p3 order by id;
+→ [{"id":1,"created":222}]
+
+-- (4) Typo in a `with defaults` column name → sited write error. This is the proof the clause
+-- is ACTUALLY consumed through the ephemeral path (not silently dropped): a typo must fail loud.
+create table p4 (id integer primary key, created integer);
+with t as (select id from p4 with defaults (nope = 1))
+    insert into t (id) values (1);
+-- error: not a column
+
+-- (5) Inline-subquery UPDATE carrying `with defaults` on its body → clause INERT. UPDATE never
+-- consults defaults, so the row's untouched `created` keeps its value (5), only `color` changes.
+create table p5 (id integer primary key, color text, created integer);
+insert into p5 values (1,'red',5);
+update (select id, color from p5 with defaults (created = 999)) as v set color='x' where v.id=1;
+select * from p5 order by id;
+→ [{"id":1,"color":"x","created":5}]
+
+-- (6) Multi-level CTE chain: the inner CTE's defaults and the consumer's defaults MERGE through
+-- the flattener (`mergeDefaults`, cte-flatten.ts), CONSUMER WINNING on a column collision —
+-- `a` survives from the inner clause but is overridden to 10 by the consumer; `b` rides from inner.
+create table p6 (id integer primary key, a integer, b integer);
+with inner1 as (select id from p6 with defaults (a = 1, b = 2)),
+     t as (select id from inner1 with defaults (a = 10))
+    insert into t (id) values (1);
+select * from p6 order by id;
+→ [{"id":1,"a":10,"b":2}]
+
+-- (7) Aggregate CTE body carrying defaults → still a body-shape reject. The clause is appended
+-- AFTER the body is proven decomposable, so an unupdatable body rejects with the same diagnostic
+-- it raises without the clause — reject parity, not a defaults bypass.
+create table p7 (id integer primary key, g integer, v integer);
+insert into p7 values (1,1,10);
+with t as (select g, sum(v) as s from p7 group by g with defaults (g = 9))
+    insert into t (g) values (2);
+-- error: is not updateable in phase 1
+
+-- (8) Inline-subquery INSERT is still rejected even with a `with defaults` body — `insert into (`
+-- falls through to the unchanged "Expected table name" parse error (no inline-INSERT path exists).
+create table p8 (id integer primary key, created integer);
+insert into (select id from p8 with defaults (created = 1)) values (1);
+-- error: Expected table name
+
+-- (A) Compound (set-op) CTE body carrying defaults → set-op body-shape reject (clause inert here).
+create table q1 (id integer primary key, created integer);
+insert into q1 values (1,5);
+with t as (select id from q1 union select id from q1 with defaults (created = 9))
+    insert into t (id) values (2);
+-- error: phase 1
+
+-- (B) CTE INSERT with a SELECT source while a default MUST be appended → VALUES-source reject.
+-- The appended-defaults rewrite is VALUES-only (single-source.ts), parity with the view.
+create table q2 (id integer primary key, created integer);
+create table q2src (id integer primary key);
+insert into q2src values (7);
+with t as (select id from q2 with defaults (created = 111))
+    insert into t (id) select id from q2src;
+-- error: VALUES source
+
+-- (C) CTE INSERT, SELECT source, but EVERY column supplied (no default needs appending) → works.
+create table q3 (id integer primary key, created integer);
+create table q3src (id integer primary key, c integer);
+insert into q3src values (7, 70);
+with t as (select id, created from q3 with defaults (created = 111))
+    insert into t (id, created) select id, c from q3src;
+select * from q3 order by id;
+→ [{"id":7,"created":70}]

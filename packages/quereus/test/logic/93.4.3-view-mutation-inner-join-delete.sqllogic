@@ -1,0 +1,347 @@
+-- Delete through an inner-join view that removes rows from more than one side, and how
+-- foreign-key actions between the sides decide the order or reject the statement.
+-- The rest of the view-mutation corpus is in the other 93.4.x files.
+
+-- ===================================
+-- Lenient multi-side DELETE fan-out (the predicate-honest "make this joined row not
+-- exist"). An ambiguous join delete with two residual candidate sides, no provable
+-- FK, and no resolving tag deletes from BOTH sides. The two base deletes read an
+-- up-front captured key set, so the first side's delete cannot empty the join out
+-- from under the second side's identifying subquery. The inner join hides unmatched
+-- base rows on either side, which the fan-out must leave untouched.
+-- See docs/vu-operators.md § Inner Join — Deletes.
+-- ===================================
+
+-- --- (fo-a) unmatched base rows on either side survive the fan-out ---
+create table fo_x (xid integer primary key, v integer, lx text);
+create table fo_y (yid integer primary key, ly text);
+insert into fo_x values (1, 50, 'x1'), (2, 60, 'x2'), (3, 99, 'x3');  -- xid=3 (v=99) joins nothing
+insert into fo_y values (50, 'a'), (60, 'b'), (70, 'c');             -- yid=70 joins nothing
+create view fo_jv as select x.xid as xid, x.lx as lx, y.ly as ly
+    from fo_x x join fo_y y on y.yid = x.v;
+select xid, lx, ly from fo_jv order by xid;
+→ [{"xid":1,"lx":"x1","ly":"a"},{"xid":2,"lx":"x2","ly":"b"}]
+
+-- fan out: deletes fo_x xid=1 AND fo_y yid=50 (the joined row), leaving every other
+-- base row — including the two unmatched rows the inner join hides — in place.
+delete from fo_jv where xid = 1;
+select xid, v from fo_x order by xid;
+→ [{"xid":2,"v":60},{"xid":3,"v":99}]
+select yid, ly from fo_y order by yid;
+→ [{"yid":60,"ly":"b"},{"yid":70,"ly":"c"}]
+select xid, lx, ly from fo_jv order by xid;
+→ [{"xid":2,"lx":"x2","ly":"b"}]
+
+-- --- (fo-b) fan-out + ON DELETE CASCADE: a cascade-removed row is a silent no-op ---
+-- A MUTUAL FK pair (each side references the other) leaves no single provable FK
+-- direction, so the delete fans out. Both edges are ON DELETE CASCADE: deleting the
+-- first side (cas_a) cascades away the matching row on the second side (cas_b) BEFORE
+-- the fan-out's own second base delete runs. Because each base delete is a
+-- predicate-SCAN over the live table (not a key-addressed delete that errors on a
+-- missing key), the already-removed row simply falls out of the scan — a no-op, not a
+-- double-delete error. Seeded with nullable FK columns + back-fill updates so the
+-- mutual FK can be created under enforcement (foreign_keys defaults on).
+create table cas_a (aid integer primary key, bref integer null,
+    foreign key (bref) references cas_b(bid) on delete cascade);
+create table cas_b (bid integer primary key, aref integer null,
+    foreign key (aref) references cas_a(aid) on delete cascade);
+insert into cas_a (aid, bref) values (1, null), (2, null);
+insert into cas_b (bid, aref) values (10, null), (20, null);
+update cas_a set bref = 10 where aid = 1;
+update cas_a set bref = 20 where aid = 2;
+update cas_b set aref = 1 where bid = 10;
+update cas_b set aref = 2 where bid = 20;
+create view cas_jv as select a.aid as aid, b.bid as bid from cas_a a join cas_b b on b.aref = a.aid;
+select aid, bid from cas_jv order by aid;
+→ [{"aid":1,"bid":10},{"aid":2,"bid":20}]
+
+-- delete the (aid=1 ⋈ bid=10) row: side cas_a deletes aid=1 first, whose ON DELETE
+-- CASCADE removes cas_b bid=10; the fan-out's cas_b delete (bid in {10}) then no-ops.
+delete from cas_jv where aid = 1;
+select aid, bref from cas_a order by aid;
+→ [{"aid":2,"bref":20}]
+select bid, aref from cas_b order by bid;
+→ [{"bid":20,"aref":2}]
+select aid, bid from cas_jv order by aid;
+→ [{"aid":2,"bid":20}]
+
+-- --- (fo-c) fan-out + RETURNING: returns the deleted view rows AND deletes both sides ---
+-- The delete RETURNING re-queries the view captured BEFORE the base ops fire (the
+-- pre-delete image), independent of the captured key set the base ops read.
+create table fr_x (xid integer primary key, v integer, lx text);
+create table fr_y (yid integer primary key, ly text);
+insert into fr_x values (1, 5, 'x1'), (2, 6, 'x2');
+insert into fr_y values (5, 'y5'), (6, 'y6');
+create view fr_jv as select x.xid as xid, x.lx as lx, y.ly as ly
+    from fr_x x join fr_y y on y.yid = x.v;
+delete from fr_jv where xid = 1 returning xid, lx, ly;
+→ [{"xid":1,"lx":"x1","ly":"y5"}]
+select xid, lx from fr_x order by xid;
+→ [{"xid":2,"lx":"x2"}]
+select yid, ly from fr_y order by yid;
+→ [{"yid":6,"ly":"y6"}]
+select xid, lx, ly from fr_jv order by xid;
+→ [{"xid":2,"lx":"x2","ly":"y6"}]
+
+-- --- (fo-d) fan-out + body WHERE: the capture honors (user WHERE ∧ body WHERE) ---
+-- A view body WHERE further restricts which joined rows exist. The fan-out's
+-- up-front capture identifies rows by (user WHERE ∧ body WHERE) via the shared
+-- buildMultiSourceKeyCapture, so a delete only removes base rows whose joined row is
+-- actually visible through the view; a row excluded by the body predicate is spared
+-- on BOTH sides even when the user WHERE alone would match it.
+create table bw_x (xid integer primary key, v integer, keep integer);
+create table bw_y (yid integer primary key, ly text);
+insert into bw_x values (1, 5, 1), (2, 6, 0);   -- xid=2 has keep=0 -> hidden by body WHERE
+insert into bw_y values (5, 'y5'), (6, 'y6');
+create view bw_dv as select x.xid as xid, y.ly as ly
+    from bw_x x join bw_y y on y.yid = x.v where x.keep = 1;
+-- xid=2 (keep=0) is not in the view, so deleting where xid in (1,2) only removes the
+-- xid=1 joined row from both sides; xid=2 / yid=6 survive.
+delete from bw_dv where xid in (1, 2);
+select xid, v, keep from bw_x order by xid;
+→ [{"xid":2,"v":6,"keep":0}]
+select yid, ly from bw_y order by yid;
+→ [{"yid":6,"ly":"y6"}]
+
+-- --- (fo-e) a second no-FK two-candidate join still fans out (no tag needed) ---
+-- With two candidate sides and no provable FK, the hardwired-lenient delete fans out
+-- to both — the same maximal-lenient behavior the routing tags used to leave in place.
+create table te_x (xid integer primary key, v integer);
+create table te_y (yid integer primary key, w integer);
+insert into te_x values (1, 5), (2, 7);
+insert into te_y values (5, 50), (7, 70);
+create view te_jv as select x.xid as xid, y.yid as yid from te_x x join te_y y on y.yid = x.v;
+delete from te_jv where xid = 1;
+select xid from te_x order by xid;
+→ [{"xid":2}]
+select yid from te_y order by yid;
+→ [{"yid":7}]
+
+-- --- (fo-f) no-FK ambiguous delete fans out (lenient is now unconditional) ---
+-- The removed `quereus.update.policy='strict'` knob could once reject an ambiguous
+-- multi-side delete; lenient fan-out is now the only behavior, so the same no-FK shape
+-- deletes from BOTH sides rather than rejecting. To forbid a side, do not expose it.
+create table ps_x (xid integer primary key, v integer);
+create table ps_y (yid integer primary key, w integer);
+insert into ps_x values (1, 5);
+insert into ps_y values (5, 50);
+create view ps_jv as select x.xid as xid, y.yid as yid
+    from ps_x x join ps_y y on y.yid = x.v;
+delete from ps_jv where xid = 1;
+-- the joined row is gone from both base tables (lenient fan-out).
+select xid from ps_x order by xid;
+→ []
+select yid from ps_y order by yid;
+→ []
+
+-- ===================================
+-- ON-DELETE-aware fan-out ordering over an ASYMMETRIC mutual FK. The two-side
+-- fan-out is reached only when no single-direction FK is provable — a mutual FK
+-- (each side references the other) is one such case. When the two edges' ON DELETE
+-- actions differ, a fixed [0,1] order is no longer order-independent: the fan-out
+-- now orders the base deletes by ON DELETE action (delete the side whose removal
+-- clears the other's reference first), and rejects at plan time the mutual shapes no
+-- order can satisfy under immediate enforcement + the transitive RESTRICT pre-walk
+-- (runtime/foreign-key-actions.ts). Seeded like (fo-b): nullable FK columns +
+-- back-fill updates so the mutual FK can be established under enforcement.
+-- See docs/vu-operators.md § Inner Join — Deletes.
+-- ===================================
+
+-- --- (fo-g) restrict+cascade mutual FK -> structured diagnostic (the headline) ---
+-- Edge g_a.bref -> g_b ON DELETE CASCADE governs deleting side1 (g_b); edge
+-- g_b.aref -> g_a ON DELETE RESTRICT governs deleting side0 (g_a). So inbound0 =
+-- restrict, inbound1 = cascade. Deleting g_a first trips g_b's RESTRICT; deleting
+-- g_b first cascades into g_a, whose deletion then trips g_b's RESTRICT via the
+-- transitive pre-walk. Neither order is satisfiable, so the plan is rejected up front
+-- with `mutual-fk-restrict-delete` instead of the raw transitive-FK runtime error.
+create table g_a (aid integer primary key, bref integer null,
+    foreign key (bref) references g_b(bid) on delete cascade);
+create table g_b (bid integer primary key, aref integer null,
+    foreign key (aref) references g_a(aid) on delete restrict);
+insert into g_a (aid, bref) values (1, null), (2, null);
+insert into g_b (bid, aref) values (10, null), (20, null);
+update g_a set bref = 10 where aid = 1;
+update g_a set bref = 20 where aid = 2;
+update g_b set aref = 1 where bid = 10;
+update g_b set aref = 2 where bid = 20;
+create view g_jv as select a.aid as aid, b.bid as bid from g_a a join g_b b on b.aref = a.aid;
+select aid, bid from g_jv order by aid;
+→ [{"aid":1,"bid":10},{"aid":2,"bid":20}]
+delete from g_jv where aid = 1;
+-- error: mutual foreign key
+-- the rejected delete is a no-op: both base rows survive.
+select aid, bref from g_a order by aid;
+→ [{"aid":1,"bref":10},{"aid":2,"bref":20}]
+select bid, aref from g_b order by bid;
+→ [{"bid":10,"aref":1},{"bid":20,"aref":2}]
+
+-- --- (fo-h) restrict/restrict mutual FK -> same diagnostic ---
+-- Both edges ON DELETE RESTRICT (inbound0 = inbound1 = restrict): deleting either
+-- side trips the other's RESTRICT directly. Unsatisfiable in any order; rejected.
+create table h_a (aid integer primary key, bref integer null,
+    foreign key (bref) references h_b(bid) on delete restrict);
+create table h_b (bid integer primary key, aref integer null,
+    foreign key (aref) references h_a(aid) on delete restrict);
+insert into h_a (aid, bref) values (1, null), (2, null);
+insert into h_b (bid, aref) values (10, null), (20, null);
+update h_a set bref = 10 where aid = 1;
+update h_a set bref = 20 where aid = 2;
+update h_b set aref = 1 where bid = 10;
+update h_b set aref = 2 where bid = 20;
+create view h_jv as select a.aid as aid, b.bid as bid from h_a a join h_b b on b.aref = a.aid;
+delete from h_jv where aid = 1;
+-- error: mutual foreign key
+-- both base rows survive the rejected delete.
+select aid, bref from h_a order by aid;
+→ [{"aid":1,"bref":10},{"aid":2,"bref":20}]
+select bid, aref from h_b order by bid;
+→ [{"bid":10,"aref":1},{"bid":20,"aref":2}]
+
+-- --- (fo-i) restrict+setNull mutual FK -> SUCCESS via reordering (the rescued case) ---
+-- This is the ONLY asymmetric mutual shape a side ordering can satisfy. Edge
+-- i_a.bref -> i_b ON DELETE SET NULL governs deleting side1 (i_b); edge i_b.aref ->
+-- i_a ON DELETE RESTRICT governs deleting side0 (i_a). So inbound0 = restrict,
+-- inbound1 = setNull. The as-is [0,1] order would delete i_a first and trip i_b's
+-- RESTRICT (a latent runtime error before this change); the ON-DELETE-aware order
+-- deletes i_b FIRST — its SET NULL clears i_a.bref, removing no row but no RESTRICT —
+-- then deletes i_a cleanly (no i_b row references it any longer). Both base rows for
+-- the joined identity end up gone.
+create table i_a (aid integer primary key, bref integer null,
+    foreign key (bref) references i_b(bid) on delete set null);
+create table i_b (bid integer primary key, aref integer null,
+    foreign key (aref) references i_a(aid) on delete restrict);
+insert into i_a (aid, bref) values (1, null), (2, null);
+insert into i_b (bid, aref) values (10, null), (20, null);
+update i_a set bref = 10 where aid = 1;
+update i_a set bref = 20 where aid = 2;
+update i_b set aref = 1 where bid = 10;
+update i_b set aref = 2 where bid = 20;
+create view i_jv as select a.aid as aid, b.bid as bid from i_a a join i_b b on b.aref = a.aid;
+select aid, bid from i_jv order by aid;
+→ [{"aid":1,"bid":10},{"aid":2,"bid":20}]
+-- reordered fan-out: i_b bid=10 deleted first (SET NULL clears i_a aid=1's bref),
+-- then i_a aid=1 deleted cleanly. The aid=2 / bid=20 joined identity is untouched.
+delete from i_jv where aid = 1;
+select aid, bref from i_a order by aid;
+→ [{"aid":2,"bref":20}]
+select bid, aref from i_b order by bid;
+→ [{"bid":20,"aref":2}]
+select aid, bid from i_jv order by aid;
+→ [{"aid":2,"bid":20}]
+
+-- --- (fo-j) setNull+restrict mutual FK -> SUCCESS via the MIRRORED [0,1] order ---
+-- The mirror of (fo-i): the SET NULL edge governs deleting side0 (not side1), so the
+-- rescuing order is [0,1] rather than [1,0]. Edge j_a.bref -> j_b ON DELETE RESTRICT
+-- governs deleting side1 (j_b); edge j_b.aref -> j_a ON DELETE SET NULL governs
+-- deleting side0 (j_a). So inbound0 = setNull, inbound1 = restrict — `deletableFirst`
+-- takes its SET NULL clause (not its cascade clause, which (fo-b) already pins), so the
+-- fan-out keeps [0,1]: delete j_a FIRST (its SET NULL clears j_b's aref, tripping no
+-- RESTRICT), then j_b cleanly (no j_a row references it any longer). This pins the
+-- order-selection symmetry — the SET NULL-first rescue works in BOTH directions.
+create table j_a (aid integer primary key, bref integer null,
+    foreign key (bref) references j_b(bid) on delete restrict);
+create table j_b (bid integer primary key, aref integer null,
+    foreign key (aref) references j_a(aid) on delete set null);
+insert into j_a (aid, bref) values (1, null), (2, null);
+insert into j_b (bid, aref) values (10, null), (20, null);
+update j_a set bref = 10 where aid = 1;
+update j_a set bref = 20 where aid = 2;
+update j_b set aref = 1 where bid = 10;
+update j_b set aref = 2 where bid = 20;
+create view j_jv as select a.aid as aid, b.bid as bid from j_a a join j_b b on b.aref = a.aid;
+select aid, bid from j_jv order by aid;
+→ [{"aid":1,"bid":10},{"aid":2,"bid":20}]
+-- reordered fan-out keeps [0,1]: j_a aid=1 deleted first (SET NULL clears j_b bid=10's
+-- aref), then j_b bid=10 deleted cleanly. The aid=2 / bid=20 identity is untouched.
+delete from j_jv where aid = 1;
+select aid, bref from j_a order by aid;
+→ [{"aid":2,"bref":20}]
+select bid, aref from j_b order by bid;
+→ [{"bid":20,"aref":2}]
+select aid, bid from j_jv order by aid;
+→ [{"aid":2,"bid":20}]
+
+-- --- (fo-k) restrict/restrict mutual FK, join on a NON-FK column -> SUCCESS ---
+-- The plan-time `mutual-fk-restrict-delete` reject is gated on the join provably
+-- correlating a mutual FK edge (the joined rows necessarily cross-reference). Here the
+-- join is on a non-FK column (a.lbl = b.lbl) — it correlates NEITHER edge — and the FK
+-- columns (bref/aref) are left NULL, so the joined rows do not in fact cross-reference.
+-- The schema-only `orderDeleteFanout` still returns undefined (both edges RESTRICT), but
+-- the reject no longer fires; the planner falls back to the fixed [0,1] fan-out and
+-- defers to the runtime RESTRICT pre-check, which (FK columns NULL ⇒ MATCH SIMPLE: no
+-- referencing row) finds nothing and lets the delete succeed. This is the over-rejection
+-- repro from the ticket. See docs/vu-operators.md § Inner Join — Deletes.
+create table k_a (aid integer primary key, lbl text, bref integer null,
+    foreign key (bref) references k_b(bid) on delete restrict);
+create table k_b (bid integer primary key, lbl text, aref integer null,
+    foreign key (aref) references k_a(aid) on delete restrict);
+insert into k_a (aid, lbl, bref) values (1, 'x', null), (2, 'y', null);
+insert into k_b (bid, lbl, aref) values (10, 'x', null), (20, 'z', null);
+create view k_jv as select a.aid as aid, b.bid as bid from k_a a join k_b b on a.lbl = b.lbl;
+select aid, bid from k_jv order by aid;
+→ [{"aid":1,"bid":10}]
+-- fans out [0,1]; both base deletes succeed (FK columns NULL — runtime RESTRICT pre-check
+-- finds no referencing row), removing both base rows of the joined identity (aid=1/bid=10).
+delete from k_jv where aid = 1;
+select aid from k_a order by aid;
+→ [{"aid":2}]
+select bid from k_b order by bid;
+→ [{"bid":20}]
+
+-- --- (fo-l) same non-FK join, but FK columns back-filled -> RAW FK-constraint error ---
+-- The accepted residual tradeoff of (fo-k)'s relaxation: when the join correlates neither
+-- edge, the actionable plan-time `mutual-fk-restrict-delete` diagnostic is no longer
+-- raised — so when the joined rows *do* cross-reference in data (FK columns back-filled
+-- here), the deferred [0,1] fan-out's per-base-op parent-side FK check raises the raw
+-- FK-constraint error instead. A non-correlated join trades the actionable plan-time
+-- diagnostic for the raw FK error when the data happens to reference.
+-- See docs/vu-operators.md § Inner Join — Deletes.
+create table l_a (aid integer primary key, lbl text, bref integer null,
+    foreign key (bref) references l_b(bid) on delete restrict);
+create table l_b (bid integer primary key, lbl text, aref integer null,
+    foreign key (aref) references l_a(aid) on delete restrict);
+insert into l_a (aid, lbl, bref) values (1, 'x', null), (2, 'y', null);
+insert into l_b (bid, lbl, aref) values (10, 'x', null), (20, 'z', null);
+-- back-fill so the joined identity (aid=1/bid=10) cross-references in data
+update l_a set bref = 10 where aid = 1;
+update l_b set aref = 1 where bid = 10;
+create view l_jv as select a.aid as aid, b.bid as bid from l_a a join l_b b on a.lbl = b.lbl;
+select aid, bid from l_jv order by aid;
+→ [{"aid":1,"bid":10}]
+-- deferred [0,1] fan-out: deleting l_a aid=1 first trips l_b's reference to aid=1 (l_b
+-- bid=10 has aref=1) at the per-base-op parent-side FK check.
+delete from l_jv where aid = 1;
+-- error: violates RESTRICT from 'l_b'
+-- the rejected delete is a no-op: both base rows survive.
+select aid, bref from l_a order by aid;
+→ [{"aid":1,"bref":10},{"aid":2,"bref":null}]
+select bid, aref from l_b order by bid;
+→ [{"bid":10,"aref":1},{"bid":20,"aref":null}]
+
+-- --- (fo-m) correlation expressed in the body WHERE (not the ON) -> REJECT ---
+-- The correlation gate folds the view body's own WHERE conjuncts into the cross-side
+-- equality set, not just the ON condition. Here the join's ON is on a non-FK column
+-- (a.lbl = b.lbl, correlating neither edge), but the body WHERE `b.aref = a.aid`
+-- correlates edge B (m_b.aref -> m_a.aid). So `joinCorrelatesMutualFk` still proves a
+-- mutual FK edge correlated and the plan-time `mutual-fk-restrict-delete` reject fires
+-- — the actionable diagnostic, not the deferred raw FK error. This pins the WHERE-fold
+-- branch of the gate. See docs/vu-operators.md § Inner Join — Deletes.
+create table m_a (aid integer primary key, lbl text, bref integer null,
+    foreign key (bref) references m_b(bid) on delete restrict);
+create table m_b (bid integer primary key, lbl text, aref integer null,
+    foreign key (aref) references m_a(aid) on delete restrict);
+insert into m_a (aid, lbl, bref) values (1, 'x', null), (2, 'y', null);
+insert into m_b (bid, lbl, aref) values (10, 'x', null), (20, 'z', null);
+-- back-fill after both rows exist (avoids the circular insert-time FK chicken-and-egg)
+update m_a set bref = 10 where aid = 1;
+update m_b set aref = 1 where bid = 10;
+create view m_jv as select a.aid as aid, b.bid as bid from m_a a join m_b b on a.lbl = b.lbl where b.aref = a.aid;
+select aid, bid from m_jv order by aid;
+→ [{"aid":1,"bid":10}]
+delete from m_jv where aid = 1;
+-- error: mutual foreign key
+-- both base rows survive the rejected delete.
+select aid, bref from m_a order by aid;
+→ [{"aid":1,"bref":10},{"aid":2,"bref":null}]
+select bid, aref from m_b order by bid;
+→ [{"bid":10,"aref":1},{"bid":20,"aref":null}]

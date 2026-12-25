@@ -1,7 +1,7 @@
 description: Let an insert through a view that joins several tables use a `returning` clause, reporting exactly the view rows the insert actually wrote — the same contract a plain table insert has.
 prereq: returning-mutation-effect
 architecture: docs/view-updateability.md#returning-clauses
-files: packages/quereus/src/planner/building/view-mutation-builder.ts, packages/quereus/src/planner/mutation/multi-source.ts, packages/quereus/src/planner/nodes/view-mutation-node.ts, packages/quereus/src/runtime/emit/view-mutation.ts, packages/quereus/test/logic/93.4-view-mutation.sqllogic, docs/view-updateability.md, docs/vu-operators.md
+files: packages/quereus/src/planner/building/view-mutation-builder.ts, packages/quereus/src/planner/mutation/multi-source.ts, packages/quereus/src/planner/nodes/view-mutation-node.ts, packages/quereus/src/runtime/emit/view-mutation.ts, packages/quereus/test/logic/93.4.6-view-mutation-returning.sqllogic, packages/quereus/test/logic/93.4.4-view-mutation-insert.sqllogic, docs/view-updateability.md, docs/vu-operators.md
 ----
 ## Context
 

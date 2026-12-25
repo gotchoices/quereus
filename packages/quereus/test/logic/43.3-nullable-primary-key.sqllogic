@@ -498,8 +498,8 @@ drop table t_txn;
 --     correlates every base op back to them — NULL-safely per nullable key column, with
 --     an explicit match marker deciding the outer-join matched/null-extended partition
 --     (never "captured key is all NULL", which a real partner keyed NULL satisfies too).
---     The full corpus lives in 93.4-view-mutation.sqllogic (§ NULL key columns through a
---     writable join view); this section pins the shapes from the nullable-key side.
+--     The full corpus lives in 93.4.7.1-view-mutation-null-keys.sqllogic; this section pins the
+--     shapes from the nullable-key side.
 -- ===================================
 pragma foreign_keys = false;
 

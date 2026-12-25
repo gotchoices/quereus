@@ -1,0 +1,539 @@
+-- How view columns resolve inside subqueries of a statement that writes through a view.
+-- The rest of the view-mutation corpus is in the other 93.4.x files.
+
+-- ===================================
+-- View-column references nested inside subquery / exists / in-subquery operands
+-- of a user predicate (or assigned value) are descended into and rewritten to
+-- their base-term lineage — scope-aware, so a subquery-local same-named column is
+-- left alone and an unresolvable source is rejected, not silently mis-bound.
+-- See docs/vu-operators.md § Selection.
+-- ===================================
+
+-- --- (a) the repro: a correlated view-column ref inside EXISTS, over a base table
+--         that ALSO has a same-named base column (silent-mis-bind hazard) ---
+-- The view renames base `lbl` to the view column `note`; base table `sq_c` also
+-- has a literal `note` column. `note` inside EXISTS is the VIEW column (= base
+-- `lbl`); it must substitute to `lbl`, not re-bind to base `sq_c.note`.
+create table sq_c (cid integer primary key, note text, lbl text);
+create table sq_other (k text);
+insert into sq_c values (1, 'BASE_NOTE_1', 'LBL_1'), (2, 'BASE_NOTE_2', 'LBL_2');
+insert into sq_other values ('LBL_1');
+create view sq_jv as select cid as cid, lbl as note from sq_c;
+
+update sq_jv set note = 'CHANGED' where exists (select 1 from sq_other o where o.k = note);
+-- cid=1 (lbl LBL_1, present in sq_other) matches -> its `lbl` becomes CHANGED; the
+-- silent no-op (predicate re-bound to base `note`, absent from sq_other) is gone.
+select cid, note, lbl from sq_c order by cid;
+→ [{"cid":1,"note":"BASE_NOTE_1","lbl":"CHANGED"},{"cid":2,"note":"BASE_NOTE_2","lbl":"LBL_2"}]
+-- the write is visible through the view (view col `note` = base `lbl`).
+select * from sq_jv order by cid;
+→ [{"cid":1,"note":"CHANGED"},{"cid":2,"note":"LBL_2"}]
+
+-- --- (b) a correlated view-column ref inside an in (select ... where ...) ---
+-- `category` is the view column (= base `grp`); referenced unqualified inside the
+-- IN-subquery (whose source has no same-named column) it correlates to the outer
+-- view row and must substitute to `grp`.
+create table sq_in_t (id integer primary key, grp text, mark text);
+create table sq_in_map (g text, allowed_id integer);
+insert into sq_in_t values (1, 'G1', 'x'), (2, 'G2', 'y'), (3, 'G1', 'z');
+insert into sq_in_map values ('G1', 1), ('G1', 3);
+create view sq_in_v as select id as id, grp as category, mark as mark from sq_in_t;
+
+update sq_in_v set mark = 'M' where id in (select allowed_id from sq_in_map where g = category);
+select id, grp, mark from sq_in_t order by id;
+→ [{"id":1,"grp":"G1","mark":"M"},{"id":2,"grp":"G2","mark":"y"},{"id":3,"grp":"G1","mark":"M"}]
+
+-- --- (c) a subquery-local same-named column must NOT be substituted ---
+-- The view renames base `lbl` to view column `note`; the subquery source
+-- `sq_sh_src` has its OWN `note` column. `note` inside `in (select note from
+-- sq_sh_src)` is sq_sh_src.note (subquery-local) — it must stay local. The
+-- top-level left `note` is the view column and substitutes to base `lbl`.
+create table sq_sh_t (tid integer primary key, lbl text, payload text);
+create table sq_sh_src (note text);
+insert into sq_sh_t values (1, 'L1', 'p1'), (2, 'L2', 'p2');
+insert into sq_sh_src values ('L1');
+create view sq_sh_v as select tid as tid, lbl as note, payload as payload from sq_sh_t;
+
+update sq_sh_v set payload = 'P' where note in (select note from sq_sh_src);
+-- lbl in ('L1') -> only tid=1; if the inner `note` had been wrongly substituted to
+-- `lbl`, the subquery `select lbl from sq_sh_src` would not even resolve.
+select tid, lbl, payload from sq_sh_t order by tid;
+→ [{"tid":1,"lbl":"L1","payload":"P"},{"tid":2,"lbl":"L2","payload":"p2"}]
+
+-- --- (d) a subquery referencing NO view column still works unchanged ---
+create table sq_none_t (id integer primary key, val text);
+create table sq_none_ok (flag integer);
+insert into sq_none_t values (1, 'a'), (2, 'b');
+insert into sq_none_ok values (1);
+create view sq_none_v as select id as id, val as val from sq_none_t;
+
+update sq_none_v set val = 'Z' where exists (select 1 from sq_none_ok where flag = 1);
+select id, val from sq_none_t order by id;
+→ [{"id":1,"val":"Z"},{"id":2,"val":"Z"}]
+
+-- --- (e1) multi-source join view: a view-col ref nested in a subquery in the user
+--          WHERE is routed to the correct (alias-qualified) base term ---
+-- `label` is owned by the parent side (p.label); referenced inside EXISTS it
+-- substitutes to `p.label`, correlating to the join body of the identifying
+-- subquery. The update routes to the child side (note is owned by sq_jc).
+create table sq_jp (pid integer primary key, label text);
+create table sq_jc (cid integer primary key, pref integer, note text,
+    foreign key (pref) references sq_jp(pid));
+create table sq_allow (lab text);
+insert into sq_jp values (10, 'P10'), (20, 'P20');
+insert into sq_jc values (1, 10, 'a'), (2, 20, 'b'), (3, 10, 'c');
+insert into sq_allow values ('P10');
+create view sq_jv2 as select c.cid as cid, c.note as note, p.label as label
+    from sq_jc c join sq_jp p on p.pid = c.pref;
+
+update sq_jv2 set note = 'HIT' where exists (select 1 from sq_allow where lab = label);
+select cid, note from sq_jc order by cid;
+→ [{"cid":1,"note":"HIT"},{"cid":2,"note":"b"},{"cid":3,"note":"HIT"}]
+
+-- --- (e2) multi-source: a view-col ref nested in a subquery in a SET value ---
+-- The SET value is a correlated scalar subquery keyed on the OWNING-side view
+-- column `note` (= c.note); the descent substitutes it to `c.note` and the
+-- owning-side qualifier is stripped through the subquery so it correlates to the
+-- target row of the lowered child UPDATE.
+create table sq_e2_jp (pid integer primary key, label text);
+create table sq_e2_jc (cid integer primary key, pref integer, note text,
+    foreign key (pref) references sq_e2_jp(pid));
+create table sq_e2_lookup (k text, v text);
+insert into sq_e2_jp values (10, 'P10');
+insert into sq_e2_jc values (1, 10, 'a'), (2, 10, 'b');
+insert into sq_e2_lookup values ('a', 'AA'), ('b', 'BB');
+create view sq_e2_v as select c.cid as cid, c.note as note, p.label as label
+    from sq_e2_jc c join sq_e2_jp p on p.pid = c.pref;
+
+update sq_e2_v set note = (select v from sq_e2_lookup where k = note) where cid = 1;
+select cid, note from sq_e2_jc order by cid;
+→ [{"cid":1,"note":"AA"},{"cid":2,"note":"b"}]
+
+-- --- (f) conservative reject: a `select *` subquery source can't be resolved, so
+--         a nested unqualified view-column ref can't be proven correlated ---
+create table sq_f_t (id integer primary key, lbl text);
+create table sq_f_aux (x text);
+insert into sq_f_t values (1, 'L1');
+insert into sq_f_aux values ('L1');
+create view sq_f_v as select id as id, lbl as tag from sq_f_t;
+
+update sq_f_v set tag = 'X' where exists (select 1 from (select * from sq_f_aux) as s where s.x = tag);
+-- error: cannot write through
+
+-- a table-valued-function subquery source is unresolvable the same way -> reject.
+update sq_f_v set tag = 'X' where exists (select 1 from table_info('sq_f_t') as ti where ti.name = tag);
+-- error: cannot write through
+
+-- --- (g) the substituted base term itself collides with a subquery-local source ---
+-- The view renames base `lbl` to view column `note`; the EXISTS subquery FROM
+-- (p1_aux) ALSO has an `lbl` column. `note` is the view column = base `p1_t.lbl`,
+-- correlated to the outer row. An UNQUALIFIED substituted base term (`lbl`) inside
+-- the subquery would re-bind to p1_aux.lbl (innermost scope) — making the predicate
+-- the uncorrelated p1_aux.k = p1_aux.lbl, true for the ('Q','Q') row, so EVERY outer
+-- row would pass (a silent wrong write). Single-source descent qualifies the term to
+-- p1_t.lbl, so the predicate is the correlated p1_aux.k = p1_t.lbl -> only row 1.
+create table p1_t (id integer primary key, lbl text);
+create table p1_aux (k text, lbl text);
+insert into p1_t values (1, 'A'), (2, 'B');
+insert into p1_aux values ('A', 'X'), ('Q', 'Q');
+create view p1_v as select id as id, lbl as note from p1_t;
+
+update p1_v set note = 'CHANGED' where exists (select 1 from p1_aux where k = note);
+select id, lbl from p1_t order by id;
+→ [{"id":1,"lbl":"CHANGED"},{"id":2,"lbl":"B"}]
+
+-- --- (h) `where lbl = note`: the literal base name AND the substituted term collide ---
+-- The literal `lbl` binds the subquery-local p2_aux.lbl (it is not a view column,
+-- so it is never substituted); `note` is the view column = base p2_t.lbl. Without
+-- qualification both collapse to p2_aux.lbl, making the predicate the always-true
+-- p2_aux.lbl = p2_aux.lbl. The substituted term is qualified to p2_t.lbl, so the
+-- predicate is the correlated p2_aux.lbl = p2_t.lbl -> only the matching row 1.
+create table p2_t (id integer primary key, lbl text);
+create table p2_aux (k text, lbl text);
+insert into p2_t values (1, 'A'), (2, 'B');
+insert into p2_aux values ('A', 'A'), ('Q', 'Q');
+create view p2_v as select id as id, lbl as note from p2_t;
+
+update p2_v set note = 'CHANGED' where exists (select 1 from p2_aux where lbl = note);
+select id, lbl from p2_t order by id;
+→ [{"id":1,"lbl":"CHANGED"},{"id":2,"lbl":"B"}]
+
+-- --- (i) negative control on the BASE name: a bare base-name ref to a genuine
+--          subquery-local source must STAY local (analogous to (c), on `lbl`) ---
+-- The view renames base `lbl` to `note`; the EXISTS subquery source nc_src has its
+-- OWN `lbl` column plus an `ok` flag. The bare `lbl` inside the subquery is
+-- nc_src.lbl (never a view column, so never substituted/qualified); `note` is the
+-- view column, qualified to the correlated nc_t.lbl. The predicate selects the
+-- nc_src row whose lbl matches the outer row and tests its `ok`. If the fix wrongly
+-- qualified the local `lbl` to nc_t.lbl, the predicate would degrade to the
+-- always-true nc_t.lbl = nc_t.lbl and ok = 1 -> both rows would write.
+create table nc_t (id integer primary key, lbl text);
+create table nc_src (lbl text, ok integer);
+insert into nc_t values (1, 'L1'), (2, 'L2');
+insert into nc_src values ('L1', 1), ('L2', 0);
+create view nc_v as select id as id, lbl as note from nc_t;
+
+update nc_v set note = 'CHANGED' where exists (select 1 from nc_src where lbl = note and ok = 1);
+select id, lbl from nc_t order by id;
+→ [{"id":1,"lbl":"CHANGED"},{"id":2,"lbl":"L2"}]
+
+-- --- (j) DELETE descent: same collision as (g) on the delete path ---
+-- The delete rewrite threads the same base-table qualifier into the subquery
+-- descent. The view renames base `lbl` to `note`; the EXISTS subquery FROM
+-- (d1_aux) ALSO has an `lbl`. Without qualification the substituted base term
+-- would re-bind to d1_aux.lbl, making the predicate the uncorrelated
+-- d1_aux.k = d1_aux.lbl (true for ('Q','Q')) -> every outer row would delete (a
+-- silent wrong delete). Qualified to d1_t.lbl, only the matching row 1 deletes.
+create table d1_t (id integer primary key, lbl text);
+create table d1_aux (k text, lbl text);
+insert into d1_t values (1, 'A'), (2, 'B');
+insert into d1_aux values ('A', 'X'), ('Q', 'Q');
+create view d1_v as select id as id, lbl as note from d1_t;
+
+delete from d1_v where exists (select 1 from d1_aux where k = note);
+select id, lbl from d1_t order by id;
+→ [{"id":2,"lbl":"B"}]
+
+-- --- (k) computed lineage whose base term is itself a correlated subquery, the
+--          DEEP collision: the substituted term must be qualified INSIDE its own
+--          nested subquery, not just at its top level ---
+-- The view column `note` is a correlated scalar subquery (select x from cv_oth
+-- where fk = id); its correlation `id` is cv_base.id. Referenced inside the user
+-- EXISTS subquery `select 1 from cv_src where tag = note` — and cv_src ALSO has an
+-- `id` column — a SHALLOW qualifier left the lineage's own inner `id` unqualified,
+-- so it re-bound to cv_src.id (=99); cv_oth has no fk=99, so `note` evaluated NULL
+-- and the EXISTS was false for EVERY outer row (a silent no-op). The deep
+-- scope-aware qualifier rewrites the term to (select x from cv_oth where fk =
+-- cv_base.id), correlating to the outer target row regardless of the user FROM.
+create table cv_base (id integer primary key, lbl text);
+create table cv_oth (fk integer, x text);
+create table cv_src (id integer, tag text);
+insert into cv_base values (1, 'A'), (2, 'B');
+insert into cv_oth values (1, 'AA'), (2, 'BB');
+insert into cv_src values (99, 'AA');
+create view cv_v as select id as id, lbl as lbl,
+    (select x from cv_oth where fk = id) as note from cv_base;
+
+update cv_v set lbl = 'CHANGED' where exists (select 1 from cv_src where tag = note);
+-- cv_base.id=1 -> note 'AA', present in cv_src -> row 1 writes; id=2 -> 'BB', absent -> kept.
+select id, lbl from cv_base order by id;
+→ [{"id":1,"lbl":"CHANGED"},{"id":2,"lbl":"B"}]
+
+-- --- (l) negative control — no over-qualify ---
+-- Same computed-lineage view, but the user subquery FROM (cv_ok) has NO `id`, so
+-- it does NOT shadow the lineage's correlation column. The lineage's genuinely-
+-- local `fk` / `x` (owned by cv_oth, shadowed inside the lineage subquery, and not
+-- base columns of cv_base) must stay local — if the deep qualifier wrongly
+-- qualified them to cv_base.fk / cv_base.x the subquery would error (cv_base has no
+-- such columns) or mis-evaluate. cv_ok holds only the row-1 match.
+create table cv_ok (tag text);
+insert into cv_ok values ('AA');
+
+update cv_v set lbl = 'OK' where exists (select 1 from cv_ok where tag = note);
+select id, lbl from cv_base order by id;
+→ [{"id":1,"lbl":"OK"},{"id":2,"lbl":"B"}]
+
+-- --- (m) DELETE variant — the delete path threads the same deep qualifier ---
+-- The (k) repro shape on the delete path, confirming rewriteViewDelete threads the
+-- correlation qualifier through its subquery descent too. Only row 1 deletes.
+create table cd_base (id integer primary key, lbl text);
+create table cd_oth (fk integer, x text);
+create table cd_src (id integer, tag text);
+insert into cd_base values (1, 'A'), (2, 'B');
+insert into cd_oth values (1, 'AA'), (2, 'BB');
+insert into cd_src values (99, 'AA');
+create view cd_v as select id as id, lbl as lbl,
+    (select x from cd_oth where fk = id) as note from cd_base;
+
+delete from cd_v where exists (select 1 from cd_src where tag = note);
+select id, lbl from cd_base order by id;
+→ [{"id":2,"lbl":"B"}]
+
+-- --- (n) lineage-subquery taint reject — unresolvable FROM *inside* the computed
+--          lineage term itself (distinct from blocks (e)/(f), which taint the USER
+--          subquery). The deep correlation-qualifier descends into the lineage
+--          subquery and must prove which names its own FROM introduces in order to
+--          know whether the bare `id` correlates out to the base row. The nested
+--          `(select * from cn_oth)` source makes those names unresolvable, so the
+--          qualifier rejects loudly rather than guess and risk a silent wrong write.
+create table cn_base (id integer primary key, lbl text);
+create table cn_oth (fk integer, x text);
+create table cn_src (id integer, tag text);
+insert into cn_base values (1, 'A');
+create view cn_v as select id as id, lbl as lbl,
+    (select x from (select * from cn_oth) as s where s.fk = id) as note from cn_base;
+
+update cn_v set lbl = 'X' where exists (select 1 from cn_src where tag = note);
+-- error: not statically resolvable
+
+-- --- (o) the deep qualifier's SHADOW logic, isolated from its base-column gate ---
+-- Blocks (k)/(l)/(m) only ever exercise the base-column GATE: the lineage subquery's
+-- local columns (cv_oth.fk / .x) are excluded from qualification simply because they
+-- are not columns of the base table. The `shadowed`-set accumulation inside
+-- the base-qualify scope-transform descent (makeBaseQualifyScope) is only the *deciding* factor when a lineage-local
+-- column name ALSO collides with a base column name — then the base-column gate alone
+-- would wrongly qualify it, and only the shadow set keeps it local. Here so_oth has
+-- its own `id` (colliding with so_base.id). The lineage `(select x from so_oth where
+-- link = k and id = 1)` filters so_oth by its OWN id (=1) and correlates on `k`. The
+-- shadow set must keep `id` bound to so_oth.id (local literal filter) while qualifying
+-- only `k` to so_base.k. If `id` were (wrongly) qualified to so_base.id, the local
+-- `id = 1` filter would vanish (becoming the per-row-constant so_base.id = 1) and the
+-- subquery would select so_oth's first link-matching row ('Q') instead of 'P' — so the
+-- EXISTS against so_src(tag='P') would no longer match row 1. Asserts row 1 writes.
+create table so_base (id integer primary key, k integer, lbl text);
+create table so_oth (id integer, link integer, x text);
+create table so_src (id integer, tag text);
+insert into so_base values (1, 10, 'A'), (2, 20, 'B');
+insert into so_oth values (3, 10, 'Q'), (1, 10, 'P');
+insert into so_src values (99, 'P');
+create view so_v as select id as id, k as k, lbl as lbl,
+    (select x from so_oth where link = k and id = 1) as note from so_base;
+
+update so_v set lbl = 'HIT' where exists (select 1 from so_src where tag = note);
+-- base row1 (k=10): so_oth where link=10 and so_oth.id=1 -> 'P', matches so_src -> writes.
+-- base row2 (k=20): no link=20 row -> note NULL -> kept.
+select id, lbl from so_base order by id;
+→ [{"id":1,"lbl":"HIT"},{"id":2,"lbl":"B"}]
+
+-- --- (p) same-base-table self-reference: the user subquery FROM names the view's OWN
+--          base table — the corner the synthesised target alias closes ---
+-- The view renames base `lbl` to view column `note`; the EXISTS subquery FROM is the
+-- SAME base table (sr_t). `note` substitutes to base `lbl` and is correlation-qualified.
+-- A bare-base-table-name qualifier (sr_t.lbl) would bind the INNER sr_t (innermost
+-- scope) -> the predicate degrades to the uncorrelated sr_t.k = sr_t.lbl, true for the
+-- ('A','A') row, so EVERY outer row would pass (a silent wrong write). The synthesised
+-- alias on the lowered target (__vm_self.lbl) binds the OUTER row -> the predicate is
+-- the correlated sr_t.k = <outer>.lbl -> only outer row 1 (lbl 'A', matched by k='A').
+create table sr_t (id integer primary key, k text, lbl text);
+insert into sr_t values (1, 'A', 'A'), (2, 'Z', 'B');
+create view sr_v as select id as id, lbl as note from sr_t;
+
+update sr_v set note = 'CHANGED' where exists (select 1 from sr_t where sr_t.k = note);
+select id, lbl from sr_t order by id;
+→ [{"id":1,"lbl":"CHANGED"},{"id":2,"lbl":"B"}]
+
+-- --- (q) DELETE variant — the delete path threads the same synthesised alias ---
+create table dr_t (id integer primary key, k text, lbl text);
+insert into dr_t values (1, 'A', 'A'), (2, 'Z', 'B');
+create view dr_v as select id as id, lbl as note from dr_t;
+
+delete from dr_v where exists (select 1 from dr_t where dr_t.k = note);
+select id, lbl from dr_t order by id;
+→ [{"id":2,"lbl":"B"}]
+
+-- --- (r) RETURNING-subquery same-base-table correlation: SELF_ALIAS is threaded into
+--          rewriteViewReturning, so a correlated subquery INSIDE a RETURNING clause binds
+--          the outer target row the same way a WHERE subquery does. We mutate a NON-
+--          correlation column (g) so the correlation column (note=lbl) is stable across
+--          the write — the asserted count is unambiguous. The view renames base `lbl` to
+--          `note`; the RETURNING subquery FROM is the SAME base table (rt_t). A bare-base-
+--          table qualifier would de-correlate to `rt_t.k = rt_t.lbl` (matches only the one
+--          ('A','A') row -> count 1); the synthesised alias binds the OUTER row's lbl 'A'
+--          -> the correlated `rt_t.k = 'A'` matches BOTH rows -> count 2.
+create table rt_t (id integer primary key, k text, grp text, lbl text);
+insert into rt_t values (1, 'A', 'G', 'A'), (2, 'A', 'G', 'B');
+create view rt_v as select id as id, grp as g, lbl as note from rt_t;
+
+update rt_v set g = 'X' where id = 1 returning (select count(*) from rt_t where rt_t.k = note) as c;
+→ [{"c":2}]
+
+-- --- (s) `in (select ... where <correlation>)` descent form (the (p)/(q) blocks use
+--          `exists`). The correlated `note` lives inside the IN-subquery's WHERE and FROMs
+--          the SAME base table (ir_t). Correlated: for outer lbl 'A' the subquery yields
+--          {'A'} so `'A' in (...)` holds (row 1 changes); for outer lbl 'B' it yields {} so
+--          the row is untouched. De-correlated (`ir_t.k = ir_t.lbl`) would yield {'A'} for
+--          EVERY outer row -> both rows would change (a silent wrong write).
+create table ir_t (id integer primary key, k text, lbl text);
+insert into ir_t values (1, 'A', 'A'), (2, 'Z', 'B');
+create view ir_v as select id as id, lbl as note from ir_t;
+
+update ir_v set note = 'CHANGED' where 'A' in (select ir_t.k from ir_t where ir_t.k = note);
+select id, lbl from ir_t order by id;
+→ [{"id":1,"lbl":"CHANGED"},{"id":2,"lbl":"B"}]
+
+-- --- (t) a definition fragment's OWN subquery correlates by the BASE TABLE NAME ---
+-- Blocks (k)-(s) all correlate the lineage subquery *unqualified* (`where fk = id`).
+-- Here the view body spells the correlation with the base table's name
+-- (`qt_l.id = qt_t.id`). The lowered UPDATE targets the base table under the
+-- synthesised correlation name (__vm_self), so a verbatim `qt_t.` qualifier inside
+-- the copied fragment resolves against nothing and the statement errored with
+-- "gt.id isn't a column". normalizeBaseRefs now re-points such a nested qualifier at
+-- the lowered correlation name (top-level qualifiers still strip to bare).
+create table qt_t (id integer primary key, x integer);
+create table qt_l (id integer primary key, lbl text);
+insert into qt_t values (1, 10), (2, 20);
+insert into qt_l values (1, 'one'), (2, 'two');
+create view qt_v as select id as id, x as x,
+    (select lbl from qt_l where qt_l.id = qt_t.id) as lbl from qt_t;
+
+select id, x, lbl from qt_v order by id;
+→ [{"id":1,"x":10,"lbl":"one"},{"id":2,"x":20,"lbl":"two"}]
+
+update qt_v set x = 77 where lbl = 'one';
+select id, x from qt_t order by id;
+→ [{"id":1,"x":77},{"id":2,"x":20}]
+
+-- --- (u) DELETE variant of (t) — the delete lowering threads the same name ---
+create table qd_t (id integer primary key, x integer);
+create table qd_l (id integer primary key, lbl text);
+insert into qd_t values (1, 10), (2, 20);
+insert into qd_l values (1, 'one'), (2, 'two');
+create view qd_v as select id as id, x as x,
+    (select lbl from qd_l where qd_l.id = qd_t.id) as lbl from qd_t;
+
+delete from qd_v where lbl = 'one';
+select id, x from qd_t order by id;
+→ [{"id":2,"x":20}]
+
+-- --- (v) the body ALIASES its source and correlates by the alias ---
+-- Same shape as (t) but the correlation is spelled `a.id` against `from qa_t a`.
+-- The alias is in the same base-qualifier set as the table name, so it re-points
+-- identically; before the fix this failed with "a.id isn't a column".
+create table qa_t (id integer primary key, x integer);
+create table qa_l (id integer primary key, lbl text);
+insert into qa_t values (1, 10), (2, 20);
+insert into qa_l values (1, 'one'), (2, 'two');
+create view qa_v as select a.id as id, a.x as x,
+    (select lbl from qa_l where qa_l.id = a.id) as lbl from qa_t a;
+
+update qa_v set x = 88 where lbl = 'two';
+select id, x from qa_t order by id;
+→ [{"id":1,"x":10},{"id":2,"x":88}]
+
+-- --- (w) COLLISION negative control — why the nested qualifier is re-pointed and
+--          not simply stripped like a top-level one ---
+-- The lineage subquery's own FROM (qk_l) carries a column named `k`, the same name
+-- as the correlated base column. Stripping `qk_t.k` to a bare `k` would re-bind it
+-- to qk_l.k by innermost-scope rules, degrading the correlation to the tautology
+-- `qk_l.k = qk_l.k`. qk_l holds exactly ONE row, so that degenerate subquery still
+-- returns a single value ('one') for EVERY outer row instead of erroring: `lbl =
+-- 'one'` would write BOTH rows — a silent wrong write. (Verified: with the nested
+-- rewrite reduced to a strip, this block writes {"id":2,"x":9}.) Re-pointing to the
+-- lowered correlation name keeps the correlation, so only the k=10 row is written.
+create table qk_t (id integer primary key, k integer, x integer);
+create table qk_l (k integer primary key, lbl text);
+insert into qk_t values (1, 10, 100), (2, 20, 200);
+insert into qk_l values (10, 'one');
+create view qk_v as select id as id, x as x,
+    (select lbl from qk_l where qk_l.k = qk_t.k) as lbl from qk_t;
+
+update qk_v set x = 9 where lbl = 'one';
+select id, x from qk_t order by id;
+→ [{"id":1,"x":9},{"id":2,"x":200}]
+
+-- --- (x) SHADOW negative control — a qualifier the fragment's OWN subquery FROM
+--          binds stays local ---
+-- The lineage subquery FROMs the view's own base table (qs_t), so `qs_t.` inside it
+-- names the INNER source by innermost-scope rules and must NOT be re-pointed. The
+-- pin column is therefore the same constant ('B', the id=2 row's lbl) for every
+-- outer row, and `pin = 'B'` writes all three rows. Had the qualifier been
+-- re-pointed, `__vm_self.id = 2` would filter per outer row instead: row 2 would see
+-- an unfiltered scan (first lbl 'A') and rows 1/3 an empty one (NULL), so nothing
+-- would match.
+create table qs_t (id integer primary key, x integer, lbl text);
+insert into qs_t values (1, 10, 'A'), (2, 20, 'B'), (3, 30, 'C');
+create view qs_v as select id as id, x as x,
+    (select qs_t.lbl from qs_t where qs_t.id = 2) as pin from qs_t;
+
+update qs_v set x = 55 where pin = 'B';
+select id, x from qs_t order by id;
+→ [{"id":1,"x":55},{"id":2,"x":55},{"id":3,"x":55}]
+
+-- --- (y) the base-qualified correlation lives in the VIEW'S OWN WHERE ---
+-- The body's selection predicate is copied into the lowered statement the same way a
+-- computed column's lineage is, so it hits the identical rewrite. Row 3 is outside
+-- the view (500 < 100 is false) and must not be touched. A naive strip would collapse
+-- `qw_lim.id = qw_t.id` to the tautology `qw_lim.id = qw_lim.id`, pinning lim to
+-- qw_lim's first row (10) for every base row — row 2 (50 < 10) would then be wrongly
+-- excluded.
+create table qw_t (id integer primary key, x integer);
+create table qw_lim (id integer primary key, lim integer);
+insert into qw_t values (1, 5), (2, 50), (3, 500);
+insert into qw_lim values (1, 10), (2, 100), (3, 100);
+create view qw_v as select id as id, x as x from qw_t
+    where x < (select lim from qw_lim where qw_lim.id = qw_t.id);
+
+select id, x from qw_v order by id;
+→ [{"id":1,"x":5},{"id":2,"x":50}]
+
+update qw_v set x = 9;
+select id, x from qw_t order by id;
+→ [{"id":1,"x":9},{"id":2,"x":9},{"id":3,"x":500}]
+
+-- --- (z) RETURNING re-projects the computed column through the same rewrite ---
+-- The RETURNING clause re-evaluates the lineage against the post-mutation row, so
+-- its nested base-qualified correlation must resolve too. Correlated, row 2 returns
+-- its own label 'two'; a de-correlated fragment would return qr_l's first row ('one').
+create table qr_t (id integer primary key, x integer);
+create table qr_l (id integer primary key, lbl text);
+insert into qr_t values (1, 10), (2, 20);
+insert into qr_l values (1, 'one'), (2, 'two');
+create view qr_v as select id as id, x as x,
+    (select lbl from qr_l where qr_l.id = qr_t.id) as lbl from qr_t;
+
+update qr_v set x = 33 where id = 2 returning id, x, lbl;
+→ [{"id":2,"x":33,"lbl":"two"}]
+
+-- --- (aa) INSERT … RETURNING through an ALIAS-qualified lineage correlation ---
+-- INSERT lowers onto the BARE base-table name (its base statement has no target-row
+-- scan for a subquery to correlate to), so it keeps the default correlation name
+-- rather than __vm_self. For a body that aliases its source (`from qi_t a … a.id`)
+-- the nested qualifier is therefore re-pointed `a.` → `qi_t.`, which is what makes
+-- it resolvable at all — verbatim `a.` bound to nothing. RETURNING re-projects the
+-- computed column, so this is the INSERT-side dual of (z).
+create table qi_t (id integer primary key, x integer);
+create table qi_l (id integer primary key, lbl text);
+insert into qi_l values (1, 'one'), (2, 'two');
+create view qi_v as select a.id as id, a.x as x,
+    (select lbl from qi_l where qi_l.id = a.id) as lbl from qi_t a;
+
+insert into qi_v (id, x) values (2, 20) returning id, x, lbl;
+→ [{"id":2,"x":20,"lbl":"two"}]
+
+select id, x, lbl from qi_v order by id;
+→ [{"id":2,"x":20,"lbl":"two"}]
+
+-- --- (ab) the correlation sits TWO subquery levels down ---
+-- The nested rewrite recurses, so a qualifier inside a subquery of the lineage
+-- subquery is re-pointed the same way. De-correlated at either level, `qn_m` would
+-- pin to its first row (mid 100) for every base row and `lbl = 'two'` would match
+-- nothing — the update would be a no-op.
+create table qn_t (id integer primary key, x integer);
+create table qn_m (id integer primary key, mid integer);
+create table qn_l (mid integer primary key, lbl text);
+insert into qn_t values (1, 10), (2, 20);
+insert into qn_m values (1, 100), (2, 200);
+insert into qn_l values (100, 'one'), (200, 'two');
+create view qn_v as select id as id, x as x,
+    (select lbl from qn_l where qn_l.mid = (select mid from qn_m where qn_m.id = qn_t.id)) as lbl
+    from qn_t;
+
+select id, lbl from qn_v order by id;
+→ [{"id":1,"lbl":"one"},{"id":2,"lbl":"two"}]
+
+update qn_v set x = 44 where lbl = 'two';
+select id, x from qn_t order by id;
+→ [{"id":1,"x":10},{"id":2,"x":44}]
+
+-- --- (ac) COMPOUND legs inside a lineage subquery scope independently ---
+-- A union leg is a SIBLING of its neighbour, not nested inside it: it sees the
+-- ENCLOSING alias-shadow set, not the other leg's FROM. Leg 1 FROMs the view's own
+-- base table, so its `qc_t.` refs are local (and its `id = 99` filter makes it
+-- return nothing); leg 2 FROMs qc_l, so its `qc_t.id` is an outer correlation and
+-- must be re-pointed. Had leg 2 inherited leg 1's alias set, `qc_t.id` would have
+-- been left local and the statement would fail to resolve it.
+create table qc_t (id integer primary key, x integer, lbl2 text);
+create table qc_l (id integer primary key, lbl text);
+insert into qc_t values (1, 10, 'never'), (2, 20, 'never');
+insert into qc_l values (2, 'two');
+create view qc_v as select id as id, x as x,
+    (select qc_t.lbl2 from qc_t where qc_t.id = 99
+     union all
+     select lbl from qc_l where qc_l.id = qc_t.id) as lbl from qc_t;
+
+select id, lbl from qc_v order by id;
+→ [{"id":1,"lbl":null},{"id":2,"lbl":"two"}]
+
+update qc_v set x = 77 where lbl = 'two';
+select id, x from qc_t order by id;
+→ [{"id":1,"x":10},{"id":2,"x":77}]

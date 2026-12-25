@@ -161,7 +161,7 @@ select vin from user_tag.Car order by id;
 -- ===================================
 -- 7. Base-table DML statement tags (`insert/update/delete … with tags (…)`)
 --    validate at the `dml-stmt` site at builder entry — the same hard error
---    the view-mediated path raises (93.4-view-mutation.sqllogic covers that
+--    the view-mediated path raises (93.4.4-view-mutation-insert.sqllogic covers that
 --    path). No reserved key is currently legal at the DML-statement site, so
 --    every `quereus.*` key there is rejected: unknown key →
 --    unknown-reserved-tag; known-but-mis-sited key → tag-not-allowed-here.

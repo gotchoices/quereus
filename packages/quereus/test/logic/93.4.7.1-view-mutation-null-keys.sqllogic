@@ -1,0 +1,319 @@
+-- Writes through join views whose key columns hold NULL.
+-- The rest of the view-mutation corpus is in the other 93.4.x files.
+
+-- ===================================
+-- NULL key columns through a writable join view (bug-multi-source-view-write-
+-- misreads-null-keys). A primary key column may be nullable and NULL is an
+-- ordinary, self-equal key value (docs/schema.md § Primary-key nullability), so
+-- the `__vmupd_keys` capture correlates NULL-safely per nullable key column and
+-- carries an explicit per-non-preserved-side MATCH MARKER (`m<side>`) instead of
+-- reading "captured key is all NULL" as "no join partner". Each arm asserts the
+-- post-write BASE state — before the fix every arm "succeeded" while silently
+-- doing nothing, duplicating a row, or returning no rows.
+-- ===================================
+pragma foreign_keys = false;
+
+-- --- inner join: a NULL-keyed side is addressable (update / returning / delete) ---
+create table nk_ip (pp integer null primary key, jk integer null, pv integer null);
+create table nk_ic (cc integer primary key, pr integer null, cv integer null);
+create view nk_iv as select c.cc as cc, c.cv as cv, p.pv as pv
+    from nk_ic c join nk_ip p on p.jk = c.pr;
+insert into nk_ip values (null, 7, 10);
+insert into nk_ic values (1, 7, 100);
+
+select cc, cv, pv from nk_iv;
+→ [{"cc":1,"cv":100,"pv":10}]
+
+-- Update of the NULL-keyed parent's column lands (was: silent no-op).
+update nk_iv set pv = 42 where cc = 1;
+select pp, jk, pv from nk_ip;
+→ [{"pp":null,"jk":7,"pv":42}]
+
+-- UPDATE … RETURNING of the child: the re-query's identity EXISTS spans ALL
+-- sides, so the parent's NULL captured key must still correlate (was: []).
+update nk_iv set cv = 55 where cc = 1 returning cc, cv, pv;
+→ [{"cc":1,"cv":55,"pv":42}]
+select cv from nk_ic;
+→ [{"cv":55}]
+
+-- DELETE … RETURNING projects the pre-mutation OLD image.
+delete from nk_iv where cc = 1 returning cc, cv, pv;
+→ [{"cc":1,"cv":55,"pv":42}]
+
+-- The inner-join delete fans out to BOTH sides; the NULL-keyed parent row must
+-- go too (was: child deleted, parent silently skipped — a half-fired delete).
+select count(*) as n from nk_ic;
+→ [{"n":0}]
+select count(*) as n from nk_ip;
+→ [{"n":0}]
+
+-- --- inner join, composite key with NULL in only SOME members ---
+create table nk_cp (a integer null, b integer null, jk integer null, pv integer null, primary key (a, b));
+create table nk_cc (cc integer primary key, pr integer null, cv integer null);
+create view nk_cv as select c.cc as cc, c.cv as cv, p.pv as pv
+    from nk_cc c join nk_cp p on p.jk = c.pr;
+insert into nk_cp values (1, null, 7, 10);
+insert into nk_cc values (1, 7, 100);
+
+-- (1, NULL) is neither fully non-null nor all-NULL: the per-column NULL-safe
+-- equality must hold on both members at once (was: silent no-op).
+update nk_cv set pv = 42 where cc = 1;
+select a, b, pv from nk_cp;
+→ [{"a":1,"b":null,"pv":42}]
+
+update nk_cv set cv = 9 where cc = 1 returning cc, cv, pv;
+→ [{"cc":1,"cv":9,"pv":42}]
+
+delete from nk_cv where cc = 1;
+select count(*) as n from nk_cp;
+→ [{"n":0}]
+
+-- --- left join: a MATCHED partner keyed NULL is updated in place, not re-minted ---
+-- The DEFAULT on the parent key lets the (mistaken) materialization branch mint a
+-- key, which is exactly how the pre-fix bug surfaced as a duplicated partner.
+create table nk_lp (pp integer null primary key
+                      default (coalesce((select max(pp) from nk_lp), 0) + 1),
+                    jk integer null, pv integer null);
+create table nk_lc (cc integer primary key, pr integer null, cv integer null);
+create view nk_lv as select c.cc as cc, c.cv as cv, p.pv as pv
+    from nk_lc c left join nk_lp p on p.jk = c.pr;
+insert into nk_lp (pp, jk, pv) values (null, 7, 10);
+insert into nk_lc values (1, 7, 100);
+
+-- The row is MATCHED (real partner, key NULL) — not null-extended.
+select cc, cv, pv from nk_lv;
+→ [{"cc":1,"cv":100,"pv":10}]
+
+-- Non-preserved-side update: the capture's match marker routes this to the
+-- matched UPDATE; the NULL-keyed partner updates in place (was: a second parent
+-- row minted via the DEFAULT, and the view fanned out to two rows for cc=1).
+update nk_lv set pv = 99 where cc = 1;
+select pp, jk, pv from nk_lp;
+→ [{"pp":null,"jk":7,"pv":99}]
+select cc, cv, pv from nk_lv;
+→ [{"cc":1,"cv":100,"pv":99}]
+
+-- Same shape with RETURNING: the re-query's matched branch finds the NULL-keyed
+-- partner NULL-safely.
+update nk_lv set pv = 77 where cc = 1 returning cc, cv, pv;
+→ [{"cc":1,"cv":100,"pv":77}]
+select count(*) as n from nk_lp;
+→ [{"n":1}]
+
+-- Genuine null-extension keeps working (the regression the match marker is most
+-- exposed to): a row with truly NO partner materializes one — because its marker
+-- says so, not because its captured key happened to be NULL.
+insert into nk_lc values (2, 8, 200);
+update nk_lv set pv = 55 where cc = 2;
+select jk, pv from nk_lp order by jk;
+→ [{"jk":7,"pv":77},{"jk":8,"pv":55}]
+select cc, cv, pv from nk_lv order by cc;
+→ [{"cc":1,"cv":100,"pv":77},{"cc":2,"cv":200,"pv":55}]
+
+-- Left-join delete routes to the preserved (child) side; the NULL-keyed parent
+-- survives by design.
+delete from nk_lv where cc = 1;
+select cc from nk_lv order by cc;
+→ [{"cc":2}]
+select jk, pv from nk_lp order by jk;
+→ [{"jk":7,"pv":77},{"jk":8,"pv":55}]
+
+-- --- left join, composite non-preserved PK with a NULL member (matched branch) ---
+create table nk_lcp (a integer null, b integer null, jk integer null, pv integer null, primary key (a, b));
+create table nk_lcc (cc integer primary key, pr integer null, cv integer null);
+create view nk_lcv as select c.cc as cc, c.cv as cv, p.pv as pv
+    from nk_lcc c left join nk_lcp p on p.jk = c.pr;
+insert into nk_lcp values (1, null, 7, 10);
+insert into nk_lcc values (1, 7, 100);
+
+update nk_lcv set pv = 42 where cc = 1;
+select a, b, pv from nk_lcp;
+→ [{"a":1,"b":null,"pv":42}]
+-- …and exactly one partner row (no mistaken materialization).
+select count(*) as n from nk_lcp;
+→ [{"n":1}]
+
+update nk_lcv set pv = 43 where cc = 1 returning cc, cv, pv;
+→ [{"cc":1,"cv":100,"pv":43}]
+
+delete from nk_lcv where cc = 1;
+select count(*) as n from nk_lcc;
+→ [{"n":0}]
+select count(*) as n from nk_lcp;
+→ [{"n":1}]
+
+-- --- existence-flip DELETE over a NULL-keyed matched partner ---
+-- `set hasP = false` deletes the MATCHED partition; the captured-key EXISTS must
+-- reach the partner keyed NULL (NULL-safe + marker), was: silent no-op.
+create table nk_ep (pp integer null primary key, jk integer null, pv integer null);
+create table nk_ec (cc integer primary key, pr integer null, cv integer null);
+create view nk_ev as select c.cc as cc, c.cv as cv, p.pv as pv, hasP
+    from nk_ec c left join nk_ep p on p.jk = c.pr exists right as hasP;
+insert into nk_ep values (null, 7, 10);
+insert into nk_ec values (1, 7, 100);
+
+select cc, hasP from nk_ev;
+→ [{"cc":1,"hasP":true}]
+
+update nk_ev set hasP = false where cc = 1;
+select count(*) as n from nk_ep;
+→ [{"n":0}]
+select cc, cv, pv, hasP from nk_ev;
+→ [{"cc":1,"cv":100,"pv":null,"hasP":false}]
+
+-- --- cross-source SET whose OWNING side is the NULL-keyed one ---
+-- `set pv = cv` reads a PARTNER column, so the value rides the capture under a `srcN`
+-- alias and the parent's UPDATE reads it back correlated by its OWN key (`capturedValueSubquery`,
+-- a different correlation site from the identifying EXISTS above). With a plain `=` the
+-- NULL-keyed parent read back NULL and the write silently blanked the column.
+create table nk_xp (pp integer null primary key, jk integer null, pv integer null);
+create table nk_xc (cc integer primary key, pr integer null unique, cv integer null);
+create view nk_xv as select c.cc as cc, c.cv as cv, p.pv as pv
+    from nk_xc c join nk_xp p on p.jk = c.pr;
+insert into nk_xp values (null, 7, 10);
+insert into nk_xc values (1, 7, 100);
+
+update nk_xv set pv = cv where cc = 1;
+select pp, pv from nk_xp;
+→ [{"pp":null,"pv":100}]
+
+-- --- RIGHT join mirror: the non-preserved side is the LEFT child ---
+-- The match marker's `side` is the null-extended child, so RIGHT must mint it on the
+-- left; the substrate keys off `JoinSide.preserved`, not source order.
+create table nk_rp (pp integer null primary key
+                      default (coalesce((select max(pp) from nk_rp), 0) + 1),
+                    jk integer null, pv integer null);
+create table nk_rc (cc integer primary key, pr integer null, cv integer null);
+create view nk_rv as select c.cc as cc, c.cv as cv, p.pv as pv
+    from nk_rp p right join nk_rc c on p.jk = c.pr;
+insert into nk_rp (pp, jk, pv) values (null, 7, 10);
+insert into nk_rc values (1, 7, 100);
+insert into nk_rc values (2, 8, 200);
+
+select cc, cv, pv from nk_rv order by cc;
+→ [{"cc":1,"cv":100,"pv":10},{"cc":2,"cv":200,"pv":null}]
+
+-- cc=1 is MATCHED (partner keyed NULL) → update in place; cc=2 has no partner → materialize.
+update nk_rv set pv = 99 where cc = 1;
+select pp, jk, pv from nk_rp;
+→ [{"pp":null,"jk":7,"pv":99}]
+update nk_rv set pv = 55 where cc = 2;
+select jk, pv from nk_rp order by jk;
+→ [{"jk":7,"pv":99},{"jk":8,"pv":55}]
+
+update nk_rv set pv = 77 where cc = 1 returning cc, cv, pv;
+→ [{"cc":1,"cv":100,"pv":77}]
+
+-- --- two non-preserved sides in ONE capture, markers disagreeing ---
+-- A 3-way left-join chain captures two markers. `a` has a real partner keyed NULL
+-- (marker true → matched UPDATE); `b` has none (marker false → materialize). Reading
+-- "captured key is all NULL" would have routed BOTH to materialize.
+create table nk3c (c integer primary key, pr integer null, cv integer null);
+create table nk3p1 (pp integer null primary key, jk integer null, pv integer null);
+create table nk3p2 (qq integer null primary key
+                      default (coalesce((select max(qq) from nk3p2), 0) + 1),
+                    jk integer null, qv integer null);
+create view nk3v as select x.c as c, x.cv as cv, a.pv as pv, b.qv as qv
+    from nk3c x left join nk3p1 a on a.jk = x.pr
+                left join nk3p2 b on b.jk = x.pr;
+insert into nk3p1 values (null, 7, 10);
+insert into nk3c values (1, 7, 100);
+
+select c, pv, qv from nk3v;
+→ [{"c":1,"pv":10,"qv":null}]
+
+update nk3v set pv = 11, qv = 22 where c = 1;
+select pp, pv from nk3p1;
+→ [{"pp":null,"pv":11}]
+select count(*) as n from nk3p1;
+→ [{"n":1}]
+select jk, qv from nk3p2;
+→ [{"jk":7,"qv":22}]
+
+-- --- a marker that is itself NULL (null-extended by an ENCLOSING outer join) ---
+-- `(x left join b) right join a`: the RIGHT join null-extends its LEFT child, which is
+-- where b's marker lives, so a row with no `x` partner captures b's marker as NULL.
+-- Every marker reader spells "not true" (`is null or not …`), so NULL reads as "no partner".
+create table ex_x (xx integer primary key, pr integer null, xv integer null);
+create table ex_b (bb integer null primary key, jk integer null, bv integer null);
+create table ex_a (aa integer primary key, ar integer null, av integer null);
+create view exv as select a.aa as aa, a.av as av, x.xv as xv, b.bv as bv
+    from ex_x x left join ex_b b on b.jk = x.pr
+                right join ex_a a on a.ar = x.xx;
+insert into ex_b values (null, 7, 10);
+insert into ex_x values (1, 7, 100);
+insert into ex_a values (1, 1, 1000);
+insert into ex_a values (2, 99, 2000);
+
+select aa, xv, bv from exv order by aa;
+→ [{"aa":1,"xv":100,"bv":10},{"aa":2,"xv":null,"bv":null}]
+
+-- The preserved-side update's RETURNING re-query reads b's marker per row: NULL for
+-- aa=2 (whole left child null-extended), true for aa=1 (partner keyed NULL).
+update exv set av = 5 where aa = 2 returning aa, av, xv, bv;
+→ [{"aa":2,"av":5,"xv":null,"bv":null}]
+update exv set av = 6 where aa = 1 returning aa, av, xv, bv;
+→ [{"aa":1,"av":6,"xv":100,"bv":10}]
+
+-- --- a WITH body that reads the view's row ---
+-- A CTE body nested in a subquery correlates to the enclosing row like any other
+-- sub-select, so the lowering must rewrite references inside it too.
+
+-- In the view's own filter: `wq_b.x` inside the CTE body is re-pointed at the lowered
+-- target row (it named nothing in the lowered UPDATE before, failing "column not found").
+create table wq_u (id integer primary key);
+insert into wq_u values (1);
+create table wq_b (id integer primary key, x integer);
+insert into wq_b values (1, 5), (2, -5);
+create view wqv as select id, x from wq_b
+    where (with c as (select wq_b.x as y from wq_u) select max(y) from c) > 0;
+select id, x from wqv;
+→ [{"id":1,"x":5}]
+update wqv set x = 100;
+select id, x from wq_b order by id;
+→ [{"id":1,"x":100},{"id":2,"x":-5}]
+
+-- In the UPDATE's own WHERE: the renamed view column `x` (base `y`) inside the CTE body
+-- is replaced by its base term, not left to bind the base table's own `x` (which wrote
+-- row 1 instead of row 2).
+create table wr_u (id integer primary key);
+insert into wr_u values (1);
+create table wr_b (id integer primary key, x integer, y integer);
+insert into wr_b values (1, 5, -1), (2, -5, 1);
+create view wrv as select id, y as x from wr_b;
+select id from wrv where exists (with c as (select x as q from wr_u) select 1 from c where q > 0);
+→ [{"id":2}]
+update wrv set x = 100 where exists (with c as (select x as q from wr_u) select 1 from c where q > 0);
+select id, x, y from wr_b order by id;
+→ [{"id":1,"x":5,"y":-1},{"id":2,"x":-5,"y":100}]
+
+-- A CTE body reading an earlier sibling (or itself, recursively) resolves that sibling's
+-- columns from the `with` clause, so a same-named column there stays local (`id` below
+-- is the CTE's, not the view's) — and a name the sibling lacks still reaches the view
+-- row (`x` in `c3`, renamed base `y`), rather than either being rejected as unprovable.
+create table wc_o (id integer primary key);
+insert into wc_o values (1), (2);
+create table wc_b (id integer primary key, x integer, y integer);
+insert into wc_b values (1, 5, -1), (2, -5, 1), (3, 7, 2);
+create view wcv as select id, y as x from wc_b;
+update wcv set x = 10 where id in (with a as (select id from wc_o where id = 1), c as (select id from a) select * from c);
+update wcv set x = 20 where id in (with recursive r(id) as (select 2 union all select id + 1 from r where id < 2) select r.id from r);
+update wcv set x = 30 where exists (with a as (select 1 as q), c3 as (select x as z from a) select 1 from c3 where z = 2);
+select id, x, y from wc_b order by id;
+→ [{"id":1,"x":5,"y":10},{"id":2,"x":-5,"y":20},{"id":3,"x":7,"y":30}]
+
+-- --- bound parameters in a write through a join view ---
+-- The affected-row capture (WHERE, and a SET value that reads the other side) and the
+-- RETURNING projection are built over the planned join body, whose own scope holds only
+-- columns; a parameter there used to fail "? isn't a parameter".
+create table jp_a (id integer primary key, x text);
+create table jp_b (aid integer primary key, y text);
+insert into jp_a values (1, 'a1'), (2, 'a2');
+insert into jp_b values (1, 'b1'), (2, 'b2');
+create view jpv as select a.id as id, a.x as x, b.y as y from jp_a a join jp_b b on b.aid = a.id;
+
+-- params: ["-set", "new", 2, "-ret"]
+update jpv set x = y || ?, y = ? where id = ? returning id, x || ? as z;
+→ [{"id":2,"z":"b2-set-ret"}]
+select a.id, a.x, b.y from jp_a a join jp_b b on b.aid = a.id order by a.id;
+→ [{"id":1,"x":"a1","y":"b1"},{"id":2,"x":"b2-set","y":"new"}]

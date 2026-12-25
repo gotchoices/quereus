@@ -1,0 +1,950 @@
+-- Update and delete through a view over an inner join, including a `set` value that reads
+-- the other side of the join. Multi-side deletes are in 93.4.3; join inserts are in 93.4.4.
+-- The rest of the view-mutation corpus is in the other 93.4.x files.
+
+-- ===================================
+-- Phase 2: Multi-source key-preserving inner join — update / delete write-through.
+-- The body is a two-table inner equi-join; writes route per owning base side via
+-- a subquery over the join body (the row-identifying predicate). The owning side
+-- can be the table whose PK the projection hides (ms_parent below).
+-- See docs/vu-operators.md § Inner Join, docs/view-updateability.md § Multi-Base-Table Mutations.
+-- ===================================
+
+create table ms_parent (pid integer primary key, label text);
+create table ms_child (cid integer primary key, pref integer, note text,
+    foreign key (pref) references ms_parent(pid));
+insert into ms_parent values (10, 'P10'), (20, 'P20');
+insert into ms_child values (1, 10, 'a'), (2, 10, 'b'), (3, 20, 'c');
+
+create view ms_jv as
+    select c.cid as cid, c.note as note, p.label as label
+    from ms_child c join ms_parent p on p.pid = c.pref;
+
+-- read-through over the join
+select * from ms_jv order by cid;
+→ [{"cid":1,"note":"a","label":"P10"},{"cid":2,"note":"b","label":"P10"},{"cid":3,"note":"c","label":"P20"}]
+
+-- UPDATE routed to the child side only (note is owned by ms_child).
+update ms_jv set note = 'A' where cid = 1;
+select cid, pref, note from ms_child order by cid;
+→ [{"cid":1,"pref":10,"note":"A"},{"cid":2,"pref":10,"note":"b"},{"cid":3,"pref":20,"note":"c"}]
+
+-- UPDATE routed to the parent side (label is owned by ms_parent, whose PK is
+-- hidden by the projection — identified through the join). cid=1 joins pid=10.
+update ms_jv set label = 'P10x' where cid = 1;
+select * from ms_parent order by pid;
+→ [{"pid":10,"label":"P10x"},{"pid":20,"label":"P20"}]
+
+-- the parent update is visible to every child row joining pid=10.
+select * from ms_jv order by cid;
+→ [{"cid":1,"note":"A","label":"P10x"},{"cid":2,"note":"b","label":"P10x"},{"cid":3,"note":"c","label":"P20"}]
+
+-- UPDATE touching BOTH sides -> two ordered base ops (FK-parent before FK-child).
+update ms_jv set note = 'C', label = 'P20x' where cid = 3;
+select cid, note from ms_child order by cid;
+→ [{"cid":1,"note":"A"},{"cid":2,"note":"b"},{"cid":3,"note":"C"}]
+select * from ms_parent order by pid;
+→ [{"pid":10,"label":"P10x"},{"pid":20,"label":"P20x"}]
+
+-- DELETE routes to the FK-many (child) side by default; the parent stays in place.
+delete from ms_jv where cid = 2;
+select cid from ms_child order by cid;
+→ [{"cid":1},{"cid":3}]
+select pid from ms_parent order by pid;
+→ [{"pid":10},{"pid":20}]
+
+-- the deleted child row is gone from the view.
+select cid from ms_jv order by cid;
+→ [{"cid":1},{"cid":3}]
+
+-- BOTH-sides update predicated on the FK-PARENT's reassigned column, NO RETURNING —
+-- the base-decomposition ordering clash. The FK-parent op runs first and rewrites
+-- `label`; a live re-query of the join body would then find no 'P10' row, so the
+-- FK-child op's identifying subquery would match nothing and silently drop the child
+-- update. The up-front identity capture pins children 1,2 before any base op mutates,
+-- so BOTH sides land. See view-mutation-multisource-both-sides-predicate-clash.
+create table pc_parent (pid integer primary key, label text);
+create table pc_child (cid integer primary key, pref integer, note text,
+    foreign key (pref) references pc_parent(pid));
+insert into pc_parent values (10, 'P10'), (20, 'P20');
+insert into pc_child values (1, 10, 'a'), (2, 10, 'a'), (3, 20, 'b');
+create view pc_jv as
+    select c.cid as cid, c.note as note, p.label as label
+    from pc_child c join pc_parent p on p.pid = c.pref;
+
+update pc_jv set note = 'B', label = 'PY' where label = 'P10';
+-- children 1,2 (pref 10) get note 'B'; parent 10 gets label 'PY' — neither dropped.
+select cid, note from pc_child order by cid;
+→ [{"cid":1,"note":"B"},{"cid":2,"note":"B"},{"cid":3,"note":"b"}]
+select pid, label from pc_parent order by pid;
+→ [{"pid":10,"label":"PY"},{"pid":20,"label":"P20"}]
+select cid, note, label from pc_jv order by cid;
+→ [{"cid":1,"note":"B","label":"PY"},{"cid":2,"note":"B","label":"PY"},{"cid":3,"note":"b","label":"P20"}]
+
+-- BOTH-sides predicate clash through a view whose BODY carries its own WHERE.
+-- The capture's identifying predicate is (user WHERE ∧ body WHERE), evaluated
+-- BEFORE any base op mutates, so the body filter applies to the pre-mutation image.
+-- bw_child 2 is hidden (active=0) yet shares parent pid 10 with the visible cid 1:
+-- the capture pins per-CHILD-PK (only cid 1), so the FK-parent op rewriting `label`
+-- on pid 10 leaves cid 2's note untouched even though both children share that parent.
+create table bw_parent (pid integer primary key, label text);
+create table bw_child (cid integer primary key, pref integer, note text, active integer,
+    foreign key (pref) references bw_parent(pid));
+insert into bw_parent values (10, 'P10'), (20, 'P20');
+insert into bw_child values (1, 10, 'a', 1), (2, 10, 'a', 0), (3, 20, 'b', 1);
+create view bw_jv as
+    select c.cid as cid, c.note as note, p.label as label
+    from bw_child c join bw_parent p on p.pid = c.pref
+    where c.active = 1;
+
+update bw_jv set note = 'B', label = 'PY' where label = 'P10';
+-- Visible row matching label='P10' is only cid 1; cid 2 (active=0) is outside the
+-- body filter so it is not captured and keeps note 'a'.
+select cid, note from bw_child order by cid;
+→ [{"cid":1,"note":"B"},{"cid":2,"note":"a"},{"cid":3,"note":"b"}]
+select pid, label from bw_parent order by pid;
+→ [{"pid":10,"label":"PY"},{"pid":20,"label":"P20"}]
+select cid, note, label from bw_jv order by cid;
+→ [{"cid":1,"note":"B","label":"PY"},{"cid":3,"note":"b","label":"P20"}]
+
+-- ===================================
+-- Multi-source rejections (still diagnosed-and-rejected this phase).
+-- ===================================
+
+-- A computed (non-invertible) join column is read-only.
+create view ms_jv_c as
+    select c.cid as cid, p.label || '!' as banner
+    from ms_child c join ms_parent p on p.pid = c.pref;
+update ms_jv_c set banner = 'z' where cid = 1;
+-- error: read-only
+
+-- RETURNING through a multi-source (join) delete is SHIPPED. The view row spans
+-- both base tables, so it is produced by a re-query of the view captured BEFORE
+-- the base delete fires; the deleted view-projected row is returned. (cid=1 joins
+-- pid=10 → label 'P10x' from the earlier parent update; note 'A' from the child
+-- update.)
+delete from ms_jv where cid = 1 returning cid, note, label;
+→ [{"cid":1,"note":"A","label":"P10x"}]
+
+-- ===================================
+-- Phase 2: adversarial coverage (qualifier rewriting, body-WHERE conjunction,
+-- column-list overrides, and the remaining shape rejections).
+-- ===================================
+
+create table ax_parent (pid integer primary key, pv integer);
+create table ax_child (cid integer primary key, pref integer, note text,
+    foreign key (pref) references ax_parent(pid));
+insert into ax_parent values (10, 100), (20, 200);
+insert into ax_child values (1, 10, 'a'), (2, 20, 'b');
+
+-- Swapped projection: the view column `pv` maps to the CHILD pk (ax_child.cid)
+-- and the view column `cid` maps to the PARENT value (ax_parent.pv). A write must
+-- route by lineage, not by name. `where cid = 100` filters on ax_parent.pv=100.
+create view ax_swap as
+    select p.pv as cid, c.cid as pv from ax_child c join ax_parent p on p.pid = c.pref;
+select * from ax_swap order by pv;
+→ [{"cid":100,"pv":1},{"cid":200,"pv":2}]
+update ax_swap set pv = 7 where cid = 100;
+select cid, pref from ax_child order by cid;
+→ [{"cid":2,"pref":20},{"cid":7,"pref":10}]
+select pid, pv from ax_parent order by pid;
+→ [{"pid":10,"pv":100},{"pid":20,"pv":200}]
+
+-- View-name-qualified predicate (jv.col) resolves to the base term.
+create view ax_q as select c.cid as cid, c.note as note from ax_child c join ax_parent p on p.pid = c.pref;
+update ax_q set note = 'z' where ax_q.cid = 7;
+select cid, note from ax_child order by cid;
+→ [{"cid":2,"note":"b"},{"cid":7,"note":"z"}]
+
+-- The view body's own WHERE is conjoined: a predicate-less write only touches the
+-- rows the body exposes (children whose parent pv > 150, i.e. pref = 20).
+create view ax_filt as
+    select c.cid as cid, c.note as note from ax_child c join ax_parent p on p.pid = c.pref where p.pv > 150;
+select cid from ax_filt order by cid;
+→ [{"cid":2}]
+update ax_filt set note = 'F';
+select cid, note from ax_child order by cid;
+→ [{"cid":2,"note":"F"},{"cid":7,"note":"z"}]
+
+-- The join-body parallel of the single-source blocks (t)/(v) in 93.4.5: a computed
+-- lineage column whose subquery correlates back to a SIDE by that side's alias. The
+-- multi-source spine re-points an owning-side qualifier to the lowered per-side
+-- statement's correlation alias at ANY depth (`stripSideQualifier`), so unlike the
+-- single-source spine this shape never needed a depth-split fix — this block pins that
+-- so the two spines cannot drift apart silently. De-correlated, `ax_lbl` would pin to
+-- its first row ('one') for every row and `lbl = 'two'` would match nothing.
+-- Own fixtures: the shared ax_parent / ax_child rows are asserted on by later blocks.
+create table axc_p (pid integer primary key, pv integer);
+create table axc_c (cid integer primary key, pref integer, note text,
+    foreign key (pref) references axc_p(pid));
+create table axc_l (pid integer primary key, lbl text);
+insert into axc_p values (10, 100), (20, 200);
+insert into axc_c values (1, 10, 'a'), (2, 20, 'b');
+insert into axc_l values (10, 'one'), (20, 'two');
+create view axc_v as
+    select c.cid as cid, c.note as note,
+        (select lbl from axc_l where axc_l.pid = p.pid) as lbl
+    from axc_c c join axc_p p on p.pid = c.pref;
+select cid, lbl from axc_v order by cid;
+→ [{"cid":1,"lbl":"one"},{"cid":2,"lbl":"two"}]
+update axc_v set note = 'CORR' where lbl = 'two';
+select cid, note from axc_c order by cid;
+→ [{"cid":1,"note":"a"},{"cid":2,"note":"CORR"}]
+
+-- Explicit view column-list override (create view v (a,b) as ...): writes route by
+-- the override name to the underlying lineage.
+create view ax_named (k, n) as select c.cid, c.note from ax_child c join ax_parent p on p.pid = c.pref;
+update ax_named set n = 'g' where k = 7;
+select cid, note from ax_child order by cid;
+→ [{"cid":2,"note":"F"},{"cid":7,"note":"g"}]
+
+-- Composite-PK side -> accepted: the identity capture projects one column per PK
+-- column (k0_0=x.c1, k0_1=x.c2) and the base op's EXISTS correlates on both, so a
+-- predicate on part of the key (c1 = 1) binds every composite-keyed row it matches.
+create table ax_comp (c1 integer, c2 integer, pref integer, note text,
+    primary key (c1, c2), foreign key (pref) references ax_parent(pid));
+insert into ax_comp values (1, 1, 10, 'a'), (1, 2, 20, 'b'), (2, 1, 10, 'c');
+create view ax_jv_comp as
+    select x.c1 as c1, x.note as note, p.pv as pv from ax_comp x join ax_parent p on p.pid = x.pref;
+update ax_jv_comp set note = 'q' where c1 = 1;
+select c1, c2, note from ax_comp order by c1, c2;
+→ [{"c1":1,"c2":1,"note":"q"},{"c1":1,"c2":2,"note":"q"},{"c1":2,"c2":1,"note":"c"}]
+
+-- ...but a single-side write to the SIMPLE-PK side is allowed even when the OTHER
+-- (untouched) side has a COMPOSITE PK: only the touched side's PK backs the identity
+-- capture, so the composite key on the untouched side is never required. (Parity the
+-- per-side key capture preserves — view-mutation-retire-ast-roundtrip.)
+create table ax_cpk_p (a integer, b integer, lbl text, primary key (a, b));
+create table ax_spk_c (sid integer primary key, pa integer, note text);
+insert into ax_cpk_p values (1, 1, 'L1');
+insert into ax_spk_c values (10, 1, 'n');
+create view ax_jv_simpside as
+    select c.sid as sid, c.note as note, p.lbl as lbl
+    from ax_spk_c c join ax_cpk_p p on p.a = c.pa;
+-- run
+update ax_jv_simpside set note = 'm' where sid = 10;
+-- run
+select sid, note, lbl from ax_jv_simpside order by sid;
+→ [{"sid":10,"note":"m","lbl":"L1"}]
+
+-- Cross-source SET value (assign from the OTHER base table) -> now ACCEPTED when the
+-- read column has `base` lineage: the partner value (p.pv) is projected into the
+-- __vmupd_keys capture under a `srcN` alias and read back correlated by the owning
+-- side's PK (the child's cid). For cid=2 (joined parent pid=20, pv=200) the child's
+-- cval becomes 200; cid=1 is untouched, and the parent base is unchanged.
+create table ax_xs_p (pid integer primary key, pv integer);
+create table ax_xs_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references ax_xs_p(pid));
+insert into ax_xs_p values (10, 100), (20, 200);
+insert into ax_xs_c values (1, 10, 1), (2, 20, 2);
+create view ax_jv_x as
+    select c.cid as cid, c.cval as cval, p.pv as pv from ax_xs_c c join ax_xs_p p on p.pid = c.pref;
+update ax_jv_x set cval = pv where cid = 2;
+select cid, cval from ax_xs_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":200}]
+select pid, pv from ax_xs_p order by pid;
+→ [{"pid":10,"pv":100},{"pid":20,"pv":200}]
+
+-- TWO distinct cross-source leaves in one statement -> each partner column mints its own
+-- `srcN` projection, but all reads of `__vmupd_keys` within a base op resolve to ONE
+-- injected key-ref instance (a shared DAG). Both shapes must lower correctly: a two-leaf
+-- expression (`cw = pv + pw`) and two single-leaf assignments (`cv = pv, cw = pw`). For
+-- cid=2 (joined parent pid=20: pv=200, pw=2000) the expression case sets cw=2200; the
+-- two-assignment case sets cv=200, cw=2000.
+create table ax_xs2_p (pid integer primary key, pv integer, pw integer);
+create table ax_xs2_c (cid integer primary key, pref integer, cv integer, cw integer,
+    foreign key (pref) references ax_xs2_p(pid));
+insert into ax_xs2_p values (10, 100, 1000), (20, 200, 2000);
+insert into ax_xs2_c values (1, 10, 0, 0), (2, 20, 0, 0);
+create view ax_jv_x2 as
+    select c.cid as cid, c.cv as cv, c.cw as cw, p.pv as pv, p.pw as pw
+    from ax_xs2_c c join ax_xs2_p p on p.pid = c.pref;
+update ax_jv_x2 set cw = pv + pw where cid = 1;
+update ax_jv_x2 set cv = pv, cw = pw where cid = 2;
+select cid, cv, cw from ax_xs2_c order by cid;
+→ [{"cid":1,"cv":0,"cw":1100},{"cid":2,"cv":200,"cw":2000}]
+
+-- Cross-source `set` on a COMPOSITE-PK owning side: the correlated read-back conjoins one
+-- equality per owning PK column (k.k0_0 = k1 and k.k0_1 = k2), so only the identified row
+-- (k1=1, k2=2 — joined parent pp=20, pv=200) takes the partner value; (1,1) is untouched.
+create table ax_xscpk_k (k1 integer, k2 integer, v integer, ref integer, primary key (k1, k2));
+create table ax_xscpk_p (pp integer primary key, pv integer);
+insert into ax_xscpk_p values (10, 100), (20, 200);
+insert into ax_xscpk_k values (1, 1, 0, 10), (1, 2, 0, 20);
+create view ax_xscpk_v as
+    select k.k1 as k1, k.k2 as k2, k.v as v, p.pv as pv from ax_xscpk_k k join ax_xscpk_p p on p.pp = k.ref;
+update ax_xscpk_v set v = pv where k1 = 1 and k2 = 2;
+select k1, k2, v from ax_xscpk_k order by k1, k2;
+→ [{"k1":1,"k2":1,"v":0},{"k1":1,"k2":2,"v":200}]
+
+-- Cross-source `set` on a SELF-JOIN owning side: the owning side is alias-keyed, so the
+-- read-back correlates on the assigned alias's PK. `set sal = msal where id = 1` copies the
+-- manager (alias `m`, id=2) salary onto employee id=1; id=2 is untouched.
+create table ax_xs_emp (id integer primary key, mgr integer, sal integer);
+insert into ax_xs_emp values (1, 2, 50), (2, 2, 90);
+create view ax_xs_self as select e.id as id, e.sal as sal, m.sal as msal from ax_xs_emp e join ax_xs_emp m on e.mgr = m.id;
+update ax_xs_self set sal = msal where id = 1;
+select id, sal from ax_xs_emp order by id;
+→ [{"id":1,"sal":90},{"id":2,"sal":90}]
+
+-- ...but a cross-source value reading a COMPUTED (non-base) partner column stays
+-- rejected: its value is not recoverable from a captured base column.
+create view ax_jv_xc as
+    select c.cid as cid, c.cval as cval, (p.pv * 2) as pvc from ax_xs_c c join ax_xs_p p on p.pid = c.pref;
+update ax_jv_xc set cval = pvc where cid = 1;
+-- error: cannot write through
+
+-- Cross-source `set` in the 1:MANY direction -> REJECTED at PLAN TIME with a diagnostic
+-- naming the cross-source ambiguity. The owning (assigned) side `p` joins TWO children, so
+-- the partner read `cv` is multi-valued: __vmupd_keys holds one srcN row per joined pair and
+-- the correlated read-back (keyed by the owner's pid) returns >1 row. The cardinality proof
+-- fails — the join only pins xs1n_c.pref, which is no unique key of xs1n_c — so the write is
+-- rejected here rather than failing at runtime with "Scalar subquery returned more than one
+-- row".
+create table xs1n_p (pid integer primary key, pv integer);
+create table xs1n_c (cid integer primary key, pref integer, cv integer,
+    foreign key (pref) references xs1n_p(pid));
+insert into xs1n_p values (10, 100);
+insert into xs1n_c values (1, 10, 11), (2, 10, 22);
+create view xs1n_v as
+    select p.pid as pid, p.pv as pv, c.cv as cv
+    from xs1n_p p join xs1n_c c on c.pref = p.pid;
+update xs1n_v set pv = cv where pid = 10;
+-- error: assigned side joins more than one
+-- ...and the statement never executed (plan-time reject): xs1n_p is unchanged.
+select pid, pv from xs1n_p order by pid;
+→ [{"pid":10,"pv":100}]
+
+-- Cross-source `set` where the partner's join column is UNIQUE but NOT the primary key ->
+-- ACCEPTED via the unique-constraint branch of the cardinality proof. The join pins
+-- xs1u_p.pcode (a non-partial UNIQUE), so the owning child joins at most one parent. For
+-- cid=1 (joined parent pcode=500, pv=100) cv becomes 100; cid=2 (pcode=600, pv=200) untouched.
+create table xs1u_p (pid integer primary key, pcode integer unique, pv integer);
+create table xs1u_c (cid integer primary key, cref integer, cv integer);
+insert into xs1u_p values (10, 500, 100), (20, 600, 200);
+insert into xs1u_c values (1, 500, 1), (2, 600, 2);
+create view xs1u_v as
+    select c.cid as cid, c.cv as cv, p.pv as pv
+    from xs1u_c c join xs1u_p p on p.pcode = c.cref;
+update xs1u_v set cv = pv where cid = 1;
+select cid, cv from xs1u_c order by cid;
+→ [{"cid":1,"cv":100},{"cid":2,"cv":2}]
+
+-- The PARTIAL-unique-key variant of this cardinality proof (rejected, because a partial
+-- unique key bounds uniqueness only inside its predicate) lives in
+-- 93.4.1-view-mutation-partial-unique-cardinality — a partial UNIQUE can only be spelled
+-- as `create unique index … where …`, so it needs standalone index DDL.
+
+-- Self-join body -> accepted: `e` and `m` are distinct aliases of one base table,
+-- routed by alias (the column's producing scan), not table name. `mv = m.v` routes to
+-- alias `m`'s side; `where id = 1` identifies via alias `e` (id = e.id). For id=1
+-- (mgr=2) the joined `m` is the row id=2, so its `v` is set to 9.
+create table ax_emp (id integer primary key, mgr integer, v integer);
+insert into ax_emp values (1, 2, 10), (2, 9, 20), (9, 9, 30);
+create view ax_self as select e.id as id, m.v as mv from ax_emp e join ax_emp m on m.id = e.mgr;
+update ax_self set mv = 9 where id = 1;
+select id, mgr, v from ax_emp order by id;
+→ [{"id":1,"mgr":2,"v":10},{"id":2,"mgr":9,"v":9},{"id":9,"mgr":9,"v":30}]
+
+-- Three-table inner join -> accepted: the n-way fan-out routes each assignment to its
+-- owning base. `bv = b.v` routes to the third side (ax_b); `where cid = 2` identifies
+-- through the join (b.bid = c.cid = 2).
+create table ax_b (bid integer primary key, v integer);
+insert into ax_b values (2, 50), (7, 60);
+create view ax_three as
+    select c.cid as cid, p.pv as pv, b.v as bv
+    from ax_child c join ax_parent p on p.pid = c.pref join ax_b b on b.bid = c.cid;
+update ax_three set bv = 9 where cid = 2;
+select bid, v from ax_b order by bid;
+→ [{"bid":2,"v":9},{"bid":7,"v":60}]
+
+-- MULTI-HOP cross-source `set` -> conservatively REJECTED. In ax_three the owner `p`
+-- (ax_parent) and the partner `b` (ax_b) are not directly equi-joined — they connect only
+-- transitively through `c` (ax_child). The cardinality proof pins no ax_b column to a
+-- per-owner value, so it cannot prove the owner joins at most one ax_b row and rejects at
+-- plan time (this only over-rejects; a transitive value-determinacy proof is a follow-up).
+update ax_three set pv = bv where cid = 2;
+-- error: assigned side joins more than one
+-- ...plan-time reject: ax_parent is unchanged.
+select pid, pv from ax_parent order by pid;
+→ [{"pid":10,"pv":100},{"pid":20,"pv":200}]
+
+-- ========================================================================
+-- Cross-source SET / authored read of a partner column projected UNQUALIFIED.
+-- A join-view body may project a partner-side column BARE when the name is
+-- unambiguous across the sides. The bare base-term lineage leaf is resolved to its
+-- owning side by UNIQUE column ownership (the exact rule join-condition operands
+-- use) and SIDE-ALIAS-QUALIFIED when the view-column substitution injects it
+-- (makeSideQualifyScope — the multi-source analog of the single-source
+-- correlation-qualification of substituted terms), so a partner-owned read rides
+-- the IDENTICAL `__vmupd_keys` capture machinery as a qualified `b.y` read — at ANY
+-- nesting depth — instead of mis-routing into the owning side's base UPDATE with a
+-- generic `Column not found`. The qualifier strip itself stays purely syntactic
+-- (qualifier-driven); a bare leaf reaching it is only ever a user-authored
+-- local/unknown name. The qualified analogues above (ax_jv_x, ax_xscpk_v, xs1n_v,
+-- xs1u_v, mj_v) all still hold.
+-- See docs/vu-operators.md § Inner Join, docs/view-updateability.md cross-source `set`.
+-- ========================================================================
+
+-- (uq-1) headline: partner column `pv` projected UNQUALIFIED, read cross-source into the
+-- child's `cval` (the unqualified analogue of ax_jv_x). For cid=2 (joined parent pid=20,
+-- pv=200) cval becomes 200; cid=1 untouched; the parent base is unchanged.
+create table uq_p (pid integer primary key, pv integer);
+create table uq_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq_p(pid));
+insert into uq_p values (10, 100), (20, 200);
+insert into uq_c values (1, 10, 1), (2, 20, 2);
+create view uq_jv as
+    select c.cid as cid, cval, pv from uq_c c join uq_p p on p.pid = c.pref;
+update uq_jv set cval = pv where cid = 2;
+select cid, cval from uq_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":200}]
+select pid, pv from uq_p order by pid;
+→ [{"pid":10,"pv":100},{"pid":20,"pv":200}]
+
+-- (uq-2) owning-side UNQUALIFIED read: both the assigned and the read column live on the
+-- SAME (owning) side, the read projected bare → resolves to the owning side → PLAIN
+-- qualifier strip, value lands locally with NO `srcN` capture minted (byte-identical to a
+-- qualified same-side read). `cval2 = cval` copies within the child.
+create table uq2_p (pid integer primary key, pv integer);
+create table uq2_c (cid integer primary key, pref integer, cval integer, cval2 integer,
+    foreign key (pref) references uq2_p(pid));
+insert into uq2_p values (10, 100);
+insert into uq2_c values (1, 10, 7, 0);
+create view uq2_jv as
+    select c.cid as cid, cval, cval2, pv from uq2_c c join uq2_p p on p.pid = c.pref;
+update uq2_jv set cval2 = cval where cid = 1;
+select cid, cval, cval2 from uq2_c order by cid;
+→ [{"cid":1,"cval":7,"cval2":7}]
+
+-- (uq-3) COMPOSITE-PK owning side, partner `pv` projected UNQUALIFIED: the correlated
+-- read-back still conjoins one equality per owning PK column (k.k0_0 = k1 and k.k0_1 = k2),
+-- so only the identified row (k1=1, k2=2 — joined parent pp=20, pv=200) takes the value.
+create table uq3_k (k1 integer, k2 integer, v integer, ref integer, primary key (k1, k2));
+create table uq3_p (pp integer primary key, pv integer);
+insert into uq3_p values (10, 100), (20, 200);
+insert into uq3_k values (1, 1, 0, 10), (1, 2, 0, 20);
+create view uq3_v as
+    select k.k1 as k1, k.k2 as k2, v, pv from uq3_k k join uq3_p p on p.pp = k.ref;
+update uq3_v set v = pv where k1 = 1 and k2 = 2;
+select k1, k2, v from uq3_k order by k1, k2;
+→ [{"k1":1,"k2":1,"v":0},{"k1":1,"k2":2,"v":200}]
+
+-- (uq-4) partner's join column is UNIQUE but NOT the PK, partner `pv` projected UNQUALIFIED
+-- → accepted via the unique-constraint branch of the cardinality proof. For cid=1 (joined
+-- parent pcode=500, pv=100) cv becomes 100; cid=2 (pcode=600, pv=200) untouched.
+create table uq4_p (pid integer primary key, pcode integer unique, pv integer);
+create table uq4_c (cid integer primary key, cref integer, cv integer);
+insert into uq4_p values (10, 500, 100), (20, 600, 200);
+insert into uq4_c values (1, 500, 1), (2, 600, 2);
+create view uq4_v as
+    select c.cid as cid, cv, pv from uq4_c c join uq4_p p on p.pcode = c.cref;
+update uq4_v set cv = pv where cid = 1;
+select cid, cv from uq4_c order by cid;
+→ [{"cid":1,"cv":100},{"cid":2,"cv":2}]
+
+-- (uq-5) `srcN` dedup: one statement reads the SAME partner column both QUALIFIED
+-- (`pvq` ← p.pv) and UNQUALIFIED (`pvu` ← bare pv). Qualifying the bare ref with the
+-- partner alias BEFORE registering the capture maps both to the dedup key `p.pv`, so a
+-- single `srcN` projection backs both reads. (The result is value-equivalent whether one
+-- or two srcN are minted — the assertion proves both routes resolve consistently in one
+-- statement; the count itself is an internal invariant, not separately asserted.) For
+-- cid=1 (joined parent pid=20, pv=200) both cv and cw read 200.
+create table uq5_p (pid integer primary key, pv integer);
+create table uq5_c (cid integer primary key, pref integer, cv integer, cw integer,
+    foreign key (pref) references uq5_p(pid));
+insert into uq5_p values (10, 100), (20, 200);
+insert into uq5_c values (1, 20, 0, 0);
+create view uq5_v as
+    select c.cid as cid, c.cv as cv, c.cw as cw, p.pv as pvq, pv as pvu
+    from uq5_c c join uq5_p p on p.pid = c.pref;
+update uq5_v set cv = pvq, cw = pvu where cid = 1;
+select cid, cv, cw from uq5_c order by cid;
+→ [{"cid":1,"cv":200,"cw":200}]
+
+-- (uq-6) authored-inverse put reading `new.<UNQUALIFIED partner column>`: the put on side
+-- `b` (writing bv) reads `new.av` where `av` is projected BARE off side `a`. The forward
+-- read of the non-assigned partner column rides the same capture as a cross-source SET
+-- value (the unqualified analogue of mj_v). `bv2 = 'y'` ⇒ bv = 'y' || '+' || (captured av).
+create table uq6_a (pid integer primary key, av text);
+create table uq6_b (bid integer primary key, pid integer not null references uq6_a(pid), bv text);
+insert into uq6_a values (1, 'a');
+insert into uq6_b values (10, 1, 'b');
+create view uq6_v as select uq6_a.pid as pid, uq6_b.bid as bid, av,
+        bv || '' as bv2 with inverse (bv = new.bv2 || '+' || new.av)
+    from uq6_a join uq6_b on uq6_a.pid = uq6_b.pid;
+update uq6_v set bv2 = 'y' where pid = 1;
+select bv from uq6_b;
+→ [{"bv":"y+a"}]
+
+-- (uq-7) 1:MANY direction with an UNQUALIFIED partner read → still rejected at PLAN TIME
+-- (the cardinality gate resolves the bare ref via resolveColumnSide). Owning side `p` joins
+-- TWO children, so the partner read `cv` is multi-valued and the proof fails.
+create table uq7_p (pid integer primary key, pv integer);
+create table uq7_c (cid integer primary key, pref integer, cv integer,
+    foreign key (pref) references uq7_p(pid));
+insert into uq7_p values (10, 100);
+insert into uq7_c values (1, 10, 11), (2, 10, 22);
+create view uq7_v as
+    select p.pid as pid, pv, cv from uq7_p p join uq7_c c on c.pref = p.pid;
+update uq7_v set pv = cv where pid = 10;
+-- error: assigned side joins more than one
+-- ...plan-time reject: uq7_p is unchanged.
+select pid, pv from uq7_p order by pid;
+→ [{"pid":10,"pv":100}]
+
+-- (uq-8) COMPUTED (non-base) partner column read UNQUALIFIED → still rejected `no-inverse`
+-- (gateCrossSourceReads walks the pre-substitution view term, so it sees the computed view
+-- column regardless of qualification). The capture cannot carry a non-base value.
+create table uq8_p (pid integer primary key, pv integer);
+create table uq8_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq8_p(pid));
+insert into uq8_p values (10, 100);
+insert into uq8_c values (1, 10, 1);
+create view uq8_v as
+    select c.cid as cid, cval, (pv * 2) as pvc from uq8_c c join uq8_p p on p.pid = c.pref;
+update uq8_v set cval = pvc where cid = 1;
+-- error: cannot write through
+
+-- (uq-9) SCOPE GUARD: a USER-AUTHORED bare column inside a NESTED value subquery binds to
+-- that subquery's OWN from-source, NOT the view sides — even when its name collides with a
+-- partner base column. `psecret` is deliberately NOT exposed by the view, so the scope-aware
+-- view-column substitution never touches it; and the qualifier strip is purely syntactic —
+-- it strips/routes only ALIAS-QUALIFIED refs (every base-term lineage leaf arrives
+-- side-alias-qualified from the substitution) and never resolves a bare name against the
+-- sides. Here `psecret` belongs to uq9_t (the subquery FROM), so cval must read 777
+-- (uq9_t.psecret), NOT 888 (the joined parent uq9_p.psecret). Regression for the
+-- cross-source-unqualified-body-projection review (a name-resolution decision must not ride
+-- the scope-unaware descent at depth).
+create table uq9_p (pid integer primary key, pv integer, psecret integer);
+create table uq9_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq9_p(pid));
+create table uq9_t (tid integer primary key, psecret integer);
+insert into uq9_p values (10, 100, 999), (20, 200, 888);
+insert into uq9_c values (1, 10, 1), (2, 20, 2);
+insert into uq9_t values (1, 777);
+create view uq9_v as
+    select c.cid as cid, cval, pv from uq9_c c join uq9_p p on p.pid = c.pref;
+update uq9_v set cval = (select psecret from uq9_t where tid = 1) where cid = 2;
+select cid, cval from uq9_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":777}]
+
+-- (uq-10) NESTED cross-source read of a BARE-projected partner column: the view column
+-- `pv` (lineage: bare `pv`, owned by the partner side p) is referenced inside a value
+-- SUBQUERY. The substitution injects the lineage side-alias-qualified (`p.pv`), so the
+-- strip's qualified routing carries it through the `__vmupd_keys` capture at depth —
+-- exactly like a top-level read (uq-1). For cid=2 (joined parent pv=200):
+-- sum(tv) where tv <= 200 → 100 + 150 = 250. Other rows and the partner base unchanged.
+create table uq10_p (pid integer primary key, pv integer);
+create table uq10_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq10_p(pid));
+create table uq10_t (tid integer primary key, tv integer);
+insert into uq10_p values (10, 100), (20, 200);
+insert into uq10_c values (1, 10, 1), (2, 20, 2);
+insert into uq10_t values (1, 100), (2, 150), (3, 300);
+create view uq10_v as
+    select c.cid as cid, cval, pv from uq10_c c join uq10_p p on p.pid = c.pref;
+update uq10_v set cval = (select sum(tv) from uq10_t where tv <= pv) where cid = 2;
+select cid, cval from uq10_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":250}]
+select pid, pv from uq10_p order by pid;
+→ [{"pid":10,"pv":100},{"pid":20,"pv":200}]
+
+-- (uq-11) COMPUTED-lineage collision — the silent-wrong injection-qualification fixes:
+-- the view computes `pc = pv * 2` with `pv` written BARE in the body, and the value
+-- subquery's FROM (uq11_t) ALSO has a `pv` column. The reference `pc` is substituted
+-- (uq11_t has no `pc`, so it is not shadowed), and the injected lineage leaf `pv` must
+-- evaluate against the JOINED PARTNER row (qualified `p.pv`), not re-bind to uq11_t.pv
+-- by innermost-scope rules. For cid=2: pv=200 → pc=400 → max(tv) where tv < 400 = 350.
+-- (A re-bind to uq11_t.pv=5 would compute pc=10 → max(tv) where tv < 10 = null.)
+create table uq11_p (pid integer primary key, pv integer);
+create table uq11_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq11_p(pid));
+create table uq11_t (tid integer primary key, tv integer, pv integer);
+insert into uq11_p values (10, 100), (20, 200);
+insert into uq11_c values (1, 10, 1), (2, 20, 2);
+insert into uq11_t values (1, 50, 5), (2, 350, 5), (3, 500, 5);
+create view uq11_v as
+    select c.cid as cid, cval, (pv * 2) as pc from uq11_c c join uq11_p p on p.pid = c.pref;
+update uq11_v set cval = (select max(tv) from uq11_t where tv < pc) where cid = 2;
+select cid, cval from uq11_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":350}]
+
+-- (uq-12) TAINTED scope: a nested bare reference to a BARE-projected partner view column
+-- under a `select *` subquery source cannot be proven correlated (the source's columns are
+-- not statically resolvable, so shadowing is unprovable) → structured reject, the
+-- multi-source analog of single-source case (f) in 93.4.5. Previously this shape fell out as a
+-- confusing generic resolution error; the scope-aware substitution now owns the decision.
+create table uq12_p (pid integer primary key, pv integer);
+create table uq12_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq12_p(pid));
+create table uq12_aux (x integer);
+insert into uq12_p values (10, 100);
+insert into uq12_c values (1, 10, 1);
+insert into uq12_aux values (100);
+create view uq12_v as
+    select c.cid as cid, cval, pv from uq12_c c join uq12_p p on p.pid = c.pref;
+update uq12_v set cval = (select s.x from (select * from uq12_aux) as s where s.x = pv) where cid = 1;
+-- error: cannot be proven correlated
+
+-- (uq-13) NESTED 1:many cardinality: the uq-7 shape (owning side p joins TWO children)
+-- with the bare partner read `cv` moved INSIDE a value subquery → still rejected at PLAN
+-- time. The injected lineage arrives qualified (`c.cv`), so the strip's rewrite site —
+-- where the cardinality gate fires — covers the nested read identically to a top-level one.
+create table uq13_p (pid integer primary key, pv integer);
+create table uq13_c (cid integer primary key, pref integer, cv integer,
+    foreign key (pref) references uq13_p(pid));
+create table uq13_t (tid integer primary key, tv integer);
+insert into uq13_p values (10, 100);
+insert into uq13_c values (1, 10, 11), (2, 10, 22);
+insert into uq13_t values (1, 5);
+create view uq13_v as
+    select p.pid as pid, pv, cv from uq13_p p join uq13_c c on c.pref = p.pid;
+update uq13_v set pv = (select tv from uq13_t where tv < cv) where pid = 10;
+-- error: assigned side joins more than one
+-- ...plan-time reject: uq13_p is unchanged.
+select pid, pv from uq13_p order by pid;
+→ [{"pid":10,"pv":100}]
+
+-- (uq-14) ENCAPSULATION GUARD at depth: a nested bare reference to a partner base column
+-- the view does NOT project (`psecret`), absent from the inner FROM too, must FAIL loudly
+-- at build — never silently resolve against the view sides and route through the capture
+-- (that would read a concealed base column through the view). The substitution skips it
+-- (not a view column) and the qualifier-only strip leaves it bare → unresolvable.
+create table uq14_p (pid integer primary key, pv integer, psecret integer);
+create table uq14_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq14_p(pid));
+create table uq14_t (tid integer primary key, tv integer);
+insert into uq14_p values (10, 100, 999);
+insert into uq14_c values (1, 10, 1);
+insert into uq14_t values (1, 5);
+create view uq14_v as
+    select c.cid as cid, cval, pv from uq14_c c join uq14_p p on p.pid = c.pref;
+update uq14_v set cval = (select tv from uq14_t where tv = psecret) where cid = 1;
+-- error: Column not found
+
+-- (uq-15) WHERE-path free fix (the bare-projection analog of single-source case (g) in 93.4.5):
+-- the view RENAMES a BARE-projected partner column (`plabel` → `label`), and the user
+-- WHERE references the view column inside an EXISTS whose FROM (uq15_allow) ALSO has a
+-- `plabel` column. The reference `label` is substituted (not shadowed — uq15_allow has no
+-- `label`), and the injected lineage leaf must correlate to the join body (`p.plabel`),
+-- not re-bind to uq15_allow.plabel (which would make the predicate the uncorrelated
+-- 'P10' = 'ZZZ' → no rows updated). Rows joined to parent P10 (cid 1, 3) take the write.
+create table uq15_p (pid integer primary key, plabel text);
+create table uq15_c (cid integer primary key, pref integer, note text,
+    foreign key (pref) references uq15_p(pid));
+create table uq15_allow (k text, plabel text);
+insert into uq15_p values (10, 'P10'), (20, 'P20');
+insert into uq15_c values (1, 10, 'a'), (2, 20, 'b'), (3, 10, 'c');
+insert into uq15_allow values ('P10', 'ZZZ');
+create view uq15_v as
+    select c.cid as cid, note, plabel as label from uq15_c c join uq15_p p on p.pid = c.pref;
+update uq15_v set note = 'HIT' where exists (select 1 from uq15_allow where k = label);
+select cid, note from uq15_c order by cid;
+→ [{"cid":1,"note":"HIT"},{"cid":2,"note":"b"},{"cid":3,"note":"HIT"}]
+
+-- (uq-16) LOUD-OVER-SILENT on an unresolvable lineage scope: a SAME-side computed view
+-- column (`pc`, reading only `cval`) whose base-term lineage contains a correlated
+-- subquery over a `select *` source — its columns are not statically resolvable, so the
+-- injection-time side-qualify (makeSideQualifyScope, unresolvableScope: 'reject') cannot
+-- prove the lineage's correlation refs are not shadowed by that source and REJECTS rather
+-- than substitute unqualified (a potential silent mis-bind, the prior behaviour). Mirrors
+-- the single-source makeBaseQualifyScope reject policy. Same-side keeps the cross-source
+-- computed-read gate from firing first, isolating the substitution-time reject.
+create table uq16_p (pid integer primary key, pv integer);
+create table uq16_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq16_p(pid));
+create table uq16_aux (a integer);
+insert into uq16_p values (10, 100);
+insert into uq16_c values (1, 10, 1);
+insert into uq16_aux values (1);
+create view uq16_v as
+    select c.cid as cid, cval,
+           (select a from (select * from uq16_aux) s where s.a = cval) as pc
+    from uq16_c c join uq16_p p on p.pid = c.pref;
+update uq16_v set cval = pc where cid = 1;
+-- error: source columns are not statically resolvable
+
+-- ========================================================================
+-- ALIAS-SCOPE-AWARE cross-source SET strip: a USER-AUTHORED *alias-qualified* ref whose
+-- qualifier collides with a join side's alias/table name but is SHADOWED by an inner
+-- value-subquery's own FROM alias binds locally (innermost-scope SQL rules), NOT routed by
+-- the qualifier strip. The converse of uq-9 (a BARE user name colliding with a partner base
+-- column — handled by the injection-pass column-name shadowing): here the collision is on an
+-- alias QUALIFIER, handled by the strip's alias-shadow descent (transformAliasScopedExpr).
+-- See docs/vu-operators.md § Inner Join, docs/view-updateability.md cross-source `set`.
+-- ========================================================================
+
+-- (uq-17) PARTNER-alias collision (headline): the view exposes `pv` off side `p`; an
+-- unrelated `uq17_points p` is the inner value-subquery FROM. The user ref `p.score` denotes
+-- uq17_points.score by innermost-scope rules, NOT the join side `p` (uq17_p has no `score`).
+-- The qualifier-only strip would route `p.score` through the `parent` capture → the partner
+-- base has no `score` → build error; the alias-shadow descent leaves it local. For cid=2:
+-- max(score) where k=2 → max(50,70) = 70; cid=1 untouched.
+create table uq17_p (pid integer primary key, pv integer);
+create table uq17_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq17_p(pid));
+create table uq17_points (k integer, score integer);
+insert into uq17_p values (10, 100), (20, 200);
+insert into uq17_c values (1, 10, 1), (2, 20, 2);
+insert into uq17_points values (2, 50), (2, 70), (1, 999);
+create view uq17_v as
+    select c.cid as cid, cval, pv from uq17_c c join uq17_p p on p.pid = c.pref;
+update uq17_v set cval = (select max(p.score) from uq17_points p where p.k = cid) where cid = 2;
+select cid, cval from uq17_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":70}]
+
+-- (uq-18) OWNING-alias collision: the owning side (child, assigns `cval`) is aliased `c`; the
+-- inner value-subquery FROM aliases `uq18_things` as `c`. The user ref `c.v` denotes
+-- uq18_things.v by innermost-scope rules. The qualifier-only strip would match `c` ∈ owning
+-- and strip `c.v` to BARE `v` — ambiguous across the inner cross-join's two sources (a
+-- plan-time error), and even resolved leftmost it would read uq18_first.v=99, not 42. The
+-- alias-shadow check fires BEFORE the owning set, so `c.v` stays local → uq18_things.v = 42.
+create table uq18_p (pid integer primary key, pv integer);
+create table uq18_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq18_p(pid));
+create table uq18_first (fid integer primary key, v integer);
+create table uq18_things (tid integer primary key, v integer);
+insert into uq18_p values (10, 100);
+insert into uq18_c values (1, 10, 0);
+insert into uq18_first values (1, 99);
+insert into uq18_things values (1, 42);
+create view uq18_v as
+    select c.cid as cid, cval, pv from uq18_c c join uq18_p p on p.pid = c.pref;
+update uq18_v set cval = (select c.v from uq18_first f cross join uq18_things c) where cid = 1;
+select cid, cval from uq18_c order by cid;
+→ [{"cid":1,"cval":42}]
+
+-- (uq-19) TABLE-NAME collision: the partner side is `uq19_parent p`, so the strip's other-side
+-- qualifier set carries the table NAME `uq19_parent` as well as the alias `p`. The inner
+-- value-subquery aliases `uq19_aux` AS `uq19_parent`, so the user ref `uq19_parent.av` denotes
+-- uq19_aux.av. The qualifier-only strip would match the table-name qualifier and route `av`
+-- through the parent capture (the parent base has no `av` → build error); the alias-shadow
+-- descent records the INNER alias and leaves it local. For cid=2: aux.aid=2 → av=666.
+create table uq19_parent (pid integer primary key, pv integer);
+create table uq19_child (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq19_parent(pid));
+create table uq19_aux (aid integer primary key, av integer);
+insert into uq19_parent values (10, 100), (20, 200);
+insert into uq19_child values (1, 10, 1), (2, 20, 2);
+insert into uq19_aux values (1, 555), (2, 666);
+create view uq19_v as
+    select c.cid as cid, cval, pv from uq19_child c join uq19_parent p on p.pid = c.pref;
+update uq19_v set cval = (select av from uq19_aux uq19_parent where uq19_parent.aid = cid) where cid = 2;
+select cid, cval from uq19_child order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":666}]
+
+-- (uq-20) COMPOUND-LEG negative scoping: a `union` value subquery whose FIRST leg's FROM binds
+-- alias `p` (colliding with the partner side `p`) must NOT shadow the GENUINE partner read in
+-- the SIBLING leg — the legs correlate to the same enclosing scope, not to each other's FROM
+-- (mirror transformScopedQuery's onLeg: a leg keeps the incoming alias set, not the first
+-- leg's `inner`). Leg A (`uq20_aux p`, filtered to no rows) must not leak its `p` into leg B,
+-- whose `pv` (view column → side-qualified `p.pv`) still routes through the capture. For cid=2
+-- (joined parent pv=200): leg A empty ∪ leg B {200} → 200; cid=1 untouched.
+create table uq20_parent (pid integer primary key, pv integer);
+create table uq20_child (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq20_parent(pid));
+create table uq20_aux (k integer, av integer);
+create table uq20_one (dummy integer);
+insert into uq20_parent values (10, 100), (20, 200);
+insert into uq20_child values (1, 10, 1), (2, 20, 2);
+insert into uq20_aux values (1, 7);
+insert into uq20_one values (0);
+create view uq20_v as
+    select c.cid as cid, cval, pv from uq20_child c join uq20_parent p on p.pid = c.pref;
+update uq20_v set cval = (
+        select av from uq20_aux p where p.k = 999
+        union
+        select pv from uq20_one) where cid = 2;
+select cid, cval from uq20_child order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":200}]
+
+-- (uq-21) NON-COLLIDING regression: a genuine partner read (`pv` → side-qualified `p.pv`)
+-- nested in a value subquery whose inner FROM uses a *different* alias (`q`) still routes
+-- through the `__vmupd_keys` capture — proving the alias-shadow fix NARROWS routing to true
+-- collisions, never removes it. For cid=2 (joined parent pv=200): sum(tv) where tv <= 200 =
+-- 100 + 150 = 250; cid=1 untouched; the partner base unchanged.
+create table uq21_p (pid integer primary key, pv integer);
+create table uq21_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq21_p(pid));
+create table uq21_t (tid integer primary key, tv integer);
+insert into uq21_p values (10, 100), (20, 200);
+insert into uq21_c values (1, 10, 1), (2, 20, 2);
+insert into uq21_t values (1, 100), (2, 150), (3, 300);
+create view uq21_v as
+    select c.cid as cid, cval, pv from uq21_c c join uq21_p p on p.pid = c.pref;
+update uq21_v set cval = (select sum(tv) from uq21_t q where q.tv <= pv) where cid = 2;
+select cid, cval from uq21_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":250}]
+select pid, pv from uq21_p order by pid;
+→ [{"pid":10,"pv":100},{"pid":20,"pv":200}]
+
+-- (uq-22) DEPTH-2 shadow accumulation: a partner-alias collision (`p`) shadowed by an inner
+-- FROM *two* levels down — a derived-table double nesting `(... from (select … from points p) q)`.
+-- The shadow set must accumulate across BOTH nestings: `p` is bound only by the innermost
+-- subquery's FROM, while the genuine correlated `cid` (bare, owning target) stays untouched at
+-- every depth. The qualifier-only strip would route `p.score` (depth 2) through the `parent`
+-- capture (no `score` → build error); the alias-shadow descent threads `{q}` then `{q,p}` down
+-- the `subquerySource` body so `p.score` binds local. For cid=2: max(50,70)=70; cid=1 untouched.
+create table uq22_p (pid integer primary key, pv integer);
+create table uq22_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq22_p(pid));
+create table uq22_points (k integer, score integer);
+insert into uq22_p values (10, 100), (20, 200);
+insert into uq22_c values (1, 10, 1), (2, 20, 2);
+insert into uq22_points values (2, 50), (2, 70), (1, 999);
+create view uq22_v as
+    select c.cid as cid, cval, pv from uq22_c c join uq22_p p on p.pid = c.pref;
+update uq22_v set cval = (
+        select s from (select max(p.score) as s from uq22_points p where p.k = cid) q
+    ) where cid = 2;
+select cid, cval from uq22_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":70}]
+
+-- (uq-23) CAPTURE READ-BACK owning-PK collision (cross-source `set`): the value subquery's
+-- FROM (`uq23_t`) has a `cid` column colliding with the owning side's PK. The partner read of
+-- `pv` (off side `p`) lowers to a correlated read of the `__vmupd_keys` capture, NESTED inside
+-- that user subquery; its owning-PK operand must correlate `cid` to the lowered per-side UPDATE
+-- target (uq23_c, cid=2) via the synthesised `__vm_self` alias — not re-bind to `uq23_t.cid`
+-- (=99, matching no capture row → mis-keyed read-back; unfixed, this surfaces as a loud
+-- `NOT NULL constraint failed: uq23_c.cval`, not a silent wrong value). For cid=2 (joined pv=200):
+-- max(x) where x < 200 = max(50,150) = 150; cid=1 untouched.
+create table uq23_p (pid integer primary key, pv integer);
+create table uq23_c (cid integer primary key, pref integer, cval integer,
+    foreign key (pref) references uq23_p(pid));
+create table uq23_t (tid integer primary key, x integer, cid integer);  -- `cid` collides
+insert into uq23_p values (10, 100), (20, 200);
+insert into uq23_c values (1, 10, 1), (2, 20, 2);
+insert into uq23_t values (1, 50, 99), (2, 150, 99), (3, 250, 99);      -- cid=99 ≠ any target cid
+create view uq23_v as
+    select c.cid as cid, cval, pv from uq23_c c join uq23_p p on p.pid = c.pref;
+update uq23_v set cval = (select max(x) from uq23_t where x < pv) where cid = 2;
+select cid, cval from uq23_c order by cid;
+→ [{"cid":1,"cval":1},{"cid":2,"cval":150}]
+
+-- (uq-24) OWNING STRIP-TO-BARE collision: a RENAMED owning column (`c.realval as cval`) read
+-- inside a same-side value subquery whose FROM (`uq24_t`) has the BASE column name `realval`.
+-- The view name `cval` is not a `uq24_t` column, so the descent substitutes it to owning
+-- `c.realval`; the qualifier strip must yield `__vm_self.realval` (correlating to the target
+-- row uq24_c, realval=7) — not bare `realval`, which would re-bind to `uq24_t.realval` (=999).
+-- For cid=2: max(x) where x < 7 = max(3,6) = 6; cid=1 untouched.
+create table uq24_p (pid integer primary key, pv integer);
+create table uq24_c (cid integer primary key, pref integer, realval integer,
+    foreign key (pref) references uq24_p(pid));
+create table uq24_t (tid integer primary key, x integer, realval integer);  -- base name `realval` collides
+insert into uq24_p values (10, 100), (20, 200);
+insert into uq24_c values (1, 10, 5), (2, 20, 7);
+insert into uq24_t values (1, 3, 999), (2, 6, 999), (3, 9, 999);
+create view uq24_v as
+    select c.cid as cid, c.realval as cval, pv from uq24_c c join uq24_p p on p.pid = c.pref;
+update uq24_v set cval = (select max(x) from uq24_t where x < cval) where cid = 2;
+select cid, realval from uq24_c order by cid;
+→ [{"cid":1,"realval":5},{"cid":2,"realval":6}]
+
+-- (uq-25) COMPOSITE owning-PK variant of uq-23: a two-column owning PK (c1, c2), so the capture
+-- read-back conjoins TWO equalities — each right operand must carry `__vm_self` (else c1/c2
+-- re-bind to the colliding uq25_t.c1/c2 = 99). For (c1=2,c2=2) (joined pv=200): max(x) where
+-- x < 200 = max(50,150) = 150; (c1=1,c2=1) untouched.
+create table uq25_p (pid integer primary key, pv integer);
+create table uq25_c (c1 integer, c2 integer, pref integer, cval integer,
+    primary key (c1, c2),
+    foreign key (pref) references uq25_p(pid));
+create table uq25_t (tid integer primary key, x integer, c1 integer, c2 integer);  -- c1,c2 collide
+insert into uq25_p values (10, 100), (20, 200);
+insert into uq25_c values (1, 1, 10, 1), (2, 2, 20, 2);
+insert into uq25_t values (1, 50, 99, 99), (2, 150, 99, 99), (3, 250, 99, 99);
+create view uq25_v as
+    select c.c1 as c1, c.c2 as c2, cval, pv from uq25_c c join uq25_p p on p.pid = c.pref;
+update uq25_v set cval = (select max(x) from uq25_t where x < pv) where c1 = 2 and c2 = 2;
+select c1, c2, cval from uq25_c order by c1;
+→ [{"c1":1,"c2":1,"cval":1},{"c1":2,"c2":2,"cval":150}]
+
+-- n-way DELETE under FK enforcement (foreign_keys defaults ON here) -> the fan-out must
+-- order the base deletes FK-child before FK-parent. The canonical columnar split has each
+-- member's PK reference the anchor's (axd_b, axd_c -> axd_a); deleting the parent first
+-- would trip the children's inbound RESTRICT/NO-ACTION and abort. The reverse FK-topo
+-- order deletes the children first, so the joined row clears from every member cleanly.
+create table axd_a (k integer primary key, av integer);
+create table axd_b (k integer primary key references axd_a(k), bv integer);
+create table axd_c (k integer primary key references axd_a(k), cv integer);
+insert into axd_a values (1, 10), (2, 20);
+insert into axd_b values (1, 11), (2, 21);
+insert into axd_c values (1, 12), (2, 22);
+create view axd_v as
+    select a.k as k, a.av as av, b.bv as bv, c.cv as cv
+    from axd_a a join axd_b b on b.k = a.k join axd_c c on c.k = a.k;
+delete from axd_v where k = 1;
+select k from axd_a order by k;
+→ [{"k":2}]
+select k from axd_b order by k;
+→ [{"k":2}]
+select k from axd_c order by k;
+→ [{"k":2}]
+
+-- n-way (3-table star) INSERT under FK enforcement -> the shared key is minted once from
+-- the anchor's declared default (axi_a), FK-parent first, then threaded into the two
+-- children's key columns via the equivalence class. One insert through the view produces
+-- one row per member, all sharing the minted key.
+create table axi_a (k integer primary key default (coalesce((select max(k) from axi_a), 0) + 1), av integer);
+create table axi_b (k integer primary key references axi_a(k), bv integer);
+create table axi_c (k integer primary key references axi_a(k), cv integer);
+create view axi_v as
+    select a.k as k, a.av as av, b.bv as bv, c.cv as cv
+    from axi_a a join axi_b b on b.k = a.k join axi_c c on c.k = a.k;
+insert into axi_v (av, bv, cv) values (100, 200, 300);
+select k, av from axi_a order by k;
+→ [{"k":1,"av":100}]
+select k, bv from axi_b order by k;
+→ [{"k":1,"bv":200}]
+select k, cv from axi_c order by k;
+→ [{"k":1,"cv":300}]
+select k, av, bv, cv from axi_v order by k;
+→ [{"k":1,"av":100,"bv":200,"cv":300}]
+
+-- DELETE through a join with no provable FK -> the hardwired-lenient predicate-honest
+-- multi-side fan-out deletes the joined row's contribution from EVERY candidate side
+-- ("make this joined row not exist"). The two base deletes address rows via the
+-- up-front captured key set, so the first side's delete cannot empty the join out from
+-- under the second side's. (To pin a single non-default side, expose it as a per-row
+-- presence/existence column and write it — routing is no longer a tag.)
+create table ax_x (xid integer primary key, v integer);
+create table ax_y (yid integer primary key, v integer);
+insert into ax_x values (1, 5);
+insert into ax_y values (5, 9);
+create view ax_nofk as select x.xid as xid, y.yid as yid from ax_x x join ax_y y on y.yid = x.v;
+delete from ax_nofk where xid = 1;
+-- the joined row (xid=1 ⋈ yid=5) is gone from both base tables.
+select xid from ax_x order by xid;
+→ []
+select yid from ax_y order by yid;
+→ []
+
+-- ===================================================================
+-- Standalone non-equi (theta) INNER join view: `isInnerJoinBody` keys only on `joinType`,
+-- so a join whose ON is a non-equi predicate is admitted for UPDATE / DELETE exactly like an
+-- equi-join. Static surfaces: is_insertable_into=YES, is_updatable=YES, is_deletable=YES.
+-- Only rows where the theta predicate holds are visible (id=1: x=10, 5<10<15 → visible).
+-- ===================================================================
+create table nj_a (id integer primary key, x integer);
+create table nj_b (id integer primary key, lo integer, hi integer);
+insert into nj_a values (1,10),(2,20);
+insert into nj_b values (1,5,15);
+create view NJV as
+  select nj_a.id as id, nj_a.x as x from nj_a join nj_b on nj_a.x > nj_b.lo and nj_a.x < nj_b.hi;
+
+select is_insertable_into, is_updatable, is_deletable from view_info('NJV');
+→ [{"is_insertable_into":"YES","is_updatable":"YES","is_deletable":"YES"}]
+
+-- Only id=1 is visible (x=10 satisfies 5 < x < 15).
+select id, x from NJV order by id;
+→ [{"id":1,"x":10}]
+
+-- UPDATE through the non-equi join: x maps to nj_a.x.
+update NJV set x = 12 where id = 1;
+select id, x from nj_a order by id;
+→ [{"id":1,"x":12},{"id":2,"x":20}]
+
+-- DELETE through the non-equi join: id=1 (x=12 still in range) is removed from nj_a.
+delete from NJV where id = 1;
+select id, x from nj_a order by id;
+→ [{"id":2,"x":20}]

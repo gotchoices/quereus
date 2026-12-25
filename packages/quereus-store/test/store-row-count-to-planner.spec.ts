@@ -157,7 +157,7 @@ describe('store row count reaches the planner', () => {
 			// folded away a read the same statement then needed (a view update materializing
 			// its missing non-preserved-side row). The fold reads `provablyEmpty` now, but the
 			// floor stays: a 0 estimate distorts every cost derived from it. Regression for
-			// 93.4-view-mutation.sqllogic under the store backend.
+			// 93.4.7-view-mutation-outer-join.sqllogic under the store backend.
 			await db.exec(`create table e (id integer primary key, v text) using store`);
 			const schema = db.schemaManager.findTable('e')!;
 			// Nothing has opened this table's storage yet, so there is no count to give —

@@ -182,7 +182,7 @@ describe('View Mutation Substrate (cross-source cardinality)', () => {
  * Machine-readable reason gate for the `with defaults (col = expr, …)`
  * unknown-column guard: a clause entry naming a column that is neither a view
  * nor a base column raises `default-target-not-found` at plan time. The
- * sqllogic suite (93.4) pins only the human message; this pins the `reason`.
+ * sqllogic suite (93.4.4) pins only the human message; this pins the `reason`.
  */
 describe('View Mutation Substrate (with defaults unknown column)', () => {
 	it('rejects an unknown insert-defaults column with default-target-not-found', async () => {

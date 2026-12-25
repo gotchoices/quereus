@@ -16,8 +16,9 @@ import { serializePlanForGolden } from './_helpers.js';
  *
  * For a single-source projection-and-filter body each lowers to the SAME wrapped
  * base-op subtree under a `ViewMutationNode` (docs/vu-operators.md § Common
- * Table Expressions, docs/vu-roundtrip.md § Round-Trip Laws). `test/logic/93.4-view-mutation.sqllogic`
- * already pins this as observable base-table STATE parity; this spec pins the
+ * Table Expressions, docs/vu-roundtrip.md § Round-Trip Laws).
+ * `test/logic/93.4.8-view-mutation-cte-and-subquery-target.sqllogic` already pins
+ * this as observable base-table STATE parity; this spec pins the
  * stronger **structural** claim: the `ViewMutationNode` subtrees are byte-identical
  * once per-plan id offsets are canonicalized away.
  *
@@ -48,7 +49,7 @@ const VIEW_DDL = 'create view t as select id, color from b';
 
 // The three forms of each DML over the same base table + body. The named-view and
 // CTE forms both spell the target `t` (the leading `with t as (…)` shadows the view
-// as the write target — see 93.4 § Shadow); the inline form aliases the body `v`.
+// as the write target — see 93.4.8 § Shadow); the inline form aliases the body `v`.
 const UPDATE_FORMS = {
 	named: "update t set color = 'x' where id = 1",
 	cte: "with t as (select id, color from b) update t set color = 'x' where id = 1",

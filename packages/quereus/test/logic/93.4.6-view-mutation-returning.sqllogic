@@ -1,0 +1,381 @@
+-- `returning` through a view, the columns a top-level clause may name, and the qualifier
+-- of `returning <q>.*`.
+-- The rest of the view-mutation corpus is in the other 93.4.x files.
+
+-- ===================================
+-- RETURNING through a view (single- and multi-source).
+-- The returned rows are projected through the VIEW's column list (not the base
+-- tables'), evaluated against the post-mutation base state — so a computed view
+-- column re-evaluates against the post-mutation base values, a renamed view column
+-- keeps its view-spelling, and `returning *` expands to the view's columns.
+-- See docs/view-updateability.md § `returning` Clauses.
+-- ===================================
+
+-- --- (a) single-source: rename + computed view columns, all three ops ---
+-- empv renames base id/name, exposes base rate, and a computed `doubled` = rate*2.
+create table emp (id integer primary key, name text, rate integer);
+create view empv as
+    select id as eid, name as ename, rate as ratev, rate * 2 as doubled from emp;
+-- run
+
+-- INSERT returns the view-projected NEW row; `doubled` evaluated post-insert.
+insert into empv (eid, ename, ratev) values (1, 'Ann', 5)
+    returning eid, ename, ratev, doubled;
+→ [{"eid":1,"ename":"Ann","ratev":5,"doubled":10}]
+
+-- UPDATE returns the view-projected NEW row; `doubled` re-evaluated post-update.
+update empv set ratev = 7 where eid = 1 returning eid, ratev, doubled;
+→ [{"eid":1,"ratev":7,"doubled":14}]
+
+-- a multi-row insert returns one row per inserted row, in insertion order; the
+-- computed column is evaluated per row.
+insert into empv (eid, ename, ratev) values (2, 'B', 1), (3, 'C', 2)
+    returning eid, doubled;
+→ [{"eid":2,"doubled":2},{"eid":3,"doubled":4}]
+
+-- DELETE returns the view-projected OLD (deleted) row; computed col over OLD vals.
+delete from empv where eid = 1 returning eid, ename, doubled;
+→ [{"eid":1,"ename":"Ann","doubled":14}]
+
+-- the surviving rows confirm only eid=1 was deleted.
+select eid, ratev from empv order by eid;
+→ [{"eid":2,"ratev":1},{"eid":3,"ratev":2}]
+
+-- --- (b) single-source filter view: a selection-predicate default appears in
+--         RETURNING (the appended constant is part of the inserted NEW row), and
+--         `returning *` expands to the view's column list ---
+create table men2 (name text primary key, color text);
+create view greenmen2 as select name, color from men2 where color = 'green';
+-- run
+
+insert into greenmen2 (name) values ('Bob') returning name, color;
+→ [{"name":"Bob","color":"green"}]
+
+insert into greenmen2 (name) values ('Carl') returning *;
+→ [{"name":"Carl","color":"green"}]
+
+-- --- (c) multi-source inner-join: update/delete RETURNING returns the joined,
+--         view-projected rows (a re-query of the view; update reads the
+--         post-mutation image, delete captures the pre-delete image) ---
+create table rp (pid integer primary key, label text);
+create table rc (cid integer primary key, pref integer, note text,
+    foreign key (pref) references rp(pid));
+insert into rp values (10, 'P10'), (20, 'P20');
+insert into rc values (1, 10, 'a'), (2, 20, 'b');
+create view rjoin as
+    select c.cid as cid, c.note as note, p.label as label
+    from rc c join rp p on p.pid = c.pref;
+-- run
+
+-- update a child-owned column; the returned view row reflects the post-update note.
+update rjoin set note = 'A' where cid = 1 returning cid, note, label;
+→ [{"cid":1,"note":"A","label":"P10"}]
+
+-- update a parent-owned column (label is owned by rp, whose PK the projection
+-- hides — identified through the join); the returned view row reflects it.
+update rjoin set label = 'P20x' where cid = 2 returning cid, note, label;
+→ [{"cid":2,"note":"b","label":"P20x"}]
+
+-- update touching BOTH sides; the re-query returns the fully post-mutation row.
+update rjoin set note = 'Z', label = 'P10z' where cid = 1 returning cid, note, label;
+→ [{"cid":1,"note":"Z","label":"P10z"}]
+
+-- `returning *` through the join view expands to the view's columns.
+delete from rjoin where cid = 1 returning *;
+→ [{"cid":1,"note":"Z","label":"P10z"}]
+
+-- the delete removed only the cid=1 child row; cid=2 remains.
+select cid, note, label from rjoin order by cid;
+→ [{"cid":2,"note":"b","label":"P20x"}]
+
+-- A multi-source DELETE RETURNING of a body-COMPUTED view column (`banner`) is
+-- recomputed in base terms over the planned join (NOT referenced by the optimizer-
+-- eliminated intermediate output attribute id), mirroring the UPDATE RETURNING path.
+create table dr_p (pid integer primary key, label text);
+create table dr_c (cid integer primary key, pref integer, note text,
+    foreign key (pref) references dr_p(pid));
+insert into dr_p values (10, 'P10'), (20, 'P20');
+insert into dr_c values (1, 10, 'a'), (2, 20, 'b'), (3, 10, 'c');
+create view dr_jv as
+    select c.cid as cid, c.note as note, p.label as label, c.note || '!' as banner
+    from dr_c c join dr_p p on p.pid = c.pref;
+-- run
+
+-- a RETURNING ref to a hidden base column (`pref`, not a dr_jv output) is rejected by
+-- the encapsulation guard — at plan time, before any row is deleted.
+delete from dr_jv where cid = 1 returning pref;
+-- error: is not a column of the view
+
+-- the body-computed column `banner` (= note || '!') is recomputed for the deleted row.
+delete from dr_jv where cid = 1 returning cid, banner;
+→ [{"cid":1,"banner":"a!"}]
+
+-- `returning *` over the join view with a computed column expands and computes it.
+delete from dr_jv where cid = 2 returning *;
+→ [{"cid":2,"note":"b","label":"P20","banner":"b!"}]
+
+-- a computed RETURNING expression over a base-routed column stays green.
+delete from dr_jv where cid = 3 returning note || '+' as notex;
+→ [{"notex":"c+"}]
+
+-- --- (d) multi-source update RETURNING where the predicate filters on a column the
+--         update rewrites — per-row identity capture (the changed rows no longer
+--         match the predicate, but their captured identity does). Two children per
+--         parent so a parent-side update returns multiple rows; ascending memory-vtab
+--         scan order is deterministic. See docs/view-updateability.md § `returning`.
+create table rp2 (pid integer primary key, label text);
+create table rc2 (cid integer primary key, pref integer, note text,
+    foreign key (pref) references rp2(pid));
+insert into rp2 values (10, 'P10'), (20, 'P20');
+insert into rc2 values (1, 10, 'a'), (2, 10, 'a'), (3, 20, 'b');
+create view rjoin2 as
+    select c.cid as cid, c.note as note, p.label as label
+    from rc2 c join rp2 p on p.pid = c.pref;
+-- run
+
+-- predicate on the rewritten CHILD column: cid 1,2 (note='a') update to 'A'.
+update rjoin2 set note = 'A' where note = 'a' returning cid, note, label;
+→ [{"cid":1,"note":"A","label":"P10"},{"cid":2,"note":"A","label":"P10"}]
+
+-- predicate on a PARENT-owned column the update rewrites (label='P10' → pid 10 →
+-- children 1,2). Parent label becomes 'PX'; both children re-projected.
+update rjoin2 set label = 'PX' where label = 'P10' returning cid, note, label;
+→ [{"cid":1,"note":"A","label":"PX"},{"cid":2,"note":"A","label":"PX"}]
+
+-- BOTH sides assigned (child note + parent label), predicated on the PARENT's
+-- reassigned column (`label = 'PX'`) — the clash this fix closes. The FK-parent op
+-- rewrites `label` before the FK-child op's identifying subquery runs, so a live
+-- re-query of the join body would find no 'PX' row and the child side would silently
+-- no-op; the up-front identity capture pins cid 1,2 so BOTH per-side ops land and the
+-- re-query re-projects the fully post-mutation rows.
+update rjoin2 set note = 'B', label = 'PY' where label = 'PX' returning cid, note, label;
+→ [{"cid":1,"note":"B","label":"PY"},{"cid":2,"note":"B","label":"PY"}]
+
+-- BOTH sides assigned, predicated on the CHILD column the update also rewrites
+-- (`note = 'B'` → 'C', plus `label` → 'PZ'); the capture identifies cid 1,2 the same
+-- way regardless of which side's reassigned column the predicate filters on.
+update rjoin2 set note = 'C', label = 'PZ' where note = 'B' returning cid, note, label;
+→ [{"cid":1,"note":"C","label":"PZ"},{"cid":2,"note":"C","label":"PZ"}]
+
+-- `returning *` through the join update, single-side child predicate-clash.
+update rjoin2 set note = 'E' where note = 'C' returning *;
+→ [{"cid":1,"note":"E","label":"PZ"},{"cid":2,"note":"E","label":"PZ"}]
+
+-- --- (e) multi-source update RETURNING edge cases: push-out-of-filter (NEW
+--         semantics), renamed + computed view columns through the capture re-query
+--         projection, and empty-match. See docs/view-updateability.md § `returning`.
+
+-- push-out-of-filter: a join view WITH a body WHERE. An update that moves a row
+-- OUT of the view's filter must still be RETURNED (the capture matches by identity,
+-- not the now-stale predicate — single-source NEW semantics; the re-query does not
+-- re-apply the body/user WHERE).
+create table fp (pid integer primary key, label text);
+create table fc (cid integer primary key, pref integer, note text,
+    foreign key (pref) references fp(pid));
+insert into fp values (10, 'P10');
+insert into fc values (1, 10, 'keep'), (2, 10, 'keep');
+create view fjoin as
+    select c.cid as cid, c.note as note, p.label as label
+    from fc c join fp p on p.pid = c.pref where c.note = 'keep';
+-- run
+
+update fjoin set note = 'gone' where cid = 1 returning cid, note, label;
+→ [{"cid":1,"note":"gone","label":"P10"}]
+
+-- the row is now out of the view filter (note != 'keep'), so the view no longer
+-- shows it; only cid=2 remains visible.
+select cid, note, label from fjoin order by cid;
+→ [{"cid":2,"note":"keep","label":"P10"}]
+
+-- renamed (id←cid, quantity←qty, label←lbl) + computed (dbl = qty*2) view columns
+-- surface under their VIEW spelling, computed re-evaluated post-update.
+create table rp3 (pid integer primary key, lbl text);
+create table rc3 (cid integer primary key, pref integer, qty integer,
+    foreign key (pref) references rp3(pid));
+insert into rp3 values (10, 'P10');
+insert into rc3 values (1, 10, 5);
+create view rjoin3 as
+    select c.cid as id, c.qty as quantity, c.qty * 2 as dbl, p.lbl as label
+    from rc3 c join rp3 p on p.pid = c.pref;
+-- run
+
+update rjoin3 set quantity = 8 where id = 1 returning id, quantity, dbl, label;
+→ [{"id":1,"quantity":8,"dbl":16,"label":"P10"}]
+
+-- empty match returns an empty set (EXISTS over zero captured identities), not an error.
+update rjoin3 set quantity = 9 where id = 999 returning id, quantity;
+→ []
+
+-- ===================================
+-- Top-level view-column scope (the encapsulation guard). A `where` / `set` /
+-- `returning` reference must name a column the VIEW exposes; a base-only column the
+-- view projects away must NOT silently resolve against the underlying base table.
+-- See docs/vu-operators.md § Selection (Top-level view-column scope).
+-- ===================================
+
+create table t3 (id integer primary key, shown text not null, secret text);
+create view sv as select id, shown from t3;          -- view exposes only (id, shown)
+insert into t3 values (1, 'a', 'classified-1'), (2, 'b', 'classified-2');
+
+-- (1) RETURNING leak: `secret` is a base-only column projected away by the view.
+insert into sv (id, shown) values (3, 'g') returning id, secret;
+-- error: not a column of the view
+
+-- (2) WHERE leak: filtering on the projected-away base column.
+update sv set shown = 'X' where secret = 'classified-2';
+-- error: not a column of the view
+
+-- (3) SET leak: assigning the projected-away base column.
+update sv set secret = 'leaked' where id = 1;
+-- error: not a column of the view
+
+-- view-qualified reference to a projected-away base column rejects too.
+update sv set shown = 'X' where sv.secret = 'classified-2';
+-- error: not a column of the view
+
+-- positive: where / set / returning on real view columns still succeed.
+update sv set shown = 'Y' where id = 1 returning id, shown;
+→ [{"id":1,"shown":"Y"}]
+delete from sv where shown = 'b' returning id;
+→ [{"id":2}]
+select id, shown, secret from t3 order by id;
+→ [{"id":1,"shown":"Y","secret":"classified-1"}]
+
+-- (4) SET-value leak: the assigned RHS must also name view columns. A base-only
+-- column on the RHS would otherwise READ a value the view hides (`secret`) into a
+-- visible column — the same encapsulation leak as the where/set-target guard.
+update sv set shown = secret where id = 1;
+-- error: not a column of the view
+update sv set shown = upper(secret) where id = 1;
+-- error: not a column of the view
+
+-- positive: a SET value that references a real view column (here inside a function)
+-- passes the guard and is evaluated normally.
+update sv set shown = 'lo' where id = 1;
+update sv set shown = upper(shown) where id = 1 returning id, shown;
+→ [{"id":1,"shown":"LO"}]
+
+-- INSERT target-column list is guarded the same way (a base-only column is not an
+-- insertable view column).
+insert into sv (id, secret) values (5, 'x');
+-- error: not a column of the view
+
+-- renamed view column: the view spelling `note` is accepted; the base spelling
+-- `label` is rejected (a renamed column's only legal reference is its view name).
+create table pt (id integer primary key, label text);
+insert into pt values (1, 'L1'), (2, 'L2');
+create view pv as select id, label as note from pt;
+
+update pv set note = 'L1x' where note = 'L1' returning id, note;
+→ [{"id":1,"note":"L1x"}]
+
+-- the base spelling `label` is not a view column -> rejected on where / set / returning.
+update pv set note = 'Z' where label = 'L2';
+-- error: not a column of the view
+update pv set label = 'Z' where id = 2;
+-- error: not a column of the view
+-- the base spelling on the SET value (RHS) is rejected too.
+update pv set note = label where id = 2;
+-- error: not a column of the view
+insert into pv (id, note) values (3, 'L3') returning id, label;
+-- error: not a column of the view
+
+-- computed view column: it IS a view column, so `returning <computed>` reads it,
+-- but `set <computed>` still yields the existing no-inverse diagnostic (NOT the
+-- unknown-view-column guard — the column exists, it is just not writable).
+create table ct (id integer primary key, qty integer);
+insert into ct values (1, 5);
+create view cvv as select id, qty, qty * 2 as dbl from ct;
+
+update cvv set qty = 7 where id = 1 returning id, qty, dbl;
+→ [{"id":1,"qty":7,"dbl":14}]
+update cvv set dbl = 99 where id = 1;
+-- error: read-only
+
+-- parity: a multi-source (join) view rejects an unknown top-level column the SAME
+-- way (the guard reads consistently across the single- and multi-source spines).
+create table jp (pid integer primary key, plabel text);
+create table jc (cid integer primary key, pref integer, note text,
+    foreign key (pref) references jp(pid));
+insert into jp values (10, 'P10');
+insert into jc values (1, 10, 'a');
+create view jvscope as select c.cid as cid, c.note as note from jc c join jp p on p.pid = c.pref;
+
+-- `plabel` is a base column owned by jp but projected away — not a view column.
+update jvscope set note = 'X' where plabel = 'P10';
+-- error: not a column of the view
+delete from jvscope where plabel = 'P10';
+-- error: not a column of the view
+-- a SET target that is not a view column at all (vs. a computed one) -> same guard.
+update jvscope set plabel = 'Z' where cid = 1;
+-- error: not a column of the view
+-- a SET value referencing a base-only column rejects the same way (previously a
+-- generic "column not found"; now the structured unknown-view-column guard).
+update jvscope set note = plabel where cid = 1;
+-- error: not a column of the view
+
+-- a multi-source UPDATE … RETURNING projecting a base-only column (the re-query
+-- projects over the join body) is guarded the same way.
+update jvscope set note = 'Y' where cid = 1 returning cid, plabel;
+-- error: not a column of the view
+
+-- ===================================
+-- RETURNING <q>.* qualifier validation through updatable views.
+-- A wrong qualifier (bogus.*) must error with the same diagnostic as the base-table
+-- path ("Table '<q>' not found in FROM clause for qualified RETURNING *").
+-- A correct <view>.* qualifier must still expand normally.
+-- ===================================
+
+-- single-source filter view fixtures
+create table qv_men (name text primary key, color text);
+create view qv_green as select name, color from qv_men where color = 'green';
+insert into qv_men values ('Alice', 'green'), ('Bob', 'blue');
+-- run
+
+-- single-source INSERT: wrong qualifier errors
+insert into qv_green (name) values ('Carl') returning bogus.*;
+-- error: not found in FROM clause for qualified RETURNING *
+
+-- single-source UPDATE: wrong qualifier errors
+update qv_green set color = 'green' where name = 'Alice' returning bogus.*;
+-- error: not found in FROM clause for qualified RETURNING *
+
+-- single-source DELETE: wrong qualifier errors
+delete from qv_green where name = 'Alice' returning bogus.*;
+-- error: not found in FROM clause for qualified RETURNING *
+
+-- regression: correct view-name qualifier still expands (must not break)
+insert into qv_green (name) values ('Dave') returning qv_green.*;
+→ [{"name":"Dave","color":"green"}]
+
+update qv_green set color = 'green' where name = 'Dave' returning qv_green.*;
+→ [{"name":"Dave","color":"green"}]
+
+delete from qv_green where name = 'Dave' returning qv_green.*;
+→ [{"name":"Dave","color":"green"}]
+
+-- multi-source join view fixtures
+create table qv_p (pid integer primary key, label text);
+create table qv_c (cid integer primary key, pref integer, note text,
+    foreign key (pref) references qv_p(pid));
+insert into qv_p values (1, 'L1'), (2, 'L2');
+insert into qv_c values (10, 1, 'x'), (20, 2, 'y');
+create view qv_join as
+    select c.cid as cid, c.note as note, p.label as label
+    from qv_c c join qv_p p on p.pid = c.pref;
+-- run
+
+-- multi-source UPDATE: wrong qualifier errors
+update qv_join set note = 'X' where cid = 10 returning bogus.*;
+-- error: not found in FROM clause for qualified RETURNING *
+
+-- multi-source DELETE: wrong qualifier errors
+delete from qv_join where cid = 20 returning bogus.*;
+-- error: not found in FROM clause for qualified RETURNING *
+
+-- regression: correct view-name qualifier still expands through the join view
+update qv_join set note = 'X2' where cid = 10 returning qv_join.*;
+→ [{"cid":10,"note":"X2","label":"L1"}]
+
+delete from qv_join where cid = 10 returning qv_join.*;
+→ [{"cid":10,"note":"X2","label":"L1"}]

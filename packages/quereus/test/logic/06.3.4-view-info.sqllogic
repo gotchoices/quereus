@@ -210,7 +210,7 @@ select is_insertable_into from view_info('dfi_v_nodefault');
 -- An unresolvable insert-default name (a typo) is silently skipped, NOT raised: a
 -- read-only introspection surface stays conservative (the column simply does
 -- not contribute insertability). The not-null `created` is still unrecovered → NO.
--- (At write time the same name is a hard sited error — see 93.4.)
+-- (At write time the same name is a hard sited error — see 93.4.4.)
 create view dfi_v_typo as select id, name from dfi with defaults (nope = 0);
 select is_insertable_into from view_info('dfi_v_typo');
 → [{"is_insertable_into":"NO"}]
