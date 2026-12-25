@@ -1,6 +1,6 @@
 import type { SqlValue } from '../common/types.js';
 import type { ScalarType } from '../common/datatype.js';
-import type { LogicalType } from './logical-type.js';
+import type { LogicalType, ParseFunction } from './logical-type.js';
 import { TEXT_TYPE, BLOB_TYPE } from './builtin-types.js';
 import { valueToText } from '../util/value-text.js';
 
@@ -70,16 +70,27 @@ export function castFallback(value: SqlValue, type: LogicalType): SqlValue {
  * `contentref` is the first such type reachable as a CAST target (NULL, the only other
  * builtin without `parse`, the parser rejects as one).
  *
- * NOTE: the fallback path costs one *thrown* exception per call, and every caller runs
- * per row — so a scan whose operands mostly fail to parse (`json_col in (select
- * free_text from big_table)`, or `least(free_text, 1)` over a text column of prose) pays
- * V8 exception construction on every row. Fine at current scale; if it ever shows up in
- * a profile, give LogicalType an optional non-throwing `tryParse` and prefer it here.
+ * Every caller runs per row — per *pair* in a nested-loop join on `int_col = text_col` — so a
+ * rejected operand must not cost an exception where that is avoidable: `parse.tryParse`
+ * ({@link ParseFunction}) is preferred when the type's parse has one, as INTEGER, REAL and
+ * NUMERIC do. Measured on that join with prose in the text column, throwing cost about
+ * 27 us per pair.
+ *
+ * NOTE: a target without `tryParse` still pays one *thrown* exception per rejected operand
+ * (`json_col in (select free_text from big_table)`). If one shows up in a profile, build its
+ * parse with `parseFromTry`; JSON would first need a non-throwing syntax check.
  */
 export function lenientCast(value: SqlValue, type: LogicalType): SqlValue {
 	if (value === null) return null;
 	// No conversion to run; ask the target whether the operand already inhabits it.
 	if (!type.parse) return castFallback(value, type);
+
+	const { tryParse }: ParseFunction = type.parse;
+	if (tryParse) {
+		const parsed = tryParse(value);
+		return parsed === undefined ? castFallback(value, type) : parsed;
+	}
+
 	try {
 		return type.parse(value);
 	} catch {

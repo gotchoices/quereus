@@ -50,6 +50,34 @@ export enum PhysicalType {
 }
 
 /**
+ * A {@link LogicalType.parse} that can also report a rejected value without throwing.
+ *
+ * `tryParse` returns `undefined` exactly where the function itself throws, and the same value
+ * everywhere else. CAST prefers it, because a cast that rejects its operand runs per row and
+ * constructing an exception costs far more than the conversion.
+ *
+ * It is a property of the parse function, not a sibling field on {@link LogicalType}, because
+ * a custom type is commonly spread from a built-in (`{ ...REAL_TYPE, name, parse }`): replacing
+ * `parse` there must not leave the built-in's `tryParse` behind.
+ */
+export interface ParseFunction {
+	(value: SqlValue): SqlValue;
+	tryParse?: (value: SqlValue) => SqlValue | undefined;
+}
+
+/** Build the throwing {@link LogicalType.parse} of the type named `typeName` from its non-throwing form. */
+export function parseFromTry(typeName: string, tryParse: (value: SqlValue) => SqlValue | undefined): ParseFunction {
+	const parse = (value: SqlValue): SqlValue => {
+		const parsed = tryParse(value);
+		if (parsed === undefined) {
+			throw new TypeError(`Cannot convert ${typeof value === 'string' ? `'${value}'` : typeof value} to ${typeName}`);
+		}
+		return parsed;
+	};
+	return Object.assign(parse, { tryParse });
+}
+
+/**
  * Logical types define the semantics and behavior of values.
  * They specify validation, comparison, and conversion rules.
  */

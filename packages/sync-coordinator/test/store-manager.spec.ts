@@ -16,14 +16,15 @@ const TEST_DATABASE_ID_2 = 'test-db-2';
 /**
  * Poll `predicate` until it returns true or `timeoutMs` elapses.
  *
- * Used by the disk-eviction tests instead of a fixed sleep. Store close is
+ * Used instead of a fixed sleep wherever a test expects cleanup to have happened. (A fixed
+ * sleep is right only for asserting that something did NOT happen.) Store close is
  * async (awaits LevelDB `store.close()` before the store is registered as an
  * eviction candidate), so under CPU/IO load the close can land well after a
  * fixed wall-clock deadline — a fixed `setTimeout` then asserting the
  * intermediate candidate count races that latency and flakes. Polling waits
  * for the actual state to settle, with a generous timeout as the failure cap.
  */
-async function waitFor(predicate: () => boolean, timeoutMs = 1000, intervalMs = 5): Promise<void> {
+async function waitFor(predicate: () => boolean, timeoutMs = 5000, intervalMs = 5): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
     if (Date.now() >= deadline) {
@@ -205,9 +206,7 @@ describe('StoreManager', () => {
       expect(entry.refCount).to.equal(0);
 
       // Wait for idle timeout + cleanup interval to fire
-      await new Promise(resolve => setTimeout(resolve, 200));
-
-      expect(manager.isOpen(TEST_DATABASE_ID)).to.be.false;
+      await waitFor(() => !manager.isOpen(TEST_DATABASE_ID));
     });
 
     it('should not close stores with active references', async () => {
@@ -295,16 +294,18 @@ describe('StoreManager', () => {
       const storagePath = join(evictDataDir, TEST_DATABASE_ID);
       expect(existsSync(storagePath)).to.be.true;
 
-      // Wait for idle close + eviction threshold + cleanup cycles
-      await new Promise(resolve => setTimeout(resolve, 300));
-
+      // Wait for idle close + eviction threshold + the delete. The candidate is dropped only
+      // after the delete finishes, and the count is also 0 before the close, so wait on both.
+      await waitFor(() => !existsSync(storagePath) && evictManager.evictionCandidateCount === 0);
       expect(evictManager.isOpen(TEST_DATABASE_ID)).to.be.false;
-      expect(existsSync(storagePath)).to.be.false;
-      expect(evictManager.evictionCandidateCount).to.equal(0);
     });
 
     it('should NOT delete directory when onEvictStore returns false', async () => {
-      evictCallback = async () => false;
+      let denials = 0;
+      evictCallback = async () => {
+        denials++;
+        return false;
+      };
 
       await evictManager.acquire(TEST_DATABASE_ID);
       evictManager.release(TEST_DATABASE_ID);
@@ -312,8 +313,9 @@ describe('StoreManager', () => {
       const storagePath = join(evictDataDir, TEST_DATABASE_ID);
       expect(existsSync(storagePath)).to.be.true;
 
-      // Wait for idle close + eviction threshold
-      await new Promise(resolve => setTimeout(resolve, 300));
+      // Wait for eviction to be denied, then asked again: the retry means the first
+      // denial has been fully handled.
+      await waitFor(() => denials >= 2);
 
       // Directory should still exist — eviction was denied
       expect(existsSync(storagePath)).to.be.true;
@@ -343,8 +345,9 @@ describe('StoreManager', () => {
       await manager.acquire(TEST_DATABASE_ID);
       manager.release(TEST_DATABASE_ID);
 
+      await waitFor(() => !manager.isOpen(TEST_DATABASE_ID));
+      // Leave time for the close to finish and further cleanup cycles to run.
       await new Promise(resolve => setTimeout(resolve, 200));
-      expect(manager.isOpen(TEST_DATABASE_ID)).to.be.false;
       expect(manager.evictionCandidateCount).to.equal(0);
 
       // Directory should still exist
@@ -375,8 +378,7 @@ describe('StoreManager', () => {
       // Open and close a store to create local data
       await manager.acquire(TEST_DATABASE_ID);
       manager.release(TEST_DATABASE_ID);
-      await new Promise(resolve => setTimeout(resolve, 200));
-      expect(manager.isOpen(TEST_DATABASE_ID)).to.be.false;
+      await waitFor(() => !manager.isOpen(TEST_DATABASE_ID));
 
       // Re-acquire — local directory exists, so isNew should be false
       const entry = await manager.acquire(TEST_DATABASE_ID);

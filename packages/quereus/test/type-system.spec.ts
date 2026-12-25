@@ -27,7 +27,8 @@ import {
 import { DATE_TYPE, TIME_TYPE, DATETIME_TYPE, TIMESPAN_TYPE } from '../src/types/temporal-types.js';
 import { JSON_TYPE } from '../src/types/json-type.js';
 import { PhysicalType, getPhysicalType } from '../src/types/logical-type.js';
-import type { LogicalType } from '../src/types/logical-type.js';
+import type { LogicalType, ParseFunction } from '../src/types/logical-type.js';
+import { lenientCast } from '../src/types/cast-semantics.js';
 import {
 	validateValue,
 	parseValue,
@@ -647,6 +648,39 @@ describe('Type System', () => {
 			// `inferType` falls through SQLite-style affinity rules, so deriving a plan is
 			// always safe — call sites derive it BEFORE mutating anything.
 			expect(() => planRetypeConversion('wibble', TEXT_TYPE, 'c')).to.not.throw();
+		});
+	});
+
+	// ──────────────────── Non-throwing parse ────────────────────
+	describe('parse.tryParse on the numeric types', () => {
+		const NUMERICS = [INTEGER_TYPE, REAL_TYPE, NUMERIC_TYPE];
+
+		it('returns undefined exactly where parse throws, and the same value elsewhere', () => {
+			const values = [null, 0, 1.5, NaN, 10n, 2n ** 60n, true, '', '  ', '12', '12abc', '1.5', '9007199254740993', 'abc', new Uint8Array([1]), { a: 1 }];
+			for (const type of NUMERICS) {
+				const { tryParse }: ParseFunction = type.parse!;
+				for (const value of values) {
+					const tried = tryParse!(value);
+					if (tried === undefined) {
+						expect(() => type.parse!(value), type.name).to.throw(TypeError, `to ${type.name}`);
+					} else {
+						expect(type.parse!(value), type.name).to.deep.equal(tried);
+					}
+				}
+				expect(tryParse!('abc'), type.name).to.equal(undefined);
+			}
+		});
+
+		it('casts rejected text to zero and blank text to null', () => {
+			for (const type of NUMERICS) {
+				expect(lenientCast('abc', type), type.name).to.equal(0);
+				expect(lenientCast('', type), type.name).to.equal(null);
+			}
+		});
+
+		it('is not inherited by a type that spreads a built-in and replaces parse', () => {
+			const DOUBLED: LogicalType = { ...REAL_TYPE, name: 'DOUBLED', parse: (v) => Number(v) * 2 };
+			expect(lenientCast('4', DOUBLED)).to.equal(8);
 		});
 	});
 

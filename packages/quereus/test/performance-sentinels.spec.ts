@@ -306,6 +306,18 @@ describe('Performance sentinels', function () {
 			expect(elapsed).to.be.below(500, `self-join took ${elapsed.toFixed(1)} ms`);
 		});
 
+		it('join of an integer to unparseable text under 2 s (nested loop, one cast per pair)', async () => {
+			// `id = label` casts label to NUMERIC for each of the 200k pairs, and no label parses.
+			// About 5 s when a rejected cast constructed an exception.
+			const elapsed = await timeMs(async () => {
+				const rows = await collect(
+					db.eval('select a.id from perf_t a join perf_t b on a.id = b.label where a.id <= 200')
+				);
+				expect(rows).to.have.length(0);
+			});
+			expect(elapsed).to.be.below(2000, `integer-to-text join took ${elapsed.toFixed(1)} ms`);
+		});
+
 		it('correlated subquery under 500 ms', async () => {
 			const elapsed = await timeMs(async () => {
 				const rows = await collect(

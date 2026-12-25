@@ -1,4 +1,4 @@
-import { PhysicalType, type LogicalType, compareNulls } from './logical-type.js';
+import { PhysicalType, type LogicalType, compareNulls, parseFromTry } from './logical-type.js';
 import { compareSqlValuesFast, BINARY_COLLATION, compareNumericTotal, StorageClass } from '../util/comparison.js';
 import { valueToText } from '../util/value-text.js';
 import { canonicalizeInteger, integerFromDigits } from '../util/numeric-canonical.js';
@@ -47,7 +47,7 @@ export const INTEGER_TYPE: LogicalType = {
 		return false;
 	},
 
-	parse: (v) => {
+	parse: parseFromTry('INTEGER', (v) => {
 		if (v === null) return null;
 		if (typeof v === 'bigint') return canonicalizeInteger(v);
 		if (typeof v === 'number') {
@@ -65,13 +65,10 @@ export const INTEGER_TYPE: LogicalType = {
 			// Past 2^53 rebuild from the digit string, not the rounded number — same
 			// safe-integer boundary as the lexer's number() for INTEGER literals.
 			const m = /^[+-]?\d+/.exec(trimmed);
-			if (!m) {
-				throw new TypeError(`Cannot convert '${v}' to INTEGER`);
-			}
-			return integerFromDigits(m[0]);
+			return m ? integerFromDigits(m[0]) : undefined;
 		}
-		throw new TypeError(`Cannot convert ${typeof v} to INTEGER`);
-	},
+		return undefined;
+	}),
 
 	compare: compareNumericWithNulls,
 };
@@ -89,7 +86,7 @@ export const REAL_TYPE: LogicalType = {
 		return typeof v === 'number';
 	},
 
-	parse: (v) => {
+	parse: parseFromTry('REAL', (v) => {
 		if (v === null) return null;
 		if (typeof v === 'number') return v;
 		if (typeof v === 'bigint') return Number(v);
@@ -98,13 +95,10 @@ export const REAL_TYPE: LogicalType = {
 			const trimmed = v.trim();
 			if (trimmed === '') return null;
 			const parsed = parseFloat(trimmed);
-			if (isNaN(parsed)) {
-				throw new TypeError(`Cannot convert '${v}' to REAL`);
-			}
-			return parsed;
+			return isNaN(parsed) ? undefined : parsed;
 		}
-		throw new TypeError(`Cannot convert ${typeof v} to REAL`);
-	},
+		return undefined;
+	}),
 
 	compare: compareNumericWithNulls,
 };
@@ -249,7 +243,7 @@ export const NUMERIC_TYPE: LogicalType = {
 		return typeof v === 'number' || typeof v === 'bigint';
 	},
 
-	parse: (v) => {
+	parse: parseFromTry('NUMERIC', (v) => {
 		if (v === null) return null;
 		// The number arm accepts non-integers unchanged (NUMERIC's real half); only
 		// the bigint arm canonicalizes, narrowing a safe-range bigint to number (R1).
@@ -267,13 +261,10 @@ export const NUMERIC_TYPE: LogicalType = {
 
 			// Fall back to real
 			const parsed = parseFloat(trimmed);
-			if (isNaN(parsed)) {
-				throw new TypeError(`Cannot convert '${v}' to NUMERIC`);
-			}
-			return parsed;
+			return isNaN(parsed) ? undefined : parsed;
 		}
-		throw new TypeError(`Cannot convert ${typeof v} to NUMERIC`);
-	},
+		return undefined;
+	}),
 
 	compare: compareNumericWithNulls,
 };

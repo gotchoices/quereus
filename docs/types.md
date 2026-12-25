@@ -905,7 +905,9 @@ of its own type); for every other target it keeps the operand only when the
 target type's own `validate` accepts it, and yields NULL otherwise. `parse` reads
 its input as source *text*, so `validate` is the right question to ask: a bare
 string is a legitimate JSON string scalar that `JSON_TYPE.parse` nonetheless
-rejects.
+rejects. INTEGER, REAL and NUMERIC report a rejected operand through
+`parse.tryParse` instead of an exception, because a cast runs per row (per pair in
+a join on `int_col = text_col`).
 
 Because a converting cast can produce NULL from a non-null operand,
 `CastNode.getType()` reports `nullable` for a cast that changes the logical type
