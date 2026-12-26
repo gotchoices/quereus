@@ -62,6 +62,15 @@ export interface StatementOptions {
 	 */
 	signal?: AbortSignal;
 	/**
+	 * The most rows this execution's operators may produce between them: every row a scan,
+	 * join, aggregate, sort, table-valued function or recursive CTE yields counts once. Past it
+	 * the execution fails with a `WorkLimitError` (`StatusCode.INTERRUPT`) at that row, mid-scan
+	 * if need be, and a writing statement's implicit transaction rolls back. Unlike `signal`,
+	 * it needs no timer, so it stops a statement that never yields to the event loop. Absent:
+	 * no limit. See docs/runtime.md § Work limit.
+	 */
+	workLimit?: number;
+	/**
 	 * Read concurrency for this execution.
 	 *
 	 * - `'serialized'` (default) — queue behind the execution mutex. The read

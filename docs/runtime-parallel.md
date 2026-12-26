@@ -44,6 +44,7 @@ Three invariants govern what code may do with a `RuntimeContext` once it has bee
 | `inSetProbes` | `shared-cooperative` | Once-per-execution `IN`-subquery lookup-set map (uncorrelated set probe and impure `IN`); shared so a set materialized in one branch is visible to a sibling re-driving the same `IN` site, which for impure `IN` keeps its DML run-once across branches. |
 | `workCounters` | `shared-sink` | Per-execution work-counter collector ([Runtime Work Counters](runtime-work-counters.md)); shared by reference so a forked branch's counts roll up with no merge step. |
 | `cardinalityObservations` | `shared-sink` | Per-execution cardinality-feedback sink ([Progressive Optimizer § 3.1](progressive-optimizer.md#31-what-is-observed)); shared by reference so a full scan completed in a forked branch reports into the parent's sink, published once at execution end. |
+| `workBudget` | `shared-sink` | Per-execution work budget (`StatementOptions.workLimit`, [Runtime § Work limit](runtime.md#work-limit)); shared by reference so rows a forked branch produces count against the one limit. |
 
 Adding a new field to `RuntimeContext` requires adding it to `EXPECTED_FORK_POLICY` in `fork-contract.spec.ts` with a declared policy — the test fails compile otherwise.
 

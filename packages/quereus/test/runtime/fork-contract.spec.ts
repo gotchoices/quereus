@@ -87,6 +87,7 @@ const EXPECTED_FORK_POLICY = {
 	// Per-execution cardinality-feedback sink: write-only like workCounters, so a full
 	// scan completed in a forked branch reports into the parent's sink.
 	cardinalityObservations: 'shared-sink',
+	workBudget: 'shared-sink',
 } as const satisfies Record<keyof RuntimeContext, ForkPolicy>;
 
 /**
@@ -226,6 +227,7 @@ describe('Fork contract (test harness)', () => {
 			parent.inSetProbes = new Map();
 			parent.workCounters = {} as unknown as RuntimeContext['workCounters'];
 			parent.cardinalityObservations = {} as unknown as RuntimeContext['cardinalityObservations'];
+			parent.workBudget = { limit: 10, produced: 0 };
 
 			const [fork] = driver.fork(parent, 1);
 

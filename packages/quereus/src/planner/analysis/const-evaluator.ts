@@ -5,6 +5,7 @@
  * through a mini-scheduler, avoiding the need for a separate expression interpreter.
  */
 
+import type { WorkBudget } from '../../runtime/work-limit.js';
 import type { MaybePromise, OutputValue, Row } from '../../common/types.js';
 import { QuereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
@@ -69,76 +70,52 @@ export function createRuntimeExpressionEvaluator(db: Database): (expr: PlanNode)
 }
 
 /**
- * A self-materializing async iterable that caches rows on first iteration.
- * First iteration runs the source, collects all rows, and caches them.
- * Subsequent iterations yield from the cached array.
+ * A constant relation folded at plan time, evaluated at run time: the first iteration that runs
+ * to the end caches its rows, and every later one reads the cache. Until then each iteration runs
+ * the folded subtree itself and yields each row as it is produced, so a consumer that stops early
+ * (a `limit`, a work limit, an error) stops the evaluation with it instead of waiting for every
+ * row to be collected. Read through {@link BudgetedRows.iterateUnder}, the evaluation counts its
+ * own operators' rows against the reading execution's work budget (runtime/work-limit.ts).
  */
-class MaterializingAsyncIterable implements AsyncIterable<Row> {
+class MaterializingAsyncIterable implements AsyncIterable<Row>, BudgetedRows {
 	private cached: Row[] | null = null;
-	private materializing: Promise<Row[]> | null = null;
 
-	constructor(private readonly createSource: () => OutputValue) {}
+	constructor(private readonly createSource: (budget: WorkBudget | undefined) => OutputValue) {}
 
 	[Symbol.asyncIterator](): AsyncIterator<Row> {
-		if (this.cached) {
-			return arrayToAsyncIterator(this.cached);
-		}
-		return this.materializeAndYield();
+		return this.iterateUnder(undefined)[Symbol.asyncIterator]();
 	}
 
-	private materializeAndYield(): AsyncIterator<Row> {
-		// If already materializing from another iterator, wait for it
-		if (!this.materializing) {
-			this.materializing = this.doMaterialize();
-		}
-
-		const promise = this.materializing;
-		let index = 0;
-
-		return {
-			next: async () => {
-				const rows = await promise;
-				if (index < rows.length) {
-					return { value: rows[index++], done: false };
-				}
-				return { value: undefined as unknown as Row, done: true };
-			}
-		};
+	iterateUnder(budget: WorkBudget | undefined): AsyncIterable<Row> {
+		return this.cached ? arrayRows(this.cached) : this.evaluate(budget);
 	}
 
-	private async doMaterialize(): Promise<Row[]> {
-		const rows: Row[] = [];
-		let source = this.createSource();
-
-		// Resolve if promise
-		if (source instanceof Promise) {
-			source = await source;
-		}
-
-		// Source should be an AsyncIterable<Row>
-		if (isAsyncIterable<Row>(source)) {
-			for await (const row of source) {
-				rows.push(row);
-			}
-		} else {
+	private async *evaluate(budget: WorkBudget | undefined): AsyncGenerator<Row> {
+		let source = this.createSource(budget);
+		if (source instanceof Promise) source = await source;
+		if (!isAsyncIterable<Row>(source)) {
 			throw new QuereusError('Relational evaluation did not produce an async iterable');
 		}
-
-		this.cached = rows;
-		return rows;
+		const rows: Row[] = [];
+		for await (const row of source) {
+			rows.push(row);
+			yield row;
+		}
+		this.cached ??= rows;
 	}
 }
 
-function arrayToAsyncIterator(rows: Row[]): AsyncIterator<Row> {
-	let index = 0;
-	return {
-		next: async () => {
-			if (index < rows.length) {
-				return { value: rows[index++], done: false };
-			}
-			return { value: undefined as unknown as Row, done: true };
-		}
-	};
+/** Rows a table literal can read under the reading execution's work budget. */
+export interface BudgetedRows {
+	iterateUnder(budget: WorkBudget | undefined): AsyncIterable<Row>;
+}
+
+export function isBudgetedRows(rows: unknown): rows is BudgetedRows {
+	return rows instanceof MaterializingAsyncIterable;
+}
+
+async function* arrayRows(rows: readonly Row[]): AsyncGenerator<Row> {
+	yield* rows;
 }
 
 /**
@@ -156,14 +133,15 @@ export function createRuntimeRelationalEvaluator(db: Database): (node: PlanNode)
 			const scheduler = new Scheduler(instruction);
 
 			// Create a self-materializing async iterable
-			const iterable = new MaterializingAsyncIterable(() => {
+			const iterable = new MaterializingAsyncIterable((budget) => {
 				const runtimeCtx: RuntimeContext = {
 					db,
 					stmt: undefined,
 					params: {},
 					context: createStrictRowContextMap(),
 					tableContexts: wrapTableContextsStrict(new Map()),
-					enableMetrics: false
+					enableMetrics: false,
+					workBudget: budget,
 				};
 				return scheduler.run(runtimeCtx);
 			});
