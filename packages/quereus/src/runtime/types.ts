@@ -11,6 +11,7 @@ import type { CacheState } from './cache/shared-cache.js';
 import type { BTree } from 'inheritree';
 import type { PlanNodeType } from '../planner/nodes/plan-node-type.js';
 import type { WorkCounterCollector } from './work-counters.js';
+import type { WorkBudget } from './work-limit.js';
 import type { CardinalityObservations } from './cardinality-observations.js';
 
 // Re-export types from common/types.js for convenience
@@ -163,6 +164,13 @@ export type RuntimeContext = {
 	 * forks report into the parent's sink by reference (see parallel-driver.ts).
 	 */
 	cardinalityObservations?: CardinalityObservations;
+	/**
+	 * Per-execution work budget (`StatementOptions.workLimit`); present only when the caller
+	 * set one. While present the scheduler counts every row an instruction produces against it
+	 * (runtime/work-limit.ts). Fork policy `shared-sink`: forks share the budget by reference,
+	 * so the limit is the execution's, not each branch's (see parallel-driver.ts).
+	 */
+	workBudget?: WorkBudget;
 };
 
 /** The drained right-hand side of one `x IN (subquery)` site; see {@link RuntimeContext.inSetProbes}. */

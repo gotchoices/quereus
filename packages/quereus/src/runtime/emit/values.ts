@@ -8,6 +8,7 @@ import { type SqlValue, type Row, StatusCode } from '../../common/types.js';
 import { QuereusError } from '../../common/errors.js';
 import type { EmissionContext } from '../emission-context.js';
 import type { RestorableRows } from '../../vtab/rollback-states.js';
+import { isBudgetedRows } from '../../planner/analysis/const-evaluator.js';
 
 export function emitSingleRow(_plan: SingleRowNode, _ctx: EmissionContext): Instruction {
 	async function* run(_rctx: RuntimeContext): AsyncIterable<Row> {
@@ -53,8 +54,10 @@ export function emitTableLiteral(plan: TableLiteralNode, _ctx: EmissionContext):
 		}
 	}
 
-	async function* runAsyncIterable(_rctx: RuntimeContext): AsyncIterable<Row> {
-		yield* plan.rows as AsyncIterable<Row>;
+	async function* runAsyncIterable(rctx: RuntimeContext): AsyncIterable<Row> {
+		// A folded constant relation is evaluated here, under this execution's work budget.
+		const rows = plan.rows;
+		yield* isBudgetedRows(rows) ? rows.iterateUnder(rctx.workBudget) : rows as AsyncIterable<Row>;
 	}
 
 	async function* runSource(_rctx: RuntimeContext): AsyncIterable<Row> {

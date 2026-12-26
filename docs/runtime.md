@@ -1159,6 +1159,15 @@ respected via `BestAccessPlan`. Column references carry stable attribute IDs tha
 name or position) survives arbitrary plan transformations. See the
 [Optimizer Documentation](optimizer.md).
 
+## Work limit
+
+`StatementOptions.workLimit` bounds one execution by the rows its operators produce between them, for a host that runs SQL it did not write and must not let one statement hold the thread or fill memory. Every row an instruction yields counts once (a scan, join, aggregate's input, sort, table-valued function, recursive CTE, or sub-program); a materialized row list counts its length; scalar values do not count, since each comes from a row already counted. At the first row past the limit the execution throws `WorkLimitError` (`StatusCode.INTERRUPT`) from inside the operator, and a writing statement's implicit transaction rolls back. Each execution of a prepared statement, and each statement of an `exec` batch, starts with the whole limit.
+
+- **No timer is involved.** A statement that never yields to the event loop cannot be stopped by an `AbortSignal` whose timer never runs; a count is checked where the rows are produced.
+- **Mechanism.** The scheduler wraps each instruction's output in a counting stream while the execution's `RuntimeContext.workBudget` is set (`withWorkLimit`, `runtime/scheduler.ts`; `runtime/work-limit.ts`). The budget is shared by reference with sub-programs and parallel branches. A stream passed through unchanged is counted once.
+- **Folded constants count too.** A constant relation folded at plan time (a table-valued function over literals, say) is evaluated when first read, under the reading execution's budget, and streams its rows as it produces them instead of collecting them all first (`MaterializingAsyncIterable`, `planner/analysis/const-evaluator.ts`).
+- **What it does not count.** Work inside a module's own `query()` before it yields a row, a scalar function's own loop, and engine-internal statements (foreign-key actions, assertions, materialized-view maintenance), which run without the limit.
+
 ## ParallelDriver (Runtime Primitive)
 
 Moved to [ParallelDriver](runtime-parallel.md#paralleldriver-runtime-primitive), along with

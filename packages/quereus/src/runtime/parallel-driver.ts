@@ -152,6 +152,7 @@ export class ParallelDriver {
 				inSetProbes: rctx.inSetProbes,
 				workCounters: rctx.workCounters,
 				cardinalityObservations: rctx.cardinalityObservations,
+				workBudget: rctx.workBudget,
 			};
 			if (strict) {
 				markForkOf(childTableContexts, rctx.tableContexts);
