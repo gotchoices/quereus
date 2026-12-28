@@ -1,4 +1,5 @@
 description: If the program stops, or a disk write fails, partway through a schema change on stored tables, the next session trusts the half-finished result and can return wrong rows, accept duplicates or, if the change is run again, destroy a column's data.
+prereq: bug-drop-column-run-again-after-a-crash-destroys-another-column
 architecture: docs/store-catalog-persistence.md
 files:
   - packages/quereus-store/src/common/store-module-base.ts           # enqueuePersist, runOnPersistQueue
@@ -30,7 +31,7 @@ Reproduced on commits 0bf6ea84c and f3ed2e78f and on tag v6.4.0, by replaying ev
 
 | Interrupted change | State after reopening | LevelDB |
 | --- | --- | --- |
-| `alter table t drop column a` (rows rewritten, catalog entry not) | Values appear under the wrong columns. **Running the statement again, or `apply schema`, succeeds and destroys another column:** `b, c` becomes `"c1", null` | yes |
+| `alter table t drop column a` (rows rewritten, catalog entry not) | Values appear under the wrong columns. **Running the statement again, or `apply schema`, succeeds and destroys another column:** `b, c` becomes `"c1", null`. Being fixed first in `bug-drop-column-run-again-after-a-crash-destroys-another-column` | yes |
 | `alter primary key`, `set collate` | Lookups by key miss rows and duplicate keys are accepted. A `set collate` on an indexed column can also leave an unrelated index empty and an unrelated UNIQUE unenforced. Running the statement again repairs it; that was not tried after a duplicate got in | no |
 | `set data type` | Values have the new type under the old declaration, so a comparison with the old type misses them. Running it again repairs it | no |
 | `add constraint … unique`, or `add column … unique` | The constraint is listed but not enforced against existing rows, permanently. Running it again is refused, and reopening does not rebuild the index | yes |
@@ -70,7 +71,7 @@ A table-driven test that runs each kind of schema change against an in-memory pr
 ## Cost
 
 - **At run time:** one or two extra synced catalog writes per schema change. Ordinary inserts, updates and deletes are unaffected.
-- **In code:** every path in the file list changes, so the plan should split it. `drop column` is the case that destroys data and could go first, followed by the hidden UNIQUE indexes.
+- **In code:** every path in the file list changes, so the plan should split it. `drop column`, the case that destroys data, is already split off as `bug-drop-column-run-again-after-a-crash-destroys-another-column`. The hidden UNIQUE indexes could follow.
 - **For users:** an interrupted change makes the next open slower, because views and indexes are rebuilt.
 
 ## Documentation to correct with it
@@ -81,6 +82,7 @@ A table-driven test that runs each kind of schema change against an in-memory pr
 
 ## Related
 
+- `bug-drop-column-run-again-after-a-crash-destroys-another-column` fixes one row of the table above for the release. Build on what it does for row rewrites.
 - `bug-uncommitted-attach-is-adopted-with-old-rows` and `bug-source-written-while-its-view-is-not-loaded` are about the same record of stale views. The first has landed. It added `TransactionCallbacks.beforeWrite`, which lets a commit wait until a doubt is durable, and uses it for attaches. The attach that changes a column's type or collation, listed above, is still open: it commits its rows early, before the view is on the record.
 - `debt-store-atomic-batch-bounded-memory` limits how large one atomic row rewrite may grow.
 - `bug-schema-change-lost-when-app-closes-without-closing-the-store` is about writes still queued at an ordinary exit.
