@@ -18,6 +18,8 @@ tradeoffs: Schema changes that commit part of a transaction are a documented con
 
 Behind `IsolationModule`, the usual way to run the store, a transaction's rows wait in a per-connection overlay until commit. The rows that view maintenance derives from them do not: they are queued in the store's own `TransactionCoordinator`. Most schema changes on a store table first commit that coordinator (`StoreModule.ddlCommitPendingOps`; `StoreBackingHost.replaceContents` does the same). So the derived rows become durable while the source rows can still be rolled back.
 
+Still present on 0ce7277da (2026-12-28). Wanted for the release being prepared.
+
 ## Reproductions (2026-12-24, commits 0bf6ea84c and d6b5a3aa7, and tag v6.4.0)
 
 Wrapped store, on LevelDB and on in-memory providers. `src(id, g, v)` holds ids 1 and 2. `mv` groups `src` by `g` with a sum and a count. `other` is an unrelated store table.

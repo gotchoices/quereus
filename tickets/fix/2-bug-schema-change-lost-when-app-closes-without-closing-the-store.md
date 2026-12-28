@@ -5,6 +5,7 @@ files:
   - packages/quereus-store/src/common/store-module.ts             # closeAll
   - packages/quereus/src/core/database.ts                         # close: does not reach the modules' own queues
   - packages/quoomb-cli/src/repl.ts                               # closes only the database
+  - packages/quoomb-cli/src/bin/quoomb.ts                         # the same
   - packages/quoomb-web/src/worker/quereus.worker.ts              # close
   - packages/quereus-plugin-leveldb/README.md
   - packages/quereus-plugin-indexeddb/README.md
@@ -17,6 +18,8 @@ tradeoffs: The store README already says to call `StoreModule.closeAll()`, any l
 # A schema change returns before it is saved, and the usual ways to close do not wait for it
 
 Many catalog writes are started by schema-change events and put on `StoreModule`'s `persistQueue`. The statement returns without waiting for them. Only `StoreModule.closeAll()` and `whenCatalogPersisted()` wait. `Database.close()` does not, and neither does the provider's `closeAll()`, which is the only closing call the LevelDB and IndexedDB READMEs show.
+
+Still present on 0ce7277da (2026-12-28). Wanted for the release being prepared.
 
 ## Reproduction (2026-12-24, real LevelDB, wrapped store, one process per attempt)
 

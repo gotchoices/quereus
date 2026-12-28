@@ -15,6 +15,8 @@ tradeoffs: Restoring the rules at reopen means deciding what to do when rows sto
 
 The catalog entry of a maintained table holds its full `create table … maintained as` text with constraints, followed by its `create index` lines. At reopen, `maintainedImportFromTableStmt` takes only the query, column list, module and tags from it. `buildBackingTableSchema` then builds the table from the shape of the query, with an empty list of CHECKs and no UNIQUE, foreign key or index. Nothing is reported.
 
+Still present on 0ce7277da (2026-12-28). Wanted for the release being prepared.
+
 ## Reproduction (2026-12-24, commits 0bf6ea84c and f3ed2e78f, and tag v6.4.0)
 
 Atomic and non-atomic in-memory providers, wrapped in `IsolationModule` and bare. No crash is involved.
