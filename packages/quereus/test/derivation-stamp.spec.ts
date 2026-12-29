@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { Database } from '../src/index.js';
-import { computeDerivationStamp } from '../src/schema/derivation-stamp.js';
+import { BUILTIN_SEMANTICS_EDITION, computeDerivationStamp } from '../src/schema/derivation-stamp.js';
 import { deriveBackingShape } from '../src/runtime/emit/materialized-view-helpers.js';
 import { astToString } from '../src/emit/ast-stringify.js';
 import type { SqlValue } from '../src/common/types.js';
@@ -181,6 +181,29 @@ describe('Derivation stamp', () => {
 			await third.db.exec(single);
 			expect(calls.g).to.be.greaterThan(0);
 			expect(disk.stamps.get('main.m')).to.be.a('string').and.not.equal(stored);
+		});
+
+		it('recomputes rows stored under the edition before the current one, and keeps those of the current one', async () => {
+			// A row the body would not produce shows whether the reopen served the stored rows.
+			const planted = { id: 99, w: 99 };
+			const produced = { id: 1, w: 11 };
+			for (const [edition, expected] of [
+				[BUILTIN_SEMANTICS_EDITION, [produced, planted]],
+				[BUILTIN_SEMANTICS_EDITION - 1, [produced]],
+			] as const) {
+				const disk = await storeOnce(async db => {
+					await db.exec(single);
+					await db.exec('insert into t values (1, 10)');
+				});
+				const current = disk.stamps.get('main.m')!;
+				disk.rows.get('main.m')!.push([planted.id, planted.w]);
+				disk.stamps.set('main.m', JSON.stringify({ ...JSON.parse(current), edition }));
+
+				const { db } = reopen(disk);
+				await db.exec(single);
+				expect(await rows(db, 'select id, w from m order by id'), `edition ${edition}`).to.deep.equal(expected);
+				expect(disk.stamps.get('main.m')).to.equal(current);
+			}
 		});
 
 		it('re-runs the body of a table that went stale before the reopen', async () => {

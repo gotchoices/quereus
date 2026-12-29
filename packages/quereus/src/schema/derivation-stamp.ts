@@ -19,17 +19,27 @@ import { isMaintainedTable, splitQualifiedSourceName, type MaintainedTableSchema
 import { generateMaintainedTableDDL, generateTableDDL, generateViewDDL } from './ddl-generator.js';
 
 /**
- * Bumped whenever the engine's result for some body changes — a built-in function's,
- * collation's or type's output, or an operator's evaluation (join null-padding, arithmetic,
- * comparison, aggregation) — so every stamp taken under the old behaviour stops matching.
+ * Covers everything built in, so that every stamp taken under older behaviour stops matching.
+ *
+ * Its value at a release must be higher than at the release before if any change in between can
+ * give a query, a view body, a check, a default or a piece of saved SQL text another result over
+ * the same stored rows. One step per release is enough: the first such change raises it, later
+ * ones add their ticket to the same history line. When in doubt, raise it: a step too many costs
+ * one computation of each stored view, a step too few keeps wrong rows with no message. The full
+ * rule, with what does not count, is in docs/releasing.md § The semantics edition.
+ *
+ * History, one line for each number (`scripts/release-guard.js` prints these lines):
+ *   1: derivation-stamp-staged-by-full-rederivation (introduced)
+ *   2: bug-bound-nan-parameter-reaches-comparisons-and-storage, bug-join-over-union-reads-first-legs-repeated-column, or-of-overlapping-ranges-returns-rows-twice, bug-join-reordering-permutes-select-star-columns, bug-grouping-over-a-lateral-function-merges-different-groups, bug-like-and-glob-wildcards-stop-at-a-line-break, bug-qualified-star-over-an-unaliased-view-fails, bug-saved-sql-loses-parentheses-that-change-its-meaning, bug-two-totals-with-different-question-marks-show-the-same-value
  *
  * NOTE: accepted tradeoff — a hand-maintained integer, not the package version. Reading the
  * package version at runtime needs a build-time code generation step on every target platform
  * (browser, React Native), and every patch release would then force one full recompute per
- * maintained table. The cost is the discipline of bumping this; revisit if a built-in semantic
- * change ships without a bump.
+ * maintained table. The cost is the discipline of raising this. That failed once (nothing raised
+ * it from 1 through v6.4.0), so the release guard now asks; revisit if a result change ships
+ * without a raise in spite of that.
  */
-export const BUILTIN_SEMANTICS_EDITION = 1;
+export const BUILTIN_SEMANTICS_EDITION = 2;
 
 /** The stamp's inputs, rendered in this key order with every list sorted, so equal inputs
  *  always render the same string. */

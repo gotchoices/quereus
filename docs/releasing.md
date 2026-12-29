@@ -25,7 +25,7 @@ no committed `CHANGELOG.md`; the published GitHub releases are the canonical his
 yarn release
 ```
 
-This first runs `scripts/release-guard.js` — an interactive gate that prints a banner and requires you to type `yes` to confirm `yarn check` passed on this commit (it aborts on a non-interactive terminal). Only then does it run `yarn bump` (interactive version prompt, commits, tags, pushes), `yarn pub` (clean + build + publish each package), `yarn await-published` (waits until npm serves every package at its new version — see [When the release is finished](#when-the-release-is-finished)), and `yarn gh-release`.
+This first runs `scripts/release-guard.js` — an interactive gate that prints a banner and requires you to type `yes` to confirm `yarn check` passed on this commit (it aborts on a non-interactive terminal). It then checks [the semantics edition](#the-semantics-edition) against the last release. Only then does it run `yarn bump` (interactive version prompt, commits, tags, pushes), `yarn pub` (clean + build + publish each package), `yarn await-published` (waits until npm serves every package at its new version — see [When the release is finished](#when-the-release-is-finished)), and `yarn gh-release`.
 
 ### When the release is finished
 
@@ -137,6 +137,22 @@ git diff <last-tag>..HEAD -- packages/quereus-sync/src/sync/wire.ts | grep PROTO
 
 This is a disclosure rule, not a compatibility promise — sync is Experimental and the wire version may be bumped in any release type. See [stability.md](stability.md).
 
+### The semantics edition
+
+`BUILTIN_SEMANTICS_EDITION` (`packages/quereus/src/schema/derivation-stamp.ts`) is part of the [derivation stamp](mv-backing-host.md#derivation-stamp) a storage module can keep beside a maintained table's rows. When the number changes, no older stamp matches, and each stamped table is computed again once, at its first open. Without that, a view filled by a bug keeps its wrong rows after the release that fixes the bug.
+
+**When it rises.** The number at a release is higher than at the release before it if any change in between can give a query, a view body, a check, a default or a piece of saved SQL text another result over the same stored rows. This includes the parser reading the same text another way, and a wrong fact in the planner that made a plan drop or repeat rows.
+
+- One step for each release is enough, however many such changes it holds. The first change after a release raises the number and adds a history line to the constant's comment; later ones add their ticket's name to that line. If two branches both raise it, the merge keeps one step and both names.
+- When in doubt, raise it. A step too many costs one computation of each stored view. A step too few keeps wrong rows with no message.
+- It does not rise for a statement that used to be refused and now runs, for a change of speed or of row order without `limit`, or for a change in what a write accepts.
+
+**What the release guard does.** `scripts/release-guard.js` compares the number in the working tree with the one at the last release tag and prints both.
+
+- Higher: it prints the new history line. The release notes must say that stored views are computed again once at the first open.
+- Equal: it lists the tickets completed since the tag and asks whether any of them can change the result of a query over the same rows. Only `no` continues.
+- Lower, or not readable: it stops.
+
 ## Checklist
 
 - [ ] `yarn check` passes (there is no CI — this local run is the only pre-publish safety net)
@@ -145,6 +161,7 @@ This is a disclosure rule, not a compatibility promise — sync is Experimental 
 - [ ] Clean working tree
 - [ ] `.release-notes.pending.md` curated (optional — omit for auto-generated notes)
 - [ ] If `PROTOCOL_VERSION` changed, the notes say so and say to upgrade peers together (see *The sync wire version is not the package version*)
+- [ ] If `BUILTIN_SEMANTICS_EDITION` rose, the notes say "stored views are computed again once at the first open"; if it did not, no change since the last release can change a query's result (see *The semantics edition*)
 - [ ] `yarn release` (or `yarn bump` + `yarn pub` + `yarn await-published` separately), ending with `all N packages published and visible on npm at {version}`
 - [ ] Only then: tell downstream repositories to upgrade
 - [ ] GitHub release created (`yarn gh-release`)
