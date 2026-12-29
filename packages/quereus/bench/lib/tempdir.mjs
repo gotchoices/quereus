@@ -220,15 +220,18 @@ function ownerPid(name) {
  * actually asked for. It returns what it did instead, and `run.mjs` prints failures.
  *
  * @param {Iterable<number>} [forcePids] PIDs to treat as dead regardless of the liveness check
+ * @param {string} [root] the directory to scan. Defaults to `os.tmpdir()`, where
+ *   `createBenchTempDir` puts them. A caller that needs to know exactly which directories
+ *   its sweep will remove must pass a root of its own: in the shared one, any concurrent
+ *   sweep on the machine may remove a dead owner's directory first.
  * @returns {{ removed: string[], failed: { dir: string, error: string }[] }}
  */
-export function sweepBenchTempDirs(forcePids = []) {
+export function sweepBenchTempDirs(forcePids = [], root = tmpdir()) {
 	const forced = new Set(forcePids);
 	/** @type {string[]} */
 	const removed = [];
 	/** @type {{ dir: string, error: string }[]} */
 	const failed = [];
-	const root = tmpdir();
 	/** @type {string[]} */
 	let names;
 	try {

@@ -12,14 +12,18 @@
  * databases mid-measurement.
  *
  * `yarn bench` is not part of `yarn test`, and no test here runs a benchmark: the sweep
- * needs only a directory and a PID, which is exactly why it is testable at all. Every
- * case works in the real `os.tmpdir()`, because the sweep reads it directly, and asserts
- * only about directories it created itself — a machine may hold leftovers from a real
- * bench run and removing those is the sweep doing its job.
+ * needs only a directory and a PID, which is exactly why it is testable at all.
+ *
+ * Every sweep case works in a private root made for that case, never the shared
+ * `os.tmpdir()`. A dead owner's directory in the shared root may be removed by ANY sweep on
+ * the machine — a second copy of this suite (`yarn test` beside `yarn test:store`) or a
+ * real bench run — so a case that planted one there could not expect its own sweep to be
+ * the one that reported it. The cases that do use the shared root plant only directories
+ * owned by this live process, which no other sweep touches.
  */
 import { expect } from 'chai';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,30 +32,31 @@ import { BENCH_TEMP_PREFIX, createBenchTempDir, sweepBenchTempDirs } from '../be
 /** Paths this file made, removed after every case however it ended. */
 const made: string[] = [];
 
+/** The private root the current sweep case plants in and sweeps. Fresh per case. */
+let root = '';
+
 /** A unique tag per case, so one case's leftovers can never satisfy another's assertion. */
 let counter = 0;
 const tag = () => `spec${counter++}${Math.random().toString(36).slice(2, 8)}`;
 
 /**
- * A directory in the real temp root whose name claims `pid` as its owner — what a worker
+ * A directory in the case's private root whose name claims `pid` as its owner — what a worker
  * process leaves behind. Populated with a file, because the thing being removed in
  * practice is a LevelDB database and a sweep that only handled empty directories would
  * pass every test and fail in production.
  */
 function plantDir(pid: number | string, label = tag()): string {
-	const dir = join(tmpdir(), `${BENCH_TEMP_PREFIX}${pid}-${label}-${Math.random().toString(36).slice(2, 10)}`);
+	const dir = join(root, `${BENCH_TEMP_PREFIX}${pid}-${label}-${Math.random().toString(36).slice(2, 10)}`);
 	mkdirSync(join(dir, 'nested'), { recursive: true });
 	writeFileSync(join(dir, 'nested', 'CURRENT'), 'not really a database');
-	made.push(dir);
 	return dir;
 }
 
-/** A path in the temp root that is NOT one of ours, named however the caller likes. */
+/** A path in the private root that is NOT one of ours, named however the caller likes. */
 function plantForeign(name: string, kind: 'dir' | 'file'): string {
-	const path = join(tmpdir(), name);
+	const path = join(root, name);
 	if (kind === 'dir') mkdirSync(path, { recursive: true });
 	else writeFileSync(path, 'not a database either');
-	made.push(path);
 	return path;
 }
 
@@ -131,21 +136,33 @@ describe('bench/lib/tempdir.mjs', () => {
 	});
 
 	describe('sweepBenchTempDirs', () => {
+		beforeEach(() => {
+			// Not `BENCH_TEMP_PREFIX`: the root itself must never look sweepable.
+			root = mkdtempSync(join(tmpdir(), 'quereus-tempdir-spec-'));
+			made.push(root);
+		});
+
+		it('scans the directory createBenchTempDir writes to when given no root', () => {
+			// The default is what `run.mjs` and `gate.mjs` rely on. Owned by this live
+			// process and force-listed, so no concurrent sweep can remove it first.
+			const temp = createBenchTempDir('store-leveldb');
+			made.push(temp.dir);
+			expect(sweepBenchTempDirs([process.pid]).removed).to.include(temp.dir);
+			expect(existsSync(temp.dir)).to.equal(false);
+		});
+
 		it('removes a directory whose owning process has exited, contents and all', () => {
 			const stale = plantDir(deadPid());
-			const { removed, failed } = sweepBenchTempDirs();
-			expect(removed).to.include(stale);
+			const { removed, failed } = sweepBenchTempDirs([], root);
+			expect(removed).to.deep.equal([stale]);
 			expect(existsSync(stale)).to.equal(false);
-			// Scoped to our own path: the same sweep legitimately collects any real
-			// leftovers this machine is holding, and one it could not remove is that
-			// machine's problem, not this test's.
-			expect(failed.map((f) => f.dir)).to.not.include(stale);
+			expect(failed).to.deep.equal([]);
 		});
 
 		it('leaves a LIVE owner\'s directory alone, so concurrent runs cannot delete each other\'s', () => {
 			// The property that makes it safe to sweep a shared temp root at all.
 			const live = plantDir(process.pid);
-			const { removed } = sweepBenchTempDirs();
+			const { removed } = sweepBenchTempDirs([], root);
 			expect(removed).to.not.include(live);
 			expect(existsSync(live)).to.equal(true);
 		});
@@ -154,7 +171,7 @@ describe('bench/lib/tempdir.mjs', () => {
 			// The parent has just `SIGKILL`ed that worker, so it knows better than the
 			// liveness check, which can still see an unreaped process.
 			const justKilled = plantDir(process.pid);
-			const { removed } = sweepBenchTempDirs([process.pid]);
+			const { removed } = sweepBenchTempDirs([process.pid], root);
 			expect(removed).to.include(justKilled);
 			expect(existsSync(justKilled)).to.equal(false);
 		});
@@ -166,7 +183,7 @@ describe('bench/lib/tempdir.mjs', () => {
 			const dead = deadPid();
 			const forced = plantDir(dead);
 			const live = plantDir(process.pid);
-			const { removed } = sweepBenchTempDirs([dead]);
+			const { removed } = sweepBenchTempDirs([dead], root);
 			expect(removed).to.include(forced);
 			expect(removed).to.not.include(live);
 			expect(existsSync(live)).to.equal(true);
@@ -176,14 +193,14 @@ describe('bench/lib/tempdir.mjs', () => {
 			// The one thing the sweep must never do is widen from "directories this harness
 			// made" to "paths that match something".
 			const foreign = plantForeign(`unrelated-${tag()}`, 'dir');
-			const { removed } = sweepBenchTempDirs([process.pid]);
+			const { removed } = sweepBenchTempDirs([process.pid], root);
 			expect(removed).to.not.include(foreign);
 			expect(existsSync(foreign)).to.equal(true);
 		});
 
 		it('ignores a prefixed name whose owner field is not a PID', () => {
 			const unparseable = plantForeign(`${BENCH_TEMP_PREFIX}notapid-${tag()}`, 'dir');
-			const { removed } = sweepBenchTempDirs([process.pid]);
+			const { removed } = sweepBenchTempDirs([process.pid], root);
 			expect(removed).to.not.include(unparseable);
 			expect(existsSync(unparseable)).to.equal(true);
 		});
@@ -192,7 +209,7 @@ describe('bench/lib/tempdir.mjs', () => {
 			// `rmSync` here is recursive; the stat check is what keeps a same-named file
 			// from being deleted by a sweep that thought it was cleaning up a database.
 			const decoy = plantForeign(`${BENCH_TEMP_PREFIX}${deadPid()}-${tag()}`, 'file');
-			const { removed, failed } = sweepBenchTempDirs();
+			const { removed, failed } = sweepBenchTempDirs([], root);
 			expect(removed).to.not.include(decoy);
 			expect(failed.map((f) => f.dir)).to.not.include(decoy);
 			expect(existsSync(decoy)).to.equal(true);
@@ -202,8 +219,8 @@ describe('bench/lib/tempdir.mjs', () => {
 			// The parent sweeps at end of run AND from its signal handler; the second must
 			// not turn an already-clean root into reported failures.
 			const stale = plantDir(deadPid());
-			expect(sweepBenchTempDirs().removed).to.include(stale);
-			const second = sweepBenchTempDirs();
+			expect(sweepBenchTempDirs([], root).removed).to.include(stale);
+			const second = sweepBenchTempDirs([], root);
 			expect(second.removed).to.not.include(stale);
 			expect(second.failed.map((f) => f.dir)).to.not.include(stale);
 		});
@@ -214,8 +231,10 @@ describe('bench/lib/tempdir.mjs', () => {
 			plantDir(deadPid());
 			plantDir(process.pid);
 			plantForeign(`${BENCH_TEMP_PREFIX}-${tag()}`, 'dir');
-			expect(() => sweepBenchTempDirs()).to.not.throw();
-			expect(readdirSync(tmpdir())).to.be.an('array');
+			expect(() => sweepBenchTempDirs([], root)).to.not.throw();
+			// Nor when the root cannot be read at all: that is reported, not raised.
+			const missing = join(root, 'missing');
+			expect(sweepBenchTempDirs([], missing).failed.map((f) => f.dir)).to.deep.equal([missing]);
 		});
 	});
 });
