@@ -411,8 +411,8 @@ therefore the sole authority for the final committed state; secondary-index main
 runs incrementally per write, and a transient duplicate index value is harmless because index
 keys are suffixed with the PK. Rows whose UNIQUE columns were merged with another connection's
 change are the exception ([Changed columns](#changed-columns)). Any `constraint` result returned
-by a trusted `update()` here is a violated invariant (the merged-view pre-checks should have resolved it before commit) and
-is thrown as an INTERNAL error rather than silently swallowed.
+by a trusted `update()` here is a violated invariant (the merged-view pre-checks should have resolved
+it before commit) and is thrown as an INTERNAL error rather than silently swallowed.
 
 **Phase-1 invariant — the flush must not read an underlying table once it has begun writing
 that table.** Deciding insert-vs-update for a live overlay row is a read: a full-PK lookup that
@@ -495,6 +495,11 @@ staged row's value was computed from the staged row.
 that neither change broke alone. When the merge altered a column that a UNIQUE constraint or its
 partial predicate reads, the row is written without `trustedWrite`, after all others and under
 ABORT, and a conflict fails the commit with a CONSTRAINT error that names the other connection.
+The module checks such a row only where its UNIQUE columns differ from the committed row. If the other
+connection gave this row a value that the transaction staged on a **different** row, the merged row
+equals the committed one there, nothing is checked, and both rows keep the value. That is the general
+limit of trusted writes, not of the merge: it happens just the same when the transaction never touched
+the first row (see the gate's visible effect under *Every overlay write arm runs this check*).
 Other merged rows stay trusted, since a swap of UNIQUE values could not pass a row-by-row check. A
 `check` over two columns, a foreign key over several columns and a stored generated column are
 **not** evaluated again. Replicas that merge column by column have the same limit.

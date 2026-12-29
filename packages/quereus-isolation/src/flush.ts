@@ -17,6 +17,12 @@ interface LiveWrite {
 	/**
 	 * The row combines this transaction's columns with another connection's in a way a UNIQUE
 	 * constraint reads, so no check has seen it yet and the module must make one.
+	 *
+	 * NOTE: accepted limit — the module skips its check when the row's UNIQUE columns equal the
+	 * committed row's. If the other connection put a value here that this transaction staged on
+	 * another row, both keep it: one more way for two connections to each commit one side of a
+	 * duplicate, as `IsolatedTable.committedRowOwesUniqueCheck` describes. A commit that checked
+	 * every staged row against the newest committed rows would close all of them together.
 	 */
 	owesUniqueCheck: boolean;
 }

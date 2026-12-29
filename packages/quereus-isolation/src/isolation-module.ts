@@ -2437,9 +2437,9 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * then holds only the live rows its base predicate admits, as the underlying's does.
 	 *
 	 * NOTE: a base column already named {@link tombstoneColumn} lands here as a SECOND column
-	 * of that name (likewise {@link changedColumnsColumn}), and `columnIndexMap` resolves the name to the appended flag. Harmless
-	 * today — every consumer reaches the flag by index, and reads, merged scans, a unique
-	 * secondary index over that column and a staged deletion all behave exactly as they do
+	 * of that name (likewise {@link changedColumnsColumn}), and `columnIndexMap` resolves the
+	 * name to the appended flag. Harmless today — every consumer reaches the flag by index, and
+	 * reads, merged scans, a unique secondary index over that column and a staged deletion all behave exactly as they do
 	 * for a non-colliding name. If anything ever resolves the overlay's columns BY NAME (a
 	 * hand-built overlay predicate, a module that re-derives its own index map from the
 	 * column list), give the overlay a collision-free flag name here instead. ALTER into the

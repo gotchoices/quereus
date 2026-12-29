@@ -180,9 +180,9 @@ export interface AlterMigrationPlan {
  *
  * Every overlay carries two extra columns, named `AlterMigrationHost.tombstoneColumn` and
  * `.changedColumnsColumn`, so a base column of either name collides. Forwarding the change to
- * an open overlay makes the overlay module raise a duplicate-name `ERROR`, which is not a data condition and so
- * rethrows out of `IsolationModule.applyInPlaceOverlayChange` — after the underlying has already
- * (irreversibly) applied. The catalog then keeps the pre-alter column set while the base
+ * an open overlay makes the overlay module raise a duplicate-name `ERROR`, which is not a data
+ * condition and so rethrows out of `IsolationModule.applyInPlaceOverlayChange` — after the
+ * underlying has already (irreversibly) applied. The catalog then keeps the pre-alter column set while the base
  * holds the new one, and the next write to the table lands values against the wrong
  * columns. Rejecting up front keeps the atomic-abort guarantee `IsolationModule.alterTable`
  * documents.
