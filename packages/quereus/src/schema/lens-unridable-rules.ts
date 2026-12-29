@@ -145,9 +145,10 @@ function groupByOwner(
  * proof that storage key `l (oid, n)` keeps `(oid, n)` unique. This asks again with every
  * source column in the output.
  *
- * NOTE: an outer join does not make its two sides equal, so a key that includes a column of
- * an optional side is not proved here even where it holds. If such a schema turns up, prove
- * the matched rows and the null-extended rows separately.
+ * NOTE: two sound keys are not proved here, and so are refused: one with a column of an outer
+ * join's optional side (the join does not make its two sides equal), and a `unique` that rests
+ * on a storage `unique` over a nullable column (the planner derives no uniqueness from it).
+ * Tracked as `bug-sound-unique-over-a-join-refused-when-storage-key-is-nullable`.
  */
 function joinGuaranteesKey(slot: LensSlot, columns: readonly string[], db: Database): boolean {
 	const sourceColumns = joinBodyBasisSources(slot.compiledBody.from, db.schemaManager)
@@ -188,7 +189,9 @@ function unenforcedWarning(
 		fingerprintInputs: {
 			constraintColumns: columns,
 			// A different split is a new fact: it re-surfaces an acknowledgment.
-			basisRelation: owners.map(o => basisRelationKey(o.relation.schema, o.relation.table)).sort().join(','),
+			basisRelation: owners
+				.map(o => `${basisRelationKey(o.relation.schema, o.relation.table)}(${o.columns.map(c => c.toLowerCase()).sort().join(',')})`)
+				.sort().join(','),
 		},
 	};
 }

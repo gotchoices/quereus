@@ -1425,6 +1425,8 @@ describe('lens prover: rules over columns of two storage tables', () => {
 				['lens.unenforced-constraint', "foreign key 'known'"],
 			]);
 			expect(found[0].message).to.include("('placed' in main.core, 'shipped' in main.extra)").and.to.include('is not enforced');
+			// Which table holds which column, so that moving one re-surfaces an acknowledgment.
+			expect(found[0].fingerprintInputs?.basisRelation).to.equal('main.core(placed),main.extra(shipped)');
 
 			await db.exec('pragma foreign_keys = true');
 			await expectThrows(() => db.exec('insert into x.orders values (1, 9, 2)'), /lens:ship_after/);
