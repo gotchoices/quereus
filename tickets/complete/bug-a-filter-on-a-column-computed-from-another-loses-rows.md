@@ -50,7 +50,7 @@ The last row is not in the original ticket. With `check (st <> 'x' or a = b)`, t
 
 `BUILTIN_SEMANTICS_EDITION` stays 2, since it is already above the 1 of v6.4.0. The ticket's name is on its history line.
 
-# Please look at this: views whose key changes
+# Views whose key changes
 
 A stored key starts with the body's order, so `select id, v + 1 as w from t order by v` was keyed `(w, id)` and is now keyed `(id)`. The original ticket says the stored copy is dropped and filled again, once. That is true only for a plain view. I checked it by editing the saved definition in an in-memory store and opening it twice:
 
@@ -73,7 +73,7 @@ By reading (`mustRefillInPlace`), a UNIQUE or foreign key rule, or a foreign key
 
 All pass: the `packages/quereus` suite (11,637 tests, run as four parallel parts), the logic files in store mode, the suites of all other packages, full eslint, the type check with tests, and `yarn docs:check`. After those runs I rewrote the two conditional CHECK cases in the logic file and ran that file again in both modes.
 
-Not run: `bench:gate` and the `--fork-strict`, `--context-strict`, `--repr-strict` and `--columns-strict` runs of `yarn check`.
+Not run: `bench:gate`. The four strict modes were left to the review, which ran them over the logic files (below).
 
 # Known gaps
 
@@ -83,3 +83,30 @@ Not run: `bench:gate` and the `--fork-strict`, `--context-strict`, `--repr-stric
 - `docs/optimizer-fd.md` and `docs/invariants.md` are both at exactly 12,000 words, the limit. `tickets/blocked/invariant-register-outgrows-word-cap` covers the second.
 - The release note is in `.release-notes.pending.md`, which git ignores, so it is only in this checkout.
 - `x + c` still counts as one to one when `c` is NULL or the sum rounds. I confirmed it and filed `backlog/bug-distinct-keeps-equal-values-when-an-added-constant-is-null-or-huge`.
+
+## Review findings
+
+Reviewed from the diff of `ticket(implement): bug-a-filter-on-a-column-computed-from-another-loses-rows`. No code, test or doc changes were needed, and no new ticket was filed.
+
+**Checked by reading**
+
+- Both callers (`ProjectNode`, `ReturningNode`): every fact that passes through the projection uses the map the table above gives it. `monotonicOn` was already limited to bare columns. `getType()` uses `map` for keys and `isSet` only, which is correct.
+- `projectFds`: the default for the third parameter is safe for its only other caller, the aggregate helper, whose map holds plain column references only. An absent column counts as "unchanged" in the marker test, which is harmless: a dependency that loses a determinant, or all its dependents, is dropped before that.
+- No other code in `src` builds a map from `isInjectiveIn`, so there is no second site with the same mistake.
+- Docs: `optimizer-fd.md`, `invariants.md` (OPT-038) and `materialized-views.md` match the code. `optimizer.md` describes only the scalar traits, which did not change. The semantics edition history line is right.
+- Tests: each new test covers a distinct fact or form; none cut, none added.
+
+**Checked by running**
+
+- A throwaway comparison (not kept): random subqueries with computed, renamed and cast columns over tables with checks, a conditional check, a foreign key, indexes and ascending or descending keys. Each outer filter, join, grouping, `distinct`, `exists` or `in` was run over the subquery and over a plain table holding the same rows, and `order by` was checked for sortedness. 9,000 queries on three seeds gave no difference. With the old single map put back, the same script found 13 in 1,500, so it does detect this bug.
+- The `packages/quereus` suite in four parallel parts (11,637 passing), and the logic files in store mode (412 passing).
+- The logic files under `--fork-strict`, `--context-strict`, `--repr-strict` and `--columns-strict` (419 passing each). The rest of the suite was not run in those modes.
+- The suites of the 17 other packages: each reported its result and none failed (one has no test files). The command itself was stopped before it exited, because it had also started the root `test` script, which repeats every suite.
+- eslint, the type check with tests, and `yarn docs:check`: clean. `bench:gate` was not run.
+
+**Found**
+
+- Minor: none.
+- Major: none new. `x + c` counted as one to one when `c` is NULL or the sum rounds is a real defect, already filed as `bug-distinct-keeps-equal-values-when-an-added-constant-is-null-or-huge`.
+- Tripwires: none. The rule a later author needs ("when unsure, use `bareMap`") is already in the comment at `ProjectionMappingResult`.
+- Left as is: a stored materialized view whose key changes and which has an index or a declared rule stops being maintained after the upgrade, until it is dropped and created again. This is the documented policy for a key change (docs/materialized-views.md § Shape-aware), it is reported at every open, and the pending release note gives the remedy. The review did not repeat the implementer's store check of this. The release note is in a file git ignores, so whoever makes the release must do it from this checkout or copy the text.
