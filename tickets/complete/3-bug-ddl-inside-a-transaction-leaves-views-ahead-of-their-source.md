@@ -83,9 +83,29 @@ A trap when adding to them: the optimizer answers `select id from src` from a vi
 - **If the coordinator's commit itself fails** after the overlays were handed over, the transaction's earlier rows are lost while the transaction stays open. By reading, a bare store behaves the same. Not tested.
 - **Two wrappers over one store module:** the last one created replaces the other's hook. Nothing in the tree does this.
 - The rule that another database's overlays on the same wrapper are left alone was checked by reading only.
+- **An early commit skips the engine's commit work** (found in review): see below.
 
-## Worth a close look
+## Review findings
 
-- `applyOverlaysForEarlyCommit` and `markOpenSavepointsPreOverlay` in `isolation-module.ts`: which savepoints count as older than the next overlay.
-- `withheldMarkers` in `alterTableAndOverlays`: deletion markers taken out for a re-key are put back exactly once, by the hand-over or by the failure path.
-- `adoptAndPersistSchema`: the early commit before the schema swap.
+**Read:** the whole implement diff; `applyOverlaysForEarlyCommit`, `overlaysToFlush`, `markOpenSavepointsPreOverlay`, `alterTableAndOverlays`, `adoptRename`, `destroy`, `flush.ts` and the marker functions in `alter-migration.ts`; `TransactionCoordinator`; the index, alter, rename and drop paths of the store module; `commitConnectionEarly`; every document the diff touches.
+
+**Run:** temporary probe specs, since deleted, each on a bare store and behind the wrapper: renaming a column under a partial or partial unique index, `create index` taking over a UNIQUE and `drop index` giving it back, a source renamed twice with savepoints, adding and dropping columns of the source itself with nested savepoints, a view created after an insert that was undone, constraint rename, retype, `set not null`, dropping an unrelated table, two databases on one module, change events, assertions, a deferred foreign key. Source and view agreed in every case with one database, and no transaction was left open.
+
+**The three places flagged for a close look:** no fault found.
+- Savepoints: all depths open at the hand-over are older than the next overlay, and the rename case is right with the connection check.
+- `withheldMarkers`: taken out of the map before they are put back, so once at most, and forgotten once the re-key lands.
+- `adoptAndPersistSchema`: the early commit runs before the schema swap. For `rename column` it would run after the shared index predicates are rewritten, which would break the hand-over, but `rename column` never retires an index store. Parked as a `NOTE:` on `adoptAndPersistSchema`.
+
+**Major, filed:** `bug-rows-a-schema-change-saves-early-skip-the-checks-and-announcements-of-a-commit` (backlog). The engine does not know about an early commit. Rows that violate an assertion or a deferred foreign key stay saved although `commit` reports the violation, and rows saved early and followed by a `rollback` are reported to neither `onDataChange` nor `onTransactionCommit`, which sync records from. Reproduced on both. A bare store always did this. Behind the wrapper it is new with this ticket, because such rows used to be rolled back (leaving the view wrong). `docs/store.md` now states the present behaviour.
+
+**Minor, fixed here:**
+- `docs/store.md` listed `rename column` among the statements that commit, and also among those that do not. The second is right. The store README and a comment in `store-module-index.ts` made the same claim.
+- `docs/store.md` said another database's staged rows are left alone, but not that the view rows derived from them are committed. An ordinary insert by the first database does the same, and the module already warns that it assumes one `Database`, so this got a sentence and no ticket.
+- A test in `alter-table.spec.ts` still described the savepoint stack as cleared and accepted two or more rows. It now checks all three. A comment in `transaction.spec.ts` was out of date in the same way.
+- An overlong comment line in `isolation-module.ts`.
+
+**Tests:** the implementer's tests each cover a separate behaviour and none was cut. None was added, since no fault was found in the changed code.
+
+**Not covered, by choice:** the coordinator's own commit failing after the hand-over stays as described under Known gaps. No type-safety, resource or performance problem found: the hand-over does the same work the commit would do later. `isolation-module.ts` is about 2,560 lines (`wc -l`); `debt-oversized-source-files` already covers large files.
+
+**Validation after the review edits:** build, `yarn lint`, `yarn docs:check` and the typecheck of store and isolation are clean. Tests pass: store 2149, isolation 491, engine 11528, engine against the store 11521, sync 879, sync-client 118, sync-coordinator 141, leveldb 89, indexeddb 179. The other packages were not run again; only comments, documents and two tests changed.

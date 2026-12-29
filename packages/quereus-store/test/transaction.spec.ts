@@ -342,7 +342,7 @@ describe('TransactionCoordinator', () => {
 
 	describe('savepoint ops after a commit clear', () => {
 		it('rollbackToSavepoint after commit does not throw', async () => {
-			// Simulate a store DDL-commit clearing the stack: begin → createSavepoint → commit.
+			// A direct commit, unlike `commitEarly`, clears the stack: begin → createSavepoint → commit.
 			coordinator.begin();
 			coordinator.createSavepoint(0);
 			await coordinator.commit(); // clears savepointStack via clearTransaction()

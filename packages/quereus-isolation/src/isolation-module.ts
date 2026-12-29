@@ -917,8 +917,9 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * `ddlTransactionality` is forwarded verbatim through the spread — the wrapper
 	 * NEVER upgrades it. An underlying DDL-commit makes the overlays' rows durable
 	 * along with its own ({@link applyOverlaysForEarlyCommit}), or leaves them staged
-	 * when it has nothing of its own to commit. Forwarding the underlying's (pessimistic) value is the honest choice; only `isolation` /
-	 * `savepoints` are augmented, since the wrapper genuinely adds those.
+	 * when it has nothing of its own to commit. Forwarding the underlying's (pessimistic)
+	 * value is the honest choice; only `isolation` / `savepoints` are augmented, since the
+	 * wrapper genuinely adds those.
 	 */
 	getCapabilities(): ModuleCapabilities {
 		const underlyingCaps = this.underlying.getCapabilities?.() ?? {};

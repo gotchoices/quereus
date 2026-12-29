@@ -430,6 +430,11 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 	 * {@link reconcileImplicitUniqueIndexStores} needs that commit but runs after the catalog
 	 * write, where a wrapper's refusal (`VirtualTableModule.beforeEarlyCommit`) would leave the
 	 * store without a constraint the engine still has.
+	 *
+	 * NOTE: RENAME COLUMN never retires one, because an unnamed constraint keeps the name it was
+	 * created with. If that changes, the commit has to move ahead of the expression rewrite in
+	 * `StoreModuleAlter.alterRenameColumn`: a wrapper's rows are written under the old schema, whose
+	 * index predicates would by then name the new column.
 	 */
 	protected async adoptAndPersistSchema(
 		db: Database,
@@ -617,7 +622,7 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 	 * (`_uc_*`) after a DDL statement, by diffing the implicit-index NAMES the old vs
 	 * new schema call for ({@link implicitUniqueIndexNameMap}):
 	 *   - a name newly PRESENT (ADD CONSTRAINT UNIQUE, the target half of a
-	 *     RENAME CONSTRAINT / rename of an unnamed UC's column, or a DROP INDEX that
+	 *     RENAME CONSTRAINT, or a DROP INDEX that
 	 *     retires the explicit index a UNIQUE was reusing) has its physical store
 	 *     populated from this module's effective rows;
 	 *   - a name newly ABSENT (DROP CONSTRAINT UNIQUE, the source half of a rename, or
