@@ -1031,8 +1031,8 @@ Coordinated commit is not two-phase commit: a crash between two durable modules'
 acknowledgements can leave a backing and its sources divergent. So catalog rehydrate
 **refills from the body by default**, healing any divergence at the next open — in place
 when the backing declares constraints or indexes, which only its own catalog entry records.
-A backing is adopted only when five gates agree: a crash-durable trust basis, the
-derived backing shape, module identity, the body hash (from the persisted DDL), and
+A backing is adopted only when five gates agree: a crash-durable, same-edition trust basis,
+the derived backing shape, module identity, the body hash (from the persisted DDL), and
 same-module sourcing — which also needs maintained sources adopted, and no
 uncommitted write to a source or the backing.
 

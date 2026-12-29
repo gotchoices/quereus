@@ -120,6 +120,9 @@ export interface ImportCatalogOptions {
 	 * backing divergent on disk (coordinated commit is not 2PC), and the
 	 * DDL-level adopt gates cannot see content divergence — so adopt is never
 	 * taken and any divergence self-heals through the refill.
+	 *
+	 * The caller asserts as well that an engine of the current `BUILTIN_SEMANTICS_EDITION`
+	 * computed the rows; one of another edition may have computed others from the same sources.
 	 */
 	trustBackings?: boolean;
 	/**

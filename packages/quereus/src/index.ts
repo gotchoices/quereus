@@ -270,6 +270,8 @@ export type { ColumnSchema } from './schema/column.js';
 export type { ViewSchema } from './schema/view.js';
 export type { TableDerivation, MaintainedTableSchema } from './schema/derivation.js';
 export { isMaintainedTable, storedRowsMayDiffer } from './schema/derivation.js';
+// For a module that vouches for stored view rows without keeping derivation stamps.
+export { BUILTIN_SEMANTICS_EDITION } from './schema/derivation-stamp.js';
 export { generateTableDDL, generateIndexDDL, generateDropTableDDL, generateDropIndexDDL, generateViewDDL, generateMaintainedTableDDL, generateIndexTagsDDL } from './schema/ddl-generator.js';
 export { isHiddenImplicitIndex, isImplicitCoveringIndex, exposedImplicitIndexes } from './schema/catalog.js';
 export type { SyntheticExposedIndex } from './schema/catalog.js';

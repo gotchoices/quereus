@@ -139,7 +139,7 @@ This is a disclosure rule, not a compatibility promise — sync is Experimental 
 
 ### The semantics edition
 
-`BUILTIN_SEMANTICS_EDITION` (`packages/quereus/src/schema/derivation-stamp.ts`) is part of the [derivation stamp](mv-backing-host.md#derivation-stamp) a storage module can keep beside a maintained table's rows. When the number changes, no older stamp matches, and each stamped table is computed again once, at its first open. Without that, a view filled by a bug keeps its wrong rows after the release that fixes the bug.
+`BUILTIN_SEMANTICS_EDITION` (`packages/quereus/src/schema/derivation-stamp.ts`) is part of the [derivation stamp](mv-backing-host.md#derivation-stamp) a storage module can keep beside a maintained table's rows. When the number changes, no older stamp matches, and each stamped table is computed again once, at its first open. `@quereus/store` keeps no stamps, but [writes the number beside its record of stale views](mv-backing-host.md#the-edition-in-the-stores-two-entries), with the same effect for every view it stores. Without that, a view filled by a bug keeps its wrong rows after the release that fixes the bug.
 
 **When it rises.** The number at a release is higher than at the release before it if any change in between can give a query, a view body, a check, a default or a piece of saved SQL text another result over the same stored rows. This includes the parser reading the same text another way, and a wrong fact in the planner that made a plan drop or repeat rows.
 

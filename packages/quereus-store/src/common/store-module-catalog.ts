@@ -11,6 +11,7 @@
 
 import type { CatalogObjectKind, Database, MaintainedTableSchema, TableSchema, ViewSchema } from '@quereus/quereus';
 import {
+	BUILTIN_SEMANTICS_EDITION,
 	exposedImplicitIndexes,
 	generateIndexDDL,
 	generateIndexTagsDDL,
@@ -36,12 +37,33 @@ import {
 } from './key-builder.js';
 import { bytesEqual } from './bytes.js';
 import { assertNoUnpairedSurrogate } from './encoding.js';
+import type { WriteOptions } from './kv-store.js';
 import { StoreModuleBase } from './store-module-base.js';
 
 /** A catalog entry as it is or would be stored: the store key and its persisted DDL text. */
 export interface CatalogEntry {
 	key: Uint8Array;
 	ddl: string;
+}
+
+/** The JSON content of the clean-shutdown marker and of the durable stale-MV set. */
+interface StaleMvEntry {
+	/** The {@link BUILTIN_SEMANTICS_EDITION} of the engine that wrote the entry. */
+	edition: number;
+	/** Qualified lowercased `schema.mv` names of the views whose stored rows may lack source changes. */
+	stale: readonly string[];
+}
+
+/**
+ * Whether `value` vouches for stored rows under this engine. An entry of another edition does not:
+ * its engine may have computed other rows from the same sources. Nor does the bare array of names
+ * that earlier versions wrote.
+ */
+function isCurrentStaleMvEntry(value: unknown): value is StaleMvEntry {
+	if (typeof value !== 'object' || value === null) return false;
+	const { edition, stale } = value as Partial<Record<keyof StaleMvEntry, unknown>>;
+	return edition === BUILTIN_SEMANTICS_EDITION
+		&& Array.isArray(stale) && stale.every(name => typeof name === 'string');
 }
 
 /** The qualified lowercased `schema.mv` names of the materialized views among `entries`. */
@@ -503,9 +525,9 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 *
 	 * The durable stale-MV set answers on an atomic provider. The clean-shutdown marker answers
 	 * otherwise, including on an atomic provider whose store has no set yet (written before the
-	 * set existed). `null` is the answer when the one consulted is unreadable (an unreadable set
-	 * does not fall back to the marker) or when there is no marker: a crash, or a store no
-	 * session has closed.
+	 * set existed). `null` is the answer when the one consulted is unreadable or of another
+	 * semantics edition (such a set does not fall back to the marker) or when there is no marker:
+	 * a crash, or a store no session has closed.
 	 *
 	 * The marker is deleted whichever of the two answers, because the caller is about to change
 	 * the store: it says that no crash followed the last close, and left in place it would still
@@ -514,11 +536,16 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * a commit without naming the view it left behind, and a later atomic one would trust the set.
 	 */
 	protected async takeStaleMvNames(): Promise<ReadonlySet<string> | null> {
-		let durable: ReadonlySet<string> | null | undefined;
-		if (this.atomicProvider) durable = await this.readMvNames(STALE_MVS_META_NAME);
+		let durable: Uint8Array | undefined;
+		if (this.atomicProvider) durable = await this.readMetaEntry(STALE_MVS_META_NAME);
 		else await this.discardDurableStaleMvSet();
-		const marked = await this.consumeCleanShutdownMarker();
-		return durable !== undefined ? durable : marked ?? null;
+		const marker = await this.consumeCleanShutdownMarker();
+		if (durable) return this.decodeStaleMvNames(STALE_MVS_META_NAME, durable);
+		return marker ? this.decodeStaleMvNames(CLEAN_SHUTDOWN_META_NAME, marker) : null;
+	}
+
+	private async readMetaEntry(metaName: string): Promise<Uint8Array | undefined> {
+		return (await this.provider.getCatalogStore()).get(buildMetaCatalogKey(metaName));
 	}
 
 	/** Delete the durable stale-MV set an atomic session left, if there is one. */
@@ -528,10 +555,10 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		if (await catalogStore.get(key) !== undefined) await catalogStore.delete(key, { sync: true });
 	}
 
-	/** Read the clean-shutdown marker as {@link readMvNames} does and delete it if present. */
-	private async consumeCleanShutdownMarker(): Promise<ReadonlySet<string> | null | undefined> {
-		const names = await this.readMvNames(CLEAN_SHUTDOWN_META_NAME);
-		if (names === undefined) return undefined;
+	/** Read the clean-shutdown marker and delete it if present. */
+	private async consumeCleanShutdownMarker(): Promise<Uint8Array | undefined> {
+		const marker = await this.readMetaEntry(CLEAN_SHUTDOWN_META_NAME);
+		if (marker === undefined) return undefined;
 		// Single-use AND durable-before-session-writes: forcing this delete to stable
 		// storage before any of the session's (independently flushed, different-store)
 		// data writes can land closes the power-loss window where a persisted data write
@@ -540,22 +567,21 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		// memory has no crash.) See docs/mv-backing-host.md § Cross-module atomicity.
 		const catalogStore = await this.provider.getCatalogStore();
 		await catalogStore.delete(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME), { sync: true });
-		return names;
+		return marker;
 	}
 
 	/**
-	 * Read a meta entry holding a JSON array of qualified `schema.mv` names (the clean-shutdown
-	 * marker or the durable stale-MV set). `undefined` when absent; `null` when present but not
-	 * such an array, including the legacy bare `'1'` marker.
+	 * The names in `raw`, the content of the clean-shutdown marker or of the durable stale-MV set,
+	 * or `null` when it does not vouch for stored rows (see {@link isCurrentStaleMvEntry}).
 	 */
-	private async readMvNames(metaName: string): Promise<ReadonlySet<string> | null | undefined> {
-		const catalogStore = await this.provider.getCatalogStore();
-		const raw = await catalogStore.get(buildMetaCatalogKey(metaName));
-		if (raw === undefined) return undefined;
+	private decodeStaleMvNames(metaName: string, raw: Uint8Array): ReadonlySet<string> | null {
 		try {
 			const parsed: unknown = JSON.parse(new TextDecoder().decode(raw));
-			if (Array.isArray(parsed) && parsed.every((s): s is string => typeof s === 'string')) return new Set(parsed);
-			console.warn(`[StoreModule] catalog entry '${metaName}' is not a string array; every materialized view will be recomputed.`);
+			if (isCurrentStaleMvEntry(parsed)) return new Set(parsed.stale);
+			console.warn(
+				`[StoreModule] catalog entry '${metaName}' is not of semantics edition ${BUILTIN_SEMANTICS_EDITION}, `
+					+ 'as after a change of version; every materialized view will be recomputed.',
+			);
 		} catch (e) {
 			console.warn(
 				`[StoreModule] catalog entry '${metaName}' did not parse as JSON; every materialized view will be recomputed: ${
@@ -573,19 +599,17 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	}
 
 	/**
-	 * Write the durable stale-MV set (`\x00meta\x00stale_mvs`) with `sync: true`. Unlike
-	 * the clean-shutdown marker this entry is persistent current-truth — overwritten as
-	 * staleness changes, never deleted by an atomic session — so a crash leaves the last synced
-	 * value intact.
-	 * The `sync` mirrors the marker-consume delete's durability discipline (and carries
-	 * the same documented backend caveat: a backend without a durability knob no-ops it).
+	 * Write the clean-shutdown marker or the durable stale-MV set, under the current semantics
+	 * edition. Every view whose stored rows an engine of another edition may have computed must be
+	 * among `names`; {@link takeStaleMvNames} answers `null` for such a store, which names them all.
 	 */
-	protected async writeDurableStaleMvSet(json: string): Promise<void> {
+	protected async writeStaleMvEntry(
+		metaName: typeof CLEAN_SHUTDOWN_META_NAME | typeof STALE_MVS_META_NAME,
+		names: readonly string[],
+		options?: WriteOptions,
+	): Promise<void> {
+		const entry: StaleMvEntry = { edition: BUILTIN_SEMANTICS_EDITION, stale: names };
 		const catalogStore = await this.provider.getCatalogStore();
-		await catalogStore.put(
-			buildMetaCatalogKey(STALE_MVS_META_NAME),
-			new TextEncoder().encode(json),
-			{ sync: true },
-		);
+		await catalogStore.put(buildMetaCatalogKey(metaName), new TextEncoder().encode(JSON.stringify(entry)), options);
 	}
 }

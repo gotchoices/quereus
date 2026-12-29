@@ -26,7 +26,7 @@ import {
 	storedRowsMayDiffer,
 } from '@quereus/quereus';
 import { StoreTable } from './store-table.js';
-import { buildCatalogKey, buildMaterializedViewCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey, parseTableCatalogKey } from './key-builder.js';
+import { STALE_MVS_META_NAME, buildCatalogKey, buildMaterializedViewCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey, parseTableCatalogKey } from './key-builder.js';
 import {
 	decodeDroppedColumnNote,
 	deleteDroppedColumnNote,
@@ -1263,11 +1263,14 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * queued, and what tasks have put on it since then, the seed included. Not the record as it now
 	 * stands: a name that has left it may have left for an event whose catalog writes come later.
 	 *
+	 * Synced, as the delete of the clean-shutdown marker is, so that a crash leaves the last value
+	 * written. A backend without a durability option ignores that.
+	 *
 	 * @param since length of {@link staleMvsNamedInQueue} when the task was queued
 	 */
 	private async writeStaleMvNames(names: readonly string[], since: number): Promise<void> {
 		await this.seedStaleMvRecord();
 		const all = new Set([...names, ...this.staleMvsNamedInQueue.slice(since)]);
-		await this.writeDurableStaleMvSet(JSON.stringify([...all].sort()));
+		await this.writeStaleMvEntry(STALE_MVS_META_NAME, [...all].sort(), { sync: true });
 	}
 }

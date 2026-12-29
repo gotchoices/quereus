@@ -24,13 +24,14 @@
 import { describe, it, beforeEach, afterEach } from 'mocha';
 import { expect } from 'chai';
 import {
-	Database, INTEGER_TYPE, MemoryTableModule, TEXT_TYPE, asyncIterableToArray, createScalarFunction, scalarReturn,
+	BUILTIN_SEMANTICS_EDITION, Database, INTEGER_TYPE, MemoryTableModule, TEXT_TYPE, asyncIterableToArray, createScalarFunction, scalarReturn,
 	type SqlValue,
 } from '@quereus/quereus';
 import { IsolationModule } from '@quereus/isolation';
 import {
 	StoreModule,
 	InMemoryKVStore,
+	buildCatalogKey,
 	buildDataKey,
 	serializeRow,
 	buildMetaCatalogKey,
@@ -174,6 +175,11 @@ async function copyStores(stores: ReadonlyMap<string, InMemoryKVStore>): Promise
 	return copy;
 }
 
+/** What the clean-shutdown marker or the durable stale-MV set holds, with `stale` as its names. */
+function staleMvEntry(stale: readonly string[], edition = BUILTIN_SEMANTICS_EDITION): string {
+	return JSON.stringify({ edition, stale });
+}
+
 async function rows(db: Database, sql: string): Promise<Record<string, unknown>[]> {
 	return (await asyncIterableToArray(db.eval(sql))) as Record<string, unknown>[];
 }
@@ -227,18 +233,29 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		return (await catalog.get(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME))) !== undefined;
 	}
 
-	/** Raw clean-shutdown marker value, or undefined when absent. */
-	async function markerValue(): Promise<string | undefined> {
+	/** The names in a stale-MV entry as JSON text, or undefined when the entry is absent. */
+	async function staleNamesIn(metaName: string): Promise<string | undefined> {
 		const catalog = await provider.getCatalogStore();
-		const raw = await catalog.get(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME));
-		return raw ? new TextDecoder().decode(raw) : undefined;
+		const raw = await catalog.get(buildMetaCatalogKey(metaName));
+		if (!raw) return undefined;
+		const { edition, stale } = JSON.parse(new TextDecoder().decode(raw)) as { edition: unknown; stale: unknown };
+		expect(edition, `edition of '${metaName}'`).to.equal(BUILTIN_SEMANTICS_EDITION);
+		return JSON.stringify(stale);
 	}
 
-	/** Raw durable stale-MV set value, or undefined when absent. */
-	async function durableStaleValue(): Promise<string | undefined> {
+	/** The names in the clean-shutdown marker as JSON text, or undefined when it is absent. */
+	const markerValue = (): Promise<string | undefined> => staleNamesIn(CLEAN_SHUTDOWN_META_NAME);
+
+	/** The names in the durable stale-MV set as JSON text, or undefined when it is absent. */
+	const durableStaleValue = (): Promise<string | undefined> => staleNamesIn(STALE_MVS_META_NAME);
+
+	/** Overwrite each stale-MV entry the last session left with `content`. */
+	async function rewriteStaleMvEntries(content: string): Promise<void> {
 		const catalog = await provider.getCatalogStore();
-		const raw = await catalog.get(buildMetaCatalogKey(STALE_MVS_META_NAME));
-		return raw ? new TextDecoder().decode(raw) : undefined;
+		for (const name of [CLEAN_SHUTDOWN_META_NAME, STALE_MVS_META_NAME]) {
+			const key = buildMetaCatalogKey(name);
+			if (await catalog.get(key) !== undefined) await catalog.put(key, new TextEncoder().encode(content));
+		}
 	}
 
 	/** Delete the durable stale-MV set entry (simulate a pre-ticket store / old code). */
@@ -454,7 +471,7 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		// any drop (`tryAdoptPreExistingBacking`), so the durable backing survives as a
 		// plain table for a later DDL fix instead of being destroyed for nothing.
 		const catalog = await provider.getCatalogStore();
-		await catalog.put(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME), new TextEncoder().encode('[]'));
+		await catalog.put(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME), new TextEncoder().encode(staleMvEntry([])));
 
 		const { db: db3, result } = await reopen();
 		expect(result.errors, 'one per-entry error').to.have.lengthOf(1);
@@ -615,7 +632,7 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			// Re-arm FULL trust (as the arity tests do) so gate 2 — not the stale-at-close
 			// marker — is what decides.
 			const catalog = await provider.getCatalogStore();
-			await catalog.put(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME), new TextEncoder().encode('[]'));
+			await catalog.put(buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME), new TextEncoder().encode(staleMvEntry([])));
 			await plantTextSentinel('main.mv', ['zz', 7, 700]);
 
 			const { db: db3, result } = await reopen();
@@ -959,6 +976,93 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			expect(result.errors).to.have.lengthOf(0);
 			expect(await rows(db2, 'select id from mv where id = 99'), 'garbage payload ⇒ refill (sentinel scrubbed)')
 				.to.deep.equal([]);
+		});
+	});
+
+	describe('rows an engine of another semantics edition computed', () => {
+		const SENTINEL = 'select id from mv where id = 99';
+		/** A clean close with nothing stale, under the edition before the current one. */
+		const OLDER_ENTRY = staleMvEntry([], BUILTIN_SEMANTICS_EDITION - 1);
+
+		/** A session of an older engine, which computed row 99 and left `content` when it closed. */
+		async function seedOlderSession(content: string): Promise<void> {
+			await seedSession();
+			await plantSentinel('main.mv', [99, 990]);
+			await rewriteStaleMvEntries(content);
+		}
+
+		for (const atomic of [true, false]) {
+			const setting = `${atomic ? 'atomic' : 'non-atomic'} provider`;
+
+			for (const [format, content] of [
+				['the edition before', OLDER_ENTRY],
+				['a bare array, as earlier versions write', '[]'],
+			]) {
+				it(`are recomputed at the first open only, with one warning (${setting}, ${format})`, async () => {
+					provider = createPersistentProvider({ atomic });
+					await seedOlderSession(content);
+
+					const warnings: string[] = [];
+					const realWarn = console.warn;
+					console.warn = (...args: unknown[]) => { warnings.push(args.join(' ')); };
+					let first: Awaited<ReturnType<typeof reopen>>;
+					try { first = await reopen(); } finally { console.warn = realWarn; }
+					expect(first.result.errors).to.have.lengthOf(0);
+					expect(await rows(first.db, SENTINEL)).to.deep.equal([]);
+					expect(warnings).to.have.lengthOf(1);
+					expect(warnings[0]).to.match(/semantics edition/);
+
+					// On an atomic provider the list is right as soon as the open is done, without a close.
+					await (atomic ? first.mod.whenCatalogPersisted() : first.mod.closeAll());
+					await plantSentinel('main.mv', [99, 990]);
+					const second = await reopen();
+					expect(second.result.errors).to.have.lengthOf(0);
+					expect(await rows(second.db, SENTINEL)).to.deep.equal([{ id: 99 }]);
+				});
+			}
+
+			it(`are recomputed by the second open when the source is missing at the first (${setting})`, async () => {
+				provider = createPersistentProvider({ atomic });
+				await seedOlderSession(OLDER_ENTRY);
+				const catalog = await provider.getCatalogStore();
+				const sourceKey = buildCatalogKey('main', 'src');
+				const source = (await catalog.get(sourceKey))!;
+				await catalog.delete(sourceKey);
+				const first = await reopen();
+				expect(first.result.errors).to.have.lengthOf(1);
+				await first.mod.closeAll();
+
+				await catalog.put(sourceKey, source);
+				const { db, result } = await reopen();
+				expect(result.errors).to.have.lengthOf(0);
+				expect(await rows(db, 'select id from mv order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+			});
+		}
+
+		it('are never adopted after a crash at any write of the first open', async () => {
+			provider = createPersistentProvider({ atomic: true });
+			const { db, mod } = open();
+			await db.exec('create table src (id integer primary key, v integer) using store');
+			await db.exec('insert into src values (1, 10)');
+			await db.exec('create materialized view a1 using store as select id, v from src');
+			await db.exec('create materialized view b2 using store as select id, v from a1');
+			await mod.closeAll();
+			for (const name of ['main.a1', 'main.b2']) await plantSentinel(name, [99, 990]);
+			await rewriteStaleMvEntries(OLDER_ENTRY);
+
+			const crashes = await crashesDuring(async () => {
+				const { mod: upgraded, result } = await reopen();
+				expect(result.errors).to.have.lengthOf(0);
+				await upgraded.whenCatalogPersisted();
+			});
+			for (const [i, left] of crashes.entries()) {
+				provider = createPersistentProvider({ atomic: true, stores: left });
+				const { db: next, result } = await reopen();
+				expect(result.errors, `crash ${i}`).to.have.lengthOf(0);
+				for (const name of ['a1', 'b2']) {
+					expect(await rows(next, `select id from ${name}`), `${name} after crash ${i}`).to.deep.equal([{ id: 1 }]);
+				}
+			}
 		});
 	});
 

@@ -742,7 +742,10 @@ across the session's calls) **only when it can attest no crash since the last
 open** — the store module's vehicle is a single-use clean-shutdown catalog
 marker written by `closeAll` and consumed by the next session. A module that takes
 trust from a record that outlives a crash instead must also pass `beforeRefill` and
-make the view's name durable there, before its table is dropped or written. Never pass
+make the view's name durable there, before its table is dropped or written. Either
+record must also hold the engine's `BUILTIN_SEMANTICS_EDITION` (exported by
+`@quereus/quereus`) and vouch for nothing under another one: a release that corrects a
+query result raises it, and the rows stored before are then wrong. Never pass
 `trustBackings` unconditionally: the engine's remaining gates are DDL-level and
 cannot see content divergence from a crash. See
 [`docs/mv-backing-host.md` § Cross-module atomicity](mv-backing-host.md#cross-module-atomicity)

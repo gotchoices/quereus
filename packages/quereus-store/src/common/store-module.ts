@@ -63,7 +63,6 @@ import {
 	CLEAN_SHUTDOWN_META_NAME,
 	STALE_MVS_META_NAME,
 	buildDataStoreName,
-	buildMetaCatalogKey,
 	buildStatsKey,
 } from './key-builder.js';
 import { StoreModuleRename } from './store-module-rename.js';
@@ -715,7 +714,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// task calling `destroy`/`reclaimDetachedTable` would await the very chain it is a
 		// link in and hang. Holds today: every queued task body is a catalog read/write
 		// (`persistTableCatalogEntryIfChanged`, `persistCatalogIfChanged`, the view/MV
-		// saves and removes, `writeDurableStaleMvSet`, `removeTableDDL`), and the only
+		// saves and removes, `writeStaleMvEntry`, `removeTableDDL`), and the only
 		// caller of `reclaimDetachedTable` is the host-driven basis-eviction sweep. If a
 		// persist task ever needs to drop a table, give teardown a captured queue tail
 		// instead of the live one.
@@ -824,20 +823,16 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 
 		// Every batch has flushed (persist queue drained, tables disconnected):
 		// attest the clean shutdown so the next open may take the materialized-view
-		// adopt fast path. The marker VALUE is the JSON stale-at-close set (`[]` when
-		// nothing is stale) — `rehydrateCatalog` excludes those MVs from the fast path
-		// so they refill. Consumed (single-use) by the next session. Written LAST,
+		// adopt fast path. The marker names the stale-at-close MVs —
+		// `rehydrateCatalog` excludes those from the fast path so they refill.
+		// Consumed (single-use) by the next session. Written LAST,
 		// immediately before the provider closes — anything that dies before this line
 		// leaves no marker and the next open refills everything.
-		const catalogStore = await this.provider.getCatalogStore();
-		await catalogStore.put(
-			buildMetaCatalogKey(CLEAN_SHUTDOWN_META_NAME),
-			new TextEncoder().encode(JSON.stringify(staleAtClose)),
-		);
+		await this.writeStaleMvEntry(CLEAN_SHUTDOWN_META_NAME, staleAtClose);
 
 		// Also write the DURABLE stale-MV set (persistent current-truth, NOT single-use) —
 		// but ONLY for an atomic provider, the sole reader/truster of it (see
-		// `StoreModuleBase.atomicProvider`). Same array as the marker payload, under a separate
+		// `StoreModuleBase.atomicProvider`). Same content as the marker, under a separate
 		// reserved meta key that the next open READS (never deletes). In the atomic-commit
 		// domain this — not the crash-losable marker — is the adopt fast path's
 		// logical-staleness exclusion basis, so a clean close (a) corrects any rename-restore
@@ -845,10 +840,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// the entry exists even in a session with no staleness events. `provider.closeAll()`
 		// below flushes it.
 		if (this.atomicProvider) {
-			await catalogStore.put(
-				buildMetaCatalogKey(STALE_MVS_META_NAME),
-				new TextEncoder().encode(JSON.stringify(staleAtClose)),
-			);
+			await this.writeStaleMvEntry(STALE_MVS_META_NAME, staleAtClose);
 		}
 
 		await this.provider.closeAll();

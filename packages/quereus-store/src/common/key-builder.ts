@@ -298,11 +298,13 @@ export function buildMetaCatalogKey(name: string): Uint8Array {
  * attests no crash since the last close, which is the trust basis for the
  * materialized-view adopt-without-refill fast path.
  *
- * The marker **value** is a JSON array of the qualified lowercased `schema.mv`
- * names that were stale-at-close (stale, or marked behind their sources, so the
- * durable backing may lack source changes) — see {@link parseMaterializedViewCatalogKey}. `[]` is
- * the common clean case (nothing stale). Any unparseable / wrong-shape payload
- * (including a legacy bare `'1'`) degrades to refill-everything: the safe posture.
+ * The marker **value** is a JSON object such as `{"edition":2,"stale":["main.mv"]}`.
+ * `edition` is the `BUILTIN_SEMANTICS_EDITION` of the engine that wrote it. `stale` holds
+ * the qualified lowercased `schema.mv` names that were stale-at-close (stale, or marked
+ * behind their sources, so the durable backing may lack source changes) — see
+ * {@link parseMaterializedViewCatalogKey}; it is empty in the common clean case. Another
+ * edition, or any other content (the bare array and the `'1'` of earlier versions
+ * included), degrades to refill-everything: the safe posture.
  */
 export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
 
@@ -319,14 +321,11 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * session starts its own record from it, and a crash leaves the last synced value intact.
  * Only a session on a provider without {@link KVStoreProvider.beginAtomicBatch} deletes it.
  *
- * The **value** is a JSON array of lowercased qualified `schema.mv` names (e.g. `[]` or
- * `["main.mv","main.mv2"]`). In the atomic-commit domain (a
+ * The **value** has the format of the marker's. In the atomic-commit domain (a
  * provider exposing {@link KVStoreProvider.beginAtomicBatch}) this is the adopt
  * fast path's logical-staleness exclusion basis — `!durableStale.has(name)` —
  * which (unlike the clean-shutdown marker) survives a crash, so a non-stale backing
- * adopts even after a crash. Any unparseable / wrong-shape payload degrades to
- * refill-everything: the safe posture (see `docs/mv-backing-host.md`
- * § Cross-module atomicity).
+ * adopts even after a crash (see `docs/mv-backing-host.md` § Cross-module atomicity).
  */
 export const STALE_MVS_META_NAME = 'stale_mvs';
 

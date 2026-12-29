@@ -198,11 +198,12 @@ export abstract class StoreModuleBase {
 	private persistFailure?: QuereusError;
 
 	/**
-	 * The JSON-serialized stale-MV set last enqueued onto {@link persistQueue} (the
-	 * `\x00meta\x00stale_mvs` value), or `undefined` when no baseline is established
-	 * for the current subscription. Each event and each commit that releases a name
-	 * compares the updated set against this, so an unrelated `table_modified` (e.g. a tag
-	 * swap that changes no MV's staleness) costs no extra fsync. Reset to `undefined`
+	 * The JSON-serialized names last enqueued onto {@link persistQueue} for the durable
+	 * stale-MV set, or `undefined` when no baseline is established for the current
+	 * subscription. Never what was found on disk, so the first write is not skipped and an
+	 * entry of another semantics edition is always replaced. Each event and each commit that
+	 * releases a name compares the updated set against this, so an unrelated `table_modified`
+	 * (e.g. a tag swap that changes no MV's staleness) costs no extra fsync. Reset to `undefined`
 	 * whenever a fresh `Database` is subscribed (`StoreModuleSchemaSync.ensureSchemaSubscription`)
 	 * and once the record has taken in what the last session left (`seedStaleMvRecord`), so the
 	 * next event (or the rehydrate tail) establishes the baseline; and when a write fails, so the

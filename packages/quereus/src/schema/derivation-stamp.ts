@@ -20,6 +20,7 @@ import { generateMaintainedTableDDL, generateTableDDL, generateViewDDL } from '.
 
 /**
  * Covers everything built in, so that every stamp taken under older behaviour stops matching.
+ * `@quereus/store`, which keeps no stamps, stores it in the entries by which it trusts stored rows.
  *
  * Its value at a release must be higher than at the release before if any change in between can
  * give a query, a view body, a check, a default or a piece of saved SQL text another result over
