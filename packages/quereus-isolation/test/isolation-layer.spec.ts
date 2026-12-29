@@ -1810,9 +1810,12 @@ describe('IsolationModule', () => {
 			expect(preOverlaySavepointKeys()).to.deep.equal([]);
 		});
 
-		/** Registered connections belonging to overlay staging tables, live or dead. */
-		const overlayConnections = (): string[] => (db as unknown as DatabaseInternal).getAllConnections()
-			.map((connection: VirtualTableConnection) => connection.tableName)
+		/** Table names of every registered connection, live or dead. */
+		const registeredConnections = (): string[] => (db as unknown as DatabaseInternal).getAllConnections()
+			.map((connection: VirtualTableConnection) => connection.tableName);
+
+		/** Those belonging to overlay staging tables. */
+		const overlayConnections = (): string[] => registeredConnections()
 			.filter((name: string) => name.includes('_overlay_'));
 
 		// Each discarded overlay used to leave its connection registered for the life of the
@@ -1823,24 +1826,35 @@ describe('IsolationModule', () => {
 				await db.exec(`create table widget (id integer primary key, name text) using isolated`);
 			});
 
-			it('after autocommit writes', async () => {
-				for (let id = 1; id <= 5; id++) await db.exec(`insert into widget values (${id}, 'a')`);
-				expect(overlayConnections()).to.deep.equal([]);
+			it('after autocommit writes, one of them failing', async () => {
+				await db.exec(`insert into widget values (1, 'a')`);
+				const before = registeredConnections();
+				for (let id = 2; id <= 5; id++) await db.exec(`insert into widget values (${id}, 'a')`);
+				const failure = await db.exec(`insert into widget values (1, 'duplicate')`).then(() => null, (e: Error) => e);
+				expect(failure?.message).to.match(/UNIQUE constraint failed/);
+				expect(registeredConnections()).to.deep.equal(before);
 				expect((await underlyingRows('widget')).length).to.equal(5);
 			});
 
-			it('after an explicit commit and an explicit rollback', async () => {
-				await db.exec(`begin`);
-				await db.exec(`insert into widget values (1, 'kept')`);
-				expect(overlayConnections().length, 'the open transaction stages through one').to.equal(1);
+			it('after an explicit commit and an explicit rollback over two tables', async () => {
+				await db.exec(`create table gadget (id integer primary key, name text) using isolated`);
+				const writeBoth = async (id: number, name: string): Promise<void> => {
+					await db.exec(`begin`);
+					await db.exec(`insert into widget values (${id}, '${name}')`);
+					await db.exec(`insert into gadget values (${id}, '${name}')`);
+					expect(overlayConnections().length, 'the open transaction stages through one per table').to.equal(2);
+				};
+
+				await writeBoth(1, 'kept');
 				await db.exec(`commit`);
 				expect(overlayConnections()).to.deep.equal([]);
+				const before = registeredConnections();
 
-				await db.exec(`begin`);
-				await db.exec(`insert into widget values (2, 'discarded')`);
+				await writeBoth(2, 'discarded');
 				await db.exec(`rollback`);
-				expect(overlayConnections()).to.deep.equal([]);
+				expect(registeredConnections()).to.deep.equal(before);
 				expect(await underlyingRows('widget')).to.deep.equal([[1, 'kept']]);
+				expect(await underlyingRows('gadget')).to.deep.equal([[1, 'kept']]);
 			});
 
 			it('after a rollback to a savepoint older than the overlay, with writes following it', async () => {

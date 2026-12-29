@@ -51,7 +51,8 @@ export interface ConnectionOverlayState {
 	/**
 	 * The `Database` this overlay was created against — carried so
 	 * `IsolationModule.releaseOverlayTable` can free the overlay's staging
-	 * table on ANY discard path, including `IsolationModule.destroy` and
+	 * table, and remove its connection from the `Database` that registered it,
+	 * on ANY discard path, including `IsolationModule.destroy` and
 	 * `IsolationModule.closeAll`, which sweep overlays across multiple db ids
 	 * and so have no single ambient `db` to hand the overlay module's `destroy`.
 	 * Set at every real creation site (`ensureOverlay`, and the ALTER PRIMARY KEY

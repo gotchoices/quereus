@@ -116,6 +116,18 @@ describe('Database savepoint broadcast helpers', () => {
 		]);
 	});
 
+	it('a connection removed while a rollback-to is being broadcast is skipped', async () => {
+		const removed = new RecordingConnection('removed');
+		await db.registerConnection(removed);
+		await db._createSavepointBroadcast('sp_a');
+		conn.trace.length = 0;
+		removed.trace.length = 0;
+		conn.rollbackToSavepoint = () => db.removeConnection(removed.connectionId);
+
+		await db._rollbackToSavepointBroadcast('sp_a');
+		expect(removed.trace).to.deep.equal([]);
+	});
+
 	it('_rollbackAndReleaseSavepointBroadcast issues rollback-then-release without rethrowing', async () => {
 		await db._createSavepointBroadcast('sp_a');
 		conn.trace.length = 0;

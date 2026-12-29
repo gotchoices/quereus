@@ -210,6 +210,26 @@ describe('connection lifecycle when a begin or commit rejects', () => {
 		await db.rollback();
 	});
 
+	it('a connection removed during another connection\'s commit gets neither a commit nor a rollback', async () => {
+		const evicting = new FakeConnection('evicting');
+		const evicted = new FakeConnection('evicted');
+		const failing = new FakeConnection('failing');
+		const commit = evicting.commit.bind(evicting);
+		evicting.commit = () => {
+			db.removeConnection(evicted.connectionId);
+			return commit();
+		};
+		failing.rejecting.add('commit');
+		for (const connection of [evicting, evicted, failing]) await db.registerConnection(connection);
+		await db.beginTransaction();
+
+		expect((await rejectionOf(db.commit())).message).to.equal('commit failed');
+
+		expect(evicting.calls).to.deep.equal(['begin', 'commit']);
+		expect(evicted.calls).to.deep.equal(['begin']);
+		expect(failing.calls).to.deep.equal(['begin', 'commit', 'rollback']);
+	});
+
 	it('a rejected early commit rolls the whole transaction back', async () => {
 		const bystander = new FakeConnection('bystander');
 		const early = new FakeConnection('early');

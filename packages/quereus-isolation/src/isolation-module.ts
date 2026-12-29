@@ -552,8 +552,9 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * would receive every later begin / savepoint / commit broadcast until the db closes.
 	 *
 	 * `MemoryTableManager.destroy` rolls back the overlay's own pending layer and clears its
-	 * connections. A commit, rollback or savepoint loop already under way iterates a snapshot,
-	 * so it may still call the evicted connection once, on storage nothing reads any more.
+	 * connections. A commit or savepoint broadcast already under way skips the evicted
+	 * connection (docs/invariants.md TXN-001). A rollback has already called every connection
+	 * by the time the first `destroy` settles.
 	 *
 	 * Defensive on a missing schema: real overlays always carry one (`createOverlaySchema`),
 	 * so a schemaless state can only be a malformed/test-fabricated one — skip rather than throw.

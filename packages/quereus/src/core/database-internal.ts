@@ -159,7 +159,10 @@ export interface DatabaseInternal {
 	 * after a module rename has DDL-committed and disposed the old incarnation — so
 	 * a recreated/renamed same-named table never reuses a dead connection. The
 	 * engine calls this from the drop path; modules whose rename is not covered by
-	 * the generic rename path (which does not evict) call it themselves.
+	 * the generic rename path (which does not evict) call it themselves, and so does
+	 * a module that destroys an internal table no `drop table` names (the isolation
+	 * layer's staging tables). A removed connection gets no further calls, even from a
+	 * commit or savepoint broadcast already under way.
 	 *
 	 * @param schemaName The schema of the table
 	 * @param tableName The unqualified table name

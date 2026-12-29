@@ -1,7 +1,7 @@
 import { createLogger } from '../common/logger.js';
 import { ensureAsyncGeneratorCleanupSupported } from '../util/async-generator-support.js';
 import { MisuseError, QuereusError, FailConflictError, RollbackConflictError, TransactionActiveError, throwIfAborted } from '../common/errors.js';
-import { StatusCode, type SqlParameters, type SqlValue, type Row, type OutputValue, type StatementOptions, type ExecOptions } from '../common/types.js';
+import { StatusCode, type MaybePromise, type SqlParameters, type SqlValue, type Row, type OutputValue, type StatementOptions, type ExecOptions } from '../common/types.js';
 import type { ScalarType } from '../common/datatype.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import { Statement } from './statement.js';
@@ -2543,9 +2543,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 */
 	public async _createSavepointBroadcast(name: string): Promise<number> {
 		const depth = this.transactionManager.createSavepoint(name);
-		for (const connection of this.getAllConnections()) {
-			await connection.createSavepoint(depth);
-		}
+		await this.broadcastToConnections(connection => connection.createSavepoint(depth));
 		return depth;
 	}
 
@@ -2556,9 +2554,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 */
 	public async _releaseSavepointBroadcast(name: string): Promise<number> {
 		const depth = this.transactionManager.releaseSavepoint(name);
-		for (const connection of this.getAllConnections()) {
-			await connection.releaseSavepoint(depth);
-		}
+		await this.broadcastToConnections(connection => connection.releaseSavepoint(depth));
 		return depth;
 	}
 
@@ -2569,10 +2565,18 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 */
 	public async _rollbackToSavepointBroadcast(name: string): Promise<number> {
 		const depth = this.transactionManager.rollbackToSavepoint(name);
-		for (const connection of this.getAllConnections()) {
-			await connection.rollbackToSavepoint(depth);
-		}
+		await this.broadcastToConnections(connection => connection.rollbackToSavepoint(depth));
 		return depth;
+	}
+
+	/**
+	 * Makes one savepoint call on each registered connection in turn. A connection that an
+	 * earlier call removed from the registry is skipped (docs/invariants.md TXN-001).
+	 */
+	private async broadcastToConnections(call: (connection: VirtualTableConnection) => MaybePromise<void>): Promise<void> {
+		for (const connection of this.getAllConnections()) {
+			if (this.isConnectionRegistered(connection)) await call(connection);
+		}
 	}
 
 	/**
@@ -2995,7 +2999,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		try {
 			await this.transactionManager.joinConnection(connection);
 		} catch (error) {
-			if (this.activeConnections.get(connection.connectionId) === connection) {
+			if (this.isConnectionRegistered(connection)) {
 				this.activeConnections.delete(connection.connectionId);
 			}
 			throw error;
@@ -3103,6 +3107,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 */
 	getAllConnections(): VirtualTableConnection[] {
 		return Array.from(this.activeConnections.values());
+	}
+
+	/** @internal See `TransactionManagerContext.isConnectionRegistered`. */
+	isConnectionRegistered(connection: VirtualTableConnection): boolean {
+		return this.activeConnections.get(connection.connectionId) === connection;
 	}
 
 	/**

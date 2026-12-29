@@ -35,6 +35,9 @@ export type TransactionSource = 'explicit' | 'implicit';
 export interface TransactionManagerContext {
 	/** Get all active virtual table connections */
 	getAllConnections(): VirtualTableConnection[];
+	/** Whether `connection` is still registered. A loop that awaits calls on a list of
+	 *  connections asks before each one: an earlier call may have removed it. */
+	isConnectionRegistered(connection: VirtualTableConnection): boolean;
 	/** Get the database event emitter */
 	getEventEmitter(): DatabaseEventEmitter;
 	/** Get the deferred constraint queue */
@@ -384,7 +387,9 @@ export class TransactionManager {
 	 * an error computing it leaves every connection open for the caller's rollback. A
 	 * connection leaves the open set when its commit resolves. One whose commit rejects
 	 * stays in it, so the caller's rollback reaches that connection and those not yet
-	 * committed, and none that already committed.
+	 * committed, and none that already committed. One that an earlier commit removed from
+	 * the registry is skipped (docs/invariants.md TXN-001): the isolation layer's flush
+	 * removes the connections of the staging tables it destroys.
 	 */
 	private async commitOpenConnections(): Promise<void> {
 		const order = this.commitOrder(this.openParticipants());
@@ -392,6 +397,7 @@ export class TransactionManager {
 		this.inCoordinatedCommit = true;
 		try {
 			for (const connection of order) {
+				if (!this.ctx.isConnectionRegistered(connection)) continue;
 				try {
 					await connection.commit();
 				} catch (error) {
@@ -408,7 +414,9 @@ export class TransactionManager {
 	/**
 	 * Rolls back every open participant. Each call is isolated, so one that throws,
 	 * synchronously included, cannot keep the others from being reached. Failures
-	 * are logged, never rethrown.
+	 * are logged, never rethrown. The calls all start in one synchronous pass, so no
+	 * connection can be removed while waiting its turn, as one can in
+	 * {@link commitOpenConnections}.
 	 */
 	private async rollbackOpenConnections(): Promise<void> {
 		await Promise.all(this.openParticipants().map(async connection => {
