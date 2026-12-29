@@ -52,7 +52,7 @@ alter table t alter column email set collate nocase;
 
 **Where to look** (lines of v6.4.0):
 
-- `compilePredicate` compares every value with the plain comparison, in packages/quereus/src/vtab/memory/utils/predicate.ts l.168. The persistent store and the isolation layer use it too (packages/quereus-store/src/common/store-table-constraints.ts l.194, packages/quereus-isolation/src/isolated-table.ts l.1810). An index that exists already has to be built again after the fix, with a check for duplicates.
+- `compilePredicate` compares every value with the plain comparison, in packages/quereus/src/vtab/memory/utils/predicate.ts l.168. The persistent store and the isolation layer use it too (packages/quereus-store/src/common/store-table-constraints.ts l.194, packages/quereus-isolation/src/isolated-table.ts l.1810). An index that exists already has to be built again after the fix, with a check for duplicates. In `@quereus/store` nothing does that yet: a raised `BUILTIN_SEMANTICS_EDITION` makes it compute views again, not the indexes of ordinary tables (docs/mv-backing-host.md, § The edition in the store's two entries).
 - `indexEnforcesUnique` matches an index to a unique rule by its columns alone, in packages/quereus/src/schema/unique-enforcement.ts l.60, called from packages/quereus/src/vtab/memory/layer/manager.ts l.3695.
 
 **Beside it:** `backlog/bug-comparisons-ignore-a-collation-type-or-empty-limit`.

@@ -143,6 +143,7 @@ The store keeps no [derivation stamps](#derivation-stamp), so nothing recorded p
 - **The edition is inside the two entries and not in one of its own**, because an older version leaves an entry it does not know alone. If a store goes from this version to an older one and back, the older one refills every view, having found no array, and writes both entries as arrays. This version then refills them again. An entry of its own would still name the current edition, although the older engine maintained the rows in between.
 - **Known gap.** If that older version stops during its first open, after it refilled a view and before it wrote its array, an atomic provider still holds this version's set, and the rows the older engine computed are adopted.
 - **An application function, collation or type that changes is not noticed.** The edition covers what is built in. Refresh the views that use such an object after changing it.
+- **Only views are computed again.** The index of an ordinary table is not. An index with a `where` clause holds only the rows for which that clause was true, so a release that changes what such a clause accepts must also have those indexes rebuilt.
 
 ### Refilling a stored table
 
