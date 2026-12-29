@@ -410,7 +410,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// Compare-write the durable stale-MV set: the refilled MVs are current and those that
 		// failed to import were just added. A refill announces its table but not its end, so
 		// without this write the last MV refilled would stay named and refill again at the next
-		// open. It rides `persistQueue`, drained by the next `closeAll`/`whenCatalogPersisted`. A
+		// open. It rides `persistQueue`, which the next schema change or close waits for. A
 		// crash before it lands leaves a stale-set that only over-names (a sound refill), except
 		// for an MV that failed to import: its name must be durable before this session can write
 		// to its sources.

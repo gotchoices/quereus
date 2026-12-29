@@ -998,6 +998,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * `failed` with an error of its own.
 	 */
 	private async finishSavingSchemaChanges(failed: boolean): Promise<void> {
+		// The close() that stopped it saves next, and can report a failure this could only log.
+		if (failed && !this.isOpen) return;
 		try {
 			await this.whenSchemaChangesSaved();
 		} catch (e) {

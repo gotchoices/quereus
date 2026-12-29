@@ -180,6 +180,28 @@ describe('Database Lifecycle', () => {
 			expect(closing, 'the hook ran').to.not.equal(undefined);
 			await closing;
 		});
+
+		it('close() reports a schema change the iterator it stopped could not save', async () => {
+			let failure: Error | undefined;
+			class UnsavedModule extends MemoryTableModule {
+				async whenSchemaPersisted(): Promise<void> {
+					const reported = failure;
+					failure = undefined;
+					if (reported) throw reported;
+				}
+			}
+			// Its own database, because the shared cleanup awaits close() too.
+			const unsaved = new Database();
+			unsaved.registerModule('unsaved', new UnsavedModule());
+			const it = unsaved.eval('create table s (id integer primary key); select 1 as one');
+			expect((await it.next()).done).to.equal(false);
+			failure = new Error('disk full');
+
+			const err = await rejectionOf(unsaved.close());
+
+			expect(err.message).to.equal('disk full');
+			expect((await rejectionOf(it.next())).message).to.equal('Database is closed');
+		});
 	});
 
 	it('statement prepared before close() rejects operations', async () => {
