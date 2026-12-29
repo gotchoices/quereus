@@ -1,5 +1,5 @@
 ---
-description: Five comparisons give a wrong answer: `not between` with a NULL limit, a count per row over columns of different types, a join on a bare text column, a JSON value that changes from 1 to true, and a `collate` on the value side.
+description: Six comparisons give a wrong answer: `not between` with a NULL limit, a count per row over columns of different types, a join on a bare text column, a JSON value that changes from 1 to true, `in` and `group by` that take JSON 1 and true for the same value, and a `collate` on the value side.
 architecture: docs/types-collations.md, docs/sql-select.md
 difficulty: medium
 repro: each row below was shown by a run on v6.3.0 (sync server: on the v6.4.0 source); v6.4.0 has the same code by reading
@@ -16,6 +16,7 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 | A count for each row shows the row twice and splits its count. | Rows linked by columns of different types or collations. | small |
 | A join on a bare text column counts any text as true, even `'0'`. `where` gives the right answer. | Yes and no stored as text. | small |
 | Changing a JSON value from 1 to true counts as no change, so views and watchers keep the old value. | JSON or mixed-type columns. | small |
+| `in`, `exists` and `group by` take the JSON values 1 and true (0 and false) for the same value; `=`, `<`, a join and `distinct` keep them apart. | JSON columns that mix numbers and booleans. | small |
 | A `collate` on the value side of a comparison is ignored in one check, and matching rows are lost. | Writing it there on a column that also has declared limits. | small |
 
 **Where to look:** packages/quereus/src/runtime/emit (between, join conditions), src/util (comparison), src/planner (decorrelation, value ranges). This names the area; the cause was not traced here.
@@ -74,6 +75,23 @@ select v from mv;
 -- today: 1
 -- expected: true
 ```
+
+**JSON 1 and true in a list, a subquery and a group** (run on the tree of 2026-12-29)
+
+```sql
+create table u (id integer primary key, a json);
+create table v (k json primary key);
+insert into u values (1, 'true'), (2, '1'), (3, 'false'), (4, '0');
+insert into v values ('1');
+select id from u where a = '1';                                    -- 2, which is right
+select id from u where a in ('1');                                 -- today: 1 and 2; expected: 2
+select id from u where a in (select k from v);                     -- the same
+select id from u where exists (select 1 from v where v.k = u.a);   -- the same
+select a, count(*) as n from u group by a;
+-- today: (true, 2), (false, 2). Expected: four groups of 1, as `select distinct a from u` returns four rows
+```
+
+For `in`, the cause is in packages/quereus/src/runtime/emit/subquery.ts: `drainMembershipSet`, the streaming path and the literal list compare with `compareSqlValuesFast`, which orders a boolean among the numbers, and not with the comparison of the JSON type. The plan for `exists` and the group key were not traced. It is one class with the row above: JSON values compared by storage class. The optimizer already compares as the JSON type does, so on a column with `check (a in ('1'))`, which accepts true today, `where a < '1'` returns nothing although true is stored and sorts before 1.
 
 **A `collate` on the value side of a comparison**
 

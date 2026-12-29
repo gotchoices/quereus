@@ -66,31 +66,6 @@ The optimizer takes limits, value lists and equalities out of CHECKs and asserti
 - Related fault 4 (`proveForwardInjective` compared the inverse's image with the basis list unconverted). The same helpers cover it, so it is fixed and needs no ticket.
 - The comparison of durations in the lens prover, for equality and for a range CHECK that narrows the list.
 
-# Tests
-
-| Test | What it verifies |
-|---|---|
-| `15.1.6` § 1 | a timestamp limit: range, equality and `between` keep the row, a real contradiction is empty, the delete removes the row, `'junk'` stays text |
-| `15.1.6` § 2 | a `datetime` limit written with `Z`: the row at exactly that instant |
-| `15.1.6` § 3 | a quoted number as a range, in a list and as an equality |
-| `15.1.6` § 4 | a text column against a number; `check (int_col = text_col)` with `(5, '05')` |
-| `15.1.6` § 5 | comparisons that are unknown: `n >= ''`, `n in (1, null)` |
-| `15.1.6` § 6 | JSON and duration limits, also when the filter names another column |
-| `15.1.6` § 7 | a delete through a `union all` view keeps the branch whose CHECK admits it |
-| `15.1.6` § 8 | the limit stated as an assertion |
-| `55.5` § 29, § 30 | a `datetime` list with `Z`, on the logical side and on the basis side: deploys, no advisory |
-| `55.5` § 31 | a duration list with an upper limit, read back in another spelling: deploys, no advisory |
-| `check-derived-fds` § literal conversion | the recorded facts of the table above, eleven CHECKs that record nothing, one guard |
-| `predicate-contradiction` | for a CHECK and for an assertion: a satisfiable filter keeps its scan, a contradiction does not |
-
-On the code before the change, § 1 to 6 and § 8 of `15.1.6` fail. § 7 passes there and fails with only `check-extraction.ts` changed, as do § 6 and `55.5` § 29: they show that the other changes are needed. `55.5` § 31 was not run on the old code. A similar mapping, without the upper limit, was refused with `lens.putget-violation` just before the prover compared values by the column's type.
-
-Existing tests changed: fixtures in `check-derived-fds.spec.ts` and `conditional-fds.spec.ts` declared every column as text and compared some with numbers, which now records nothing. They use matching types or literals. No assertion was loosened.
-
-# Validation
-
-All pass: every spec of `packages/quereus` (in parallel parts, `performance-sentinels.spec.ts` alone); its lint and test type check; `tsc -b tsconfig.build.json`; the suites of store, isolation, sync, sync-client, bundle, LevelDB, IndexedDB, sync-coordinator and plugin-loader; `yarn docs:check`. In store mode, only the logic files matching `15.1`, `40`, `46-`, `53`, `55.` and `93.4` were run, not the whole of `yarn test:store`. The quoomb, shared-ui and VS Code suites were not run.
-
 # Known gaps
 
 - **Some true facts are given up.** `m between 1 and null` no longer records the lower limit. A list on a text column that mixes text and numbers records nothing. The result is a slower plan at most.
@@ -100,8 +75,42 @@ All pass: every spec of `packages/quereus` (in parallel parts, `performance-sent
 - **NULL and one-way equalities.** An equality on a nullable column is still taken as true for every row. That is `bug-an-equality-check-on-a-nullable-column-makes-rows-with-null-disappear`, which edits the same functions.
 - `peelToLiteral` in `set-op.ts` still removes a cast from a constant that a branch of a view selects. `bug-a-number-bound-as-text-finds-nothing-in-a-join` names it and says when to file it.
 
+# Tests
+
+`15.1.6-check-literal-conversion.sqllogic` holds the end-to-end cases, `55.5-lens-authored-inverse.sqllogic` § 29 to 31 the lens prover, `check-derived-fds.spec.ts` § literal conversion the recorded facts, and `predicate-contradiction.spec.ts` the plans.
+
 # The other related faults
 
 1. A query answered from a materialized view that lacks rows: confirmed, filed as `bug-a-query-answered-from-a-stored-view-misses-rows-the-view-lacks` (backlog). It also happens for durations and `collate nocase` columns.
 2. The `where` of a partial unique index: confirmed, added to `bug-a-partial-unique-index-accepts-duplicates-or-refuses-a-column-change` (backlog), which has the same code site.
 3. `check (text_col = a + 1)`: confirmed, added as an edge case to `bug-an-equality-check-on-a-nullable-column-makes-rows-with-null-disappear` (implement), which rewrites the function that records it.
+
+## Review findings
+
+**How it was checked.** The implement diff was read before the handoff. Then random CHECKs and filters over 13 column types were run against a table with the CHECK and a copy without it, and the rows compared:
+
+| Run | Comparisons | Differences |
+|---|---|---|
+| One table, NOT NULL columns | 87,960 | 3, all the JSON fault below |
+| A filter above a join, NOT NULL columns | about 21,000 | 0 |
+| One table, nullable and NOT NULL columns mixed | 30,672 | 395; every one that was read has a nullable column, and nearly all are the NULL fault below |
+
+About 65 more cases were run on the code before and after the change: 25 lens mappings, 32 inserts through a filtered view that leave the constant column out, and queries with a partial unique index or a LIMIT. The scripts were temporary and are deleted.
+
+**Found in this change**
+
+- Correctness: nothing. The inserts through views and the queries with a partial index behave as before. For two lens mappings the outcome changes, both times correctly (three others are refused before and after, with a different number of errors). A list of quoted numbers on an integer column now deploys. A JSON document read back through an ANY column where text was written is now refused.
+- Docs: the LIMIT row in `docs/optimizer-fd.md` still said that casts are peeled off the literal. Corrected.
+- Tests: none added and none cut. The changed fixtures are weaker in no assertion.
+- Structure, error handling, resource cleanup: no finding. One function decides the compared value, the prover logs what it swallows, and nothing new holds a resource.
+
+**Older faults met on the way, no new ticket**
+
+- `in`, `exists` and `group by` take the JSON values 1 and true for the same value, while `=` and `<` do not. Added to `bug-comparisons-ignore-a-collation-type-or-empty-limit` (backlog), which has the same class.
+- A CHECK on a nullable column that only NULL can satisfy empties every filter the scan does not take. `bug-an-equality-check-on-a-nullable-column-makes-rows-with-null-disappear` (implement) already lists it; the observed form was added there.
+
+**Tripwires:** none.
+
+**Validation.** All specs of `packages/quereus` pass (11,628 tests, 23 pending; the performance sentinels were run alone), as do its lint with the test type check, `yarn docs:check`, and the logic files matching `15.1` and `55.` in store mode. The review changed no source, so the suites of the other packages were not run again. The whole of `yarn test:store` and the quoomb, shared-ui and VS Code suites were run in neither stage.
+
+`docs/optimizer-fd.md` is 4 words below its limit of 12,000, so the next ticket that adds to it has to split it first.
