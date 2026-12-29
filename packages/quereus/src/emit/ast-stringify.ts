@@ -33,6 +33,7 @@
 import type * as AST from '../parser/ast.js';
 import { ConflictResolution } from '../common/constants.js';
 import { KEYWORDS, CONTEXTUAL_KEYWORDS } from '../parser/lexer.js';
+import { traverseAst } from '../parser/visitor.js';
 import { uint8ArrayToHex } from '../util/serialization.js';
 import type { SqlValue, RowOp } from '../common/types.js';
 
@@ -613,6 +614,10 @@ function lowerWindowFrameBoundIdentifiers(bound: AST.WindowFrameBound): AST.Wind
  * differ only in quoted-literal case (`count(nullif(b,'A'))` vs `count(nullif(b,'a'))`)
  * must NOT be treated as the same aggregate.
  *
+ * Every positional parameter renders as `?`, but two of them can be bound to different
+ * values, so their parser-assigned indexes are appended: `sum(amount * ?) [2]`. A named
+ * parameter needs nothing, because its name is in the text.
+ *
  * NOT round-trip SQL (identifiers are lowercased) — for identity comparison only, not
  * persistence or display. Shares {@link lowerExprIdentifiers}'s bounded limitation: does
  * not descend into subquery bodies, so an aggregate argument containing a subquery whose
@@ -621,7 +626,22 @@ function lowerWindowFrameBoundIdentifiers(bound: AST.WindowFrameBound): AST.Wind
  * error) — never a wrong answer — so it is left unaddressed.
  */
 export function expressionToIdentityString(expr: AST.Expression): string {
-	return expressionToString(lowerExprIdentifiers(expr));
+	const text = expressionToString(lowerExprIdentifiers(expr));
+	// A `?` in the text may also come from a literal or a quoted name; its absence rules out a parameter.
+	if (!text.includes('?')) return text;
+	const indexes = positionalParameterIndexes(expr);
+	return indexes.length > 0 ? `${text} [${indexes.join(', ')}]` : text;
+}
+
+/** Indexes of the positional parameters in `expr`, subquery bodies included, in traversal order. */
+function positionalParameterIndexes(expr: AST.Expression): number[] {
+	const indexes: number[] = [];
+	traverseAst(expr, {
+		visitParameter: ({ index }) => {
+			if (index !== undefined) indexes.push(index);
+		},
+	});
+	return indexes;
 }
 
 /**

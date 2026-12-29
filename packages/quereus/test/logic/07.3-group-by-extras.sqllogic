@@ -612,3 +612,59 @@ select coalesce(sum(a * (b % c)), 0) as grouped, coalesce(sum(a * b % c), 0) as 
 → [{"grouped":12,"chained":3}]
 
 drop table wgp;
+
+-- ---------------------------------------------------------------------------
+-- Two positional parameters can hold different values, so expressions that
+-- differ only in which `?` they use are different aggregates / grouping keys.
+-- ---------------------------------------------------------------------------
+create table wgq (id integer primary key, kind text, amount integer);
+insert into wgq values (1, 'in', 1), (2, 'out', 2), (3, 'out', 3);
+
+-- params: ["in", "out"]
+select coalesce(sum(case when kind = ? then amount end), 0) as a, coalesce(sum(case when kind = ? then amount end), 0) as b from wgq;
+→ [{"a":1,"b":5}]
+
+-- params: ["in", "out"]
+select sum(case when kind = ? then amount end) as a, sum(case when kind = ? then amount end) as b from wgq;
+→ [{"a":1,"b":5}]
+
+-- HAVING computes its own total: 6 * 10 passes, the select list's 6 * 1 would not.
+-- params: [1, 10]
+select sum(amount * ?) as s from wgq having sum(amount * ?) > 10;
+→ [{"s":6}]
+
+-- ORDER BY sorts by its own total: the factor -1 reverses the select list's order.
+-- params: [1, -1]
+select kind, sum(amount * ?) as s from wgq group by kind order by sum(amount * ?);
+→ [{"kind":"out","s":5},{"kind":"in","s":1}]
+
+-- A named parameter used twice is one value.
+-- params: {"x": 2, "y": 3}
+select coalesce(sum(amount * :x), 0) as a, coalesce(sum(amount * :y), 0) as b, coalesce(sum(amount * :x), 0) as c from wgq;
+→ [{"a":12,"b":18,"c":12}]
+
+-- A parameter inside a subquery of the aggregate's argument.
+-- params: [1, 3]
+select coalesce(sum(amount * (select max(i.amount) from wgq i where i.id <= ?)), 0) as a, coalesce(sum(amount * (select max(i.amount) from wgq i where i.id <= ?)), 0) as b from wgq;
+→ [{"a":6,"b":18}]
+
+-- An ordinal names the select-list expression itself, so it is the same `?`.
+-- params: [2]
+select amount % ? as r, count(*) as n from wgq group by 1 order by 1;
+→ [{"r":0,"n":1},{"r":1,"n":2}]
+
+-- Refused even with equal values: planning does not know them to be equal.
+-- params: [2, 2]
+select amount % ? as r, count(*) as n from wgq group by amount % ?;
+-- error: Column 'amount' must appear in the GROUP BY clause
+
+-- params: [1, 1]
+select kind, sum(amount * ?) as s, row_number() over (order by sum(amount * ?)) as rn from wgq group by kind;
+-- error: is only supported when the same aggregate also appears in the SELECT list
+
+-- The named spelling of the same window specification runs.
+-- params: {"f": -1}
+select kind, sum(amount * :f) as s, row_number() over (order by sum(amount * :f)) as rn from wgq group by kind order by kind;
+→ [{"kind":"in","s":-1,"rn":2},{"kind":"out","s":-5,"rn":1}]
+
+drop table wgq;

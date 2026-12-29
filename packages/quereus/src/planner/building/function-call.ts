@@ -30,7 +30,7 @@ export type CollectedAggregate = NonNullable<PlanningContext['aggregates']>[numb
  * that `dedupeNewAggregates` and `collectInnerAggregates` use for this same
  * question elsewhere — so `sum(B)` in the SELECT list matches `sum(b)` in HAVING,
  * whitespace / redundant parens are ignored, and two structurally different
- * arguments never match. (`buildGroupByCoverage`'s fingerprint is a *different*,
+ * arguments, or two different positional parameters, never match. (`buildGroupByCoverage`'s fingerprint is a *different*,
  * fully case-sensitive `expressionToString` convention — it answers a stricter
  * question, whether a HAVING/window subtree exactly reproduces a GROUP BY key.)
  *

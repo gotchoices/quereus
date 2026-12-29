@@ -970,8 +970,8 @@ function createAggregateOutputScope(
 	//
 	// NOTE: an un-aliased aggregate's `alias` is its whole rendered expression, and
 	// this key is lowercased — so two aggregates differing only in a quoted literal's
-	// case (`count(nullif(b,'A'))` / `count(nullif(b,'a'))`) register one ambiguous
-	// key here even though they are correctly distinct aggregates. Harmless today:
+	// case (`count(nullif(b,'A'))` / `count(nullif(b,'a'))`), or only in which `?` they
+	// use (`sum(b * ?)` twice), register one ambiguous key here even though they are correctly distinct aggregates. Harmless today:
 	// nothing resolves an aggregate through this scope by its rendered text (HAVING /
 	// ORDER BY / window specs go through `findMatchingAggregate`, which compares
 	// literal-exact identity strings), and only a quoted identifier spelled exactly

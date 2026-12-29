@@ -499,6 +499,24 @@ describe('Emit: ast-stringify AST round-trip', () => {
 			expect(identity('count(distinct b)')).to.not.equal(identity('count(b)'));
 		});
 
+		it('distinguishes positional parameters by index, also inside a subquery', () => {
+			for (const sql of ['sum(b * ?)', 'sum(b + (select max(c) from u where c < ?))']) {
+				const stmt = parse(`select ${sql}, ${sql} from t`) as SelectStmt;
+				const [first, second] = stmt.columns.map(col => {
+					if (col.type !== 'column') throw new Error(`expected an expression result column for: ${sql}`);
+					return col.expr;
+				});
+				expect(expressionToString(first)).to.equal(expressionToString(second));
+				expect(expressionToIdentityString(first)).to.not.equal(expressionToIdentityString(second));
+			}
+		});
+
+		it('adds nothing when there is no positional parameter', () => {
+			for (const sql of ['sum(b * :rate)', "count(nullif(b, '?'))"]) {
+				expect(identity(sql)).to.equal(expressionToString(exprOf(sql)));
+			}
+		});
+
 		it('does not mutate the input AST', () => {
 			const expr = exprOf("count(nullif(B,'A'))");
 			const before = expressionToString(expr);
