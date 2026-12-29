@@ -39,9 +39,29 @@ Checked by hand, with no test added:
 - `create table` refuses the default `'about 2 hours'` and accepts `'1 hr 30 min'`.
 - 100,000-character refused texts (repeated parts, a run of spaces, a run of digits) are refused in under 10 ms each, so the expression showed no slow backtracking on them.
 
-# For the reviewer
+# Behaviour to know about
 
-- An insert into a source table now fails if a materialized view over it calls `timespan()` on a text that is only partly understood. Before, the insert succeeded and the view held the wrong duration. This follows from the ticket, which only names the refill case.
-- Not run: reopening a store that already has a refused default or a view over such a text. The ticket describes that behaviour, and no code on that path was changed.
-- More than one separator word or comma between two parts (`1 hour,, 5 min`) is refused; `1 hour, and 5 min` is accepted. A trailing separator is refused.
-- `.release-notes.pending.md` is git-ignored and was not edited. The release notes should have a line on this: texts that were stored in part are now errors, and values already stored wrongly cannot be found, because they are valid durations.
+- An insert into a source table now fails if a materialized view over it calls `timespan()` on a text that is only partly understood. Before, the insert succeeded and the view held the wrong duration.
+- More than one comma between two parts (`1 hour,, 5 min`) is refused; `1 hour, and 5 min` is accepted. A trailing separator is refused.
+- Durations that were stored wrongly before this change are valid durations, so they cannot be found.
+
+# Review findings
+
+**Checked**
+
+- The parser, by reading the diff and with a scratch probe (deleted) of about 20 texts: every unit in one text, repeated units, `- 2 hours`, a no-break space, empty and sign-only texts, `1 hourss`, trailing words, numbers above 2^53 and years out of range. All are read in full or refused.
+- Slow or deep regular-expression matching: accepted and refused texts of 100,000 and 3,000,000 characters finish in under 0.2 s, so there is no backtracking problem.
+- Callers: only `TIMESPAN_TYPE.validate` and `.parse` use the parser, and both turn its null into the usual refusal.
+- Docs: every human-readable duration in `docs/` is still accepted. `docs/functions.md` and `docs/types.md` match the code.
+- Tests: each new case pins one accepted spelling, one refused form or the unchanged stored rows. None was cut or added.
+- Run: the full `packages/quereus` suite (11628 passing, 23 pending) and its lint pass. In store mode, against a fresh `@quereus/store` build, `98-temporal-edge-cases`, `15-timespan` and `41.2-alter-column` pass. The full store-mode suite was not run, nor was reopening a store that already holds a refused default or view; no code on that path changed.
+
+**Found and done**
+
+- Minor, fixed: the release notes said nothing of this change. An entry was added to `.release-notes.pending.md`, which `docs/releasing.md` says to keep during the cycle. The file is git-ignored, so the entry is not in the commit.
+- Major: none. The parser now accepts or refuses the whole text, which closes the class of fault and not only the reported spelling.
+- Tripwires: none; the one candidate, matching time on long texts, was measured above.
+
+**Noticed, not changed**
+
+- A human-readable text compared directly with a duration column is not converted: `where d = '2 hours'` finds nothing, while `where d = timespan('2 hours')` does. `TIMESPAN_TYPE.compare` reads ISO text only and compares other text as plain text. This ticket did not cause or change it, and no ticket was filed.
