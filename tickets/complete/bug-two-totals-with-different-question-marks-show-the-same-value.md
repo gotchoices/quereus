@@ -45,11 +45,28 @@ The ways to write them (`group by 1`, or one named parameter) are in `docs/sql-s
 - expressions that differ only in the parameter index have different identity texts and the same `expressionToString`, also inside a subquery
 - a named parameter, and a `'?'` literal, add nothing to the identity text
 
-# Known gaps
+# Known gap
 
-- The source ticket also listed `sum(sum(amount * ?)) over (…)`. The engine refuses every aggregate as a window function's argument ("not allowed in this context"), with named parameters too, so that form never gave a wrong value and has no test.
-- `docs/sql-select.md` still lists `?1` as a parameter form, which the parser does not have. The source ticket put this out of scope.
+The source ticket also listed `sum(sum(amount * ?)) over (…)`. The engine refuses every aggregate as a window function's argument, with named parameters too, so that form never gave a wrong value and has no test.
 
-# Validation
+## Review findings
 
-`@quereus/quereus` tests (11586 passing) and lint, `tsc -b tsconfig.build.json`, the tests of every other package, `docs:check`, and the `07.3` logic files in store mode all pass. The full store-mode suite, the strict-mode suites and the bundled app builds were not run.
+**Checked**
+
+- The walk that collects the indexes, against every expression node that can hold a parameter: function arguments, `case`, `in`, `between`, `exists`, subqueries (CTEs, joins, `limit`/`offset`, compounds) and window definitions. All are visited.
+- Every caller of `expressionToIdentityString`, and the other place that groups by text: window specifications (`groupWindowFunctionsBySpec`) use a JSON key that already contains the parameter index.
+- By running queries: two `?` in window ordering, window arguments, a second aggregate argument (`group_concat(k, ?)`), correlated subqueries, `union all`, `select distinct … order by`, and `group by 1, a % ?`. All gave the right values.
+- The extra hidden aggregate that `having` or `order by` now adds has the same rendered name as the select-list one. Inside a derived table, a CTE and a scalar subquery this causes no name clash and no extra column.
+- The new tests: each covers a distinct clause or a refusal, so none was cut. None was added, because no defect in the behaviour was found.
+
+**Fixed here (minor)**
+
+- The comment on `findMatchingAggregate` (`function-call.ts`) said grouping keys are matched with the case-sensitive `expressionToString`. They use `expressionToIdentityString`; the comment now says so.
+- The extended `NOTE:` in `select-aggregates.ts` was re-wrapped.
+- `docs/sql-select.md` listed the parameter forms `?1` and `@name`, both of which the parser rejects. It now lists `?`, `:1`/`$1`, `:name` and `$name`, matching `docs/usage.md`.
+
+**Added to an existing ticket:** two identical unaliased totals in a derived table (`select * from (select sum(a), sum(a) from t)`) fail with "already exists in the same scope". It happens without parameters too, so this change did not cause it. Recorded as a further case in `bug-a-repeated-column-name-or-a-semicolon-in-a-name-breaks-queries` (backlog). No new ticket was filed.
+
+**Tripwires:** none new. The existing `NOTE:` about ambiguous rendered names in `createAggregateOutputScope` covers the only conditional concern.
+
+**Validation:** `@quereus/quereus` tests (11586 passing, 23 pending), lint and `docs:check` pass. The store-mode and strict-mode suites were not run in this pass; its code edits are comments only.

@@ -1186,8 +1186,8 @@ cast(expr as type)
 ```
 
 **Parameter References:**
-- Positional: `?`, `?1`, `?2`, ...
-- Named: `:name`, `@name`, `$name`
+- Positional: `?`, or `:1`, `$1`, ... to name a position
+- Named: `:name`, `$name`
 
 **Examples:**
 ```sql

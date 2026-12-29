@@ -13,6 +13,7 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 | What goes wrong | Who meets it | Size of the fix |
 |---|---|---|
 | `select *` over a view or subquery with two columns `id`, joined to a third table with an `id`, fails. In `group by` and `returning`, one value is lost without an error. | The engine itself names the second column `id:1`, so a view with `select * from a join b` is enough. | small |
+| `select *` over a subquery that selects the same total twice without aliases fails. | A generated query, mostly; an alias avoids it. | not traced |
 | When the name of an index or unique rule has a semicolon, a filter on its column is ignored: `select`, `update` and `delete` hit every row. | In-memory tables. A unique column whose own name has a semicolon does it too. | small |
 
 # Reproduction
@@ -31,6 +32,18 @@ select * from ab s join c on c.a_id = s.id;
 -- today: Symbol 'id:1' already exists in the same scope.
 -- expected: one row, with the columns id, id:1 and id:2 for 1, 20 and 300
 ```
+
+**The same total twice in a subquery** (added in the review of `bug-two-totals-with-different-question-marks-show-the-same-value`; run on 2026-12-29)
+
+```sql
+create table t (id integer primary key, a integer);
+insert into t values (1, 1), (2, 2);
+select * from (select sum(a), sum(a) from t);
+-- today: Symbol 'sum(a)' already exists in the same scope.
+-- expected: one row, with the columns sum(a) and sum(a):1, as the subquery gives when run alone
+```
+
+`sum(a * ?)` twice fails the same way. A repeated `a + 1` in place of the total works.
 
 **A semicolon in the name of an index**
 
