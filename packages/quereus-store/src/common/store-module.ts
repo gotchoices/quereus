@@ -324,6 +324,11 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	 *
 	 * One connection per module, so registering the module under a second name puts the same
 	 * connection id in the registry again rather than a second drop per transaction.
+	 *
+	 * NOTE: each transaction reads its first copy of every row from storage again, at a cost that
+	 * has not been measured. If many small autocommit writes (foreign key checks above all) prove
+	 * slow on IndexedDB, keep the caches across transactions whenever storage can show that nobody
+	 * else has written since, for instance by a write counter kept in the database.
 	 */
 	private dropReadCachesPerTransaction(db: Database): void {
 		const provider = this.provider;
