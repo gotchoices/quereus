@@ -18,7 +18,8 @@ import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
 import type { MemoryTableModule } from '../../src/vtab/memory/module.js';
 import type { MemoryTableManager } from '../../src/vtab/memory/layer/manager.js';
-import type { Row } from '../../src/common/types.js';
+import { QuereusError } from '../../src/common/errors.js';
+import { StatusCode, type Row } from '../../src/common/types.js';
 
 function getManager(db: Database, tableName: string): MemoryTableManager {
 	const mod = db._getVtabModule('memory')?.module as MemoryTableModule | undefined;
@@ -85,6 +86,27 @@ describe('coordinated-commit sibling layer (last-writer-wins loss)', () => {
 		await conn2.commit();
 
 		expect(committedRows(manager).map(r => r[0])).to.deep.equal([100, 200]);
+	});
+
+	it('a refused commit leaves the connection reading the committed head, not its discarded snapshot', async () => {
+		await db.exec('create table t (id integer primary key, v text)');
+		const manager = getManager(db, 't');
+		const conn1 = manager.connect();
+		const conn2 = manager.connect();
+		conn1.begin();
+		conn2.begin();
+		await manager.performMutation(conn1, 'insert', [100, 'from-conn1']);
+		await manager.performMutation(conn2, 'insert', [200, 'from-conn2']);
+		conn2.createSavepoint(0);
+		await conn1.commit();
+		// Stands in for a schema change that reached the table but not conn2's layers.
+		manager.tableSchema = Object.freeze({ ...manager.tableSchema });
+
+		const error = await conn2.commit().then(() => undefined, (e: unknown) => e);
+
+		expect(error).to.be.instanceOf(QuereusError);
+		expect((error as QuereusError).code).to.equal(StatusCode.BUSY);
+		expect(conn2.readLayer).to.equal(manager.currentCommittedLayer);
 	});
 
 	it('rebases a sibling\'s UPDATE and DELETE, not just INSERT', async () => {

@@ -7,7 +7,7 @@
 --
 --   1. `renameTable` minted a new frozen TableSchema but never handed it to the open
 --      transaction's layers, so an eager savepoint snapshot kept its pre-rename schema
---      object, failed `commitTransaction`'s snapshot-wrap identity check, and COMMIT
+--      object, failed `commitTransaction`'s schema identity check, and COMMIT
 --      reported success having published nothing (cases B, C, F, G, H, K).
 --   2. the Database connection registry stayed keyed on the OLD qualified name, so every
 --      by-name lookup the renamed table's manager makes found nothing — and a second ALTER
@@ -111,7 +111,7 @@ drop table cd;
 -- run
 
 -- Case E (control): rename with NO savepoint anywhere. Always worked — the connection holds
--- a pending layer, so the snapshot-wrap path is never reached.
+-- a pending layer, so no savepoint snapshot has to be published.
 create table ce (id integer primary key, v text);
 -- run
 

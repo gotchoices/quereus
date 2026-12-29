@@ -648,16 +648,14 @@ export class MemoryTableManager {
 				// the previous object — including a sibling's — rather than one chain. So this
 				// arm no longer follows from one of those.
 				if (pendingLayer.getSchema() !== this.tableSchema) {
-					connection.pendingTransactionLayer = null;
-					connection.clearSavepoints();
+					connection.rollback();
 					logger.warn('Commit Transaction', this._tableName, 'Schema drift under sibling commit, rolling back', { connectionId: connection.connectionId });
 					throw new QuereusError(`Commit failed: schema changed under transaction on table ${this._tableName}. Retry.`, StatusCode.BUSY);
 				}
 				// Case B: structural writes are replayed onto the advanced head.
 				committedLayer = this.rebaseLayerOntoHead(pendingLayer, forkPoint);
 			} else if (!this.db._inCoordinatedCommit()) {
-				connection.pendingTransactionLayer = null;
-				connection.clearSavepoints();
+				connection.rollback();
 				logger.warn('Commit Transaction', this._tableName, 'Stale commit detected, rolling back', { connectionId: connection.connectionId });
 				throw new QuereusError(`Commit failed: concurrent update on table ${this._tableName}. Retry.`, StatusCode.BUSY);
 			} else {

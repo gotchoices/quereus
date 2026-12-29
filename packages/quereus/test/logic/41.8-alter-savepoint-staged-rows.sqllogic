@@ -72,8 +72,8 @@ drop table t2;
 
 -- RENAME COLUMN: the rename does not change the column set, but the open layers still
 -- have to ADOPT the renamed schema — an eager savepoint snapshot left holding its frozen
--- pre-rename schema fails `commitTransaction`'s schema identity check and the
--- transaction's staged rows are dropped at COMMIT.
+-- pre-rename schema fails `commitTransaction`'s schema identity check, and
+-- COMMIT fails, losing the transaction's staged rows.
 create table t3 (id integer primary key, v text);
 -- run
 
@@ -154,8 +154,8 @@ drop table t4;
 -- ALTER COLUMN SET NOT NULL that needs NO backfill: metadata-only, so it moves nothing an
 -- open layer derives — but the layers still have to ADOPT the new schema OBJECT, or the
 -- savepoint snapshot a `rollback to savepoint` swaps in keeps its frozen pre-ALTER schema,
--- fails `commitTransaction`'s schema identity check, and the staged rows are dropped
--- at COMMIT.
+-- fails `commitTransaction`'s schema identity check, and COMMIT fails, losing the
+-- staged rows.
 create table t5 (id integer primary key, v text null);
 -- run
 
