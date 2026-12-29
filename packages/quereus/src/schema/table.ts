@@ -104,6 +104,12 @@ export interface TableSchema {
 	derivation?: import('./derivation.js').TableDerivation;
 }
 
+/** Whether `table` declares a CHECK, UNIQUE or foreign key constraint or a secondary index. */
+export function declaresConstraintOrIndex(table: TableSchema): boolean {
+	return [table.checkConstraints, table.uniqueConstraints, table.foreignKeys, table.indexes]
+		.some(declared => declared !== undefined && declared.length > 0);
+}
+
 /**
  * Returns the table's virtual-table module, throwing if absent. Logical tables
  * (held only in lens slots, never registered or executed) carry no module, so

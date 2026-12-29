@@ -13,7 +13,7 @@ import type { VirtualTable } from '../vtab/table.js';
 import type { ColumnSchema } from './column.js';
 import { foldDefaultToType } from '../types/validation.js';
 import { requireRegisteredTypeName } from '../types/registry.js';
-import { buildColumnIndexMap, columnDefToSchema, columnTypeSubject, findPKDefinition, opsToMask, mutationContextVarToSchema, extractGeneratedColumnDependencies, topoSortGeneratedColumns, requireVtabModule, resolveNamedConstraintClass, appendIndexToTableSchema, collectDeclaredConstraintNames, disambiguateAutoConstraintName, mintTableCheckConstraintName } from './table.js';
+import { buildColumnIndexMap, columnDefToSchema, columnTypeSubject, declaresConstraintOrIndex, findPKDefinition, opsToMask, mutationContextVarToSchema, extractGeneratedColumnDependencies, topoSortGeneratedColumns, requireVtabModule, resolveNamedConstraintClass, appendIndexToTableSchema, collectDeclaredConstraintNames, disambiguateAutoConstraintName, mintTableCheckConstraintName } from './table.js';
 import { buildUniqueConstraintSchema, buildForeignKeyConstraintSchema, mintForeignKeyConstraintName, validateForeignKeyCollations } from './constraint-builder.js';
 import { buildColumnSourceResolver } from './column-source-resolver.js';
 import type { ResolveColumnInSource } from './rename/shared.js';
@@ -46,6 +46,7 @@ import { hasNativeEventSupport } from '../util/event-support.js';
 import type { VTableSchemaChangeEvent } from '../vtab/events.js';
 import { quoteIdentifier, createViewToString, astToString } from '../emit/ast-stringify.js';
 import { materializeView, adoptMaterializedView, deriveBackingShape, backingShapeMatches, assertDeclaredColumnArity, type MaterializeViewDefinition, type BackingShape } from '../runtime/emit/materialized-view-helpers.js';
+import { refillLoadedTable } from '../runtime/emit/materialized-view.js';
 
 const log = createLogger('schema:manager');
 const warnLog = log.extend('warn');
@@ -104,10 +105,10 @@ export interface GenericModuleCallOptions extends BaseModuleConfig {
 }
 
 /**
- * Options for {@link SchemaManager.importCatalog}, controlling the
- * materialized-view adopt-without-refill fast path. Both default off: a plain
- * `importCatalog(ddl)` always drops and refills a pre-existing same-module
- * backing — the always-correct posture.
+ * Options for {@link SchemaManager.importCatalog}, controlling how a
+ * materialized view whose backing already exists in its own module is loaded.
+ * All default off: a plain `importCatalog(ddl)` never adopts such a backing and
+ * always refills it — the always-correct posture.
  */
 export interface ImportCatalogOptions {
 	/**
@@ -145,14 +146,27 @@ export interface ImportCatalogOptions {
 	 */
 	pendingDerivations?: ReadonlySet<string>;
 	/**
-	 * Called and awaited, with the lowercased qualified name, before anything is dropped or
-	 * created to recompute a materialized view that is not being adopted. Until the recompute
+	 * Called and awaited, with the lowercased qualified name, before anything is dropped, created
+	 * or written to recompute a materialized view that is not being adopted. Until the recompute
 	 * commits, the stored table can be missing its rows while its definition is current, which
 	 * the adopt gates cannot see. A host whose `trustBackings` comes from a durable record must
 	 * put the name on it here, or a crash would let the next import adopt that table. A throw
 	 * fails the entry and leaves any pre-existing backing in place.
 	 */
 	beforeRefill?: (qualifiedName: string) => Promise<void>;
+	/**
+	 * Judges every stored row of a table, uncommitted ones included, against each UNIQUE
+	 * constraint the table declares, and throws for a duplicate. Awaited when a table that
+	 * declares one is refilled in place, before its rows commit; a throw fails the entry and
+	 * takes the rows back. The refill itself judges only the rows it writes, so without this
+	 * option a duplicate that was already stored, and that the body still yields, is kept under
+	 * a constraint queries take as proven.
+	 *
+	 * `table` is the record to judge by, not always the registered one: when the body's shape
+	 * has changed it carries the column types and collations the table is about to get. Raise
+	 * `maintainedTableUniqueViolationError`, as row-time maintenance does.
+	 */
+	validateUnique?: (table: TableSchema) => Promise<void>;
 }
 
 /**
@@ -3507,6 +3521,10 @@ export class SchemaManager {
 	 * (see {@link importMaterializedView}); omitted, every MV refills — the
 	 * always-correct default.
 	 *
+	 * Refilling a stored table that has rules or indexes takes the execution mutex, so
+	 * never call this from inside a statement or a module hook that runs in one: it would
+	 * wait for itself.
+	 *
 	 * This method:
 	 * 1. Parses each DDL statement
 	 * 2. Registers the schema objects (tables, indexes, views, materialized views)
@@ -3697,9 +3715,13 @@ export class SchemaManager {
 	 * **Adopt fast path.** A pre-existing table at the backing name in the MV's
 	 * own backing module (a durable host's phase-1 rehydration of its backing)
 	 * is ADOPTED — registered as-is, no body re-execution — iff ALL gates pass
-	 * (see {@link tryAdoptPreExistingBacking}); otherwise it is dropped and the
-	 * MV refills through {@link materializeView}. Only import ever adopts —
+	 * (see {@link tryAdoptPreExistingBacking}). Only import ever adopts —
 	 * create and refresh are unchanged.
+	 *
+	 * **Refill.** Otherwise the rows are recomputed: in place
+	 * ({@link refillLoadedTable}) when dropping the table would lose or break
+	 * something ({@link mustRefillInPlace}), else by dropping it and running
+	 * {@link materializeView}, which also reaches shapes no `alter table` can.
 	 */
 	private async importMaterializedView(spec: MaintainedTableImportSpec, options?: ImportCatalogOptions): Promise<{ type: 'materializedView'; name: string }> {
 		// Canonical stored schemaName (see canonicalSchemaName) — the schema itself
@@ -3798,26 +3820,50 @@ export class SchemaManager {
 					StatusCode.CONSTRAINT,
 				);
 			}
-			if (options?.trustBackings && await this.tryAdoptPreExistingBacking(def, preExisting, backing.moduleName, options.adoptedBackings, shape)) {
+			if (options?.trustBackings && await this.tryAdoptPreExistingBacking(def, preExisting, backing.moduleName, options, shape)) {
 				log(`Adopted materialized view %s.%s (durable backing trusted; refill skipped)`, targetSchemaName, viewName);
 				return { type: 'materializedView', name: `${targetSchemaName}.${viewName}` };
 			}
 		}
 
 		await options?.beforeRefill?.(`${targetSchemaName}.${viewName}`.toLowerCase());
-		if (preExisting) await this.dropTable(targetSchemaName, viewName, /*ifExists*/ true);
-		const refilled = await materializeView(this.db, def, shape);
-		// The fill is committed at once, but it may have read rows the open transaction wrote.
-		this.db._markStaleIfUndone(refilled, /*rowsCommitted*/ true);
+		if (preExisting && this.mustRefillInPlace(preExisting)) {
+			await this.refillInPlace(def, preExisting, shape, options);
+		} else {
+			if (preExisting) await this.dropTable(targetSchemaName, viewName, /*ifExists*/ true);
+			const refilled = await materializeView(this.db, def, shape);
+			// The fill is committed at once, but it may have read rows the open transaction wrote.
+			this.db._markStaleIfUndone(refilled, /*rowsCommitted*/ true);
+		}
 		log(`Imported materialized view %s.%s`, targetSchemaName, viewName);
 
 		return { type: 'materializedView', name: `${targetSchemaName}.${viewName}` };
 	}
 
 	/**
+	 * Whether the table catalog import loaded has to survive its refill: a new one would lack the
+	 * constraints and indexes this one declares, and a table other tables' foreign keys reference
+	 * cannot be dropped while they hold rows.
+	 */
+	private mustRefillInPlace(loaded: TableSchema): boolean {
+		return declaresConstraintOrIndex(loaded)
+			|| this.getReferencingForeignKeys(loaded.schemaName, loaded.name).length > 0;
+	}
+
+	private async refillInPlace(def: MaterializeViewDefinition, loaded: TableSchema, shape: BackingShape, options?: ImportCatalogOptions): Promise<void> {
+		try {
+			await refillLoadedTable(this.db, def, loaded, shape, { validateUnique: options?.validateUnique });
+		} finally {
+			// The record was swapped without an event, and the next entry's refill reads this index.
+			this.invalidateReverseFkIndex();
+			this.invalidateLensFkGate();
+		}
+	}
+
+	/**
 	 * The adopt-without-refill gate check + adopt for a pre-existing same-module
 	 * backing during MV import. Returns true when the backing was adopted; false
-	 * means "fall back to drop+refill". `shape` is the caller's pre-derived
+	 * means "fall back to a refill". `shape` is the caller's pre-derived
 	 * backing shape (derived before any drop — see {@link importMaterializedView}).
 	 * Gates, of five (the caller already verified gate 1, same-module, and
 	 * gate 5, `trustBackings`):
@@ -3841,6 +3887,8 @@ export class SchemaManager {
 	 *    decidable here.)
 	 *    Nor may a source, or the backing itself, have a write in the open
 	 *    transaction: maintenance starts with the adopt and would never see it.
+	 *    The same goes for a materialized view one of the backing's foreign keys
+	 *    references ({@link referencesRefilledTable}).
 	 *
 	 * A throw from `adoptMaterializedView` itself (the row-time eligibility gate
 	 * in registration) propagates — per-entry error, backing left registered as
@@ -3850,9 +3898,10 @@ export class SchemaManager {
 		def: MaterializeViewDefinition,
 		preExisting: TableSchema,
 		backingModuleName: string,
-		adoptedBackings: Set<string> | undefined,
+		options: ImportCatalogOptions,
 		shape: BackingShape,
 	): Promise<boolean> {
+		const { adoptedBackings } = options;
 		if (!backingShapeMatches(preExisting, shape)) return false;
 		if (this.db._transactionWroteTable(def.schemaName, def.viewName)) return false;
 
@@ -3868,10 +3917,28 @@ export class SchemaManager {
 			// adopted, not refilled, this session.
 			if (isMaintainedTable(source) && !adoptedBackings?.has(qualified)) return false;
 		}
+		if (this.referencesRefilledTable(preExisting, options)) return false;
 
 		await adoptMaterializedView(this.db, def, preExisting, shape);
 		adoptedBackings?.add(`${def.schemaName}.${def.viewName}`.toLowerCase());
 		return true;
+	}
+
+	/**
+	 * Whether a foreign key of `loaded` references a materialized view whose rows this session
+	 * recomputes. The parent may have lost a key that `loaded`'s rows reference, or have removed
+	 * those rows by a referential action. A view that is still pending counts only when it has no
+	 * stored table: one that has checks the rows referencing it when it is refilled in place.
+	 */
+	private referencesRefilledTable(loaded: TableSchema, options: ImportCatalogOptions): boolean {
+		return (loaded.foreignKeys ?? []).some(fk => {
+			const parentSchema = fk.referencedSchema ?? loaded.schemaName;
+			const qualified = `${parentSchema}.${fk.referencedTable}`.toLowerCase();
+			const parent = this.getTable(parentSchema, fk.referencedTable);
+			return parent
+				? isMaintainedTable(parent) && !options.adoptedBackings?.has(qualified)
+				: options.pendingDerivations?.has(qualified) === true;
+		});
 	}
 
 	/**

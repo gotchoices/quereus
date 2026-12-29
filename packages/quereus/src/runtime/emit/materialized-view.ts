@@ -11,7 +11,7 @@ import { astToString } from '../../emit/ast-stringify.js';
 import type { Database } from '../../core/database.js';
 import { storedRowsMayDiffer, type MaintainedTableSchema } from '../../schema/derivation.js';
 import type { BackingRowChange } from '../../vtab/backing-host.js';
-import { requireVtabModule } from '../../schema/table.js';
+import { requireVtabModule, type TableSchema } from '../../schema/table.js';
 import { normalizeBackingModuleName } from '../../schema/view.js';
 import { assertDdlTransactionPolicy, isDdlPolicyStrict } from './ddl-transaction-policy.js';
 import { withStatementScopedSchemaEvents } from './ddl-event-scope.js';
@@ -27,8 +27,18 @@ import {
 	unlinkCoveredUniqueConstraints,
 	adoptShapeFacts,
 	markForeignKeysUnscanned,
+	markForeignKeysUncheckedWhileOff,
+	startsOverUncheckedStoredRows,
 	stageDerivationStamp,
 	concludeBehindMark,
+	assertNoSelfReference,
+	attachStaleDerivation,
+	revertAdoptedDerivation,
+	linkCoveredUniqueConstraints,
+	warnKeyCoarsening,
+	type BackingShape,
+	type MaterializeViewDefinition,
+	type RowValidationOptions,
 } from './materialized-view-helpers.js';
 
 /**
@@ -188,7 +198,11 @@ let refreshSavepointCounter = 0;
  * Refuses a view that reads one still behind: the rows would come from that view's
  * body, not from the stored rows its maintenance would then be driven by.
  */
-export async function refreshMaintainedTable(db: Database, mv: MaintainedTableSchema): Promise<MaintainedTableSchema> {
+export async function refreshMaintainedTable(
+	db: Database,
+	mv: MaintainedTableSchema,
+	validation: RowValidationOptions = {},
+): Promise<MaintainedTableSchema> {
 	const behindSource = db._behindSourceOf(mv);
 	if (behindSource) {
 		const source = `${behindSource.schemaName}.${behindSource.name}`;
@@ -203,7 +217,7 @@ export async function refreshMaintainedTable(db: Database, mv: MaintainedTableSc
 	await db._createSavepointBroadcast(savepoint);
 	let refreshed: RefreshedRecord;
 	try {
-		refreshed = await rebuildAndPropagate(db, mv);
+		refreshed = await rebuildAndPropagate(db, mv, validation);
 		await db._releaseSavepointBroadcast(savepoint);
 	} catch (e) {
 		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
@@ -236,7 +250,7 @@ interface RefreshedRecord {
 }
 
 /** The refresh's transactional body: rebuild or reshape, re-register, propagate. */
-async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Promise<RefreshedRecord> {
+async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema, validation: RowValidationOptions): Promise<RefreshedRecord> {
 	const d = mv.derivation;
 
 	const bodySql = astToString(d.selectAst);
@@ -277,14 +291,14 @@ async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Pro
 		// The sources may still have moved (a view the body reads was dropped and
 		// recreated over other tables), and registration below keys off the record.
 		adoptShapeFacts(d, shape);
-		changes = await rebuildBacking(db, mv, { commitEarly: false });
+		changes = await rebuildBacking(db, mv, { commitEarly: false, ...validation });
 	} else {
 		// RESHAPE: the shape shifted — reconcile the live table to the re-planned
 		// body IN PLACE (module alterTable ops + data reconcile), preserving the
 		// table incarnation. An interleaving reorder or a physical-PK change is
 		// inexpressible in place and raises a sited error (table left untouched,
 		// MV stays stale). The helper returns the reshaped (shape-updated) record.
-		({ live, changes } = await reshapeBacking(db, mv, shape));
+		({ live, changes } = await reshapeBacking(db, mv, shape, validation));
 	}
 
 	// Re-register row-time write-through maintenance. A source schema change that
@@ -316,6 +330,42 @@ async function rebuildAndPropagate(db: Database, mv: MaintainedTableSchema): Pro
 	await db._propagateBulkWriteChanges(live, changes);
 	await stageDerivationStamp(db, live, shape);
 	return { live, reshaped };
+}
+
+/**
+ * The refill catalog import gives a stored table that has rules or indexes of its own: attaches
+ * `def`'s derivation to `loaded`, the plain table read back from its catalog entry, and refreshes
+ * it. The table is never dropped, because `loaded` is the only record of its rules and indexes;
+ * the refresh writes only the rows that differ, keeps the index stores in step and checks the
+ * rules over the result.
+ *
+ * On a failure the rows roll back and the table is registered as the plain table it was, so the
+ * caller can report the error and a later import can try again.
+ */
+export async function refillLoadedTable(
+	db: Database,
+	def: MaterializeViewDefinition,
+	loaded: TableSchema,
+	shape: BackingShape,
+	validation: RowValidationOptions,
+): Promise<void> {
+	assertNoSelfReference(def, shape);
+	const attached = attachStaleDerivation(db, def, loaded, shape);
+	try {
+		await db._runInImplicitTransaction(async () => {
+			const live = await refreshMaintainedTable(db, attached, validation);
+			// The refresh marks the foreign keys it could not check only for rows it wrote. The
+			// rows it left alone have not been checked in this session either.
+			if (await startsOverUncheckedStoredRows(db, live)) markForeignKeysUncheckedWhileOff(db, live);
+			linkCoveredUniqueConstraints(db, live, def.bodySql);
+		});
+	} catch (e) {
+		// The registered record, not `attached`: a reshape that got as far as altering the stored
+		// table has registered what the module now holds.
+		revertAdoptedDerivation(db, db.schemaManager.getMaintainedTable(def.schemaName, def.viewName) ?? attached);
+		throw e;
+	}
+	if (attached.derivation.coarsenedKey) warnKeyCoarsening(def.schemaName, def.viewName, attached.derivation.coarsenedKey);
 }
 
 /**

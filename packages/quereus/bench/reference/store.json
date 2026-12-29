@@ -2,11 +2,11 @@
 	"suite": "store",
 	"accepted": {
 		"by": "n8allan <3095770+n8allan@users.noreply.github.com>",
-		"commit": "a3bba803e",
-		"date": "2026-12-25T07:58:01.746Z",
+		"commit": "348dc8946",
+		"date": "2026-12-29T07:00:42.315Z",
 		"node": "v24.2.0",
 		"platform": "win32",
-		"reason": "opening a store on a provider without atomic commits first checks for a stale-view list an atomic session left, and deletes it so a later atomic session cannot trust it: one more single read of the catalog per open"
+		"reason": "a reopened database keeps a catalog entry saying that maintained tables were loaded with their declared rules and indexes: the one catalog scan of a rehydrate reads one more entry"
 	},
 	"benchmarks": {
 		"catalog-rehydrate-54t": {
@@ -26,7 +26,7 @@
 						"directPuts": 0,
 						"getManyCalls": 0,
 						"getManyKeys": 0,
-						"iterateEntries": 68,
+						"iterateEntries": 69,
 						"singleGets": 2
 					},
 					"__stats__": {

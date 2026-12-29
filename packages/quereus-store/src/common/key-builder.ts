@@ -281,8 +281,9 @@ export function parseTableCatalogKey(key: Uint8Array): string {
  * `\x00meta\x00{name}` — same reserved leading-`0x00` scheme as the view/MV
  * prefixes, so a meta key can never collide with a table entry, and the 'm'-vs
  * `\x00meta`/`\x00mview` byte sequences diverge at the second character.
- * The meta entries are the clean-shutdown marker ({@link CLEAN_SHUTDOWN_META_NAME})
- * and the durable stale-MV set ({@link STALE_MVS_META_NAME}).
+ * The meta entries are the clean-shutdown marker ({@link CLEAN_SHUTDOWN_META_NAME}),
+ * the durable stale-MV set ({@link STALE_MVS_META_NAME}) and the record that maintained
+ * tables load with their rules ({@link MV_RULES_LOADED_META_NAME}).
  */
 export function buildMetaCatalogKey(name: string): Uint8Array {
 	return encoder.encode(`${META_KEY_PREFIX}${name}`);
@@ -327,6 +328,16 @@ export const CLEAN_SHUTDOWN_META_NAME = 'clean_shutdown';
  * § Cross-module atomicity).
  */
 export const STALE_MVS_META_NAME = 'stale_mvs';
+
+/**
+ * Reserved meta-entry name recording that `rehydrateCatalog` has loaded this store's maintained
+ * tables with their CHECK, UNIQUE and foreign key rules and their indexes, or that the store never
+ * held one loaded without. Earlier versions dropped them at every reopen, so a store without this
+ * entry can hold rows that break a rule and index stores that stopped being updated;
+ * `StoreModuleSchemaSync` repairs it at its next rehydrate and then writes the entry. Never
+ * deleted. Only its presence matters.
+ */
+export const MV_RULES_LOADED_META_NAME = 'mv_rules_loaded';
 
 /**
  * Classify a loaded catalog key by its reserved prefix so `rehydrateCatalog` can

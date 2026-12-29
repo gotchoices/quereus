@@ -270,12 +270,16 @@ export async function buildIndexEntries(
  * enforcement). A comparator-only collation raises: rows that cannot be bucketed
  * cannot be deduped. Columns whose declared type can never hold text take the
  * identity normalizer and so never raise.
+ *
+ * `violation` builds the error for the second row of a duplicate pair, where the statement's
+ * plain wording does not fit.
  */
 export async function validateUniqueOverExistingRows(
 	rows: AsyncIterable<Row>,
 	tableSchema: TableSchema,
 	uc: UniqueConstraintSchema,
 	keyNormalizers: KeyNormalizerResolver,
+	violation?: (row: Row) => Error,
 ): Promise<void> {
 	await assertNoDuplicateRows(
 		rows,
@@ -286,6 +290,7 @@ export async function validateUniqueOverExistingRows(
 			return keyNormalizers(logicalTypeCanHoldText(column.logicalType) ? column.collation : undefined);
 		}),
 		uc.predicate ? compilePredicate(uc.predicate, tableSchema.columns, tableSchema.name) : undefined,
+		violation,
 	);
 }
 
@@ -512,6 +517,7 @@ async function assertNoDuplicateRows(
 	columnIndices: readonly number[],
 	normalizers: readonly KeyNormalizer[],
 	predicate: CompiledPredicate | undefined,
+	violation?: (row: Row) => Error,
 ): Promise<void> {
 	const transforms = resolveDedupeKeyTransforms(columnIndices, tableSchema.columns);
 	const seen = new Set<string>();
@@ -522,6 +528,7 @@ async function assertNoDuplicateRows(
 		if (keySig === null) continue;
 
 		if (seen.has(keySig)) {
+			if (violation) throw violation(row);
 			const colNames = columnIndices.map(i => tableSchema.columns[i]?.name ?? String(i)).join(', ');
 			throw new QuereusError(
 				`UNIQUE constraint failed: ${tableSchema.name} (${colNames})`,

@@ -75,6 +75,7 @@ export {
 	buildMetaCatalogKey,
 	CLEAN_SHUTDOWN_META_NAME,
 	STALE_MVS_META_NAME,
+	MV_RULES_LOADED_META_NAME,
 	classifyCatalogKey,
 	type CatalogEntryKind,
 	buildFullScanBounds,

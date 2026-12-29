@@ -41,6 +41,13 @@ or refill. A **memory-hosted** maintained table's `table_*` events stay ignored
 the MV form — persists, and it always refills on reopen. All writes ride the same
 serialized `persistQueue` drained by `closeAll`/`whenCatalogPersisted`.
 
+**Which entry is the authority.** The two entries of a store-hosted maintained table can
+disagree about its constraints: `alter table mt add constraint` rewrites only the table bundle,
+and the MV entry never holds an index. So rehydrate takes constraints, indexes and column
+defaults from the table bundle, and from the MV entry only the query, the module arguments and
+the tags (a tag change on a materialized view rewrites that entry alone). The MV entry's own
+constraint text is not read back.
+
 **Subscription is established at `Database.registerModule`**, through the optional
 `VirtualTableModule.onRegister` hook (the isolation wrapper forwards it). The store
 subscribes there, before any statement can run, so view/MV DDL persists regardless of
@@ -154,8 +161,12 @@ to query time, so view-over-view and view-over-MV are order-independent and no e
 fires); (3) **materialized views** per entry (engine re-materialize via the shared
 `materializeView` core: rebuild contents from current source data, re-register
 row-time maintenance, re-run the eligibility gate — or adopt the phase-1 table
-without a refill). Phase 3 threads `{ trustBackings, adoptedBackings,
-pendingDerivations, beforeRefill }` into each `importCatalog` call; `trustBackings` is decided
+without a refill, or, when that table declares rules or indexes,
+[refill it in place](mv-backing-host.md#refilling-a-stored-table)). Between phases 2 and 3 each
+live `StoreTable` gets its registered schema, indexes included, so that a refill in place
+maintains them; the first rehydrate of a store that earlier versions opened also
+repairs its maintained tables there. Phase 3 threads `{ trustBackings, adoptedBackings,
+pendingDerivations, beforeRefill, validateUnique }` into each `importCatalog` call; `trustBackings` is decided
 **per entry** (this MV is not among those names), enabling the
 store-hosted-backing **adopt fast path** (no refill) when every gate passes — see
 [`docs/mv-backing-host.md` § Cross-module atomicity](mv-backing-host.md#cross-module-atomicity).

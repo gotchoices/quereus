@@ -36,6 +36,7 @@ import {
 	buildMetaCatalogKey,
 	buildMaterializedViewCatalogKey,
 	CLEAN_SHUTDOWN_META_NAME,
+	MV_RULES_LOADED_META_NAME,
 	STALE_MVS_META_NAME,
 	type AtomicBatch,
 	type KVStore,
@@ -194,8 +195,8 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 	}
 
 	/** A brand-new db + module rehydrates the same provider's catalog. */
-	async function reopen(): Promise<{ db: Database; mod: StoreModule; result: RehydrationResult }> {
-		const { db, mod } = open();
+	async function reopen(opts?: { isolated?: boolean }): Promise<{ db: Database; mod: StoreModule; result: RehydrationResult }> {
+		const { db, mod } = open(opts);
 		const result = await mod.rehydrateCatalog(db);
 		return { db, mod, result };
 	}
@@ -1526,6 +1527,99 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 		const { db, result } = await reopen();
 		expect(result.errors).to.have.lengthOf(0);
 		expect(await rows(db, 'select id from mv order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+	});
+
+	describe('the declared rules and indexes of a maintained table', () => {
+		/**
+		 * `mt` maintained from `src`, with one rule of each kind and an index. The rows from id 100
+		 * on only make the index cheaper than a scan.
+		 */
+		async function createRuledTable(db: Database): Promise<void> {
+			await db.exec('create table parent (id integer primary key) using store');
+			await db.exec('insert into parent values (1), (2)');
+			await db.exec('create table src (id integer primary key, v integer, p integer) using store');
+			await db.exec('insert into src values (1, 1, 1), (2, 2, 1)');
+			await db.exec(`insert into src values ${Array.from({ length: 20 }, (_, i) => `(${100 + i}, ${100 + i}, 1)`).join()}`);
+			await db.exec(`create table mt (id integer primary key, v integer, p integer,
+				constraint ck check (v > 0), constraint uq unique (v), constraint fk foreign key (p) references parent (id))
+				using store maintained as select id, v, p from src`);
+			await db.exec('create index mt_p on mt (p)');
+		}
+
+		/** The ids of `mt`'s rows with `condition`, which the plan must read through an index. */
+		async function idsThroughIndex(db: Database, condition: string): Promise<unknown[]> {
+			const sql = `select id from mt where ${condition} order by id`;
+			const plan = await rows(db, `select op from query_plan('${sql}')`);
+			expect(plan.map(step => step.op), `plan of: ${sql}`).to.include('INDEXSEEK');
+			return (await rows(db, sql)).map(row => row.id);
+		}
+
+		async function expectRefused(db: Database, srcRow: string, rule: RegExp): Promise<void> {
+			let refusal: unknown;
+			try { await db.exec(`insert into src values ${srcRow}`); } catch (e) { refusal = e; }
+			expect(String(refusal), `insert of ${srcRow}`).to.match(rule);
+		}
+
+		for (const isolated of [false, true]) {
+			for (const path of ['adopt', 'refill'] as const) {
+				it(`hold at each reopen that ends in ${path === 'adopt' ? 'an adopt' : 'a refill'}${isolated ? ', behind the isolation wrapper' : ''}`, async () => {
+					const first = open({ isolated });
+					await createRuledTable(first.db);
+					if (path === 'refill') first.db.markMaterializedViewBehind('main', 'mt');
+					await first.db.exec('insert into src values (3, 3, 2)');
+					await first.mod.closeAll();
+					// Tells an adopt, which keeps the row, from a refill.
+					await plantSentinel('main.mt', [99, 990, 1]);
+					const ids = path === 'adopt' ? [1, 2, 3, 99] : [1, 2, 3];
+
+					for (const added of [4, 5]) {
+						const { db, mod, result } = await reopen({ isolated });
+						expect(result.errors).to.have.lengthOf(0);
+						expect((await rows(db, 'select id from mt where id < 100 order by id')).map(row => row.id)).to.deep.equal(ids);
+
+						await expectRefused(db, '(50, -5, 1)', /CHECK constraint failed: ck/);
+						await expectRefused(db, '(50, 1, 1)', /UNIQUE constraint failed: uq/);
+						await expectRefused(db, '(50, 50, 7)', /FOREIGN KEY constraint failed: fk/);
+
+						await db.exec(`insert into src values (${added}, ${added}, 2)`);
+						ids.push(added);
+						ids.sort((a, b) => a - b);
+						expect(await idsThroughIndex(db, 'p = 2')).to.deep.equal(ids.filter(id => id > 2 && id < 99));
+						await mod.closeAll();
+					}
+				});
+			}
+		}
+
+		it('are repaired once in a database an earlier version opened', async () => {
+			provider = createPersistentProvider({ atomic: true });
+			const first = open();
+			await createRuledTable(first.db);
+			await first.mod.closeAll();
+			// What a session that had lost the rules could write: a duplicate, in no index store.
+			await plantSentinel('main.src', [3, 2, 2]);
+			await plantSentinel('main.mt', [3, 2, 2]);
+			await (await provider.getCatalogStore()).delete(buildMetaCatalogKey(MV_RULES_LOADED_META_NAME));
+
+			// The repair is done after the first open, and the duplicate is still reported at the second.
+			for (const attempt of ['repairing open', 'next open']) {
+				const { db, mod, result } = await reopen();
+				expect(result.errors.map(({ error }) => error.message), attempt).to.have.lengthOf(1);
+				expect(result.errors[0].error.message).to.match(/UNIQUE constraint failed: uq \(v\).*'main\.mt'.*key: 2/);
+				expect(await rows(db, 'select id, v from mt where id < 100 order by id'), attempt)
+					.to.deep.equal([{ id: 1, v: 1 }, { id: 2, v: 2 }, { id: 3, v: 2 }]);
+				expect(db.schemaManager.getMaintainedTable('main', 'mt'), attempt).to.equal(undefined);
+				if (attempt === 'next open') await db.exec('update src set v = 3 where id = 3');
+				await mod.closeAll();
+			}
+
+			const { db, result } = await reopen();
+			expect(result.errors).to.have.lengthOf(0);
+			expect(await rows(db, 'select v from mt where id = 3')).to.deep.equal([{ v: 3 }]);
+			expect(await idsThroughIndex(db, 'p = 2')).to.deep.equal([3]);
+			await db.exec('delete from src where id = 3');
+			expect(await idsThroughIndex(db, 'p = 2')).to.deep.equal([]);
+		});
 	});
 
 	describe('atomic-commit domain (gate 5 dropped for same-module backings)', () => {

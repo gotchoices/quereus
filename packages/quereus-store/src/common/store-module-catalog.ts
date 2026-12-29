@@ -22,6 +22,7 @@ import {
 } from '@quereus/quereus';
 import {
 	CLEAN_SHUTDOWN_META_NAME,
+	MV_RULES_LOADED_META_NAME,
 	STALE_MVS_META_NAME,
 	buildCatalogKey,
 	buildCatalogScanBounds,
@@ -31,6 +32,7 @@ import {
 	classifyCatalogKey,
 	parseMaterializedViewCatalogKey,
 } from './key-builder.js';
+import { bytesEqual } from './bytes.js';
 import { assertNoUnpairedSurrogate } from './encoding.js';
 import { StoreModuleBase } from './store-module-base.js';
 
@@ -45,6 +47,17 @@ export function materializedViewNames(entries: readonly CatalogEntry[]): string[
 	return entries
 		.filter(({ key }) => classifyCatalogKey(key) === 'materializedView')
 		.map(({ key }) => parseMaterializedViewCatalogKey(key));
+}
+
+/** Whether `entries` define no table or view, so that the store has no rows either. */
+export function holdsNoObjects(entries: readonly CatalogEntry[]): boolean {
+	return entries.every(({ key }) => classifyCatalogKey(key) === 'meta');
+}
+
+/** Whether `entries` include the {@link MV_RULES_LOADED_META_NAME} entry. */
+export function recordsRulesLoaded(entries: readonly CatalogEntry[]): boolean {
+	const recorded = buildMetaCatalogKey(MV_RULES_LOADED_META_NAME);
+	return entries.some(({ key }) => bytesEqual(key, recorded));
 }
 
 /**
@@ -518,6 +531,12 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 			);
 		}
 		return null;
+	}
+
+	/** Write the {@link MV_RULES_LOADED_META_NAME} entry. Not synced: losing it repeats the repair. */
+	protected async writeRulesLoaded(): Promise<void> {
+		const catalogStore = await this.provider.getCatalogStore();
+		await catalogStore.put(buildMetaCatalogKey(MV_RULES_LOADED_META_NAME), new TextEncoder().encode('1'));
 	}
 
 	/**

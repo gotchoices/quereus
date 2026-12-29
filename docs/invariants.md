@@ -1026,14 +1026,14 @@ stale until `REFRESH`.
 - guard: `packages/quereus/test/view-mv-ddl-persistence.spec.ts` — `rebuilds + fills the backing, keeps maintenance live, names it in .materializedViews, fires no event`
 - doc: [Backing-host capability § Cross-module atomicity](mv-backing-host.md#cross-module-atomicity)
 
-Coordinated commit is not two-phase commit: with the backing in one durable module and the
-sources in another, a crash between commit acknowledgements can leave them divergent.
-So catalog rehydrate **refills from the body by default**, and any divergence self-heals
-at the next open. A pre-existing backing is adopted as-is only when five gates agree: a
-crash-durable trust basis, the derived backing shape, module identity, the body hash
-(re-derived from the persisted DDL), and same-module sourcing — which also needs a
-maintained source to have been adopted, not refilled, and no uncommitted write to a source
-or the backing.
+Coordinated commit is not two-phase commit: a crash between two durable modules' commit
+acknowledgements can leave a backing and its sources divergent. So catalog rehydrate
+**refills from the body by default**, healing any divergence at the next open — in place
+when the backing declares constraints or indexes, which only its own catalog entry records.
+A backing is adopted only when five gates agree: a crash-durable trust basis, the
+derived backing shape, module identity, the body hash (from the persisted DDL), and
+same-module sourcing — which also needs maintained sources adopted, and no
+uncommitted write to a source or the backing.
 
 ## VU — View updateability
 

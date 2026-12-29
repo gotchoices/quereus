@@ -635,7 +635,7 @@ function buildTableDerivation(def: MaterializeViewDefinition, shape: BackingShap
  * create/import paths reject it up front — a self-referential derivation can
  * never be maintained coherently.
  */
-function assertNoSelfReference(def: MaterializeViewDefinition, shape: BackingShape): void {
+export function assertNoSelfReference(def: MaterializeViewDefinition, shape: BackingShape): void {
 	const self = `${def.schemaName}.${def.viewName}`.toLowerCase();
 	if (shape.sourceTables.includes(self)) {
 		throw new QuereusError(
@@ -652,7 +652,7 @@ function assertNoSelfReference(def: MaterializeViewDefinition, shape: BackingSha
  * as the record-side complement. Warn, don't reject: the merge-on-coarsen
  * behavior is often exactly what the migration intends.
  */
-function warnKeyCoarsening(schemaName: string, viewName: string, info: CoarsenedKeyInfo): void {
+export function warnKeyCoarsening(schemaName: string, viewName: string, info: CoarsenedKeyInfo): void {
 	const detail = info.weakened
 		.map(w => `${w.column}: collation ${w.sourceCollation} → ${w.outputCollation}`)
 		.join(', ');
@@ -763,20 +763,12 @@ export async function materializeView(db: Database, def: MaterializeViewDefiniti
  * with upstream maintained tables themselves adopted, caller-attested
  * `trustBackings`). The table's rows are trusted as-is — no body execution.
  *
- * **Backing schema re-stamp.** `preExisting` is a phase-1 DDL round-trip and
- * loses ScalarType fidelity the refill path would carry (the registry-interned
- * logical types survive only by name in DDL). Re-registering the body-derived
- * {@link buildBackingTableSchema} result — shape-verified identical by the
- * caller's `backingShapeMatches` gate — makes post-adopt state equivalent to
- * post-refill state for the row-time plan `registerMaterializedView` binds.
- * Module identity/args come from `def` exactly as the refill path's
- * `buildBackingTableSchema` call does (gate 1 verified the registered module
- * matches); `estimatedRows` carries over from the registered schema (the rows
- * are preserved, so the prior estimate stays truthful). The module-side LIVE
- * table instance still caches the phase-1 schema — the importing host
- * reconciles it after import (the store module's `rehydrateCatalog` runs
- * `StoreTable.updateSchema` over every connected table); reads are unaffected
- * either way since the shapes are identical.
+ * **Backing schema re-stamp.** The registered record stays `preExisting`, the only
+ * source of the table's declared rules and indexes, except for what the body
+ * determines ({@link restampFromBody}). The module-side LIVE table instance still
+ * caches the phase-1 schema — the importing host reconciles it after import (the
+ * store module's `rehydrateCatalog` runs `StoreTable.updateSchema` over every
+ * connected table); reads are unaffected either way since the shapes are identical.
  *
  * Rollback on a registration failure (the mandatory row-time eligibility gate
  * runs there): unlink + detach the derivation + rethrow — the table stays
@@ -791,18 +783,47 @@ export async function adoptMaterializedView(
 	preExisting: TableSchema,
 	shape: BackingShape,
 ): Promise<MaintainedTableSchema> {
-	const sm = db.schemaManager;
-	const schema = sm.getSchemaOrFail(def.schemaName);
-
 	assertNoSelfReference(def, shape);
-	const stamped = buildBackingTableSchema(db, def.schemaName, def.viewName, shape, def.backingModuleName, def.backingModuleArgs, def.tags);
-	// Carry the adopted table's measured statistics forward — the pre-existing
-	// backing's rows are being kept, so its row count is still the truth.
-	schema.addTable(preExisting.statistics ? { ...stamped, statistics: preExisting.statistics } : stamped);
+	db.schemaManager.getSchemaOrFail(def.schemaName).addTable(restampFromBody(db, def, preExisting, shape));
 
 	// A registration failure leaves the re-stamped table plain — shape-identical to its
 	// phase-1 state, and deliberately NOT dropped.
 	return registerAdoptedDerivation(db, def, shape);
+}
+
+/**
+ * `loaded`, a table catalog import read back from its own DDL, with what the body determines
+ * taken from `shape`, which matches it (`backingShapeMatches`). DDL carries a logical type only
+ * by name, so the body's columns are the ones a refill would register; they know nothing of a
+ * declared default, conflict action or column tag, which stay `loaded`'s. Module arguments and
+ * table tags come from the view entry, as on a refill.
+ */
+function restampFromBody(db: Database, def: MaterializeViewDefinition, loaded: TableSchema, shape: BackingShape): TableSchema {
+	const derived = buildBackingTableSchema(db, def.schemaName, def.viewName, shape, def.backingModuleName, def.backingModuleArgs, def.tags);
+	return {
+		...loaded,
+		columns: Object.freeze(derived.columns.map((column, i) => ({
+			...loaded.columns[i], ...column, defaultValue: loaded.columns[i].defaultValue,
+		}))),
+		columnIndexMap: derived.columnIndexMap,
+		primaryKeyDefinition: derived.primaryKeyDefinition,
+		vtabArgs: derived.vtabArgs,
+		tags: derived.tags,
+	};
+}
+
+/**
+ * Attaches `def`'s derivation, marked stale, to the table catalog import loaded, so that a
+ * refresh can recompute its rows in place. Registers no row-time maintenance: the refresh does.
+ * {@link revertAdoptedDerivation} undoes it.
+ */
+export function attachStaleDerivation(db: Database, def: MaterializeViewDefinition, loaded: TableSchema, shape: BackingShape): MaintainedTableSchema {
+	return db.schemaManager.getSchemaOrFail(def.schemaName).addTable<MaintainedTableSchema>({
+		...loaded,
+		vtabArgs: { ...def.backingModuleArgs },
+		tags: def.tags,
+		derivation: { ...buildTableDerivation(def, shape), stale: true },
+	});
 }
 
 /**
@@ -826,7 +847,7 @@ function registerAdoptedDerivation(db: Database, def: MaterializeViewDefinition,
 
 /** Undoes {@link registerAdoptedDerivation}: releases the row-time plan, unlinks covered
  *  constraints and registers the table without its derivation. */
-function revertAdoptedDerivation(db: Database, maintained: MaintainedTableSchema): void {
+export function revertAdoptedDerivation(db: Database, maintained: MaintainedTableSchema): void {
 	db.unregisterMaterializedView(maintained.schemaName, maintained.name);
 	unlinkCoveredUniqueConstraints(db, maintained);
 	const { derivation: _derivation, ...plain } = maintained;
@@ -1169,7 +1190,7 @@ export function markForeignKeysUnscanned(
 
 /** While `foreign_keys` is off, marks every foreign key of `mt` unverified and returns the live
  *  record; `mt` itself when the option is on or the table declares none. */
-function markForeignKeysUncheckedWhileOff(db: Database, mt: MaintainedTableSchema): MaintainedTableSchema {
+export function markForeignKeysUncheckedWhileOff(db: Database, mt: MaintainedTableSchema): MaintainedTableSchema {
 	const foreignKeys = mt.foreignKeys;
 	if (!foreignKeys?.length || db.options.getBooleanOption('foreign_keys')) return mt;
 	db.schemaManager._markConstraintsUnverified(mt.schemaName, mt.name, { foreignKeys });
@@ -1183,7 +1204,7 @@ function markForeignKeysUncheckedWhileOff(db: Database, mt: MaintainedTableSchem
  * writes. Such rows were never checked in this session, so the keys must not read as verified.
  * Probes for a row only when that combination holds.
  */
-async function startsOverUncheckedStoredRows(db: Database, table: TableSchema): Promise<boolean> {
+export async function startsOverUncheckedStoredRows(db: Database, table: TableSchema): Promise<boolean> {
 	if (!table.foreignKeys?.length || db.options.getBooleanOption('foreign_keys')) return false;
 	const stmt = db.prepare(`select 1 from ${quoteIdentifier(table.schemaName)}.${quoteIdentifier(table.name)} limit 1`);
 	try {
@@ -2018,8 +2039,24 @@ export async function createMaintainedTable(db: Database, stmt: AST.CreateTableS
 	}
 }
 
+/**
+ * Judges every stored row of `table`, uncommitted ones included, against each UNIQUE constraint
+ * it declares, and throws `maintainedTableUniqueViolationError` for a duplicate. During a reshape
+ * `table` carries the column types and collations the reshape is about to give it.
+ */
+export type UniqueRowsValidator = (table: TableSchema) => Promise<void>;
+
+/** Validation a refresh runs beyond what every refresh does. */
+export interface RowValidationOptions {
+	/**
+	 * Run over the rebuilt contents. The backing host checks UNIQUE only for rows the rebuild
+	 * writes, which is enough unless rows it leaves alone may break the constraint too.
+	 */
+	validateUnique?: UniqueRowsValidator;
+}
+
 /** How {@link rebuildBacking} lands the recomputed rows. */
-export interface RebuildBackingOptions {
+export interface RebuildBackingOptions extends RowValidationOptions {
 	/**
 	 * Commit the rebuilt rows on their connection before returning. The reshape arm
 	 * only: its post-reconcile ops read committed contents. Every other refresh leaves
@@ -2123,6 +2160,9 @@ export async function rebuildBacking(
 		// nothing committed. The attach reshape path passes the same preview at its own
 		// call site, so both arms reject identically.
 		await validateDeclaredConstraintsOverContents(db, backing, options.validationColumns);
+	}
+	if (backing.uniqueConstraints?.length) {
+		await options.validateUnique?.(options.validationColumns ? { ...backing, columns: options.validationColumns } : backing);
 	}
 	// Before the early commit, so a RESTRICT failure finds the rebuilt rows still pending and
 	// the refresh's savepoint takes them back.
@@ -3073,12 +3113,13 @@ export async function reshapeBacking(
 	db: Database,
 	mv: MaintainedTableSchema,
 	shape: BackingShape,
+	validation: RowValidationOptions = {},
 ): Promise<ReshapedBacking> {
 	const classification = classifyBackingReshape(mv, shape);
 	if (!classification.expressible) {
 		throw inexpressibleReshapeError(mv.schemaName, mv.name, classification.reason);
 	}
-	return reshapeBackingInPlace(db, mv, shape, classification.plan);
+	return reshapeBackingInPlace(db, mv, shape, classification.plan, validation);
 }
 
 /**
@@ -3126,6 +3167,7 @@ async function reshapeBackingInPlace(
 	mv: MaintainedTableSchema,
 	shape: BackingShape,
 	plan: ReshapePlan,
+	validation: RowValidationOptions,
 ): Promise<ReshapedBacking> {
 	const sm = db.schemaManager;
 	const schema = sm.getSchemaOrFail(mv.schemaName);
@@ -3173,7 +3215,7 @@ async function reshapeBackingInPlace(
 	// committed deletes, so a child can be left orphaned under a verified key.
 	// Revisit if module column ops ever become transactional.
 	const changes = await rebuildBacking(db, live,
-		{ commitEarly: true, validationColumns: previewReshapedColumns(live, shape) });
+		{ commitEarly: true, validationColumns: previewReshapedColumns(live, shape), ...validation });
 
 	// Post-reconcile data-validating ops (retype / recollate / tighten NOT NULL): the
 	// reconciled body rows satisfy the new attribute where the discarded backing

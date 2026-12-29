@@ -10,11 +10,25 @@
  *   -> StoreModuleAlterColumn -> StoreModuleAlter -> StoreModuleRename -> StoreModule
  */
 
-import type { Database, SchemaChangeEvent as EngineSchemaChangeEvent, TableSchema } from '@quereus/quereus';
-import { isMaintainedTable, storedRowsMayDiffer } from '@quereus/quereus';
+import type {
+	Database,
+	KeyNormalizerResolver,
+	SchemaChangeEvent as EngineSchemaChangeEvent,
+	TableSchema,
+	UniqueConstraintSchema,
+} from '@quereus/quereus';
+import {
+	QuereusError,
+	StatusCode,
+	declaresConstraintOrIndex,
+	isMaintainedTable,
+	maintainedTableUniqueViolationError,
+	storedRowsMayDiffer,
+} from '@quereus/quereus';
 import { StoreTable } from './store-table.js';
-import { buildCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey } from './key-builder.js';
-import { StoreModuleCatalog, materializedViewNames, type CatalogEntry } from './store-module-catalog.js';
+import { buildCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey, parseTableCatalogKey } from './key-builder.js';
+import { StoreModuleCatalog, holdsNoObjects, materializedViewNames, recordsRulesLoaded, type CatalogEntry } from './store-module-catalog.js';
+import { effectiveDdlRows, validateUniqueOverExistingRows } from './store-module-index-build.js';
 import { StoredViewReads } from './stored-view-reads.js';
 import type { TransactionCoordinator } from './transaction.js';
 
@@ -51,6 +65,24 @@ function sharesDerivation(before: TableSchema, after: TableSchema): boolean {
 /** The name under which the record of stale views and the catalog keys hold a materialized view. */
 function recordName(mv: TableSchema): string {
 	return `${mv.schemaName}.${mv.name}`.toLowerCase();
+}
+
+/** A persisted materialized view: its {@link recordName} and its DDL. */
+interface StoredView {
+	name: string;
+	ddl: string;
+}
+
+/** Records the failure of one catalog entry in the {@link RehydrationResult}. */
+type RecordError = (ddl: string, e: unknown) => void;
+
+/** What `rehydrateCatalog` learned from disk before importing anything. */
+interface LoadedCatalog {
+	entries: CatalogEntry[];
+	/** Whether a stored view that is not on the record of stale views may be adopted. */
+	trustStoredRows: boolean;
+	/** Whether every maintained table that declares a rule or an index needs repair, on the record or not. */
+	repairAll: boolean;
 }
 
 export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
@@ -96,6 +128,16 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 
 	/** Whether {@link rehydrateCatalog} has already run for the current subscription. */
 	private rehydrated = false;
+
+	/** See `StoreModuleIndex.rebuildSecondaryIndexes`, a later layer of the chain. */
+	protected abstract rebuildSecondaryIndexes(
+		schemaName: string,
+		tableName: string,
+		table: StoreTable,
+		schema: TableSchema,
+		normalizers: KeyNormalizerResolver,
+		skipDuplicateCheck?: boolean,
+	): Promise<void>;
 
 	protected override createCoordinator(): TransactionCoordinator {
 		const coordinator = super.createCoordinator();
@@ -164,7 +206,14 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *      uses, but silent: no `materialized_view_added` fires, so phase 3 writes
 	 *      nothing back to the catalog). A store-hosted backing that phase 1 already
 	 *      rehydrated is **adopted without the refill** when the engine's adopt gates
-	 *      pass — see **Adopt trust** below.
+	 *      pass — see **Adopt trust** below. One that declares rules or indexes is
+	 *      otherwise refilled in place, because its phase-1 table is the only full record
+	 *      of them. A view whose own table did not load is not imported at all, for the
+	 *      same reason.
+	 *
+	 * **Repair.** Earlier versions loaded maintained tables without their rules and indexes. A
+	 * rehydrate that finds no `MV_RULES_LOADED_META_NAME` entry therefore has every such table
+	 * refilled and checked, and its index stores rebuilt ({@link repairMaintainedTables}).
 	 *
 	 * **Adopt trust.** Before anything loads, {@link seedStaleMvRecord} fills the record of
 	 * stale MVs from what the last session left on disk, unless an earlier event already had it
@@ -202,12 +251,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 
 		// In the queue, behind the catalog writes and the names of earlier events.
 		const asOf = this.storedViewReadsForgotten;
-		const { entries, trustStoredRows } = await this.runOnPersistQueue(() => this.seedAndLoadCatalog());
+		const { entries, trustStoredRows, repairAll } = await this.runOnPersistQueue(() => this.seedAndLoadCatalog());
 		this.keepStoredViewReads(new StoredViewReads(entries), asOf);
 		const result: RehydrationResult = { tables: [], indexes: [], views: [], materializedViews: [], errors: [] };
 		if (entries.length === 0) return result;
 
-		const recordError = (ddl: string, e: unknown): void => {
+		const recordError: RecordError = (ddl, e) => {
 			const error = e instanceof Error ? e : new Error(String(e));
 			console.warn(
 				`[StoreModule] Failed to rehydrate DDL entry, skipping: ${error.message}\n  DDL: ${ddl.substring(0, 120)}`,
@@ -218,30 +267,32 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// Classify every loaded entry by key prefix. The full-range catalog scan returns
 		// table, view, and MV entries intermixed; each must reach the correct phase — a
 		// view/MV entry fed to the table-phase importCatalog would fail-loud or mis-handle.
-		const tableDDLs: string[] = [];
+		const tableEntries: Array<{ name: string; ddl: string }> = [];
 		const viewDDLs: string[] = [];
 		// MV entries retain their qualified `schema.mv` name (derived from the catalog
 		// key) so phase 3 can withhold the adopt fast path per-entry for any MV on the
 		// record of stale MVs.
-		const mvEntries: Array<{ name: string; ddl: string }> = [];
+		const mvEntries: StoredView[] = [];
 		for (const { key, ddl } of entries) {
 			switch (classifyCatalogKey(key)) {
 				case 'view': { viewDDLs.push(ddl); break; }
 				case 'materializedView': { mvEntries.push({ name: parseMaterializedViewCatalogKey(key), ddl }); break; }
 				// Meta entries are store-internal, never DDL.
 				case 'meta': { break; }
-				default: { tableDDLs.push(ddl); break; }
+				default: { tableEntries.push({ name: parseTableCatalogKey(key), ddl }); break; }
 			}
 		}
 
 		// Phase 1 — tables. Per-entry import isolates a corrupt entry so the rest load.
-		for (const ddl of tableDDLs) {
+		const unloadedTables = new Set<string>();
+		for (const { name, ddl } of tableEntries) {
 			try {
 				const imported = await db.schemaManager.importCatalog([ddl]);
 				result.tables.push(...imported.tables);
 				result.indexes.push(...imported.indexes);
 			} catch (e) {
 				recordError(ddl, e);
+				unloadedTables.add(name);
 			}
 		}
 
@@ -255,16 +306,31 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			}
 		}
 
+		// Before phase 3 as well as after it: a refill in place writes rows and index entries
+		// through these instances.
+		for (const name of this.reconcileLiveTables(db, recordError)) unloadedTables.add(name);
+		const repairable = mvEntries.map(entry => entry.name)
+			.filter(name => !unloadedTables.has(name) && (repairAll || this.staleMvRecord.has(name)));
+		for (const name of await this.repairMaintainedTables(db, repairable, recordError)) unloadedTables.add(name);
+
 		// Phase 3 — materialized views, dependency-ordered via fixpoint retry (see
 		// docstring). One shared adopt ledger across all rounds: adopted upstream
 		// backings unlock their dependents' adoption in later rounds.
 		const adoptedBackings = new Set<string>();
 		let pending = mvEntries;
 		while (pending.length > 0) {
-			const failed: Array<{ entry: { name: string; ddl: string }; error: unknown }> = [];
+			const failed: Array<{ entry: StoredView; error: unknown }> = [];
 			let progressed = false;
 			for (const entry of pending) {
 				try {
+					// Its rules and indexes are in the table entry that failed, so a refill would
+					// overwrite that entry with a table that lacks them.
+					if (unloadedTables.has(entry.name)) {
+						throw new QuereusError(
+							`cannot import materialized view '${entry.name}': its stored table did not load`,
+							StatusCode.ERROR,
+						);
+					}
 					// Ordering gate (unified model): a dependent's source may already
 					// pre-exist as the upstream's phase-1 *plain* table, so its body
 					// PLANS before the upstream's own MV entry has imported. Pass the
@@ -283,7 +349,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 						trustBackings: trustStoredRows && !this.staleMvRecord.has(entry.name),
 						adoptedBackings,
 						pendingDerivations,
-						beforeRefill: name => this.recordMvRefill(name),
+						beforeRefill: name => this.recordMvRefills([name]),
+						validateUnique: table => this.validateUniqueOverStoredRows(db, table),
 					});
 					result.materializedViews.push(...imported.materializedViews);
 					progressed = true;
@@ -303,40 +370,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// maintains, so a later session that can import it must refill it, not adopt it.
 		for (const entry of pending) this.staleMvRecord.add(entry.name);
 
-		// Refresh each connected StoreTable from the now-current registry. During
-		// import, `importTable` connects a StoreTable holding the table-only schema,
-		// then `importIndex` appends the index (and its derived UNIQUE constraint) to
-		// the SchemaManager's registered schema but NOT to that live StoreTable
-		// instance — `importCatalog` deliberately skips module hooks to stay generic,
-		// so the store module reconciles here. Without this, DML on a rehydrated table
-		// would not maintain its indexes and the derived UNIQUE would not enforce.
-		//
-		// Per-table isolation, matching the per-entry posture above: `updateSchema`
-		// validates the incoming schema's key collations, and an INDEX-appended schema
-		// can fail where the phase-1 table-only import passed (an index column naming a
-		// collation this connection never registered, or a comparator-only one). On a
-		// refusal, record the error and EVICT the instance rather than leaving it live
-		// on the import-time index-less schema — a half-schema'd table would accept DML
-		// without maintaining its indexes. The registered schema stays; the next
-		// statement to touch the table reconnects, and the StoreTable constructor
-		// re-raises the same error at the point of use.
-		for (const [tableKey, table] of [...this.tables.entries()]) {
+		this.reconcileLiveTables(db, recordError);
+		for (const table of [...this.tables.values()]) {
 			const current = table.getSchema();
-			const fresh = db.schemaManager.getTable(current.schemaName, current.name);
-			if (!fresh) continue;
-			try {
-				table.updateSchema(fresh);
-			} catch (e) {
-				recordError(`<index reconcile for ${current.schemaName}.${current.name}>`, e);
-				this.tables.delete(tableKey);
-				// Fire-and-forget: the eviction is complete without it (nothing reads the
-				// instance again), so a failing stats flush must not reject the rehydrate —
-				// but it must not become an unhandled rejection either.
-				void table.dispose().catch(disposeError => console.warn(
-					`[StoreModule] dispose of evicted ${current.schemaName}.${current.name} failed: ${String(disposeError)}`,
-				));
-				continue;
-			}
+			if (!db.schemaManager.getTable(current.schemaName, current.name)) continue;
 			// Load the persisted `ANALYZE` snapshot and stamp it onto the schema registered
 			// just above, so a reopened database plans with the per-column numbers the last
 			// ANALYZE collected instead of reverting to fixed-fraction guesses.
@@ -374,9 +411,128 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// for an MV that failed to import: its name must be durable before this session can write
 		// to its sources.
 		this.persistStaleMvSetIfChanged();
+		if (!recordsRulesLoaded(entries)) this.recordRulesLoaded();
 		if (pending.length > 0) await this.persistQueue;
 
 		return result;
+	}
+
+	/**
+	 * Give each connected StoreTable the schema now registered for it. During
+	 * import, `importTable` connects a StoreTable holding the table-only schema,
+	 * then `importIndex` appends the index (and its derived UNIQUE constraint) to
+	 * the SchemaManager's registered schema but NOT to that live StoreTable
+	 * instance — `importCatalog` deliberately skips module hooks to stay generic,
+	 * so the store module reconciles here. Without this, DML on a rehydrated table
+	 * would not maintain its indexes and the derived UNIQUE would not enforce.
+	 *
+	 * Per-table isolation, matching the per-entry posture of `rehydrateCatalog`: `updateSchema`
+	 * validates the incoming schema's key collations, and an INDEX-appended schema
+	 * can fail where the phase-1 table-only import passed (an index column naming a
+	 * collation this connection never registered, or a comparator-only one). On a
+	 * refusal, record the error and EVICT the instance rather than leaving it live
+	 * on the import-time index-less schema — a half-schema'd table would accept DML
+	 * without maintaining its indexes. The registered schema stays; the next
+	 * statement to touch the table reconnects, and the StoreTable constructor
+	 * re-raises the same error at the point of use.
+	 *
+	 * @returns the {@link recordName}s of the tables that refused
+	 */
+	private reconcileLiveTables(db: Database, recordError: RecordError): string[] {
+		const refused: string[] = [];
+		for (const [tableKey, table] of [...this.tables.entries()]) {
+			const current = table.getSchema();
+			const fresh = db.schemaManager.getTable(current.schemaName, current.name);
+			if (!fresh) continue;
+			try {
+				table.updateSchema(fresh);
+			} catch (e) {
+				recordError(`<index reconcile for ${current.schemaName}.${current.name}>`, e);
+				refused.push(tableKey);
+				this.tables.delete(tableKey);
+				// Fire-and-forget: the eviction is complete without it (nothing reads the
+				// instance again), so a failing stats flush must not reject the rehydrate —
+				// but it must not become an unhandled rejection either.
+				void table.dispose().catch(disposeError => console.warn(
+					`[StoreModule] dispose of evicted ${current.schemaName}.${current.name} failed: ${String(disposeError)}`,
+				));
+			}
+		}
+		return refused;
+	}
+
+	/**
+	 * Prepare the tables of the materialized views `names` that declare a rule or an index to be made
+	 * right by phase 3: put them on the record of stale views, so that they are refilled and checked,
+	 * not adopted, and rebuild their index stores, because a refill in place leaves alone the entries
+	 * of a row it does not change.
+	 *
+	 * Run for every view on the record, not only in a store without the entry. The record outlives a
+	 * session that could not do this, because the table did not load or the process stopped, and
+	 * after a crash on a provider without an atomic commit, which can tear a table from its index
+	 * stores, it names every view. The names are durable before anything is changed.
+	 *
+	 * NOTE: a view that is on the record only because it was stale or behind at close has sound index
+	 * stores, and rebuilding them costs a write per row; if hosts close with large indexed views
+	 * behind their sources, record the reason with the name and skip those.
+	 *
+	 * @returns the names of the tables whose index stores could not be rebuilt
+	 */
+	private async repairMaintainedTables(db: Database, names: readonly string[], recordError: RecordError): Promise<string[]> {
+		const suspect = names.filter(name => {
+			const table = this.tables.get(name);
+			return table !== undefined && declaresConstraintOrIndex(table.getSchema());
+		});
+		if (suspect.length === 0) return [];
+		await this.recordMvRefills(suspect);
+
+		const failed: string[] = [];
+		for (const name of suspect) {
+			try {
+				await this.rebuildIndexStores(db, this.tables.get(name)!);
+			} catch (e) {
+				recordError(`<index rebuild for ${name}>`, e);
+				failed.push(name);
+			}
+		}
+		return failed;
+	}
+
+	/** Rebuild every index store of `table`, the hidden `_uc_*` ones included, from its stored rows. */
+	private async rebuildIndexStores(db: Database, table: StoreTable): Promise<void> {
+		const { schemaName, name } = table.getSchema();
+		// A duplicate must not stop the rebuild: the refill reports it, or removes it.
+		await this.rebuildSecondaryIndexes(
+			schemaName, name, table, table.getMaterializedSchema(), db.getKeyNormalizerResolver(), /*skipDuplicateCheck*/ true);
+	}
+
+	/**
+	 * `ImportCatalogOptions.validateUnique`: judge the stored and pending rows of a table just
+	 * refilled in place by the constraints and columns of `judged`.
+	 */
+	private async validateUniqueOverStoredRows(db: Database, judged: TableSchema): Promise<void> {
+		const table = this.getOrReconnectTable(db, judged.schemaName, judged.name);
+		if (!table) {
+			throw new QuereusError(`Internal error: refilled table '${judged.schemaName}.${judged.name}' is not in the store`, StatusCode.INTERNAL);
+		}
+		for (const constraint of judged.uniqueConstraints ?? []) {
+			await this.validateConstraintOverStoredRows(db, table, judged, constraint);
+		}
+	}
+
+	private async validateConstraintOverStoredRows(
+		db: Database, table: StoreTable, judged: TableSchema, constraint: UniqueConstraintSchema,
+	): Promise<void> {
+		const columnNames = constraint.columns.map(i => judged.columns[i]?.name ?? String(i));
+		await validateUniqueOverExistingRows(
+			effectiveDdlRows(table), judged, constraint, db.getKeyNormalizerResolver(),
+			row => maintainedTableUniqueViolationError(
+				judged.schemaName, judged.name,
+				constraint.name ?? `_uc_${columnNames.join('_')}`,
+				columnNames,
+				constraint.columns.map(i => row[i]),
+			),
+		);
 	}
 
 	/**
@@ -656,6 +812,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		}
 		const entries = await this.loadCatalogEntries();
 		this.recordInQueue(materializedViewNames(entries));
+		// A new database has nothing to repair, now or later.
+		if (holdsNoObjects(entries)) await this.writeRulesLoaded();
 		this.staleMvRecordSeeded = true;
 		return entries;
 	}
@@ -665,14 +823,33 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * decide whether stored rows may be trusted, and load the catalog, which is scanned once even
 	 * when the seed has to read it too.
 	 */
-	private async seedAndLoadCatalog(): Promise<{ entries: CatalogEntry[]; trustStoredRows: boolean }> {
+	private async seedAndLoadCatalog(): Promise<LoadedCatalog> {
 		const seedEntries = await this.seedStaleMvRecord();
 		// A provider without an atomic commit is trusted for one rehydrate only: the marker spoke of
 		// the last close, and a commit that failed halfway since then would have left no trace on
 		// the record.
 		const trustStoredRows = this.atomicProvider || !this.rehydrated;
 		this.rehydrated = true;
-		return { entries: seedEntries ?? await this.loadCatalogEntries(), trustStoredRows };
+		const entries = seedEntries ?? await this.loadCatalogEntries();
+		// NOTE: accepted tradeoff — rows an earlier version writes after the repair are not repaired
+		// again, because the entry is already there. Revisit if going back to a version from before
+		// the entry and then forward again becomes a supported path.
+		const repairAll = !trustStoredRows || !recordsRulesLoaded(entries);
+		return { entries, trustStoredRows, repairAll };
+	}
+
+	/**
+	 * Queue the write of the entry that ends the repair for this store, whether or not every table
+	 * could be repaired: one that could not is on the record of stale views, so later opens refill
+	 * and check it again. The entry must never be stored without that record.
+	 */
+	private recordRulesLoaded(): void {
+		const names = this.updateStaleMvRecord();
+		const since = this.staleMvsNamedInQueue.length;
+		this.enqueuePersist(async () => {
+			if (this.atomicProvider) await this.writeStaleMvNames(names, since);
+			await this.writeRulesLoaded();
+		});
 	}
 
 	/** Resolve once {@link seedStaleMvRecord} has run; reject if the catalog cannot be read. */
@@ -810,10 +987,11 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	}
 
 	/**
-	 * Name an MV whose refill `rehydrateCatalog` is about to start, durably on an atomic provider.
-	 * The refill drops the stored table and fills a new one, and a crash in between can leave the
-	 * table's catalog entry over a store without rows. An MV not on the record gets here when its
-	 * definition, a view it reads or an uncommitted write made the engine decline to adopt it.
+	 * Name the MVs whose refill or repair `rehydrateCatalog` is about to start, durably on an atomic
+	 * provider. A refill can drop the stored table and fill a new one, and a crash in between can
+	 * leave the table's catalog entry over a store without rows. An MV not on the record gets here
+	 * when its definition, a view it reads or an uncommitted write made the engine decline to adopt
+	 * it, or when {@link repairMaintainedTables} found it to need repair.
 	 *
 	 * Inside a transaction the name stays until the commit. The refill is stored at once, but may
 	 * have read rows that are not, such as those the isolation wrapper holds back.
@@ -822,9 +1000,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * although it has no stored rows to protect; if a catalog with many of them opens slowly, have
 	 * the engine pass the backing module's name and skip those.
 	 */
-	private async recordMvRefill(name: string): Promise<void> {
-		this.staleMvRecord.add(name);
-		if (!(this.subscribedDb?.getAutocommit() ?? true)) this.staleMvsAwaitingCommit.add(name);
+	private async recordMvRefills(names: readonly string[]): Promise<void> {
+		const inTransaction = !(this.subscribedDb?.getAutocommit() ?? true);
+		for (const name of names) {
+			this.staleMvRecord.add(name);
+			if (inTransaction) this.staleMvsAwaitingCommit.add(name);
+		}
 		this.persistStaleMvSetIfChanged();
 		await this.persistQueue;
 	}

@@ -729,8 +729,11 @@ throws `UNSUPPORTED` and the propagation's failure path marks the MV stale
 (recoverable by `refresh`) instead of renaming in place.
 
 **Durable hosts and the rehydrate adopt fast path.** By default, catalog import
-drops a pre-existing same-module `_mv_<name>` table and refills it from the body
-— always correct, never trusting persisted derived rows. A durable host that
+refills a pre-existing same-module table at the view's name from the body
+— always correct, never trusting persisted derived rows. A table that declares
+constraints or indexes is refilled in place, through the same backing-host writes and
+`alterTable` calls a `refresh` makes; pass `validateUnique` if its stored rows may already
+hold a duplicate. Any other is dropped and created again. A durable host that
 wants the adopt-without-refill fast path on reopen does two things: persist its
 backing as an **ordinary table entry** in its catalog (so its own rehydration
 phase 1 reconnects the table before the MV entries import), and pass
@@ -739,7 +742,7 @@ across the session's calls) **only when it can attest no crash since the last
 open** — the store module's vehicle is a single-use clean-shutdown catalog
 marker written by `closeAll` and consumed by the next session. A module that takes
 trust from a record that outlives a crash instead must also pass `beforeRefill` and
-make the view's name durable there, before its table is dropped. Never pass
+make the view's name durable there, before its table is dropped or written. Never pass
 `trustBackings` unconditionally: the engine's remaining gates are DDL-level and
 cannot see content divergence from a crash. See
 [`docs/mv-backing-host.md` § Cross-module atomicity](mv-backing-host.md#cross-module-atomicity)

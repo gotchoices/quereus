@@ -1076,6 +1076,31 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	}
 
 	/**
+	 * Runs `work` in an implicit transaction of its own, committed when it returns and rolled
+	 * back when it throws. Inside an explicit transaction it joins that one and ends nothing.
+	 * Caller holds the execution mutex.
+	 */
+	private async inImplicitTransaction<T>(work: () => Promise<T>): Promise<T> {
+		try {
+			await this._ensureTransaction();
+			const result = await work();
+			if (this._isImplicitTransaction()) await this._commitTransaction();
+			return result;
+		} catch (err) {
+			if (this._isImplicitTransaction()) await this._rollbackTransaction();
+			throw err;
+		}
+	}
+
+	/**
+	 * @internal {@link inImplicitTransaction} for engine work that no statement started. Takes
+	 * the execution mutex, so calling it from inside a statement deadlocks.
+	 */
+	async _runInImplicitTransaction<T>(work: () => Promise<T>): Promise<T> {
+		return await this._withMutex(() => this.inImplicitTransaction(work));
+	}
+
+	/**
 	 * Checks if we're currently in an implicit transaction. Kept on the consumable type
 	 * surface, like {@link _isExecuting}: `getAutocommit()` alone also reads false while
 	 * another caller's autocommit statement runs, so a host in another package needs this
@@ -3662,8 +3687,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			// each refresh commits independently, so a mid-sweep failure leaves the
 			// already-refreshed MVs converged rather than rolling them back.
 			for (const mv of order) {
-				try {
-					await this._ensureTransaction();
+				await this.inImplicitTransaction(async () => {
 					const behindSource = this._behindSourceOf(mv);
 					if (behindSource) {
 						log('Convergence sweep skipped %s.%s: its source %s.%s was marked behind again during the sweep',
@@ -3672,15 +3696,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 						const live = await refreshMaintainedTable(this, mv);
 						refreshed.push({ schemaName: live.schemaName, name: live.name });
 					}
-					if (this._isImplicitTransaction()) {
-						await this._commitTransaction();
-					}
-				} catch (err) {
-					if (this._isImplicitTransaction()) {
-						await this._rollbackTransaction();
-					}
-					throw err;
-				}
+				});
 			}
 		});
 		return refreshed;
