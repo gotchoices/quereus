@@ -110,7 +110,7 @@ export abstract class StoreModuleRename extends StoreModuleAlter {
 		// Flush buffered writes before the old store's handle is closed: once the
 		// on-disk directory moves, prior buffered ops address stores that no longer
 		// exist under those names. See `StoreModuleBase.ddlCommitPendingOps`.
-		await this.ddlCommitPendingOps();
+		await this.ddlCommitPendingOps(db);
 
 		// Hard-dispose the evicted handle: flush any lazy stats it was buffering AND
 		// deregister its coordinator stats-callback pair (the renamed instance is
@@ -156,6 +156,7 @@ export abstract class StoreModuleRename extends StoreModuleAlter {
 				(db as DatabaseInternal).removeConnection(conn.connectionId);
 			}
 		}
+		this.endUnownedTransaction(db, oldQualified);
 
 		// Move physical storage (data directory + index directories).
 		//

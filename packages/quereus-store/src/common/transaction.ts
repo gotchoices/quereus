@@ -201,6 +201,11 @@ export class TransactionCoordinator {
     return this.inTransaction;
   }
 
+  /** Whether anything is queued that a commit would write or announce. */
+  hasPendingOps(): boolean {
+    return this.pendingOps.length > 0 || this.pendingEvents.length > 0;
+  }
+
   /** Begin a transaction. */
   begin(): void {
     if (this.inTransaction) {
@@ -343,6 +348,25 @@ export class TransactionCoordinator {
     }
   }
 
+  /**
+   * Commit what is queued ahead of the engine's own commit, for work that goes past the
+   * transaction and reads or moves committed storage.
+   *
+   * The returned function begins the transaction again with as many open savepoints as before,
+   * each marking an empty log: rolling back to one of them undoes what was written after the
+   * early commit and nothing before it. Call it once that work is done, because until then a
+   * write or an event is direct rather than queued. It does nothing if no transaction was active.
+   */
+  async commitEarly(): Promise<() => void> {
+    if (!this.inTransaction) return () => { /* nothing to resume */ };
+    const depth = this.savepointStack.length;
+    await this.commit();
+    return () => {
+      this.begin();
+      while (this.savepointStack.length < depth) this.createSavepoint(this.savepointStack.length);
+    };
+  }
+
   /** Rollback the transaction. */
   rollback(): void {
     if (!this.inTransaction) {
@@ -390,18 +414,15 @@ export class TransactionCoordinator {
    *
    * Depth-addressed and idempotent under repeated same-target calls (setting
    * `length = targetDepth` twice is a no-op the second time). When the target
-   * depth exceeds the current stack size (e.g. after a store DDL-commit —
-   * `replaceContents`, or `StoreModule.ddlCommitPendingOps` for `renameTable` and
-   * the row-rewriting `ALTER TABLE` arms — cleared the stack while the engine
-   * still broadcasts the savepoint), warns and returns without padding the array.
+   * depth exceeds the current stack size (a caller committed the coordinator
+   * directly, not through {@link commitEarly}, while the engine still holds the
+   * savepoint), warns and returns without padding the array.
    * Mirrors `vtab/memory/layer/connection.ts` `releaseSavepoint`.
    */
   releaseSavepoint(targetDepth: number): void {
     if (targetDepth > this.savepointStack.length) {
       // Setting Array.length to a value larger than the current length pads with
       // undefined slots, corrupting subsequent rollback-to / release lookups.
-      // The most likely cause is a DDL-commit (replaceContents / renameTable)
-      // that cleared the stack while the engine still holds open savepoints.
       console.warn(
         `[TransactionCoordinator] release savepoint depth ${targetDepth} out of range `
           + `(stack size: ${this.savepointStack.length}); transaction was committed out from under it`,
@@ -417,12 +438,8 @@ export class TransactionCoordinator {
    * Depth-addressed and idempotent under repeated same-target calls: re-slicing
    * `pendingOps`/`pendingEvents` back to the snapshot indices and rebuilding the
    * index is stable when nothing was queued in between. When the target depth is
-   * out of range (e.g. after a store DDL-commit — `replaceContents`, or
-   * `StoreModule.ddlCommitPendingOps` for `renameTable` and the row-rewriting
-   * `ALTER TABLE` arms — cleared the stack while the engine still broadcasts the
-   * savepoint), warns and returns rather than throwing. Degrades to DDL-commit
-   * semantics: the
-   * committed DDL and everything before it stays committed. Mirrors
+   * out of range (see {@link releaseSavepoint}), warns and returns rather than
+   * throwing: what was committed stays committed. Mirrors
    * `vtab/memory/layer/connection.ts` `rollbackToSavepoint`.
    */
   rollbackToSavepoint(targetDepth: number): void {

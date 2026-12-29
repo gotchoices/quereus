@@ -1422,6 +1422,8 @@ interface VirtualTableConnection {
   readonly isCovering?: boolean;
   begin(): MaybePromise<void>;
   commit(): MaybePromise<void>;
+  // Optional: replaces commit() when the engine commits this connection ahead of its transaction.
+  commitEarly?(): MaybePromise<void>;
   rollback(): MaybePromise<void>;
   createSavepoint(index: number): MaybePromise<void>;
   releaseSavepoint(index: number): MaybePromise<void>;

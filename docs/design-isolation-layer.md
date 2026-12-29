@@ -216,13 +216,14 @@ any module that means to be wrappable.
 pending ops, not only the renamed table's — before it relocates the physical stores, because a
 directory move cannot be rolled back through the coordinator. So an `alter table … rename to`
 issued inside a transaction against a store-backed table *is*, by construction, a partial commit
-of the store module's pending writes. The isolation layer does not change that; it only ensures
-its own staged rows are flushed in the same batch instead of being dropped.
+of the store module's pending writes. Every other schema change that commits the coordinator
+([Store § DDL that implicitly commits](store.md#ddl-that-implicitly-commits)) is one too.
 
-The asymmetry that follows is inherited from those store rename semantics, not introduced by the
-isolation layer: a `rollback` after a mid-transaction rename still discards the overlay
-(`IsolatedConnection.rollback` → `onConnectionRollback`), even though the store's own pre-rename
-ops were already DDL-committed and cannot come back.
+What the coordinator holds in mid-transaction is the rows derived for store-hosted materialized views, which reach the store directly while their source rows are staged in overlays. Committed alone, they would stay after a `rollback` removed the source rows. So the store calls `beforeEarlyCommit` first, a hook the wrapper sets on the module it wraps. `IsolationModule` then applies every overlay of that database to its underlying table without committing, and drops the overlays. The store's commit covers both.
+
+A `rollback` after that finds no overlay with those rows and does not remove them. It discards only what was staged since. The savepoints open at that point are recorded as older than the table's next overlay, so a `rollback to` one of them discards that overlay whole. If a row cannot be applied, the statement fails and the overlays are poisoned: applying them again at commit would write some rows twice, so the transaction can only be rolled back.
+
+When the coordinator holds nothing, the store commits nothing and does not call the hook. The overlays stay staged, a rename carries the renamed table's overlay to its new name, and a `rollback` discards them.
 
 ---
 

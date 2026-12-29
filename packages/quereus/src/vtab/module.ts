@@ -941,6 +941,19 @@ export interface VirtualTableModule<
 	 * Omit ⇒ the statement does not wait. See `docs/view-persistence.md`.
 	 */
 	whenSchemaPersisted?(): Promise<void>;
+
+	/**
+	 * Set BY a wrapping module ON the module it wraps, never by a module on itself and never
+	 * read by the engine. A module that commits part of an open transaction early (the store
+	 * does, before DDL that rewrites its storage) awaits this first, if it is set.
+	 *
+	 * The wrapper then writes the rows it has staged for `db` into the wrapped module's tables,
+	 * without committing, so that the early commit covers them too. Otherwise the wrapped module
+	 * would commit rows derived from the staged ones, such as a materialized view's, while a
+	 * rollback could still remove the rows they were derived from. A rejection means the early
+	 * commit must not happen.
+	 */
+	beforeEarlyCommit?: (db: Database) => Promise<void>;
 }
 
 /**

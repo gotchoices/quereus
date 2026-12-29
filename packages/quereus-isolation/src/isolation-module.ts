@@ -18,6 +18,14 @@ import {
 	validateOverlayMigration,
 } from './alter-migration.js';
 
+/** One overlay of a database, as a flush sees it. */
+interface OverlayToFlush {
+	key: string;
+	state: ConnectionOverlayState;
+	/** Absent only for an overlay with nothing staged. */
+	underlyingTable: VirtualTable | undefined;
+}
+
 let overlayIdCounter = 0;
 
 /**
@@ -124,6 +132,14 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	private readonly preOverlaySavepoints = new Map<string, Set<number>>();
 
 	/**
+	 * Deletion markers {@link alterTableAndOverlays} has taken out of the issuer's overlay for a
+	 * primary-key re-key that has not landed. Until it does, the deletions they stand for exist
+	 * nowhere else, so whoever needs the overlay whole puts them back
+	 * ({@link restoreWithheldMarkers}).
+	 */
+	private readonly withheldMarkers = new WeakMap<ConnectionOverlayState, readonly Row[]>();
+
+	/**
 	 * In-flight covering-connection builds, keyed identically to
 	 * {@link connectionOverlays} (`<dbId>:<schema>.<table>` via
 	 * {@link makeConnectionOverlayKey}). Connection registration is a
@@ -227,6 +243,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		this.underlying = config.underlying;
 		this.overlayModule = config.overlay ?? new MemoryTableModule();
 		this.tombstoneColumn = config.tombstoneColumn ?? '_tombstone';
+		this.underlying.beforeEarlyCommit = db => this.applyOverlaysForEarlyCommit(db);
 
 		const underlyingGetBackingHost = this.underlying.getBackingHost;
 		if (underlyingGetBackingHost) {
@@ -695,44 +712,13 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * (`hasChanges === false`) may miss harmlessly; it staged nothing, so it is discarded.
 	 */
 	async commitConnectionOverlays(db: Database): Promise<void> {
-		const prefix = `${this.getDbId(db)}:`;
-		const entries: { key: string; state: ConnectionOverlayState; underlyingTable: VirtualTable }[] = [];
-		/** Clean overlays with no underlying — never applied, but must still be cleared. */
-		const orphanedCleanKeys: string[] = [];
-		for (const [key, state] of this.connectionOverlays.entries()) {
-			if (!key.startsWith(prefix)) continue;
-			// A poisoned overlay can neither be flushed nor merged (its rows are in the
-			// pre-alter column layout). Abort the whole commit before applying anything;
-			// the overlay is left intact so the ensuing rollback discards it (and its
-			// poison). A poisoned overlay always has hasChanges === true.
-			if (state.poison) {
-				throw new QuereusError(state.poison.message, StatusCode.CONSTRAINT);
-			}
-			// The overlay key is `<dbId>:<schema>.<table>`; the suffix after the dbId is
-			// exactly the `underlyingTables` key (both lowercased).
-			const underlyingKey = key.slice(prefix.length);
-			const underlyingState = this.underlyingTables.get(underlyingKey);
-			if (!underlyingState) {
-				if (state.hasChanges) {
-					throw new QuereusError(
-						`Isolation layer: staged overlay '${key}' has no underlying table '${underlyingKey}' to flush. `
-						+ `A table-lifecycle hook (destroy / renameTable) failed to keep the overlay and underlying maps in step.`,
-						StatusCode.INTERNAL,
-					);
-				}
-				// Staged nothing, so nothing is lost. It never reaches `entries`, so the
-				// clear-loop below would not see it — collect it explicitly or it leaks.
-				orphanedCleanKeys.push(key);
-				continue;
-			}
-			entries.push({ key, state, underlyingTable: underlyingState.underlyingTable });
-		}
+		const overlays = this.overlaysToFlush(db);
 
 		// Phase 1: apply every staged overlay to its underlying WITHOUT committing.
 		const applied: VirtualTable[] = [];
 		try {
-			for (const { state, underlyingTable } of entries) {
-				if (!state.hasChanges) continue;
+			for (const { state, underlyingTable } of overlays) {
+				if (!state.hasChanges || !underlyingTable) continue;
 				// Track BEFORE applying: applyOverlayToUnderlying begins the underlying up
 				// front, so a mid-apply throw still needs this table in the rollback set.
 				applied.push(underlyingTable);
@@ -762,15 +748,104 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		// IsolatedConnection.commit()s in the loop find no overlay and no-op. Pre-overlay
 		// savepoint sets are cleared per table by each connection's onConnectionCommit
 		// (which also covers a table that has savepoints but never got an overlay).
-		for (const { key, state } of entries) {
+		await this.removeOverlays(overlays);
+	}
+
+	/**
+	 * `VirtualTableModule.beforeEarlyCommit`, set on the wrapped module: writes this database's
+	 * staged rows into their underlying tables without committing, for a commit the wrapped module
+	 * is about to make in the middle of the transaction. The overlays then go, because their rows
+	 * are the wrapped module's now, and the transaction's next write starts a new one.
+	 *
+	 * The commit covers rows the wrapped module already holds, which can be a materialized view's:
+	 * those go straight to the backing host ({@link getBackingHost}), ahead of the staged rows
+	 * they were derived from. Overlays of other databases stay as they are.
+	 */
+	private async applyOverlaysForEarlyCommit(db: Database): Promise<void> {
+		const overlays = this.overlaysToFlush(db);
+		try {
+			for (const { state, underlyingTable } of overlays) {
+				if (!state.hasChanges || !underlyingTable) continue;
+				await this.restoreWithheldMarkers(state);
+				await applyOverlayToUnderlying(underlyingTable, state.overlayTable, this.tombstoneColumn);
+			}
+		} catch (error) {
+			// Rows already applied stay pending in the underlying beside the overlay that holds
+			// them, so a commit would apply them twice. Undoing them there would also undo the view
+			// rows it was holding before.
+			const cause = error instanceof Error ? error.message : String(error);
+			for (const { state } of overlays) {
+				if (state.hasChanges) state.poison = { message: this.buildEarlyCommitPoisonMessage(cause) };
+			}
+			throw error;
+		}
+		await this.removeOverlays(overlays);
+		for (const { key } of overlays) this.markOpenSavepointsPreOverlay(db, key);
+	}
+
+	/**
+	 * Every overlay of `db`, checked to be flushable: throws, before anything is applied, if one is
+	 * poisoned or has staged rows with no underlying table to take them (see the invariant on
+	 * {@link commitConnectionOverlays}).
+	 */
+	private overlaysToFlush(db: Database): OverlayToFlush[] {
+		const prefix = `${this.getDbId(db)}:`;
+		const overlays: OverlayToFlush[] = [];
+		for (const [key, state] of this.connectionOverlays.entries()) {
+			if (!key.startsWith(prefix)) continue;
+			// A poisoned overlay can neither be flushed nor merged (its rows are in the
+			// pre-alter column layout). Abort the whole commit before applying anything;
+			// the overlay is left intact so the ensuing rollback discards it (and its
+			// poison). A poisoned overlay always has hasChanges === true.
+			if (state.poison) {
+				throw new QuereusError(state.poison.message, StatusCode.CONSTRAINT);
+			}
+			// The overlay key is `<dbId>:<schema>.<table>`; the suffix after the dbId is
+			// exactly the `underlyingTables` key (both lowercased).
+			const underlyingKey = key.slice(prefix.length);
+			const underlyingTable = this.underlyingTables.get(underlyingKey)?.underlyingTable;
+			if (!underlyingTable && state.hasChanges) {
+				throw new QuereusError(
+					`Isolation layer: staged overlay '${key}' has no underlying table '${underlyingKey}' to flush. `
+					+ `A table-lifecycle hook (destroy / renameTable) failed to keep the overlay and underlying maps in step.`,
+					StatusCode.INTERNAL,
+				);
+			}
+			overlays.push({ key, state, underlyingTable });
+		}
+		return overlays;
+	}
+
+	/** Forgets flushed overlays and frees their staging tables. */
+	private async removeOverlays(overlays: readonly OverlayToFlush[]): Promise<void> {
+		for (const { key, state } of overlays) {
 			await this.releaseOverlayTable(state);
 			this.connectionOverlays.delete(key);
 		}
-		for (const key of orphanedCleanKeys) {
-			const state = this.connectionOverlays.get(key);
-			if (state) await this.releaseOverlayTable(state);
-			this.connectionOverlays.delete(key);
-		}
+	}
+
+	/**
+	 * Records every open savepoint as older than the next overlay of `key`'s table, so that rolling
+	 * back to one of them discards that overlay whole. For an overlay removed in mid-transaction.
+	 *
+	 * Only when the table has a connection under its present name. After a rename it has none until
+	 * its next access: the one registered then is replayed the open savepoints and records them
+	 * itself, while a set recorded here would have no connection to clear it when the transaction
+	 * ends, and would act on the savepoints of a later one.
+	 */
+	private markOpenSavepointsPreOverlay(db: Database, key: string): void {
+		const internal = db as DatabaseInternal;
+		const tableKey = key.slice(key.indexOf(':') + 1);
+		if (!internal.getConnectionsForTable(tableKey).some((connection: VirtualTableConnection) => connection.isCovering)) return;
+		this.preOverlaySavepoints.set(key, new Set(Array.from({ length: internal.getActiveSavepointDepth() }, (_, depth) => depth)));
+	}
+
+	/** Puts the {@link withheldMarkers} of `state` back into its overlay, once. */
+	private async restoreWithheldMarkers(state: ConnectionOverlayState): Promise<void> {
+		const markers = this.withheldMarkers.get(state);
+		if (!markers) return;
+		this.withheldMarkers.delete(state);
+		await reinsertPkRekeyMarkers(state, markers);
 	}
 
 	/**
@@ -840,10 +915,9 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * Returns capabilities combining underlying module with isolation guarantees.
 	 *
 	 * `ddlTransactionality` is forwarded verbatim through the spread — the wrapper
-	 * NEVER upgrades it. The overlay stages DML outside the underlying module, so an
-	 * underlying DDL-commit flushes only module-side ops, leaving overlay writes
-	 * behind (the `bug-store-savepoint-ddl-drop-lost-insert` asymmetry). Forwarding
-	 * the underlying's (pessimistic) value is the honest choice; only `isolation` /
+	 * NEVER upgrades it. An underlying DDL-commit makes the overlays' rows durable
+	 * along with its own ({@link applyOverlaysForEarlyCommit}), or leaves them staged
+	 * when it has nothing of its own to commit. Forwarding the underlying's (pessimistic) value is the honest choice; only `isolation` /
 	 * `savepoints` are augmented, since the wrapper genuinely adds those.
 	 */
 	getCapabilities(): ModuleCapabilities {
@@ -1293,6 +1367,14 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	private buildInPlaceAdoptPoisonMessage(schemaName: string, tableName: string, ddlDescription: string, cause: string): string {
 		return `Another connection's ${ddlDescription} on '${schemaName}.${tableName}' declared a constraint this connection's `
 			+ `uncommitted rows violate (${cause}); roll back this transaction.`;
+	}
+
+	/**
+	 * Builds the poison message stamped onto this connection's own overlays when writing them into
+	 * the underlying for an early commit failed part-way ({@link applyOverlaysForEarlyCommit}).
+	 */
+	private buildEarlyCommitPoisonMessage(cause: string): string {
+		return `A schema change could not write this transaction's uncommitted rows to storage (${cause}); roll back this transaction.`;
 	}
 
 	/**
@@ -1946,7 +2028,6 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		// The drops happen BEFORE `underlying.alterTable`, and a dropped marker un-shadows the
 		// committed row it deletes in `issuerEffectiveRows`'s merged stream — so the effective
 		// rows are SNAPSHOTTED first, and the underlying judges the pre-drop view.
-		let droppedMarkerRows: Row[] = [];
 		if (migration.pkRekey?.forwardedViaAlterSchema && ownEntry && ownEntry[1].hasChanges && ownEntry[1].overlayTable.alterSchema) {
 			const ownOverlayState = ownEntry[1];
 			const pkRekeyCtx = migration.pkRekey;
@@ -1962,7 +2043,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 					for await (const row of rowSource.effective()) snapshot.push(row);
 					rowSource = { effective: () => (async function* () { yield* snapshot; })(), savepoints: rowSource.savepoints };
 				}
-				droppedMarkerRows = plan;
+				this.withheldMarkers.set(ownOverlayState, plan);
 				await applyPkRekeyMarkerDrops(ownOverlayState, pkRekeyCtx, plan);
 			}
 			try {
@@ -1973,7 +2054,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 				// gate this call on a module capability rather than on the documented contract.
 				await ownOverlayState.overlayTable.alterSchema!(change, true);
 			} catch (e) {
-				await reinsertPkRekeyMarkers(ownOverlayState, droppedMarkerRows);
+				await this.restoreWithheldMarkers(ownOverlayState);
 				throw this.renameOverlayInError(e, ownOverlayState.overlayTable.tableSchema, tableName);
 			}
 		}
@@ -1982,9 +2063,11 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		try {
 			updated = await underlyingAlterTable.call(this.underlying, db, schemaName, tableName, change, rowSource);
 		} catch (e) {
-			if (ownEntry) await reinsertPkRekeyMarkers(ownEntry[1], droppedMarkerRows);
+			if (ownEntry) await this.restoreWithheldMarkers(ownEntry[1]);
 			throw e;
 		}
+		// The re-key has landed: the markers it collapsed stay dropped.
+		if (ownEntry) this.withheldMarkers.delete(ownEntry[1]);
 
 		// The cached underlying VirtualTable's `tableSchema` is a construction-time
 		// snapshot (e.g. MemoryTable.tableSchema); module-level alterTable rotates the
@@ -2017,7 +2100,10 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		// rejection, which `rowSource` already judged — the CONSTRAINT routing raises
 		// INTERNAL if one fires anyway rather than dropping the row. A `restoring` add is
 		// not judged, so it can fire there: see `installOverlayUniqueConstraint`.
-		if (ownEntry) {
+		//
+		// Not if the underlying committed early: its rows are then the underlying's
+		// ({@link applyOverlaysForEarlyCommit}), altered with the rest, and the overlay is gone.
+		if (ownEntry && this.connectionOverlays.get(ownKey) === ownEntry[1]) {
 			await migrateOverlay(ownEntry[0], ownEntry[1], true);
 		}
 

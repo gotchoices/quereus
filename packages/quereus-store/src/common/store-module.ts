@@ -236,7 +236,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	getBackingHost(db: Database, schemaName: string, tableName: string): BackingHost | undefined {
 		const table = this.resolveOwnedTable(db, schemaName, tableName);
 		if (!table) return undefined;
-		return new StoreBackingHost(table, table.attachCoordinator());
+		return new StoreBackingHost(table, table.attachCoordinator(), async () => this.beforeEarlyCommit?.(db));
 	}
 
 	/**
@@ -555,6 +555,8 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		const indexNames = this.materializedIndexNames(table, currentSchema);
 
 		await this.tearDownTableStorage(schemaName, tableName, indexNames);
+		// The engine unregisters the table's connections once this returns.
+		this.endUnownedTransaction(db, `${schemaName}.${tableName}`);
 
 		// Emit schema change event for table drop. The `ddl` is what a sync peer
 		// re-executes to replicate the drop — a drop with no DDL crosses the wire as

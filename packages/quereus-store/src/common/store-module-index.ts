@@ -73,6 +73,14 @@ function implicitUniqueIndexNameMap(schema: TableSchema): Map<string, string> {
 	return map;
 }
 
+/** Names of the `_uc_*` stores that a change from `oldSchema` to `newSchema` leaves without a use. */
+function retiredImplicitIndexNames(oldSchema: TableSchema, newSchema: TableSchema): string[] {
+	const kept = implicitUniqueIndexNameMap(newSchema);
+	return [...implicitUniqueIndexNameMap(oldSchema)]
+		.filter(([lower]) => !kept.has(lower))
+		.map(([, name]) => name);
+}
+
 /**
  * How far a DDL statement got before it threw — the two steps that outlive the
  * statement unless something puts them back, and so the two the unwind
@@ -349,7 +357,7 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 			// posture (and same reason) as the teardown in
 			// `reconcileImplicitUniqueIndexStores` and the row-rewriting ALTER arms — see
 			// `StoreModuleBase.ddlCommitPendingOps`.
-			await this.ddlCommitPendingOps();
+			await this.ddlCommitPendingOps(db);
 		} catch (dropError) {
 			// No `_uc_*` rebuild callback here (unlike createIndex): this arm's reconcile
 			// runs after the teardown, outside the unwind window, so nothing physical has
@@ -417,12 +425,20 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 	 * never written — and re-writing the old bundle would create a catalog entry for a
 	 * table that may deliberately have none yet (the lazy first-access persist). See
 	 * {@link unwindFailedSchemaDdl}, which documents that reasoning.
+	 *
+	 * A change that retires a `_uc_*` store commits the pending transaction before anything else:
+	 * {@link reconcileImplicitUniqueIndexStores} needs that commit but runs after the catalog
+	 * write, where a wrapper's refusal (`VirtualTableModule.beforeEarlyCommit`) would leave the
+	 * store without a constraint the engine still has.
 	 */
 	protected async adoptAndPersistSchema(
+		db: Database,
 		table: StoreTable,
 		updatedSchema: TableSchema,
 	): Promise<void> {
 		const originalSchema = table.getSchema();
+		if (retiredImplicitIndexNames(originalSchema, updatedSchema).length > 0) await this.ddlCommitPendingOps(db);
+
 		const subject = `table '${originalSchema.schemaName}.${originalSchema.name}'`;
 		const progress: SchemaDdlProgress = { schemaSwapped: false, catalogWritten: false };
 		try {
@@ -652,11 +668,12 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 		// posture the row-rewriting ALTER arms take and what this module's declared
 		// `ddlTransactionality: 'auto-commit'` promises. Only when something is actually
 		// doomed: a pure BUILD closes no store, so it must not force-commit the caller's
-		// transaction.
-		const doomed = [...oldNames].filter(([lower]) => !newNames.has(lower));
+		// transaction. After an ALTER nothing is pending any more
+		// ({@link adoptAndPersistSchema}); this one is for `createIndex`.
+		const doomed = retiredImplicitIndexNames(oldSchema, newSchema);
 		if (doomed.length > 0) {
-			await this.ddlCommitPendingOps();
-			for (const [, name] of doomed) {
+			await this.ddlCommitPendingOps(db);
+			for (const name of doomed) {
 				await this.tearDownIndexStore(schemaName, tableName, table, name);
 			}
 		}

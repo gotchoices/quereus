@@ -9,12 +9,13 @@
  *   -> StoreModuleAlterColumn -> StoreModuleAlter -> StoreModuleRename -> StoreModule
  */
 
-import type { BaseModuleConfig, Database, LensDeploymentSnapshot, SqlValue, TableSchema } from '@quereus/quereus';
+import type { BaseModuleConfig, Database, DatabaseInternal, LensDeploymentSnapshot, SqlValue, TableSchema, VirtualTableConnection } from '@quereus/quereus';
 import { QuereusError, StatusCode } from '@quereus/quereus';
 import type { KVStore, KVStoreProvider } from './kv-store.js';
 import { resolveCostProfile, type ResolvedCostProfile } from './cost-profile.js';
 import type { StoreEventEmitter } from './events.js';
 import { TransactionCoordinator } from './transaction.js';
+import { StoreConnection } from './store-connection.js';
 import { StoreTable } from './store-table.js';
 import type { StoreTableConfig } from './store-table-base.js';
 import { withImplicitUniqueIndexes } from './implicit-unique-index.js';
@@ -248,6 +249,9 @@ export abstract class StoreModuleBase {
 	 */
 	readonly costProfile: ResolvedCostProfile;
 
+	/** `VirtualTableModule.beforeEarlyCommit`: set by a wrapping module, `undefined` when bare. */
+	beforeEarlyCommit?: (db: Database) => Promise<void>;
+
 	constructor(provider: KVStoreProvider, eventEmitter?: StoreEventEmitter) {
 		this.provider = provider;
 		this.eventEmitter = eventEmitter;
@@ -387,27 +391,52 @@ export abstract class StoreModuleBase {
 	 * - The coordinator is module-wide, so this commits the WHOLE module
 	 *   transaction — every table's pending ops, not just the altered/renamed
 	 *   table's — in one all-or-nothing batch. An ALTER cannot half-commit some
-	 *   sibling tables.
+	 *   sibling tables. That includes the rows a wrapping module has staged for `db`
+	 *   ({@link beforeEarlyCommit}): the pending ops can be a materialized view's rows,
+	 *   derived from staged ones, and the two have to become durable together.
 	 * - Validation running AFTER this point (e.g. `ALTER PRIMARY KEY`'s duplicate-key
 	 *   pass — `rekeyRows` pass 1, which must see the flushed rows because a pending
 	 *   insert can itself be the duplicate) throws with the enclosing transaction
-	 *   already flushed. The store stays unmutated — only the transaction is gone.
-	 *   Validation that can read effectively belongs before the call, so the
+	 *   already flushed. The store stays unmutated — only what was pending has become
+	 *   permanent. Validation that can read effectively belongs before the call, so the
 	 *   transaction survives it — the SET COLLATE PK re-key does exactly that
 	 *   (`StoreTable.validateRekeyedPrimaryKey` reads the effective rows, pending
 	 *   ops included, before this flush; `rekeyRows` pass 1 is only its backstop).
 	 *
-	 * Subsequent `commit()` calls on the same coordinator are no-ops
-	 * (`inTransaction` is cleared), which keeps the enclosing transaction safe.
-	 * The savepoint stack is cleared too, so a later `ROLLBACK TO` / `RELEASE` that
-	 * the engine still broadcasts warns and degrades rather than throwing — see
-	 * `TransactionCoordinator.rollbackToSavepoint`, which mirrors the memory
-	 * module's identical posture.
+	 * The transaction then goes on, with its open savepoints
+	 * ({@link TransactionCoordinator.commitEarly}), so what it writes after the DDL can
+	 * still be rolled back.
+	 *
+	 * With nothing pending this does nothing at all. A wrapper's staged rows then stay
+	 * staged: nothing derived from them is about to become durable, and a rollback still
+	 * removes them.
 	 */
-	protected async ddlCommitPendingOps(): Promise<void> {
-		if (this.moduleCoordinator?.isInTransaction()) {
-			await this.moduleCoordinator.commit();
-		}
+	protected async ddlCommitPendingOps(db: Database): Promise<void> {
+		const coordinator = this.moduleCoordinator;
+		if (!coordinator?.hasPendingOps()) return;
+		await this.beforeEarlyCommit?.(db);
+		const resume = await coordinator.commitEarly();
+		resume();
+	}
+
+	/**
+	 * End the coordinator's transaction if nothing is queued in it and no connection registered on
+	 * `db`, other than those of the table `departing` (`schema.table`), is left to end it. For a
+	 * statement that takes a table's connections out of the registry in mid-transaction. Left open,
+	 * the coordinator would queue writes made outside any transaction, which go straight to storage
+	 * otherwise, and this transaction's savepoints would still be on its stack in the next one. A
+	 * later write in this transaction registers a connection of its own, which begins the
+	 * coordinator again and replays the open savepoints.
+	 */
+	protected endUnownedTransaction(db: Database, departing: string): void {
+		const coordinator = this.moduleCoordinator;
+		if (!coordinator?.isInTransaction() || coordinator.hasPendingOps()) return;
+		const departingName = departing.toLowerCase();
+		const owned = (db as DatabaseInternal).getAllConnections().some((conn: VirtualTableConnection) =>
+			conn instanceof StoreConnection
+			&& conn.uses(coordinator)
+			&& conn.tableName.toLowerCase() !== departingName);
+		if (!owned) coordinator.rollback();
 	}
 
 	/**

@@ -128,10 +128,10 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 				updated = await this.alterAddConstraint(db, table, oldSchema, change, rows);
 				break;
 			case 'dropConstraint':
-				updated = await this.alterDropConstraint(table, oldSchema, change);
+				updated = await this.alterDropConstraint(db, table, oldSchema, change);
 				break;
 			case 'renameConstraint':
-				updated = await this.alterRenameConstraint(table, oldSchema, change);
+				updated = await this.alterRenameConstraint(db, table, oldSchema, change);
 				break;
 			case 'alterColumn':
 				updated = await this.alterColumnChange(db, schemaName, tableName, table, oldSchema, change, rows);
@@ -163,7 +163,8 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		//
 		// NOTE: this call sits OUTSIDE the schema-only arms' persist seam
 		// (`StoreModuleIndex.adoptAndPersistSchema`), so it opens a window that seam does not
-		// close. If the `_uc_*` build/teardown throws here — an IO error — the catalog and the
+		// close. (The commit a teardown needs is made inside the seam, before anything changes.)
+		// If the `_uc_*` build/teardown throws here — an IO error — the catalog and the
 		// connected table both already carry the post-ALTER constraint set while the engine,
 		// which registers only after `alterTable` returns, does not. Unwinding it would mean
 		// restoring the cached schema, re-writing the catalog, AND running the inverse of a
@@ -268,7 +269,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		// them under the new column layout. See `StoreModuleBase.ddlCommitPendingOps`. Placed
 		// after every throw-only check above — the NOT NULL rejection reads effectively
 		// (`hasAnyRows`) — so a rejected ALTER leaves the enclosing transaction intact.
-		await this.ddlCommitPendingOps();
+		await this.ddlCommitPendingOps(db);
 
 		// Migrate rows: append the new column's value — a single literal default, or a
 		// per-row value derived from the existing row when a backfill evaluator is set.
@@ -363,7 +364,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 
 		// Physical rewrite ahead — flush buffered writes so `migrateRows` re-encodes
 		// this transaction's rows too. See `StoreModuleBase.ddlCommitPendingOps`.
-		await this.ddlCommitPendingOps();
+		await this.ddlCommitPendingOps(db);
 
 		// The new layout, for either path below: the dropped column's slot removed.
 		//
@@ -596,7 +597,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			// unwinds nest: the seam puts the cached schema back and rethrows, and the catch
 			// here then reverses the in-place AST rewrites the restored schema still shares by
 			// reference (a schema restore cannot undo those).
-			await this.adoptAndPersistSchema(table, updatedSchema);
+			await this.adoptAndPersistSchema(db, table, updatedSchema);
 		} catch (e) {
 			rewriteColumn(change.newName, change.oldName);
 			throw e;
@@ -644,7 +645,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		// make has already run above, reading effectively and throwing without the flush,
 		// so a rejected ALTER keeps the transaction alive; `rekeyRows`' own duplicate-key
 		// pass is now a backstop, not the gate. See `StoreModuleBase.ddlCommitPendingOps`.
-		await this.ddlCommitPendingOps();
+		await this.ddlCommitPendingOps(db);
 
 		// Re-key the data store. Throws CONSTRAINT on duplicates without mutating the
 		// store, giving us all-or-nothing semantics for the validation phase. Handed
@@ -748,7 +749,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			);
 		}
 
-		await this.adoptAndPersistSchema(table, updatedSchema);
+		await this.adoptAndPersistSchema(db, table, updatedSchema);
 
 		return updatedSchema;
 	}
@@ -756,6 +757,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 	/** DROP CONSTRAINT arm of {@link alterTable}: schema-only catalog rewrite dropping a named
 	 *  constraint, then persist. Behavior-preserving extraction. */
 	private async alterDropConstraint(
+		db: Database,
 		table: StoreTable,
 		oldSchema: TableSchema,
 		change: Extract<SchemaChangeInfo, { type: 'dropConstraint' }>,
@@ -764,10 +766,10 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		// `uniqueConstraints`, so `table.updateSchema` below de-materializes its implicit
 		// `_uc_*` index and `reconcileImplicitUniqueIndexStores` (after this arm returns)
 		// tears down the now-orphaned physical store — without which a later re-ADD would
-		// reopen stale entries. That teardown DDL-commits the module's pending transaction
-		// first (a deleted store's buffered ops cannot be replayed at commit — see
-		// `StoreModuleIndex.reconcileImplicitUniqueIndexStores`), so this arm is schema-only for the
-		// CATALOG but not transaction-neutral. A UNIQUE derived from a CREATE UNIQUE INDEX
+		// reopen stale entries. That teardown needs the module's pending transaction committed
+		// (a deleted store's buffered ops cannot be replayed at commit), which
+		// `adoptAndPersistSchema` does, so this arm is schema-only for the CATALOG but not
+		// transaction-neutral. A UNIQUE derived from a CREATE UNIQUE INDEX
 		// is rejected upstream (drop the index instead), and has no `_uc_*` anyway.
 		const constraintClass = resolveNamedConstraintClass(oldSchema, change.constraintName);
 		const lower = change.constraintName.toLowerCase();
@@ -785,7 +787,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			updatedSchema = { ...oldSchema, uniqueConstraints: remaining.length > 0 ? Object.freeze(remaining) : undefined };
 		}
 
-		await this.adoptAndPersistSchema(table, updatedSchema);
+		await this.adoptAndPersistSchema(db, table, updatedSchema);
 
 		return updatedSchema;
 	}
@@ -795,6 +797,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 	 *  `reconcileImplicitUniqueIndexStores` (run after this arm) MOVES the physical store —
 	 *  tears down the old-named store and rebuilds the new-named one from effective rows. */
 	private async alterRenameConstraint(
+		db: Database,
 		table: StoreTable,
 		oldSchema: TableSchema,
 		change: Extract<SchemaChangeInfo, { type: 'renameConstraint' }>,
@@ -825,7 +828,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			};
 		}
 
-		await this.adoptAndPersistSchema(table, updatedSchema);
+		await this.adoptAndPersistSchema(db, table, updatedSchema);
 
 		return updatedSchema;
 	}

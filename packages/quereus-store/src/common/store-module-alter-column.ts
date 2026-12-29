@@ -262,7 +262,7 @@ export abstract class StoreModuleAlterColumn extends StoreModuleIndex {
 		// rebuild then encodes the rewritten values too, so the rebuild after it is skipped
 		// (`!pkRekeyNeeded`) and every index is built exactly once.
 		if (valueConvert) {
-			await this.ddlCommitPendingOps();
+			await this.ddlCommitPendingOps(db);
 			storeMutated = true;
 			await table.mapRowsAtIndex(colIndex, valueConvert);
 		}
@@ -273,7 +273,7 @@ export abstract class StoreModuleAlterColumn extends StoreModuleIndex {
 			// a no-op). Every refusal this arm can make has already run above, reading
 			// effectively and throwing without the flush, so a rejected ALTER keeps the
 			// transaction alive; `rekeyRows`' own pass 1 is now a backstop, not the gate.
-			await this.ddlCommitPendingOps();
+			await this.ddlCommitPendingOps(db);
 			storeMutated = true;
 			await table.rekeyRows(oldSchema.primaryKeyDefinition, updatedSchema.columns);
 			// Materialize so the implicit `_uc_*` PK suffix is re-encoded under the new
@@ -313,7 +313,7 @@ export abstract class StoreModuleAlterColumn extends StoreModuleIndex {
 		const indexCoversAlteredColumn = (materializedUpdated.indexes ?? [])
 			.some(ix => ix.columns.some(ic => ic.index === colIndex));
 		if ((rewritesValues || keyTransformChanged || (collationChanged && indexCoversAlteredColumn)) && !pkRekeyNeeded) {
-			await this.ddlCommitPendingOps();
+			await this.ddlCommitPendingOps(db);
 			storeMutated = true;
 			await this.rebuildSecondaryIndexes(schemaName, tableName, table, materializedUpdated, db.getKeyNormalizerResolver(), true);
 		}
@@ -329,7 +329,7 @@ export abstract class StoreModuleAlterColumn extends StoreModuleIndex {
 		} else {
 			// Nothing physical happened, so a failed persist unwinds completely — same seam,
 			// same guarantee as the schema-only arms in `StoreModuleAlter`.
-			await this.adoptAndPersistSchema(table, updatedSchema);
+			await this.adoptAndPersistSchema(db, table, updatedSchema);
 		}
 
 		// No emit here: the dispatcher (`StoreModuleAlter.alterTable`) raises the ONE

@@ -113,6 +113,8 @@ export class StoreBackingHost implements BackingHost {
 	constructor(
 		private readonly table: StoreTable,
 		private readonly coordinator: TransactionCoordinator,
+		/** The module's `beforeEarlyCommit`, bound to the database this host was resolved for. */
+		private readonly beforeEarlyCommit: () => Promise<void>,
 	) {}
 
 	/**
@@ -137,7 +139,8 @@ export class StoreBackingHost implements BackingHost {
 	 * coordinator into the live transaction state.
 	 */
 	connect(): VirtualTableConnection {
-		return new StoreConnection(`${this.table.schemaName}.${this.table.tableName}`, this.coordinator, this.table);
+		return new StoreConnection(
+			`${this.table.schemaName}.${this.table.tableName}`, this.coordinator, this.table, this.beforeEarlyCommit);
 	}
 
 	/**
@@ -336,11 +339,13 @@ export class StoreBackingHost implements BackingHost {
 	 * committed bulk replace inside an explicit transaction is effectively
 	 * DDL-committing on a store-backed table, the same posture `renameTable`
 	 * takes (and the analogue of memory's `replaceBaseLayer` draining in-flight
-	 * transaction layers before the base swap).
+	 * transaction layers before the base swap). The rows a wrapping module has staged
+	 * are committed with it even when the coordinator has nothing queued, unlike in
+	 * `StoreModuleBase.ddlCommitPendingOps`: the view's body may have read them.
 	 *
-	 * Duplicate encoded data keys among `rows` are detected BEFORE any write, so a
-	 * thrown `onDuplicateKey()` (the MV "must be a set" gate) leaves the committed
-	 * contents untorn — and, on a replicating backing, queues no events. Routed
+	 * Duplicate encoded data keys among `rows` are detected before that commit and any
+	 * write, so a thrown `onDuplicateKey()` (the MV "must be a set" gate) leaves the
+	 * transaction and the committed contents as they were. Routed
 	 * through the table's `openDataStore()` so the lazy first-access `saveTableDDL`
 	 * fires — the catalog write a freshly created `using store` backing relies on to
 	 * survive reopen. Stats reset to the exact new count.
@@ -357,14 +362,31 @@ export class StoreBackingHost implements BackingHost {
 	 *    change.
 	 */
 	async replaceContents(rows: readonly Row[], onDuplicateKey?: () => QuereusError): Promise<void> {
-		if (this.coordinator.isInTransaction()) {
-			await this.coordinator.commit();
-		}
+		const entries = this.buildFillEntries(rows, onDuplicateKey);
 
-		// Build the duplicate-checked entry set FIRST, before any write or event, so a
-		// thrown onDuplicateKey leaves the committed contents untorn AND (replicating
-		// path) queues nothing. Carry the deserialized `row` so the diff path has each
-		// delta's `newRow` without a re-deserialize.
+		await this.beforeEarlyCommit();
+		const resume = await this.coordinator.commitEarly();
+		try {
+			await this.table.beforeDirectWrite();
+			const store = await this.table.openDataStore();
+			if (this.replicates || this.table.hasSecondaryIndexes()) {
+				await this.replaceByDiff(store, entries);
+			} else {
+				await this.replaceByStreaming(store, entries);
+			}
+			await this.table.resetStats(rows.length);
+		} finally {
+			// Not earlier: the events of `replaceByDiff` announce rows that are already durable,
+			// and inside the transaction they would wait for its commit.
+			resume();
+		}
+	}
+
+	/**
+	 * `rows` by encoded data key, throwing on the first duplicate. Carries the deserialized `row`
+	 * so {@link replaceByDiff} has each delta's `newRow` without decoding it again.
+	 */
+	private buildFillEntries(rows: readonly Row[], onDuplicateKey?: () => QuereusError): FillEntries {
 		const entries: FillEntries = new Map();
 		for (const row of rows) {
 			const key = this.table.encodeDataKey(this.extractPk(row));
@@ -379,15 +401,7 @@ export class StoreBackingHost implements BackingHost {
 			}
 			entries.set(hex, { key, value: serializeRow(row), row });
 		}
-
-		await this.table.beforeDirectWrite();
-		const store = await this.table.openDataStore();
-		if (this.replicates || this.table.hasSecondaryIndexes()) {
-			await this.replaceByDiff(store, entries);
-		} else {
-			await this.replaceByStreaming(store, entries);
-		}
-		await this.table.resetStats(rows.length);
+		return entries;
 	}
 
 	/**
@@ -423,8 +437,8 @@ export class StoreBackingHost implements BackingHost {
 	 * publishes it (so it reaches never-upgrading old peers that store this backing
 	 * opaquely), and an unchanged row costs no index churn.
 	 *
-	 * The coordinator is NOT in a transaction here (committed at the top of
-	 * {@link replaceContents}, or never began), so `store.iterate` yields exactly the
+	 * The coordinator is NOT in a transaction here ({@link replaceContents} committed it
+	 * early and resumes it afterwards, or it never began), so `store.iterate` yields exactly the
 	 * committed contents — the right before-image — and `queueEvent` emits
 	 * immediately into the store emitter; when the engine drives this
 	 * mid-transaction (create-fill / refresh under `db._ensureTransaction()`) the

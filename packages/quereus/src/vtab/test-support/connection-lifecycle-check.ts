@@ -14,7 +14,7 @@ export interface ConnectionLifecycleCheck {
 	assertClean(): void;
 }
 
-type LifecycleMethod = 'begin' | 'commit' | 'rollback' | 'createSavepoint' | 'releaseSavepoint' | 'rollbackToSavepoint';
+type LifecycleMethod = 'begin' | 'commit' | 'commitEarly' | 'rollback' | 'createSavepoint' | 'releaseSavepoint' | 'rollbackToSavepoint';
 type LifecycleCall = (...args: number[]) => MaybePromise<void>;
 type LifecycleState = 'idle' | 'open' | 'commit-failed';
 
@@ -46,6 +46,14 @@ function becomeIdle(record: ConnectionRecord): void {
 	record.depth = 0;
 }
 
+const COMMIT: Transition = {
+	legal: record => record.state === 'open',
+	settle: (record, _depth, resolved) => {
+		if (resolved) becomeIdle(record);
+		else record.state = 'commit-failed';
+	},
+};
+
 /**
  * The lifecycle the engine owes a registered connection (docs/invariants.md TXN-001).
  * A call that rejects leaves the connection as it was, with two exceptions: a
@@ -59,13 +67,8 @@ const TRANSITIONS: Record<LifecycleMethod, Transition> = {
 			if (resolved) record.state = 'open';
 		},
 	},
-	commit: {
-		legal: record => record.state === 'open',
-		settle: (record, _depth, resolved) => {
-			if (resolved) becomeIdle(record);
-			else record.state = 'commit-failed';
-		},
-	},
+	commit: COMMIT,
+	commitEarly: COMMIT,
 	rollback: {
 		legal: record => record.state !== 'idle',
 		settle: record => becomeIdle(record),
@@ -190,9 +193,11 @@ export function installConnectionLifecycleCheck(db: Database): ConnectionLifecyc
 		if (records.has(connection)) return;
 		const record: ConnectionRecord = { state: 'idle', depth: 0, inFlight: null, history: [] };
 		records.set(connection, record);
-		const methods = connection as unknown as Record<LifecycleMethod, LifecycleCall>;
+		// `commitEarly` is optional, and defining it on a connection without it would claim it.
+		const methods = connection as unknown as Partial<Record<LifecycleMethod, LifecycleCall>>;
 		for (const method of LIFECYCLE_METHODS) {
-			methods[method] = checkedCall(connection, record, method, methods[method].bind(connection));
+			const real = methods[method];
+			if (real) methods[method] = checkedCall(connection, record, method, real.bind(connection));
 		}
 	}
 

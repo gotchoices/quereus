@@ -54,6 +54,7 @@ Each surface below is tagged by how its **unsupported path** behaves:
 | `onRegister` | presence | engine-side fallback (no-op — the module first sees its `Database` in a table hook) | n/a | ✓ subscribes to the schema-change notifier at `registerModule`, so a view created before the first store table is still persisted (and still vetoed) | mirrors the underlying | via store |
 | `assertCatalogObjectPersistable` | presence | engine-side fallback (no-op — the object is registered, and a failure to save it is reported only afterwards, through `whenSchemaPersisted`) | n/a | ✓ refuses a view / MV / rename-rewritten table whose key or generated DDL it could not encode (tables self-filtered on ownership) | mirrors the underlying | via store |
 | `whenSchemaPersisted` | presence | engine-side fallback (the statement does not wait for the module to save its schema change, nor learn that saving failed; see [`whenSchemaPersisted`](module-authoring-schema-changes.md#whenschemapersisted-saving-a-schema-change-before-the-statement-returns)) | n/a | ✓ waits for its queue of catalog writes, and rejects with the first that failed | mirrors the underlying | via store |
+| `beforeEarlyCommit` | set by a wrapper on the module it wraps; the engine never reads it | n/a — with no wrapper there are no staged rows to hand over | — | ✓ awaited before every early commit of the module's coordinator ([store.md § DDL that implicitly commits](store.md#ddl-that-implicitly-commits)) | sets it on the underlying; hidden on the wrapper itself | via store |
 | `concurrencyMode` | static field | engine-side fallback (`'serial'`) | `reentrant-reads` | `serial` (default) | computed: `weaker(underlying, overlay)`, capped at `reentrant-reads` | via store |
 | `costProfile` | static field | engine-side fallback (zeros — first and further rows arrive at in-process speed; resolved by `resolveModuleCostProfile`, a negative or non-finite field reads as `0`) | none | provider-declared (`KVStoreProvider.costProfile`, resolved once at construction — latencies by the engine rule, the store's seek ratios by its own; zeros and parity ratios when the provider declares nothing, as the in-memory test provider does) | forwards underlying (live getter; empty profile when the underlying declares none) | `localDisk` (leveldb) / `browserIdb` with measured `pointRead` / `seekPositioning` overrides (indexeddb) — see the `NOTE:` at each plugin's `costProfile` site |
 | `readCommittedSnapshot` | static field | engine-side fallback (`false` — the read keeps the serialized path) | `true` (immutable layers; single-pointer commit publish; pinned unregistered read connection) | `false` (shared cached table per key drops the option; `query` merges pending ops over the committed store) | mirrors underlying — a `_readCommitted` connect opens its OWN underlying handle (never the memoized writer handle) and the read bypasses the overlay, so the wrapper adds no tearing window; it still cannot promise more than the underlying delivers | via store (`false`) |
@@ -66,7 +67,7 @@ Each surface below is tagged by how its **unsupported path** behaves:
 >
 > - **mirrors** — present on the wrapper exactly when the wrapped module has it, assigned in the constructor. The isolation-transparent forwards: `getMappingAdvertisements`, `beginSchemaBatch` / `endSchemaBatch`, `notifyLensDeployment`, `onRegister`, `assertCatalogObjectPersistable`, `whenSchemaPersisted`, `createIndex`, `dropIndex`, `alterTable`, `renameTable`, `getBackingHost`, `getContentStore`, `normalizeCreateSchema`, `getRowCount`, `alterTags`, `createBacking`, and the three attach-backing seams.
 > - **own** — always present, because the wrapper does work of its own there: `getCapabilities` (augmented with `isolation` / `savepoints`), `getBestAccessPlan` (fabricates a full-scan plan when the underlying has none), `restorableRowStates` (the overlay's rollback states), `finalizeRename` (which the engine calls for every rename and reads as no capability — so it can host the wrapper's name-keyed rename bookkeeping for the mirrored-away case, where the underlying has no `renameTable` and the engine calls no other rename hook), and the derived `concurrencyMode` / `costProfile` / `readCommittedSnapshot` values.
-> - **hidden** — never present: `supports` (so the overlay always sees every row to merge) and `scanSnapshotIsolation`.
+> - **hidden** — never present: `supports` (so the overlay always sees every row to merge), `scanSnapshotIsolation`, and `beforeEarlyCommit` (the wrapper sets it on the module it wraps, and nothing would call the wrapper's own).
 >
 > The record's key type is computed from the engine interface, so adding an optional hook upstream stops the isolation package compiling until someone classifies it, and `packages/quereus-isolation/test/hook-parity.spec.ts` iterates the record so a `mirrors` entry that is not actually mirrored fails there. See the **Transparent hook forwarding** paragraph in [`packages/quereus-isolation/README.md`](../packages/quereus-isolation/README.md) for the per-hook rationale — do not restate it divergently here.
 
@@ -220,9 +221,9 @@ fire — on the first gated statement the migration emits — if the caller wrap
 `apply schema` in an explicit `begin`.
 
 The isolation wrapper **forwards the underlying's declared tier verbatim and never
-upgrades it**: the overlay stages DML outside the underlying module, so an underlying
-DDL-commit flushes only module-side ops — forwarding the pessimistic underlying value is
-the honest choice.
+upgrades it**: an underlying DDL-commit makes the overlays' rows durable along with its own
+(`beforeEarlyCommit`), or leaves them staged when it has nothing of its own to commit — forwarding
+the pessimistic underlying value is the honest choice.
 
 ## `alterTable` sub-arms — the fine-grained mandate layer
 

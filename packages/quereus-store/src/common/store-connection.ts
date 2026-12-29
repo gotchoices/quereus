@@ -26,12 +26,25 @@ export class StoreConnection implements VirtualTableConnection {
   /** The owning StoreTable instance, for backing-host incarnation pinning (host connections only). */
   public readonly owner?: object;
   private coordinator: TransactionCoordinator;
+  /** The module's `beforeEarlyCommit`, bound to a database (host connections only). */
+  private readonly beforeEarlyCommit?: () => Promise<void>;
 
-  constructor(tableName: string, coordinator: TransactionCoordinator, owner?: object) {
+  constructor(
+    tableName: string,
+    coordinator: TransactionCoordinator,
+    owner?: object,
+    beforeEarlyCommit?: () => Promise<void>,
+  ) {
     this.connectionId = `store-${tableName}-${++connectionCounter}`;
     this.tableName = tableName;
     this.coordinator = coordinator;
     this.owner = owner;
+    this.beforeEarlyCommit = beforeEarlyCommit;
+  }
+
+  /** Whether this connection's transaction is the one `coordinator` runs. */
+  uses(coordinator: TransactionCoordinator): boolean {
+    return this.coordinator === coordinator;
   }
 
   /** Begin a transaction. */
@@ -41,6 +54,15 @@ export class StoreConnection implements VirtualTableConnection {
 
   /** Commit the transaction. */
   async commit(): Promise<void> {
+    await this.coordinator.commit();
+  }
+
+  /**
+   * Commit ahead of the transaction, together with the rows a wrapping module has staged. The
+   * engine begins this connection again afterwards and replays its savepoints.
+   */
+  async commitEarly(): Promise<void> {
+    await this.beforeEarlyCommit?.();
     await this.coordinator.commit();
   }
 

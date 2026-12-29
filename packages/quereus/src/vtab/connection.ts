@@ -46,6 +46,14 @@ export interface VirtualTableConnection {
 	 */
 	commit(): MaybePromise<void>;
 
+	/**
+	 * Optional. Called instead of {@link commit} when the engine commits this connection ahead
+	 * of its transaction (`Database._commitConnectionEarly`); `begin` and the open savepoints
+	 * follow. For a connection whose rows derive from others the transaction can still roll
+	 * back, and which therefore has to commit those with its own.
+	 */
+	commitEarly?(): MaybePromise<void>;
+
 	/** Rolls back the current transaction */
 	rollback(): MaybePromise<void>;
 

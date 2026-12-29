@@ -149,6 +149,8 @@ export const WRAPPER_HOOK_POLICY: Readonly<Record<OptionalModuleMember, WrapperH
 
 	// ---- Hidden ----
 
+	/** The wrapper sets this on the module it wraps; nothing would call the wrapper's own. */
+	beforeEarlyCommit: 'hidden',
 	/** Full-query push-down, suppressed so the overlay always sees every row to merge. */
 	supports: 'hidden',
 	/** Not defined: the wrapper is read-your-own-writes, not snapshot isolation. */

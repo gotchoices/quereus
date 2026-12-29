@@ -566,8 +566,8 @@ export class TransactionManager {
 	/**
 	 * Commits one connection ahead of its transaction, for a caller whose later
 	 * steps read that connection's rows as committed, then brings it back into the
-	 * transaction. The connection sees begin, commit, begin, and later the
-	 * transaction's own commit or rollback: one of those per begin.
+	 * transaction. The connection sees begin, commit (`commitEarly` if it has one),
+	 * begin, and later the transaction's own commit or rollback: one of those per begin.
 	 *
 	 * A failure rolls the whole transaction back and rethrows. A connection whose
 	 * commit rejected can only take a rollback, so failing the statement alone
@@ -588,7 +588,8 @@ export class TransactionManager {
 		}
 
 		try {
-			await connection.commit();
+			if (connection.commitEarly) await connection.commitEarly();
+			else await connection.commit();
 			this.openConnections.delete(connection);
 			onCommitted?.();
 			await this.joinConnection(connection);
