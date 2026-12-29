@@ -165,6 +165,97 @@ SELECT timespan('10 secs') as result;
 SELECT timespan('-2 hours') as result;
 → [{"result":"-PT2H"}]
 
+-- Spellings, separators, signs, letter case and surrounding spaces
+SELECT timespan('1 hr 30 min') as result;
+→ [{"result":"PT1H30M"}]
+
+SELECT timespan('2 hrs 15 mins') as result;
+→ [{"result":"PT2H15M"}]
+
+SELECT timespan('1 hr') as result;
+→ [{"result":"PT1H"}]
+
+SELECT timespan('1hour30minutes') as result;
+→ [{"result":"PT1H30M"}]
+
+SELECT timespan('1 hour, 30 minutes') as result;
+→ [{"result":"PT1H30M"}]
+
+SELECT timespan('1 hour and 30 minutes') as result;
+→ [{"result":"PT1H30M"}]
+
+SELECT timespan('5 min. 30 sec.') as result;
+→ [{"result":"PT5M30S"}]
+
+SELECT timespan('+1 hour') as result;
+→ [{"result":"PT1H"}]
+
+SELECT timespan('  1 Hour 30 MINUTES  ') as result;
+→ [{"result":"PT1H30M"}]
+
+SELECT timespan('-1 hour 30 minutes') as result;
+→ [{"result":"-PT1H30M"}]
+
+-- A text is a duration only when all of it is understood
+SELECT timespan('1,500 hours');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('.5 hours');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('1 hour -30 minutes');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('1h 30min');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('−2 hours');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('garbage 5 days nonsense');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('1 hour 30');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('5 minutes ago');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('about 2 hours');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('1 hour and');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('5 min.30 sec');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('1h30m');
+-- error: Cannot convert to TIMESPAN
+
+SELECT timespan('1.5 hours');
+-- error: Cannot convert to TIMESPAN
+
+-- cast gives NULL for the same texts
+SELECT cast('about 2 hours' as timespan) as a, cast('1 hr 30 min' as timespan) as b;
+→ [{"a":null,"b":"PT1H30M"}]
+
+-- A refused text is not stored, and an update to one keeps the old value
+CREATE TABLE span_col (id INTEGER PRIMARY KEY, d TIMESPAN);
+INSERT INTO span_col VALUES (1, '2 hrs 15 mins');
+-- run
+
+INSERT INTO span_col VALUES (2, '1h 30min');
+-- error: TIMESPAN
+
+UPDATE span_col SET d = '1 hour 30' WHERE id = 1;
+-- error: TIMESPAN
+
+SELECT id, d FROM span_col;
+→ [{"id":1,"d":"PT2H15M"}]
+
+DROP TABLE span_col;
+
 -- Null
 SELECT timespan(null) as result;
 → [{"result":null}]

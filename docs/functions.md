@@ -20,7 +20,7 @@ Quereus uses conversion functions instead of the SQL `CAST` operator for explici
 | `date(X)` | TEXT | `YYYY-MM-DD` format. Accepts `'now'` for current UTC date |
 | `time(X)` | TEXT | `HH:MM:SS` format. Accepts `'now'` for current UTC time |
 | `datetime(X)` | TEXT | ISO 8601 datetime. Accepts `'now'` for current UTC timestamp |
-| `timespan(X)` | TEXT | ISO 8601 duration. Accepts ISO (`'PT1H30M'`) or human-readable (`'1 hour 30 minutes'`) |
+| `timespan(X)` | TEXT | ISO 8601 duration. Accepts ISO (`'PT1H30M'`) or human-readable (`'1 hour 30 minutes'`, `'1 hr 30 min'`): see [TIMESPAN](types.md#temporal-types). Throws if any part of the text is not understood |
 | `json(X)` | JSON | Parses JSON string into native object. Passes through native objects unchanged |
 
 ```sql
@@ -330,7 +330,7 @@ Extract components or convert TIMESPAN values to different units. All accept an 
 ```sql
 select timespan_years(timespan('1 year 2 months'));   -- 1
 select timespan_months(timespan('1 year 2 months'));  -- 2
-select timespan_seconds(timespan('1 minute 30.5 seconds')); -- 30.5
+select timespan_seconds(timespan('PT1M30.5S')); -- 30.5
 ```
 
 ### Total Conversion

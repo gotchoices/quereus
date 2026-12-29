@@ -239,7 +239,8 @@ export const JSON_FUNC = createScalarFunction(
  *
  * Accepts:
  * - ISO 8601 duration strings: 'PT1H30M', 'P1D', 'P1Y2M3D'
- * - Human-readable strings: '1 hour', '30 minutes', '2 days 3 hours'
+ * - Human-readable strings: '1 hour', '1 hr 30 min', '2 days, 3 hours'. A text of which
+ *   any part is not understood is an error.
  * - Numeric values (interpreted as seconds): 3600, 86400
  */
 export const TIMESPAN_FUNC = createScalarFunction(

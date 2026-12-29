@@ -505,7 +505,7 @@ Outside this key space, the transaction change log's key codec is a fourth numer
 - Identity: `'PT1H'` and `'PT60M'` are the *same* elapsed time — `=` treats them equal, and DISTINCT / GROUP BY / set operations / hash-join keys collapse them (via the type's `groupKey` hook, which maps compare-equal values to one hash representative). Which textual representative survives is unspecified.
 - Collations: None
 - Arithmetic: Supports addition/subtraction with DATE, TIME, DATETIME types
-- Human-readable parsing: `timespan('1 hour 30 minutes')` → `"PT1H30M"`
+- Human-readable parsing: `timespan('1 hour 30 minutes')` → `"PT1H30M"`. The text is one or more parts, each a whole number and a unit: `year`, `month`, `week`, `day`, `hour`, `hr`, `minute`, `min`, `second` or `sec`, each also with a plural `s`, in any letter case, and optionally with a period after it. Between parts may stand white space, a comma, `and`, or nothing. One leading `+` or `-` applies to every part: `'-1 hour 30 minutes'` is `"-PT1H30M"`. If any part of the text is not understood (`'about 2 hours'`, `'1h 30min'`, `'1,500 hours'`), the whole text is refused with the usual conversion error, and `cast` gives NULL. For a fraction use ISO text: `'PT1.5H'`
 
 **Temporal arithmetic: one table, read by both the planner and the evaluator.**
 Which `(operator, left operand, right operand)` combinations exist, what each produces,

@@ -220,6 +220,19 @@ select id from t_span where v = 'PT60M';
 
 drop table t_span;
 
+-- A text of which only a part is a duration fails the retype; every text stays.
+create table t_span_partial (id integer primary key, v text);
+insert into t_span_partial values (1, '1 hour'), (2, 'about 2 hours');
+-- run
+
+alter table t_span_partial alter column v set data type timespan;
+-- error: Cannot convert value
+
+select id, v, typeof(v) from t_span_partial order by id;
+→ [{"id": 1, "v": "1 hour", "typeof(v)": "text"}, {"id": 2, "v": "about 2 hours", "typeof(v)": "text"}]
+
+drop table t_span_partial;
+
 -- ===================================
 -- 13. Temporal → temporal narrowing: values re-parse under the new type
 -- (date → time converts as an INSERT would — a bare date carries an

@@ -319,54 +319,55 @@ export const TIMESTAMP_TYPE: LogicalType = {
 	supportedCollations: [],
 };
 
+/** Singular unit spellings, each of which also takes a plural `s`, and the duration field each one
+ *  adds to. A spelling must come before any shorter one it starts with (`minute`, then `min`):
+ *  the first that matches is taken. */
+const DURATION_UNIT_FIELDS = {
+	year: 'years',
+	month: 'months',
+	week: 'weeks',
+	day: 'days',
+	hour: 'hours',
+	hr: 'hours',
+	minute: 'minutes',
+	min: 'minutes',
+	second: 'seconds',
+	sec: 'seconds',
+} as const satisfies Record<string, keyof Temporal.DurationLike>;
+
+type DurationUnit = keyof typeof DURATION_UNIT_FIELDS;
+
+/** One number and its unit. A period may end the unit, but not directly before a digit:
+ *  in `5 min.30 sec` it could as well start the number `.30`. */
+const DURATION_PART = `(\\d+(?:\\.\\d+)?)\\s*(${Object.keys(DURATION_UNIT_FIELDS).join('|')})s?(?:\\.(?!\\d))?`;
+
+/** What may stand between two parts: white space, a comma, `and`, or nothing. */
+const DURATION_SEPARATOR = '\\s*(?:,\\s*)?(?:and\\s*)?';
+
+const DURATION_PART_PATTERN = new RegExp(DURATION_PART, 'g');
+const DURATION_TEXT_PATTERN = new RegExp(`^[+-]?\\s*${DURATION_PART}(?:${DURATION_SEPARATOR}${DURATION_PART})*$`);
+
 /**
- * Parse human-readable duration strings into Temporal.Duration
- * Supports formats like "1 hour", "30 minutes", "2 days 3 hours"
+ * Parse human-readable duration strings into Temporal.Duration.
+ * Supports formats like "1 hour", "30 minutes", "2 days 3 hours"; a leading `-` negates every part.
+ * Returns null unless the whole text is understood: a value stored from only the understood parts
+ * would be a valid duration, so nothing could find it afterwards.
  */
 function parseHumanReadableDuration(input: string): Temporal.Duration | null {
 	const normalized = input.trim().toLowerCase();
+	if (!DURATION_TEXT_PATTERN.test(normalized)) return null;
 
-	// Handle negative durations
-	const isNegative = normalized.startsWith('-');
-	const workingInput = isNegative ? normalized.substring(1).trim() : normalized;
-
-	// Pattern: [number] [unit]
-	// Units: year(s), month(s), week(s), day(s), hour(s), minute(s), second(s), min(s), sec(s)
-	const pattern = /(\d+(?:\.\d+)?)\s*(years?|months?|weeks?|days?|hours?|minutes?|seconds?|mins?|secs?)/g;
-
-	const components: Record<string, number> = {};
-	let match;
-	let hasMatch = false;
-
-	while ((match = pattern.exec(workingInput)) !== null) {
-		hasMatch = true;
-		const value = parseFloat(match[1]);
-		const unit = match[2];
-
-		// Map unit to Temporal.Duration field
-		if (unit.startsWith('year')) {
-			components.years = (components.years || 0) + value;
-		} else if (unit.startsWith('month')) {
-			components.months = (components.months || 0) + value;
-		} else if (unit.startsWith('week')) {
-			components.weeks = (components.weeks || 0) + value;
-		} else if (unit.startsWith('day')) {
-			components.days = (components.days || 0) + value;
-		} else if (unit.startsWith('hour')) {
-			components.hours = (components.hours || 0) + value;
-		} else if (unit.startsWith('min')) {
-			components.minutes = (components.minutes || 0) + value;
-		} else if (unit.startsWith('sec')) {
-			components.seconds = (components.seconds || 0) + value;
-		}
+	const components: Temporal.DurationLike = {};
+	for (const [, amount, unit] of normalized.matchAll(DURATION_PART_PATTERN)) {
+		const field = DURATION_UNIT_FIELDS[unit as DurationUnit];
+		components[field] = (components[field] ?? 0) + parseFloat(amount);
 	}
-
-	if (!hasMatch) return null;
 
 	try {
 		const duration = Temporal.Duration.from(components);
-		return isNegative ? duration.negated() : duration;
+		return normalized.startsWith('-') ? duration.negated() : duration;
 	} catch {
+		// Temporal takes no fractional or out-of-range fields.
 		return null;
 	}
 }
