@@ -72,7 +72,7 @@ drop table t2;
 
 -- RENAME COLUMN: the rename does not change the column set, but the open layers still
 -- have to ADOPT the renamed schema — an eager savepoint snapshot left holding its frozen
--- pre-rename schema fails `commitTransaction`'s snapshot-wrap identity check and the
+-- pre-rename schema fails `commitTransaction`'s schema identity check and the
 -- transaction's staged rows are dropped at COMMIT.
 create table t3 (id integer primary key, v text);
 -- run
@@ -154,7 +154,7 @@ drop table t4;
 -- ALTER COLUMN SET NOT NULL that needs NO backfill: metadata-only, so it moves nothing an
 -- open layer derives — but the layers still have to ADOPT the new schema OBJECT, or the
 -- savepoint snapshot a `rollback to savepoint` swaps in keeps its frozen pre-ALTER schema,
--- fails `commitTransaction`'s snapshot-wrap identity check, and the staged rows are dropped
+-- fails `commitTransaction`'s schema identity check, and the staged rows are dropped
 -- at COMMIT.
 create table t5 (id integer primary key, v text null);
 -- run
@@ -447,3 +447,176 @@ select id, v from t12 order by id;
 → [{"id":2,"v":"b"}]
 
 drop table t12;
+
+-- ADD CONSTRAINT CHECK, rolled back to a savepoint: the pre-savepoint row commits and the
+-- constraint, like other DDL, stays.
+create table t13 (id integer primary key, v integer);
+-- run
+begin;
+-- run
+insert into t13 values (1, 10);
+-- run
+savepoint s;
+-- run
+insert into t13 values (2, 20);
+-- run
+alter table t13 add constraint ck13 check (v > 0);
+-- run
+rollback to savepoint s;
+-- run
+commit;
+-- run
+select id, v from t13 order by id;
+→ [{"id":1,"v":10}]
+
+insert into t13 values (3, -1);
+-- error: CHECK constraint failed
+
+drop table t13;
+-- run
+
+-- ...with a savepoint after it and no rollback:
+create table t14 (id integer primary key, v integer);
+-- run
+begin;
+-- run
+insert into t14 values (1, 10);
+-- run
+alter table t14 add constraint ck14 check (v > 0);
+-- run
+savepoint s;
+-- run
+commit;
+-- run
+select id, v from t14 order by id;
+→ [{"id":1,"v":10}]
+
+insert into t14 values (3, -1);
+-- error: CHECK constraint failed
+
+drop table t14;
+-- run
+
+-- ...with a write to another table after it, which takes a statement savepoint on every open
+-- connection:
+create table other (id integer primary key);
+-- run
+create table t15 (id integer primary key, v integer);
+-- run
+begin;
+-- run
+insert into t15 values (1, 10);
+-- run
+alter table t15 add constraint ck15 check (v > 0);
+-- run
+insert into other values (1);
+-- run
+commit;
+-- run
+select id, v from t15 order by id;
+→ [{"id":1,"v":10}]
+
+insert into t15 values (3, -1);
+-- error: CHECK constraint failed
+
+drop table t15;
+-- run
+
+-- ...and committed directly, where only the NEXT transaction lost its rows:
+create table t16 (id integer primary key, v integer);
+-- run
+begin;
+-- run
+insert into t16 values (1, 10);
+-- run
+alter table t16 add constraint ck16 check (v > 0);
+-- run
+commit;
+-- run
+begin;
+-- run
+insert into t16 values (2, 20);
+-- run
+insert into other values (2);
+-- run
+commit;
+-- run
+select id, v from t16 order by id;
+→ [{"id":1,"v":10},{"id":2,"v":20}]
+
+drop table t16;
+-- run
+
+-- ADD CONSTRAINT FOREIGN KEY, then a write to another table:
+create table p17 (id integer primary key);
+-- run
+insert into p17 values (1);
+-- run
+create table t17 (id integer primary key, p integer);
+-- run
+begin;
+-- run
+insert into t17 values (1, 1);
+-- run
+alter table t17 add constraint fk17 foreign key (p) references p17 (id);
+-- run
+insert into other values (3);
+-- run
+commit;
+-- run
+select id, p from t17 order by id;
+→ [{"id":1,"p":1}]
+
+insert into t17 values (2, 9);
+-- error: constraint failed
+
+drop table t17;
+-- run
+
+-- ADD COLUMN with an inline CHECK: the layers are reshaped, then adopt the constraint.
+create table t18 (id integer primary key);
+-- run
+begin;
+-- run
+insert into t18 values (1);
+-- run
+alter table t18 add column w integer default 5 check (w > 0);
+-- run
+insert into other values (4);
+-- run
+commit;
+-- run
+select id, w from t18 order by id;
+→ [{"id":1,"w":5}]
+
+insert into t18 values (2, -1);
+-- error: CHECK constraint failed
+
+drop table t18;
+-- run
+
+-- ADD COLUMN with an inline reference:
+create table t19 (id integer primary key);
+-- run
+begin;
+-- run
+insert into t19 values (1);
+-- run
+alter table t19 add column p integer null references p17 (id);
+-- run
+insert into other values (5);
+-- run
+commit;
+-- run
+select id, p from t19 order by id;
+→ [{"id":1,"p":null}]
+
+insert into t19 values (2, 9);
+-- error: constraint failed
+
+drop table t19;
+-- run
+drop table p17;
+-- run
+drop table other;
+-- run

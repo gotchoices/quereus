@@ -408,6 +408,21 @@ describe('row-validating DDL inside an open transaction (memory backend)', () =>
 			);
 		});
 
+		it('commit fails when a savepoint snapshot was left on an outdated schema object', async () => {
+			await db.exec(`create table t (id integer primary key, v text)`);
+			await db.exec(`begin`);
+			await db.exec(`insert into t values (1, 'a')`);
+			await db.exec(`savepoint s`);
+			// Stands in for a schema change that forgets to adopt its schema on the open layers.
+			const manager = getManager(db, 't');
+			manager.tableSchema = Object.freeze({ ...manager.tableSchema });
+
+			await expectError(() => db.exec(`commit`), StatusCode.INTERNAL, /outdated schema/);
+
+			expect(db.getAutocommit()).to.equal(true);
+			expect(await rowCount(db, 't')).to.equal(0);
+		});
+
 		it('create unique index rejects a duplicate held only in an eager savepoint snapshot', async () => {
 			await db.exec(`create table t (id integer primary key, v text)`);
 			await db.exec(`begin`);

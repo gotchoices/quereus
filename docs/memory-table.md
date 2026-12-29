@@ -43,7 +43,9 @@ the current committed head decides how:
 The **fork point** is the committed layer the transaction started from: walking down from the
 pending layer, the first layer that is either a base layer or a layer that was once published as
 committed head (`MemoryTableManager.forkedFrom`). Everything above it — the pending layer and its
-savepoint snapshots — is the transaction's own.
+savepoint snapshots — is the transaction's own. When a savepoint has moved the transaction's rows into
+a snapshot and nothing was written since, the commit wraps an empty pending layer around that snapshot
+first, so those rows take the same path.
 
 *   **Head is an ancestor of pending** — the normal case: the pending layer forked
     off the current head, so its chain already contains everything committed so
@@ -506,9 +508,8 @@ connection's uncommitted rows live in its open transaction layers, which would o
 pre-ALTER arity under their frozen schema. Left alone, that mismatch is not merely a stale read:
 mid-transaction `SELECT`s project *every* row — committed ones included — through the stale column
 list, a `DROP` of a column preceding others commits rows whose values sit one slot off their
-column names, and after a `ROLLBACK TO SAVEPOINT` the commit-time snapshot wrap (which requires
-the read layer's schema to be the *current* one) is skipped and the snapshot's rows are dropped at
-commit. `TransactionLayer.prepareReshapedColumns` / `installReshapedColumns` close this the same
+column names, and after a `ROLLBACK TO SAVEPOINT` the commit-time schema check (which requires
+the published layer's schema to be the *current* one) fails the commit. `TransactionLayer.prepareReshapedColumns` / `installReshapedColumns` close this the same
 way `convertColumn` does for value rewrites, applied oldest-first: each layer's own-write log is
 collapsed to its net per-key effect, each surviving row is rewritten to the new column set (ADD
 splices in the backfilled value — including a per-row `default (new.<col>)` evaluated against the
@@ -603,14 +604,14 @@ one) has its covering index re-**named**: its `_uc_<covered column names>` is th
 live column names, so the entry, the `implicitCoveringStructures` key, and each layer's
 `MemoryIndex` key all move with the column (`adoptSchema`'s add-then-drop-by-name pass handles the
 layer side unchanged). Skipping the adopt leaves an eager savepoint
-snapshot on its frozen pre-rename schema, which fails the commit-time snapshot wrap's
-`readLayer.getSchema() === tableSchema` check — and the transaction's staged rows are dropped at
-`COMMIT` even without any rollback.
+snapshot on its frozen pre-rename schema, which fails the commit-time
+`pendingLayer.getSchema() === tableSchema` check — and `COMMIT` fails, losing the transaction's staged
+rows even without any rollback.
 
 **`RENAME TO` adopts too — after re-keying the connection registry.** The whole-table rename mints
-a fresh frozen `TableSchema` (only `name` differs) and so hits exactly the same snapshot-wrap
+a fresh frozen `TableSchema` (only `name` differs) and so hits exactly the same commit-time
 identity check: without `adoptSchemaOnOpenLayers` a transaction that renames a table *and* holds a
-savepoint loses every row it staged, with `COMMIT` still reporting success. It rebuilds no
+savepoint could not commit the rows it staged. It rebuilds no
 `IndexSchema` — a table name is not part of an index key — so `adoptSchema` is the right level, not
 the reshape pair.
 
@@ -633,9 +634,15 @@ work" sweep; with the registry stale that is `undefined`, and the transaction's 
 judged a stranger. `MemoryTable.ensureConnection` would likewise stop reusing it and register a
 second connection for the same table.
 
-The snapshot-wrap refusal is also now logged at warning level (`commitTransaction`), naming the
-schema, table and connection, so a future arm that forgets to adopt shows up in a log rather than
-as silently vanished rows.
+**`ADD CONSTRAINT` adopts once, for every kind of constraint.** `addConstraint` calls
+`adoptSchemaOnOpenLayers` after whichever arm ran. A `CHECK` or `FOREIGN KEY` has no index, so for
+those the adopt only swaps the schema object — but the commit needs that swap just as much.
+
+**A commit never drops rows because their layer missed a schema change.** `commitTransaction` raises
+`INTERNAL` (`assertCurrentSchemaAtCommit`) when the layer it is about to publish holds a schema object
+other than the table's, which means some schema-changing arm forgot to adopt. The transaction is rolled
+back, with one limit: connections commit one after another, so tables that committed earlier in the
+same `COMMIT` stay committed.
 
 **Catalog-only writes are adopted, not rebuilt.** Some changes the engine makes to a table never
 reach a module at all: a tag edit on the table, a column, a named constraint or an index; a foreign

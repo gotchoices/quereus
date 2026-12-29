@@ -579,49 +579,24 @@ export class MemoryTableManager {
 			return;
 		}
 
-		// If pending is null but readLayer is a swapped savepoint snapshot
-		// AHEAD of the committed chain, wrap an empty pending around it so
-		// the snapshot's data lands in the committed chain. "Ahead" means
-		// readLayer's parent chain leads back to `_currentCommittedLayer`
-		// (i.e., the snapshot was forked off the current committed head).
-		// If readLayer is instead a stale ancestor (e.g., the connection was
-		// last seeing a TransactionLayer that has since been consolidated into
-		// `baseLayer` by ALTER TABLE) or carries an out-of-date schema, leave
-		// it alone — committing such a layer would supplant the schema-aware
-		// committed head with stale data.
-		let refusedSnapshotWrap = false;
+		// An eager savepoint moves the transaction's writes into `readLayer` and clears the pending
+		// layer. Wrap an empty pending layer around that snapshot so its rows take the same commit
+		// path as any other pending layer. Gated on open work: a connection that merely reads a
+		// former head has nothing to publish, and publishing that head would replace a newer one.
 		if (!connection.pendingTransactionLayer
-			&& connection.readLayer !== this._currentCommittedLayer
+			&& connection.hasOpenWork()
 			&& connection.readLayer instanceof TransactionLayer) {
-			if (this.chainContains(connection.readLayer, this._currentCommittedLayer)) {
-				if (connection.readLayer.getSchema() === this.tableSchema) {
-					connection.pendingTransactionLayer = new TransactionLayer(connection.readLayer);
-					if (this.eventEmitter?.hasDataListeners?.()) {
-						connection.pendingTransactionLayer.enableChangeTracking();
-					}
-				} else {
-					// A snapshot AHEAD of the head whose schema object nonetheless predates the
-					// manager's: some schema-mutating arm failed to hand its new TableSchema to
-					// the open layers (`adoptSchemaOnOpenLayers` and friends). Refusing the wrap
-					// is still the safe call, but it discards every row the transaction staged,
-					// so flag it for the warning below rather than let COMMIT report success over
-					// a silent data loss.
-					refusedSnapshotWrap = true;
-				}
+			connection.pendingTransactionLayer = new TransactionLayer(connection.readLayer);
+			if (this.eventEmitter?.hasDataListeners?.()) {
+				connection.pendingTransactionLayer.enableChangeTracking();
 			}
 		}
 
 		const pendingLayer = connection.pendingTransactionLayer;
 		if (!pendingLayer) {
-			if (refusedSnapshotWrap) {
-				logger.warn('Commit Transaction', this._tableName,
-					'Discarding staged rows: savepoint snapshot carries a schema object older than the table\'s. A schema-mutating arm did not adopt its new schema on the open transaction layers.',
-					{ schemaName: this.schemaName, connectionId: connection.connectionId });
-			}
-			// No pending — refresh readLayer to the current committed head so a
+			// Nothing to publish — refresh readLayer to the current committed head so a
 			// stale ancestor (post-schema-change) doesn't leak into the next
-			// statement's view. (The ordinary read-only / no-writes commit lands
-			// here too, which is why the warning above is gated.)
+			// statement's view.
 			connection.readLayer = this._currentCommittedLayer;
 			return;
 		}
@@ -648,6 +623,7 @@ export class MemoryTableManager {
 			let committedLayer: TransactionLayer;
 
 			if (this.chainContains(pendingLayer, this._currentCommittedLayer)) {
+				this.assertCurrentSchemaAtCommit(connection, pendingLayer);
 				// Case A. `freeze`, not a bare `markCommitted`: the next pending layer builds over
 				// this head, so a linked one would grow the tree chain by one link per commit.
 				pendingLayer.freeze();
@@ -695,6 +671,7 @@ export class MemoryTableManager {
 				// `ensureSchemaChangeSafety`, which refuses while another connection has open work,
 				// so at most one stale pending exists. If that changes, record the fork point
 				// this head descends from and accept it as a rebase target.
+				this.assertCurrentSchemaAtCommit(connection, pendingLayer);
 				pendingLayer.freeze();
 				committedLayer = pendingLayer;
 				this.historyGeneration++;
@@ -746,6 +723,22 @@ export class MemoryTableManager {
 			release();
 			logger.debugLog(`[Commit ${connection.connectionId}] Released lock for ${this._tableName}`);
 		}
+	}
+
+	/**
+	 * Refuses to publish a layer that still holds a schema object older than the table's: some
+	 * schema-changing arm did not hand its new schema to the open layers
+	 * ({@link adoptSchemaOnOpenLayers} and friends). As committed head, such a layer would put the
+	 * old schema and its structures over the base's rebuilt ones. Raised rather than logged,
+	 * because dropping the layer would let COMMIT report success over lost rows.
+	 */
+	private assertCurrentSchemaAtCommit(connection: MemoryTableConnection, pendingLayer: TransactionLayer): void {
+		if (pendingLayer.getSchema() === this.tableSchema) return;
+		connection.rollback();
+		throw new QuereusError(
+			`Commit failed: uncommitted rows of table ${this.schemaName}.${this._tableName} are held under an outdated schema. A schema change did not reach the open transaction.`,
+			StatusCode.INTERNAL,
+		);
 	}
 
 	/**
@@ -1605,9 +1598,7 @@ export class MemoryTableManager {
 		// right (cheapest) level — each layer keeps its `MemoryIndex` and only swaps the
 		// schema pointer; the reshape pair ADD/DROP COLUMN need would be pure overhead.
 		// Skipping it leaves an eager savepoint snapshot on its frozen pre-rename schema
-		// object, which fails `commitTransaction`'s snapshot-wrap identity check
-		// (`readLayer.getSchema() === this.tableSchema`) and drops the transaction's staged
-		// rows at COMMIT.
+		// object, which fails COMMIT (`assertCurrentSchemaAtCommit`).
 		// NOTE: the only DDL arm that reaches the open layers without `ensureSchemaChangeSafety`
 		// draining the head first. That is sound only while the adoption rebuilds nothing: a
 		// published head's parent is the base in name only (`TransactionLayer.publishAsHead`),
@@ -1671,7 +1662,7 @@ export class MemoryTableManager {
 	 * Wider than {@link openTransactionLayersOldestFirst} (the DDL connection's own chain)
 	 * because a catalog-only write is not a DDL statement: it can land while any connection
 	 * holds open work, and `commitTransaction` compares schema objects by IDENTITY in two
-	 * places — the snapshot-wrap check and the sibling-rebase check — so a layer left on
+	 * places — `assertCurrentSchemaAtCommit` and the sibling-rebase check — so a layer left on
 	 * `previous` would fail one of them.
 	 *
 	 * The `previous` guard is load-bearing in the other direction: those same identity checks
@@ -2330,10 +2321,8 @@ export class MemoryTableManager {
 			// A rename touches neither the column set nor the primary key, so `adoptSchema` is
 			// the right level (not the `prepareReshapeOnOpenLayers` / `installReshapeOnOpenLayers`
 			// pair `add column` / `drop column` need) — but it is just as mandatory: without it an
-			// eager savepoint snapshot keeps its frozen pre-rename schema, fails
-			// `commitTransaction`'s snapshot-wrap identity check
-			// (`readLayer.getSchema() === this.tableSchema`), and the transaction's staged rows are
-			// silently dropped at COMMIT. Covered by
+			// eager savepoint snapshot keeps its frozen pre-rename schema and COMMIT fails
+			// (`assertCurrentSchemaAtCommit`). Covered by
 			// `test/logic/41.8-alter-savepoint-staged-rows.sqllogic`.
 			this.adoptSchemaOnOpenLayers(finalNewTableSchema);
 
@@ -2715,11 +2704,8 @@ export class MemoryTableManager {
 			// DERIVES — its index set, its `uniqueConstraints` enforcement and its MemoryIndex
 			// comparators all stay put, and DEFAULT application / NOT NULL enforcement happen
 			// above the module, off the catalog schema. But the frozen schema OBJECT is itself
-			// observable: `commitTransaction` only wraps a swapped-in savepoint snapshot back
-			// into the committed chain when `readLayer.getSchema() === this.tableSchema`. Left
-			// stale, a `rollback to savepoint` taken across one of these ALTERs restores a
-			// snapshot the wrap then skips, and the transaction's staged rows are silently
-			// dropped at COMMIT. Adoption is cheap here — every IndexSchema object is carried
+			// observable: COMMIT refuses to publish a layer whose schema object is not the
+			// table's (`assertCurrentSchemaAtCommit`). Adoption is cheap here — every IndexSchema object is carried
 			// over unchanged, so `adoptSchema` keeps each layer's MemoryIndex and only swaps
 			// the schema reference.
 			this.adoptSchemaOnOpenLayers(plan.newSchema);
@@ -3115,9 +3101,7 @@ export class MemoryTableManager {
 			// does: a renamed covering index has to move under its new key in each layer's index
 			// map (the old key is dropped, the new one rebuilt over the parent's already-renamed
 			// tree — hence oldest-first), and even the pure schema-only classes (CHECK / FK) must
-			// re-freeze the new schema OBJECT, or `commitTransaction`'s snapshot-wrap identity
-			// check (`readLayer.getSchema() === this.tableSchema`) skips a savepoint snapshot
-			// restored across this ALTER and drops the transaction's staged rows at COMMIT.
+			// re-freeze the new schema OBJECT, or COMMIT fails (`assertCurrentSchemaAtCommit`).
 			this.adoptSchemaOnOpenLayers(newSchema);
 
 			logger.operation('Rename Constraint', this._tableName, { oldName, newName });
@@ -3174,6 +3158,9 @@ export class MemoryTableManager {
 					StatusCode.UNSUPPORTED,
 				);
 			}
+			// Here rather than in each arm, so that no kind of constraint can miss it: a layer left
+			// on the previous schema object cannot be committed (`assertCurrentSchemaAtCommit`).
+			this.adoptSchemaOnOpenLayers(this.tableSchema);
 
 			logger.operation('Add Constraint', this._tableName, { type: constraint.type, name: constraint.name });
 		} catch (e: unknown) {
@@ -3264,9 +3251,6 @@ export class MemoryTableManager {
 				uc.name ?? matchingUniqueIndex.name,
 				{ indexName: matchingUniqueIndex.name, origin: 'implicit-from-unique-constraint' },
 			);
-			// This arm skips addIndexToBase, but the open transaction's layers still need the
-			// new `uniqueConstraints` entry or they will not enforce it.
-			this.adoptSchemaOnOpenLayers(newSchema);
 			return;
 		}
 
@@ -3308,7 +3292,6 @@ export class MemoryTableManager {
 			uc.name ?? indexName,
 			{ indexName, origin: 'implicit-from-unique-constraint' },
 		);
-		this.adoptSchemaOnOpenLayers(newSchema);
 	}
 
 	/**
@@ -3346,8 +3329,10 @@ export class MemoryTableManager {
 		const lockKey = `MemoryTable.Destroy:${this.schemaName}.${this._tableName}`;
 		const release = await this.db.latches.acquire(lockKey);
 		try {
-			for (const connection of this.connections.values()) {
-				if (connection.pendingTransactionLayer) connection.rollback();
+			// `hasOpenWork()`, not a pending layer: rows held in a savepoint snapshot must go too, or
+			// the transaction's commit would try to publish them into the destroyed table.
+			for (const connection of this.knownConnections()) {
+				if (connection.hasOpenWork()) connection.rollback();
 			}
 			this.connections.clear();
 			this.installReplacementBase(new BaseLayer(this.tableSchema, this.collationResolver));
@@ -3949,10 +3934,9 @@ export class MemoryTableManager {
 	 * and mutation-only; everything fallible ran in {@link prepareReshapeOnOpenLayers}.
 	 *
 	 * Beyond keeping the transaction's own reads correct, this is what makes the
-	 * `commitTransaction` snapshot-wrap identity check (`readLayer.getSchema() ===
-	 * this.tableSchema`) pass after a `rollback to savepoint`: without it the eager savepoint
-	 * snapshot keeps its frozen pre-ALTER schema, the wrap is skipped, and the snapshot's rows
-	 * are silently dropped at commit.
+	 * commit-time schema check ({@link assertCurrentSchemaAtCommit}) pass after a
+	 * `rollback to savepoint`: without it the eager savepoint snapshot keeps its frozen
+	 * pre-ALTER schema and COMMIT fails.
 	 */
 	private installReshapeOnOpenLayers(
 		newSchema: TableSchema,

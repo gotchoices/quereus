@@ -70,6 +70,23 @@ describe('coordinated-commit sibling layer (last-writer-wins loss)', () => {
 		expect(ids).to.deep.equal([1, 100, 200]);
 	});
 
+	it('rebases rows held in a savepoint snapshot with no pending layer above it', async () => {
+		await db.exec('create table t (id integer primary key, v text)');
+		const manager = getManager(db, 't');
+		const conn1 = manager.connect();
+		const conn2 = manager.connect();
+		conn1.begin();
+		conn2.begin();
+		await manager.performMutation(conn1, 'insert', [100, 'from-conn1']);
+		await manager.performMutation(conn2, 'insert', [200, 'from-conn2']);
+		conn2.createSavepoint(0);
+
+		await conn1.commit();
+		await conn2.commit();
+
+		expect(committedRows(manager).map(r => r[0])).to.deep.equal([100, 200]);
+	});
+
 	it('rebases a sibling\'s UPDATE and DELETE, not just INSERT', async () => {
 		await db.exec('create table t (id integer primary key, v text)');
 		await db.exec("insert into t values (1, 'a'), (2, 'b'), (3, 'c')");
