@@ -658,11 +658,9 @@ expr               = literal_value
                     | "(" expr ")"
                     | cast_expr
                     | expr "collate" collation_name
-                    | expr [ "not" ] "like" expr [ "escape" expr ]
-                    | expr [ "not" ] "glob" expr
-                    | expr [ "not" ] "regexp" expr
-                    | expr [ "not" ] "in" ( "(" [ select_stmt | expr { "," expr } ] ")" | table_name )
-                    | expr "is" [ "not" ] expr
+                    | expr [ "not" ] "like" expr
+                    | expr [ "not" ] "in" "(" [ select_stmt | expr { "," expr } ] ")"
+                    | expr "is" [ "not" ] ( "null" | "true" | "false" )
                     | expr [ "not" ] "between" expr "and" expr
                     | [ "exists" ] "(" select_stmt ")"
                     | case_expr
@@ -734,10 +732,10 @@ hex_digit          = digit | "a" | "b" | "c" | "d" | "e" | "f" | "A" | "B" | "C"
 
 unary_operator     = "-" | "+" | "~" | "not" ;
 
-binary_operator    = "||" | "*" | "/" | "%" | "+" | "-" | "<<" | ">>" | "&" | "|"
+binary_operator    = "||" | "*" | "/" | "%" | "+" | "-"
                    | "<" | "<=" | ">" | ">=" | "=" | "==" | "!=" | "<>"
                    | "and" | "or" | "xor"
                    | "->" | "->>" ;
 ```
 
-This grammar defines the syntax of SQL statements supported by Quereus. While it captures most of the language features, some specialized constructs and edge cases may not be fully represented. For the definitive reference, always consult the Quereus parser implementation.
+This grammar defines the syntax of SQL statements supported by Quereus. The order in which operators bind is in [sql-select.md § 4.2](sql-select.md#42-operators). While it captures most of the language features, some specialized constructs and edge cases may not be fully represented. For the definitive reference, always consult the Quereus parser implementation.

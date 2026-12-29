@@ -973,7 +973,7 @@ supported** — only the postfix predicates above are recognized.
 - `in`: Tests if a value is in a set
 - `not in`: Tests if a value is not in a set
 - `like`: Pattern matching with wildcards
-- `glob`: Pattern matching with Unix wildcards
+- `glob` is not an operator: use the function `glob(pattern, X)` ([sql-functions.md](sql-functions.md))
 - `between`: Tests if a value is within a range
 - `exists`: Tests if a subquery returns any rows
 - `case`: Conditional expression
@@ -986,7 +986,7 @@ supported** — only the postfix predicates above are recognized.
 4. `||`
 5. `*`, `/`, `%`
 6. `+`, `-`
-7. `<`, `<=`, `>`, `>=`, `like`, `in`, `between`
+7. `<`, `<=`, `>`, `>=`, `like`, `in`, `between` and the `not` forms of these three
 8. `=`, `==`, `!=`, `<>`
 9. `is null`, `is true`, `is false` and their `is not` forms
 10. prefix `not`
