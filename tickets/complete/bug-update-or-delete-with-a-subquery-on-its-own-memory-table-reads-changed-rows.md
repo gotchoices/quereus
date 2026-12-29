@@ -45,14 +45,32 @@ The executor's read-ahead for modules without `scanSnapshotIsolation` behaves as
 
 With the read-ahead switched off, the `01.6` and `01.8` files, the materialized-view test and the `separateReadPhase` test fail. With only the hold-back of errors switched off, the FAIL test fails.
 
-# For the reviewer
+# Known limits
 
-- The restricted-delete test guards where the buffer sits. It was not checked by moving the buffer above the constraint checks to watch it fail.
-- An aggregate materialized view did not show the fault with the read-ahead off, so the test uses a filter view, and its range condition is there to avoid a plan that reads the view once into a hash table. A planner change could make the test pass without the read-ahead.
-- The rule is broad on purpose: `delete from a where id in (select … from b)` now buffers its matching rows on memory tables even when `b` is unrelated. Memory use was not measured.
-- Held-back errors apply in every savepoint mode here, so a statement that fails on reading row N first writes the rows before it and then rolls them back, as it did when streaming.
-- Still not covered, and named in `docs/runtime-dml.md`: `insert … select` with a correlated subquery on the target, subqueries on the target in `on conflict do update`, subqueries in `returning`, and functions that run statements of their own.
+- `delete from a where id in (select … from b)` buffers its matching rows on memory tables even when `b` is unrelated. Memory use was not measured.
+- A statement that fails on reading row N first writes the rows before it and then rolls them back, as it did when streaming.
+- The materialized-view test depends on the planner keeping a per-row subquery. A planner change could make it pass without the read-ahead.
+- Not covered, and named in `docs/runtime-dml.md`: `insert … select` and `on conflict do update` with a subquery on the target (now `bug-insert-select-and-upsert-subqueries-read-rows-the-statement-wrote`), subqueries in `returning`, and functions that run statements of their own.
 
-# Validation
+## Review findings
 
-All passed: every `packages/quereus` spec in memory mode, `logic.spec.ts` in store mode, `logic.spec.ts` plus `test/runtime` in the four strict modes, every other package's tests, `test:scripts`, the `packages/quereus` lint with its test type check, `tsc -b tsconfig.build.json`, `docs:check` and `bench:gate`. Not run: the bundled app builds (`build:ui`, `build:vscode`, `build:web`), and the rest of the `packages/quereus` specs in store and strict modes.
+**Checked**
+
+- The implement diff, both emitters, the executor's row loop and the constraint check. The plan walk sees assignment values, seek keys and access-node table references through `getChildren`. The mutation-context values it does not see are evaluated by other nodes, not by the update or delete emitter.
+- By running statements on memory tables: the swap directly, through a view (reading the table and reading the view), through a common table expression, through a two-table join view, with a changed primary key, with a mutation context, with a window function in the subquery, with `returning`, and a self-referencing cascade delete. All were right.
+- Cancellation: the scan checks the signal while reading ahead and the executor checks it before each write, so a held-back abort writes nothing further.
+- The position of the buffer, which the handoff had left unverified: with it moved above the constraint checks, the restricted-delete test fails, as intended.
+- The docs touched (`runtime-dml.md`, `sql-dml.md`) and the `scanSnapshotIsolation` comments match the code.
+
+**Found and fixed here**
+
+- The new materialized-view test failed in the full suite and passed alone: it searched the detailed plan dump, which had become too long to build. It now looks for the view's table reference in the plan. No other test was cut or added.
+
+**Filed**
+
+- `bug-insert-select-and-upsert-subqueries-read-rows-the-statement-wrote`: the two insert cases were documented but had no ticket. Both were reproduced.
+- `bug-the-detailed-plan-dump-grows-until-it-fails`: the cause of the test failure. It predates this ticket.
+
+**Tripwires:** none added. The buffering cost is already stated in `docs/runtime-dml.md`.
+
+**Validation:** after the fix, the full `packages/quereus` suite in memory mode (11,591 passing, 23 pending), its lint with the test type check, and `docs:check` pass. Store mode, strict modes and other packages were not rerun, since the review changed one test only.

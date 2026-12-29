@@ -1,7 +1,6 @@
 import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
 import type { Row, SqlValue } from '../../src/common/types.js';
-import { serializePlanTree } from '../../src/planner/debug.js';
 import { JoinNode } from '../../src/planner/nodes/join-node.js';
 import type { PlanNode } from '../../src/planner/nodes/plan-node.js';
 import { TableReferenceNode } from '../../src/planner/nodes/reference.js';
@@ -43,7 +42,11 @@ describe('UPDATE/DELETE read phase', () => {
 		// The range condition keeps the plan from reading the view once into a hash table.
 		const sql = `update t set pos = -id where exists (
 			select 1 from (select id from t where pos > 0) p where p.id + 1 <= t.id and p.id + 1 >= t.id)`;
-		expect(serializePlanTree(db.getPlan(sql)), 'the subquery is answered from the view').to.contain('"name": "positive"');
+		const tablesRead: string[] = [];
+		db.getPlan(sql).visit(node => {
+			if (node instanceof TableReferenceNode) tablesRead.push(node.tableSchema.name);
+		});
+		expect(tablesRead, 'the subquery is answered from the view').to.include('positive');
 
 		await db.exec(sql);
 
