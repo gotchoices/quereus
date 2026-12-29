@@ -11,7 +11,7 @@ IndexedDB storage plugin for Quereus. Provides persistent storage for browser en
 - **Browser-native**: Uses IndexedDB for reliable persistent storage
 - **Transaction isolation**: Read-committed + read-your-own-writes by default (no write-write conflict detection; not snapshot isolation)
 - **Read cache**: In-memory LRU cache reduces redundant IDB transactions (enabled by default)
-- **Cross-tab sync**: BroadcastChannel-based synchronization across browser tabs, with automatic cache invalidation
+- **Several tabs on one database**: a transaction builds on what other tabs have saved, and a tab that only reads sees their changes shortly after — [details and limits](#several-tabs-on-one-database)
 - **Async iteration**: Range queries paged 256 entries at a time — a forward page costs one
   `getAllKeys` + `getAll` pair, reverse steps a cursor (see [store docs](../../docs/store.md#key-interfaces))
 
@@ -114,23 +114,44 @@ await provider.closeAll(); // with a store module, call its closeAll() instead
 
 ### CrossTabSync
 
-Synchronize changes across browser tabs:
+Lets the application react to data changes made in another tab, to refresh a view for instance. It is optional and nothing creates it for you. Reading and writing correctly across tabs does not depend on it (see [below](#several-tabs-on-one-database)).
 
 ```typescript
-import { CrossTabSync } from '@quereus/plugin-indexeddb';
+import { CrossTabSync, createIndexedDBProvider } from '@quereus/plugin-indexeddb';
+import { StoreEventEmitter, StoreModule } from '@quereus/store';
 
-const sync = new CrossTabSync('myapp');
+const events = new StoreEventEmitter();
+const provider = createIndexedDBProvider({ databaseName: 'myapp' });
+db.registerModule('store', new StoreModule(provider, events));
 
-sync.onDataChange((event) => {
-  console.log('Tab change:', event.storeName, event.type, event.key);
-  refreshUI();
+// Every tab does this, with the same database name.
+const sync = new CrossTabSync('myapp', events, provider);
+sync.start(); // from now on, local changes are sent and other tabs' changes are emitted
+
+events.onDataChange((event) => {
+  // Fires for local changes too; those of another tab carry `remote: true`.
+  refreshUI(event.tableName);
 });
 
-// Broadcast a change to other tabs
-sync.notifyDataChange('main.users', 'put', key);
-
-sync.close();
+sync.stop();
 ```
+
+Pass `provider` if a listener queries the database: the changed table's read cache is then dropped before the event is emitted.
+
+## Several tabs on one database
+
+Tabs of one origin share the database, but each has its own read caches. The provider keeps them right without any setup:
+
+- **Every transaction starts with empty caches**, explicit or implicit. A transaction that begins after another tab has committed therefore reads what that tab stored, and an `update` does not write old values back. Within the transaction the caches work as usual. The price is that each transaction reads its first copy of a row from IndexedDB; that cost has not been measured.
+- **Every committed write tells the other tabs which stores it changed**, over a `BroadcastChannel`, and they drop what they had cached of them. A tab that only reads, outside a transaction, sees the change once the message arrives.
+
+Where `BroadcastChannel` does not exist, nothing is cached.
+
+What this does not cover:
+
+- **Transactions that overlap in time.** If two tabs both have a transaction open on the same row, the later commit wins without an error, and index entries of the earlier one can be left behind. Keep such work in one tab, or guard it with a [Web Lock](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API).
+- **A schema change made in another tab.** The other tabs keep the schema they loaded until they are reloaded.
+- **A tab still running a version from before this.** It neither sends nor hears these messages, and can still write old values back.
 
 ## Configuration
 
@@ -148,7 +169,7 @@ sync.close();
 |--------|------|---------|-------------|
 | `maxEntries` | number | `1000` | Maximum cached entries per store |
 | `maxBytes` | number | — | Maximum cached bytes per store (unlimited if omitted) |
-| `enabled` | boolean | `true` | Set `false` to disable caching entirely |
+| `enabled` | boolean | `true` | Set `false` to disable caching entirely. Without `BroadcastChannel` nothing is cached whatever this says |
 
 ### IndexedDBProvider Options
 
@@ -174,9 +195,9 @@ what it returns. See [`@quereus/store`'s README](../quereus-store/README.md) § 
 profile for the two knobs and their unit.
 
 One caveat worth knowing: this provider wraps every store in a read cache by default, and the
-benchmark measured raw IndexedDB. A warm cache makes point reads much cheaper than the
-declared 3×, but a cost profile is a static declaration and cannot express a hit rate, so the
-cold-path number is what the planner sees.
+benchmark measured raw IndexedDB. The cache is cold at the start of each transaction; once warm
+it makes point reads much cheaper than the declared 3×, but a cost profile is a static
+declaration and cannot express a hit rate, so the cold-path number is what the planner sees.
 
 ## Benchmark
 

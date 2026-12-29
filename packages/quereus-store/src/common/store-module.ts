@@ -38,6 +38,7 @@ import type {
 	BestAccessPlanRequest,
 	BestAccessPlanResult,
 	Database,
+	DatabaseInternal,
 	LensDeploymentSnapshot,
 	MappingAdvertisement,
 	ModuleCapabilities,
@@ -55,6 +56,7 @@ import {
 	generateTableDDL,
 } from '@quereus/quereus';
 import { StoreBackingHost } from './backing-host.js';
+import { ReadCacheConnection } from './read-cache-connection.js';
 import { StoreTable } from './store-table.js';
 import type { StoreTableModule } from './store-table-base.js';
 import {
@@ -166,6 +168,9 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	 */
 	readonly readCommittedSnapshot = false as const;
 
+	/** Set once registered, if the provider caches reads ({@link dropReadCachesPerTransaction}). */
+	private readCacheConnection?: ReadCacheConnection;
+
 	/**
 	 * Returns capability flags for this module.
 	 *
@@ -273,8 +278,12 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	 * coordinator: external writes target committed storage, and the before-image
 	 * read (`readEffectiveRowByKey`) merges any already-attached coordinator's
 	 * pending state on its own (none when the table is freshly reconnected).
+	 *
+	 * An external write runs outside any transaction, so nothing has dropped the provider's
+	 * read caches for it; this does, or the before-image could be older than what is stored.
 	 */
 	getTableForExternalWrite(db: Database, schemaName: string, tableName: string): StoreTable | undefined {
+		this.provider.invalidateAllCaches?.();
 		return this.resolveOwnedTable(db, schemaName, tableName);
 	}
 
@@ -300,9 +309,31 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	 * Idempotent with the lazy call sites; a second `Database` logs
 	 * `ensureSchemaSubscription`'s "different Database" warning here rather than at first
 	 * table use (a warning, not a throw — one module instance still serves one Database).
+	 *
+	 * Also the one place early enough to have every transaction start with cold read caches,
+	 * see {@link dropReadCachesPerTransaction}.
 	 */
 	onRegister(db: Database, _moduleName: string): void {
 		this.ensureSchemaSubscription(db);
+		this.dropReadCachesPerTransaction(db);
+	}
+
+	/**
+	 * Register the {@link ReadCacheConnection} that empties the provider's read caches when a
+	 * transaction begins. Nothing to do for a provider that caches nothing.
+	 *
+	 * One connection per module, so registering the module under a second name puts the same
+	 * connection id in the registry again rather than a second drop per transaction.
+	 */
+	private dropReadCachesPerTransaction(db: Database): void {
+		const provider = this.provider;
+		if (!provider.invalidateAllCaches) return;
+		this.readCacheConnection ??= new ReadCacheConnection(() => provider.invalidateAllCaches?.());
+		// The connection is in the registry before this call returns. What is left to await is its
+		// joining a transaction that is already open, and this hook is synchronous.
+		(db as DatabaseInternal).registerConnection(this.readCacheConnection).catch((e: unknown) => {
+			console.warn(`[StoreModule] Read caches will not be dropped per transaction: ${e instanceof Error ? e.message : String(e)}`);
+		});
 	}
 
 	/**

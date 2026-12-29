@@ -24,6 +24,7 @@ import {
 import { COST_PRESETS, QuereusError, StatusCode } from '@quereus/quereus';
 import { IndexedDBStore, MultiStoreWriteBatch } from './store.js';
 import { IndexedDBManager } from './manager.js';
+import { StoreChangeChannel } from './store-change-channel.js';
 
 /**
  * Options for creating an IndexedDB provider.
@@ -38,7 +39,9 @@ export interface IndexedDBProviderOptions {
 
 	/**
 	 * Read cache configuration.
-	 * Wraps each data/index store with an in-memory LRU cache.
+	 * Wraps each data/index store with an in-memory LRU cache. Ignored where
+	 * `BroadcastChannel` is missing: without it a cache cannot learn of another tab's
+	 * writes, so nothing is cached.
 	 */
 	cache?: CacheOptions;
 }
@@ -48,6 +51,13 @@ export interface IndexedDBProviderOptions {
  *
  * Uses a unified single-database architecture where all tables share one
  * IndexedDB database with multiple object stores (one per table).
+ *
+ * READ CACHES. Every data and index store is read through a cache, and other tabs write the
+ * same database. Two things keep the caches right: every transaction starts with all of them
+ * empty ({@link invalidateAllCaches}), and each write to a data or index store is reported to
+ * the other tabs, which drop what they hold of that store ({@link StoreChangeChannel}). So a
+ * new way of writing or replacing such a store has to report it. The catalog and stats stores
+ * are never cached and need not.
  */
 export class IndexedDBProvider implements KVStoreProvider {
 	/**
@@ -141,11 +151,13 @@ export class IndexedDBProvider implements KVStoreProvider {
 	private statsStore: IndexedDBStore | null = null;
 	private manager: IndexedDBManager;
 	private cacheOptions: CacheOptions | undefined;
+	private readonly changes: StoreChangeChannel;
 
 	constructor(options: IndexedDBProviderOptions = {}) {
 		this.databaseName = options.databaseName ?? 'quereus';
 		this.manager = IndexedDBManager.getInstance(this.databaseName);
 		this.cacheOptions = options.cache;
+		this.changes = new StoreChangeChannel(this.databaseName, (storeNames) => this.invalidateStores(storeNames));
 	}
 
 	// NOTE: the physical store name is used verbatim as an IndexedDB object-store name.
@@ -216,12 +228,13 @@ export class IndexedDBProvider implements KVStoreProvider {
 
 		// Close the shared database manager
 		await this.manager.close();
+		this.changes.close();
 	}
 
 	async deleteIndexStore(schemaName: string, tableName: string, indexName: string): Promise<void> {
 		const storeName = buildIndexStoreName(schemaName, tableName, indexName);
 		await this.closeStoreByName(storeName);
-		await this.manager.deleteObjectStore(storeName);
+		await this.deleteObjectStore(storeName);
 		// Drop the stale mapping so a sibling table that later reuses this physical
 		// name (allowed once the index is gone) is not mistaken for this table's index.
 		this.indexStoresByTable.get(buildDataStoreName(schemaName, tableName))?.delete(storeName);
@@ -265,6 +278,7 @@ export class IndexedDBProvider implements KVStoreProvider {
 		}
 
 		await this.manager.renameObjectStores(renameList);
+		this.changes.publish(renameList.flatMap(({ from, to }) => [from, to]));
 
 		// The old table's index mapping is now stale (its stores were relocated and
 		// their handles evicted). Drop it; the renamed table re-registers its index
@@ -278,7 +292,7 @@ export class IndexedDBProvider implements KVStoreProvider {
 		// Close and delete data store
 		await this.closeStoreByName(dataStoreName);
 		if (this.manager.hasObjectStore(dataStoreName)) {
-			await this.manager.deleteObjectStore(dataStoreName);
+			await this.deleteObjectStore(dataStoreName);
 		}
 
 		// Stats are in the unified __stats__ store, so no need to delete a separate store
@@ -292,7 +306,7 @@ export class IndexedDBProvider implements KVStoreProvider {
 			const storeName = buildIndexStoreName(schemaName, tableName, indexName);
 			if (!this.manager.hasObjectStore(storeName)) continue;
 			await this.closeStoreByName(storeName);
-			await this.manager.deleteObjectStore(storeName);
+			await this.deleteObjectStore(storeName);
 		}
 
 		// The table is gone; forget its index mapping so a future table reusing this
@@ -319,7 +333,10 @@ export class IndexedDBProvider implements KVStoreProvider {
 		return new IndexedDBAtomicBatch(
 			this.manager,
 			(store) => this.resolveStoreName(store),
-			(storeName) => this.invalidateStore(storeName),
+			(storeNames) => {
+				this.invalidateStores(storeNames);
+				this.changes.publish(storeNames);
+			},
 		);
 	}
 
@@ -343,35 +360,35 @@ export class IndexedDBProvider implements KVStoreProvider {
 
 	/**
 	 * Invalidate the read cache for a specific table's data and index stores.
-	 * Called by cross-tab sync when remote data changes are detected.
+	 * Called by `CrossTabSync` ahead of passing on another tab's data change.
 	 */
 	invalidateCache(schemaName: string, tableName: string): void {
 		const dataStoreName = buildDataStoreName(schemaName, tableName);
-		this.invalidateStore(dataStoreName);
+		this.invalidateStores([dataStoreName]);
 
 		// Clear only this table's own index stores. We never prefix-scan
 		// `{data}_idx_`: that prefix also matches a sibling table literally named
 		// `{table}_idx_<x>` (data store `{schema}.{table}_idx_<x>`), and clearing it
 		// would needlessly drop an unrelated table's read cache.
 		const indexStores = this.indexStoresByTable.get(dataStoreName);
-		if (indexStores) {
-			for (const indexStoreName of indexStores) {
-				this.invalidateStore(indexStoreName);
+		if (indexStores) this.invalidateStores(indexStores);
+	}
+
+	/** Invalidate the read caches of those of the named stores that are currently cached. */
+	private invalidateStores(storeNames: Iterable<string>): void {
+		for (const storeName of storeNames) {
+			const store = this.stores.get(storeName);
+			if (store instanceof CachedKVStore) {
+				store.invalidateAll();
 			}
 		}
 	}
 
-	/** Invalidate a single store's read cache, if that store is currently cached. */
-	private invalidateStore(storeName: string): void {
-		const store = this.stores.get(storeName);
-		if (store instanceof CachedKVStore) {
-			store.invalidateAll();
-		}
-	}
-
 	/**
-	 * Invalidate all read caches. Called on remote data change events
-	 * when the affected store is unknown.
+	 * Invalidate all read caches. The store module calls this as every transaction begins, so
+	 * that a row the transaction reads and writes back is the one stored, whatever another tab
+	 * has written since it was last read here. A {@link StoreChangeChannel} message is too late
+	 * to rely on for that. Also called when the store a remote change affects is unknown.
 	 */
 	invalidateAllCaches(): void {
 		for (const store of this.stores.values()) {
@@ -395,19 +412,37 @@ export class IndexedDBProvider implements KVStoreProvider {
 		let store = this.stores.get(storeName);
 
 		if (!store) {
-			const raw = await IndexedDBStore.openForTable(this.databaseName, storeName);
+			const raw = await IndexedDBStore.openForTable(
+				this.databaseName,
+				storeName,
+				(written) => this.changes.publish([written]),
+			);
 
 			if (!raw) {
 				throw new Error(`IndexedDBStore.openForTable returned null/undefined for ${storeName}`);
 			}
 
-			store = this.cacheOptions?.enabled === false
-				? raw
-				: new CachedKVStore(raw, this.cacheOptions);
-			this.stores.set(storeName, store);
+			// Someone else may have opened it meanwhile. Two handles would be two caches, and an
+			// invalidation reaches only the one in the map.
+			store = this.stores.get(storeName);
+			if (!store) {
+				store = this.cachesReads() ? new CachedKVStore(raw, this.cacheOptions) : raw;
+				this.stores.set(storeName, store);
+			}
 		}
 
 		return store;
+	}
+
+	/** Whether to cache: unless told not to, and only while other tabs' writes are heard. */
+	private cachesReads(): boolean {
+		return this.cacheOptions?.enabled !== false && this.changes.isOpen;
+	}
+
+	/** Delete an object store and tell the other tabs that its rows are gone. */
+	private async deleteObjectStore(storeName: string): Promise<void> {
+		await this.manager.deleteObjectStore(storeName);
+		this.changes.publish([storeName]);
 	}
 
 	private async closeStoreByName(storeName: string): Promise<void> {
@@ -426,8 +461,8 @@ export class IndexedDBProvider implements KVStoreProvider {
  * = native IDB multi-store atomicity), translating each {@link KVStore} handle to
  * its object store name via the provider's `resolveStoreName`. After a successful
  * `write()` the atomic write has bypassed every `CachedKVStore` wrapper, so each
- * touched store's read cache would be stale; the batch invalidates them via the
- * provider's `invalidateStore` to preserve read-your-own-writes across the cache.
+ * touched store's read cache would be stale; `onWritten` has the provider invalidate
+ * them, to preserve read-your-own-writes across the cache, and tell the other tabs.
  */
 class IndexedDBAtomicBatch implements AtomicBatch {
 	private readonly batch: MultiStoreWriteBatch;
@@ -435,7 +470,7 @@ class IndexedDBAtomicBatch implements AtomicBatch {
 	constructor(
 		manager: IndexedDBManager,
 		private readonly resolveStoreName: (store: KVStore) => string,
-		private readonly invalidateStore: (storeName: string) => void,
+		private readonly onWritten: (storeNames: readonly string[]) => void,
 	) {
 		this.batch = new MultiStoreWriteBatch(manager);
 	}
@@ -450,12 +485,10 @@ class IndexedDBAtomicBatch implements AtomicBatch {
 
 	async write(): Promise<void> {
 		// Capture before write() — a successful write() clears the batch's ops and
-		// store names, so read the names up front for post-write cache invalidation.
+		// store names, so read the names up front.
 		const storeNames = this.batch.getStoreNames();
 		await this.batch.write();
-		for (const storeName of storeNames) {
-			this.invalidateStore(storeName);
-		}
+		this.onWritten(storeNames);
 	}
 
 	clear(): void {

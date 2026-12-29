@@ -24,7 +24,7 @@ This package provides the **abstract layer** that separates virtual table logic 
 ├── LevelDBStore                      ├── IndexedDBStore
 ├── LevelDBProvider                   ├── IndexedDBProvider
 └── Plugin registration               ├── IndexedDBManager
-                                      └── CrossTabSync
+                                      └── CrossTabSync (events for the application)
 ```
 
 This architecture enables:
@@ -316,6 +316,9 @@ class MyCustomProvider implements KVStoreProvider {
   async closeStore(schemaName: string, tableName: string) { /* ... */ }
   async closeIndexStore(schemaName: string, tableName: string, indexName: string) { /* ... */ }
   async closeAll() { /* ... */ }
+  // Only if the provider caches reads AND something else can write the same storage, as
+  // another browser tab can. Called as every transaction begins.
+  // invalidateAllCaches() { /* ... */ }
 }
 
 // Use it with StoreModule
@@ -635,7 +638,8 @@ no interface change. The
 [`@quereus/plugin-indexeddb`](../quereus-plugin-indexeddb) provider implements it
 over its single IndexedDB database (multiple object stores, one
 `db.transaction(...,'readwrite')`), invalidating each touched store's read cache
-after a successful write so read-your-own-writes survives the cache.
+after a successful write so read-your-own-writes survives the cache, and telling
+other tabs to do the same.
 
 ## Materialized-View Backing Host
 
@@ -768,7 +772,7 @@ console.log(hasIsolation(isolatedModule)); // true
 
 | Export | Description |
 |--------|-------------|
-| `CachedKVStore` | Read-through LRU cache wrapper for any `KVStore` |
+| `CachedKVStore` | Read-through LRU cache wrapper for any `KVStore`. Right only while it sees every write; if something else can write the same storage, implement `KVStoreProvider.invalidateAllCaches` |
 | `CacheOptions` | Configuration for cache (maxEntries, maxBytes, enabled) |
 
 ### Encoding Utilities

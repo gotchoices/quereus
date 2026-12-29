@@ -50,6 +50,9 @@ interface LRUNode {
  * - put()/delete(): write-through to underlying, update cache
  * - iterate()/approximateCount(): always delegate to underlying
  * - batch(): delegates write to underlying, invalidates affected keys on write()
+ *
+ * It is right only while it sees every write to the underlying store. Where someone else can
+ * write there too, whoever owns the cache has to call {@link invalidateAll} when they may have.
  */
 export class CachedKVStore implements KVStore {
 	private readonly store: KVStore;
@@ -62,6 +65,12 @@ export class CachedKVStore implements KVStore {
 	private tail: LRUNode | null = null;
 	private map = new Map<string, LRUNode>();
 	private totalBytes = 0;
+	/**
+	 * Rises with every invalidation. An operation notes it before awaiting the underlying store:
+	 * if it has risen by the time the answer arrives, that answer may predate the write the
+	 * invalidation was for, and is not kept.
+	 */
+	private invalidations = 0;
 
 	constructor(store: KVStore, options?: CacheOptions) {
 		this.store = store;
@@ -87,8 +96,9 @@ export class CachedKVStore implements KVStore {
 
 		// Cache miss — read from underlying. The underlying hands back a fresh buffer per
 		// read, so the caller gets that one and the cache keeps its own copy.
+		const asOf = this.invalidations;
 		const value = await this.store.get(key);
-		this.addEntry(hex, copyValue(value), key.length + (value?.length ?? 0));
+		this.keepRead(asOf, key, value);
 		return value;
 	}
 
@@ -120,12 +130,11 @@ export class CachedKVStore implements KVStore {
 		}
 
 		if (missKeys.length > 0) {
+			const asOf = this.invalidations;
 			const values = await this.store.getMany(missKeys);
 			for (let j = 0; j < missPositions.length; j++) {
-				const key = missKeys[j];
-				const value = values[j];
-				this.addEntry(bytesToHex(key), copyValue(value), key.length + (value?.length ?? 0));
-				out[missPositions[j]] = value;
+				this.keepRead(asOf, missKeys[j], values[j]);
+				out[missPositions[j]] = values[j];
 			}
 		}
 		return out;
@@ -142,46 +151,24 @@ export class CachedKVStore implements KVStore {
 		}
 
 		// Cache miss — delegate to underlying, then cache the result
+		const asOf = this.invalidations;
 		const value = await this.store.get(key);
-		this.addEntry(hex, copyValue(value), key.length + (value?.length ?? 0));
+		this.keepRead(asOf, key, value);
 		return value !== undefined;
 	}
 
 	async put(key: Uint8Array, value: Uint8Array, options?: WriteOptions): Promise<void> {
 		// Forward `options` so the durability hint reaches the real store even when a
 		// cached store happens to be marker-bearing.
+		const asOf = this.invalidations;
 		await this.store.put(key, value, options);
-		if (!this.enabled) return;
-
-		const hex = bytesToHex(key);
-		const existing = this.map.get(hex);
-		if (existing) {
-			this.totalBytes -= existing.size;
-			existing.value = new Uint8Array(value); // cache owns its buffer — see copyValue
-			existing.size = key.length + value.length;
-			this.totalBytes += existing.size;
-			this.moveToHead(existing);
-		} else {
-			this.addEntry(hex, new Uint8Array(value), key.length + value.length);
-		}
+		if (this.enabled) this.keepWrite(asOf, key, value);
 	}
 
 	async delete(key: Uint8Array, options?: WriteOptions): Promise<void> {
+		const asOf = this.invalidations;
 		await this.store.delete(key, options);
-		if (!this.enabled) return;
-
-		// Insert negative cache entry (known absent)
-		const hex = bytesToHex(key);
-		const existing = this.map.get(hex);
-		if (existing) {
-			this.totalBytes -= existing.size;
-			existing.value = undefined;
-			existing.size = key.length;
-			this.totalBytes += existing.size;
-			this.moveToHead(existing);
-		} else {
-			this.addEntry(hex, undefined, key.length);
-		}
+		if (this.enabled) this.keepWrite(asOf, key, undefined); // known absent
 	}
 
 	iterate(options?: IterateOptions): AsyncIterable<KVEntry> {
@@ -209,16 +196,36 @@ export class CachedKVStore implements KVStore {
 
 	/** Invalidate a single key from the cache. */
 	invalidate(key: Uint8Array): void {
-		const hex = bytesToHex(key);
-		this.removeEntry(hex);
+		this.invalidations++;
+		this.removeEntry(bytesToHex(key));
 	}
 
 	/** Invalidate all entries from the cache. */
 	invalidateAll(): void {
+		this.invalidations++;
 		this.map.clear();
 		this.head = null;
 		this.tail = null;
 		this.totalBytes = 0;
+	}
+
+	/** Cache what a read of the underlying store answered, unless an invalidation came between. */
+	private keepRead(asOf: number, key: Uint8Array, value: Uint8Array | undefined): void {
+		if (asOf !== this.invalidations) return;
+		this.addEntry(bytesToHex(key), copyValue(value), key.length + (value?.length ?? 0));
+	}
+
+	/**
+	 * Cache a write the underlying store has taken; `undefined` is a delete. After an
+	 * invalidation in between, someone else's write may have followed this one, so the key is
+	 * left to be read again.
+	 */
+	private keepWrite(asOf: number, key: Uint8Array, value: Uint8Array | undefined): void {
+		if (asOf !== this.invalidations) {
+			this.invalidate(key);
+			return;
+		}
+		this.addEntry(bytesToHex(key), copyValue(value), key.length + (value?.length ?? 0));
 	}
 
 	// --- LRU internals ---

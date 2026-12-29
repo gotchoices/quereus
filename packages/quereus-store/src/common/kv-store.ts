@@ -500,4 +500,19 @@ export interface KVStoreProvider {
 	 * window where a per-store loop could leave them divergent.
 	 */
 	beginAtomicBatch?(): AtomicBatch | undefined;
+
+	/**
+	 * Drop every row this provider holds in memory, so the next read of each key goes to
+	 * storage. Synchronous, and cheap enough to run once per transaction.
+	 *
+	 * A provider implements this iff it caches reads AND something outside it can write the
+	 * same storage — another browser tab on one IndexedDB database. `StoreModule` calls it at
+	 * the start of every transaction (`ReadCacheConnection`) and ahead of an external
+	 * write: a row read there is built upon and written back, so a remembered copy would undo
+	 * whatever the other writer stored since.
+	 *
+	 * A read already under way when this is called must not put its answer back into the cache
+	 * (`CachedKVStore` sees to that).
+	 */
+	invalidateAllCaches?(): void;
 }

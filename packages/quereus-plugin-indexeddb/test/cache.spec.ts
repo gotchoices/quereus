@@ -2,11 +2,15 @@
  * Tests for CachedKVStore read-through cache.
  *
  * Uses InMemoryKVStore as the underlying store to test cache behavior
- * in isolation without IndexedDB dependencies.
+ * in isolation without IndexedDB dependencies. The one exception is the last case,
+ * on how many caches the provider makes of one store.
  */
 
 import { expect } from 'chai';
+import 'fake-indexeddb/auto';
 import { InMemoryKVStore, CachedKVStore, type KVStore } from '@quereus/store';
+import { IndexedDBManager } from '../src/manager.js';
+import { createIndexedDBProvider } from '../src/provider.js';
 
 /** Helper to create a spy-wrapped InMemoryKVStore that counts underlying calls. */
 function createSpyStore(): { store: KVStore; calls: Record<string, number> } {
@@ -459,6 +463,43 @@ describe('CachedKVStore', () => {
 			const r4 = await cached.get(KEY_A);
 			expect(r4).to.deep.equal(VAL_1);
 			expect(calls.get).to.equal(1);
+		});
+
+		// Someone else writes and the cache is told, all while an operation on the same key is
+		// under way: what that operation saw or wrote is out of date before it can be kept.
+		const overtaken: Record<string, (cached: CachedKVStore) => Promise<unknown>> = {
+			get: cached => cached.get(KEY_A),
+			getMany: cached => cached.getMany([KEY_A]),
+			has: cached => cached.has(KEY_A),
+			put: cached => cached.put(KEY_A, VAL_1),
+			delete: cached => cached.delete(KEY_A),
+		};
+		for (const [name, operation] of Object.entries(overtaken)) {
+			it(`should not keep the outcome of a ${name}() that an invalidation overtook`, async () => {
+				const { store } = createSpyStore();
+				await store.put(KEY_A, VAL_1);
+				const cached = new CachedKVStore(store);
+
+				const underWay = operation(cached);
+				const overtaking = store.put(KEY_A, VAL_2);
+				cached.invalidateAll();
+				await Promise.all([underWay, overtaking]);
+
+				expect(await cached.get(KEY_A)).to.deep.equal(VAL_2);
+			});
+		}
+
+		it('should hand out one handle for two simultaneous first uses of a store', async () => {
+			const databaseName = 'test-cache-one-handle-db';
+			const provider = createIndexedDBProvider({ databaseName });
+			try {
+				const [first, second] = await Promise.all([provider.getStore('main', 't'), provider.getStore('main', 't')]);
+				expect(first).to.be.instanceOf(CachedKVStore);
+				expect(second).to.equal(first);
+			} finally {
+				await provider.closeAll();
+				await IndexedDBManager.deleteDatabase(databaseName);
+			}
 		});
 	});
 });

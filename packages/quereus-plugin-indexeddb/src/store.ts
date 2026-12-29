@@ -189,6 +189,9 @@ export interface IndexedDBStoreOptions extends KVStoreOptions {
   storeName?: string;
 }
 
+/** Called with an object store's name each time a write to it has committed. */
+export type StoreWriteListener = (storeName: string) => void;
+
 /**
  * KVStore implementation that uses an object store within a unified IndexedDB database.
  * All tables share this database with separate object stores.
@@ -197,10 +200,12 @@ export class IndexedDBStore implements KVStore {
   private manager: IndexedDBManager;
   private storeName: string;
   private closed = false;
+  private readonly onWritten?: StoreWriteListener;
 
-  private constructor(manager: IndexedDBManager, storeName: string) {
+  private constructor(manager: IndexedDBManager, storeName: string, onWritten?: StoreWriteListener) {
     this.manager = manager;
     this.storeName = storeName;
+    this.onWritten = onWritten;
   }
 
   /**
@@ -220,14 +225,18 @@ export class IndexedDBStore implements KVStore {
 
   /**
    * Create a store for a specific table within the unified database.
+   *
+   * `onWritten` hears of every write made through this handle: `put`, `delete` and `batch()`.
+   * It does not hear of a {@link MultiStoreWriteBatch}, which goes past the handles.
    */
   static async openForTable(
     dbName: string,
-    tableKey: string
+    tableKey: string,
+    onWritten?: StoreWriteListener
   ): Promise<IndexedDBStore> {
     const manager = IndexedDBManager.getInstance(dbName);
     await manager.ensureObjectStore(tableKey);
-    return new IndexedDBStore(manager, tableKey);
+    return new IndexedDBStore(manager, tableKey, onWritten);
   }
 
   /**
@@ -310,25 +319,27 @@ export class IndexedDBStore implements KVStore {
   async put(key: Uint8Array, value: Uint8Array, options?: WriteOptions): Promise<void> {
     this.checkOpen();
     const db = await this.manager.ensureOpen();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = this.openWriteTx(db, options?.sync ?? false);
       const store = tx.objectStore(this.storeName);
       store.put(value, toKey(key));
       tx.onerror = () => reject(tx.error);
       tx.oncomplete = () => resolve();
     });
+    this.onWritten?.(this.storeName);
   }
 
   async delete(key: Uint8Array, options?: WriteOptions): Promise<void> {
     this.checkOpen();
     const db = await this.manager.ensureOpen();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = this.openWriteTx(db, options?.sync ?? false);
       const store = tx.objectStore(this.storeName);
       store.delete(toKey(key));
       tx.onerror = () => reject(tx.error);
       tx.oncomplete = () => resolve();
     });
+    this.onWritten?.(this.storeName);
   }
 
   /**
@@ -461,7 +472,7 @@ export class IndexedDBStore implements KVStore {
 
   batch(): WriteBatch {
     this.checkOpen();
-    return new IndexedDBWriteBatch(this.manager, this.storeName);
+    return new IndexedDBWriteBatch(this.manager, this.storeName, this.onWritten);
   }
 
   async approximateCount(options?: IterateOptions): Promise<number> {
@@ -495,11 +506,13 @@ export class IndexedDBStore implements KVStore {
 class IndexedDBWriteBatch implements WriteBatch {
   private manager: IndexedDBManager;
   private storeName: string;
+  private readonly onWritten?: StoreWriteListener;
   private ops: Array<{ type: 'put' | 'del'; key: Uint8Array; value?: Uint8Array }> = [];
 
-  constructor(manager: IndexedDBManager, storeName: string) {
+  constructor(manager: IndexedDBManager, storeName: string, onWritten?: StoreWriteListener) {
     this.manager = manager;
     this.storeName = storeName;
+    this.onWritten = onWritten;
   }
 
   put(key: Uint8Array, value: Uint8Array): void {
@@ -513,7 +526,7 @@ class IndexedDBWriteBatch implements WriteBatch {
   async write(): Promise<void> {
     const db = await this.manager.ensureOpen();
 
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(this.storeName, 'readwrite');
       const store = tx.objectStore(this.storeName);
       for (const op of this.ops) {
@@ -531,6 +544,7 @@ class IndexedDBWriteBatch implements WriteBatch {
         resolve();
       };
     });
+    this.onWritten?.(this.storeName);
   }
 
   clear(): void {

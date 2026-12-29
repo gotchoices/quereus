@@ -115,22 +115,18 @@ unsubscribeData();
 
 ### Cross-Tab Notifications (IndexedDB)
 
-In browser environments, multiple tabs may share the same IndexedDB database. The `IndexedDBModule` uses `BroadcastChannel` to propagate `DataChangeEvent` across tabs:
+Browser tabs of one origin share an IndexedDB database. `IndexedDBProvider` keeps its read caches right across them with nothing to set up. Every transaction starts with empty caches, so it builds on what other tabs have committed. Every committed write also tells the other tabs which stores it changed, so a tab that only reads is fresh shortly after. Transactions that overlap in time are not covered, nor is a schema change made in another tab; see the [plugin README](../packages/quereus-plugin-indexeddb/README.md#several-tabs-on-one-database).
+
+An application that wants to *react* to another tab's changes creates a `CrossTabSync`, which emits them on the local emitter:
 
 ```typescript
-// Tab A makes a change
-await db.exec("INSERT INTO users VALUES (1, 'Alice')");
-// Event fires in Tab A via local emitter
-// Event also broadcasts to other tabs
+const sync = new CrossTabSync(databaseName, eventEmitter, provider);
+sync.start();
 
-// Tab B receives the event
 eventEmitter.onDataChange((event) => {
-  // Fires for both local AND remote changes
-  console.log(`${event.type} in ${event.tableName}`);
+  // Fires for local changes, and with `remote: true` for those of other tabs
 });
 ```
-
-Events received from other tabs have `event.remote = true` to distinguish them from local changes.
 
 ## Overview
 
@@ -1003,6 +999,7 @@ packages/quereus-store/                # Core (platform-agnostic)
       store-table-constraints.ts # StoreTableConstraints: secondary-index maintenance + UNIQUE enforcement
       store-table.ts    # Generic StoreTable (uses KVStore abstraction) — the write path
       store-connection.ts  # Generic transaction connection
+      read-cache-connection.ts   # Drops the provider's read caches as each transaction begins
       store-module-base.ts         # StoreModuleBase: module state, store handles, coordinator, name-collision guard
       store-module-catalog.ts      # StoreModuleCatalog: the catalog store (DDL entries, shutdown marker, stale-MV set)
       store-module-schema-sync.ts  # StoreModuleSchemaSync: rehydration + engine schema-change subscription
@@ -1030,7 +1027,8 @@ packages/quereus-plugin-indexeddb/     # Browser IndexedDB plugin
     store.ts            # IndexedDBStore (native IndexedDB wrapper)
     manager.ts          # IndexedDBManager (unified database management)
     provider.ts         # IndexedDBProvider (KVStoreProvider implementation)
-    broadcast.ts        # CrossTabSync for BroadcastChannel notifications
+    store-change-channel.ts  # Tells other tabs which stores a write changed (read caches)
+    broadcast.ts        # CrossTabSync: data-change events between tabs, for the application
     plugin.ts           # Plugin entry point for registerPlugin()
     index.ts            # Package exports
 ```

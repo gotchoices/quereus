@@ -1,7 +1,5 @@
 /**
- * Cross-tab synchronization using BroadcastChannel API.
- *
- * Propagates DataChangeEvent across browser tabs sharing the same origin.
+ * Passes DataChangeEvents between browser tabs sharing the same origin, over BroadcastChannel.
  */
 
 import type { DataChangeEvent, StoreEventEmitter } from '@quereus/store';
@@ -19,11 +17,16 @@ interface BroadcastMessage {
 }
 
 /**
- * Cross-tab synchronization for IndexedDB stores.
+ * Lets an application react to data changes made in another tab: broadcasts local data-change
+ * events, and emits those of other tabs on the local emitter, marked `remote: true`.
  *
- * Listens for local data changes and broadcasts them to other tabs.
- * Receives broadcasts from other tabs and emits them locally.
- * Invalidates read caches on remote data change events.
+ * Optional, and nothing creates one: an application that wants the events creates it and calls
+ * {@link start}. Reading and writing correctly across tabs does not depend on it; the provider
+ * sees to that itself (`StoreChangeChannel`).
+ *
+ * Pass `provider` if listeners query the database again. This channel and the provider's own
+ * are not ordered against each other, so an event can arrive first; with `provider` the changed
+ * table's read caches are dropped before the event is emitted.
  */
 export class CrossTabSync {
   private channel: BroadcastChannel | null = null;
