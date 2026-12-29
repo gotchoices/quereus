@@ -1456,6 +1456,7 @@ export class Parser {
 	 * Each method from `logicalXorOr()` down to `primary()` is one binding level. Grouping
 	 * parentheses leave no node, so `PRECEDENCE` in `emit/ast-stringify.ts` repeats these
 	 * levels to write them back; change both together, or saved definitions change meaning.
+	 * Its order of a sign and `||` differs from the one here on purpose; see its comment.
 	 */
 	private expression(): AST.Expression {
 		return this.logicalXorOr();
@@ -1759,9 +1760,20 @@ export class Parser {
 	 */
 	private factor(): AST.Expression {
 		return this.parseBinaryChain(
-			() => this.unary(),
+			() => this.concatenation(),
 			[TokenType.ASTERISK, TokenType.SLASH, TokenType.PERCENT],
 			(t) => t.lexeme,
+		);
+	}
+
+	/**
+	 * Parse concatenation expression (||)
+	 */
+	private concatenation(): AST.Expression {
+		return this.parseBinaryChain(
+			() => this.unary(),
+			[TokenType.PIPE_PIPE],
+			() => '||',
 		);
 	}
 
@@ -1776,18 +1788,7 @@ export class Parser {
 			const right = this.unary();
 			return { type: 'unary', operator: operatorToken.lexeme, expr: right, loc: _createLoc(operatorToken, this.previous()) };
 		}
-		return this.concatenation();
-	}
-
-	/**
-	 * Parse concatenation expression (||)
-	 */
-	private concatenation(): AST.Expression {
-		return this.parseBinaryChain(
-			() => this.collateExpression(),
-			[TokenType.PIPE_PIPE],
-			() => '||',
-		);
+		return this.collateExpression();
 	}
 
 	/**

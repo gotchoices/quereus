@@ -125,6 +125,16 @@ DROP TABLE expr_t;
 SELECT typeof(1 + 2), typeof(1.5 + 2), typeof('a' || 'b');
 → [{"typeof(1 + 2)":"integer","typeof(1.5 + 2)":"real","typeof('a' || 'b')":"text"}]
 
+-- A sign or ~ binds tighter than ||, so each result is text.
+select -5 || 'mm' as a, -5 || '0' as b, ~5 || '' as c, 'a' || -5 as d;
+→ [{"a":"-5mm","b":"-50","c":"-6","d":"a-5"}]
+
+select -x || ' units' as v from (select 5.5 as x);
+→ [{"v":"-5.5 units"}]
+
+select -(5 || '0') as n;
+→ [{"n":-50}]
+
 -- BETWEEN
 SELECT 3 BETWEEN 2 and 6 AS isbetwixt, 'a' between 'f' and 'z' AS notbetwixt;
 → [{"isbetwixt":true,"notbetwixt":false}]

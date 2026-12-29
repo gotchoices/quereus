@@ -75,6 +75,14 @@ describe('Emit: operator precedence round-trip', () => {
 		});
 	});
 
+	describe('a sign on an operand of ||', () => {
+		// The parser does not need these parentheses; versions up to 6.4.0 do.
+		it('writes parentheses the source did not have', () => {
+			expect(roundTrip('-a || b')).to.equal('(-a) || b');
+			expect(roundTrip('a || -b || ~c')).to.equal('a || (-b) || (~c)');
+		});
+	});
+
 	describe('XOR operator', () => {
 		it('should preserve parens in (a xor b) and c', () => {
 			const result = roundTrip('(a xor b) and c');

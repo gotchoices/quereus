@@ -940,6 +940,7 @@ select null as no_value;
   rendered through the one value-to-text conversion
   ([types-coercion.md § Value to text](types-coercion.md#value-to-text)), so `b || ''` and
   `cast(b as text)` always agree. `like` coerces its operands the same way.
+  A sign or `~` binds tighter: `-5 || 'mm'` is `'-5mm'`, and `'a' || -5` is `'a-5'`.
 
 **JSON Path Operators:**
 - `->`: Extract JSON value at path, returns JSON (syntactic sugar for `json_extract()`)
@@ -976,6 +977,21 @@ supported** — only the postfix predicates above are recognized.
 - `between`: Tests if a value is within a range
 - `exists`: Tests if a subquery returns any rows
 - `case`: Conditional expression
+
+**Precedence**, from the operators that bind tightest to those that bind loosest. Operators on one line have the same precedence, and binary ones group from left to right:
+
+1. `->`, `->>`
+2. `collate`
+3. prefix `-`, `+`, `~`
+4. `||`
+5. `*`, `/`, `%`
+6. `+`, `-`
+7. `<`, `<=`, `>`, `>=`, `like`, `in`, `between`
+8. `=`, `==`, `!=`, `<>`
+9. `is null`, `is true`, `is false` and their `is not` forms
+10. prefix `not`
+11. `and`
+12. `or`, `xor`
 
 **Examples:**
 ```sql

@@ -156,6 +156,32 @@ describe('Parser', () => {
 			const mul = expectBinary(expr, '*');
 			expectUnary(mul.left, '-');
 		});
+
+		for (const sign of ['-', '+', '~']) {
+			it(`should bind ${sign} tighter than || on every operand`, () => {
+				const outer = expectBinary(parseExpr(`${sign}1 || ${sign}2 || 3`), '||');
+				const inner = expectBinary(outer.left, '||');
+				expectLiteral(expectUnary(inner.left, sign).expr, 1);
+				expectLiteral(expectUnary(inner.right, sign).expr, 2);
+				expectLiteral(outer.right, 3);
+			});
+		}
+
+		it('should keep || tighter than * when an operand is signed: 2 * -5 || 0', () => {
+			const mul = expectBinary(parseExpr('2 * -5 || 0'), '*');
+			const concat = expectBinary(mul.right, '||');
+			expectUnary(concat.left, '-');
+			expectLiteral(concat.right, 0);
+		});
+
+		it('should read a minus after a || chain as subtraction: 5 || 0 - 1', () => {
+			const sub = expectBinary(parseExpr('5 || 0 - 1'), '-');
+			expectBinary(sub.left, '||');
+		});
+
+		it('should apply a sign to a collated operand: -x collate nocase', () => {
+			expect(expectUnary(parseExpr('-x collate nocase'), '-').expr.type).to.equal('collate');
+		});
 	});
 
 	describe('IS NULL / IS NOT NULL', () => {

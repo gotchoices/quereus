@@ -324,6 +324,11 @@ const POSTFIX_IS_OPERATORS = new Set([
  * emitter writes them, and saved definitions are read back from the result. A level added,
  * removed or reordered in `parser.ts` must change here in the same commit; otherwise a saved
  * check, view or generated column can mean something else after a reopen.
+ *
+ * One pair differs from the parser on purpose: there a sign binds tighter than `||`, here
+ * `sign` stays below `concat`. Versions up to 6.4.0 read `-x || y` as `-(x || y)` and refuse
+ * `x || -y`, so a sign on an operand of `||` is written in parentheses, which every version
+ * reads alike. Do not swap the two.
  */
 const PRECEDENCE = {
 	or: 1, // `or` and `xor` share a level
@@ -439,9 +444,9 @@ function unaryToString(expr: AST.UnaryExpr): string {
 }
 
 /**
- * A binary operand of a unary operator is always parenthesised, needed or not. Saved text
- * therefore never depends on whether a sign or `||` binds tighter, and the parser could
- * change that order without giving old definitions another meaning.
+ * A binary operand of a unary operator is always parenthesised. `PRECEDENCE` alone would
+ * write `-(x || y)` as `-x || y`, because it keeps `sign` below `concat`, and the parser
+ * reads that as `(-x) || y`.
  */
 function unaryOperandToString(expr: AST.Expression, minimum: number): string {
 	return expr.type === 'binary' ? `(${expressionToString(expr)})` : operandToString(expr, minimum);
