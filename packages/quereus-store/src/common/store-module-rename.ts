@@ -49,6 +49,8 @@ export abstract class StoreModuleRename extends StoreModuleAlter {
 		const newKey = `${schemaName}.${newName}`.toLowerCase();
 
 		this.assertNoUnfinishedDrop(schemaName, oldName);
+		// A session that has not loaded the catalog can take the name of a table whose recovery failed.
+		this.assertNoUnfinishedDrop(schemaName, newName);
 		if (this.tables.has(newKey)) {
 			throw new QuereusError(
 				`Store table '${newName}' already exists in schema '${schemaName}'`,
