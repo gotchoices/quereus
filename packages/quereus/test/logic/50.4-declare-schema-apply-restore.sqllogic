@@ -1394,3 +1394,54 @@ drop table m;
 drop table src;
 drop table p;
 drop table t;
+
+-- ===================================
+-- 23. A renamed table takes a removed view's name, then a later step fails: the table has its old
+-- name and rows again, and what the plan took off the view reads the view, not the table
+-- ===================================
+
+create table r_t (id integer primary key, b integer);
+insert into r_t values (1, 1), (2, 1), (3, 2);
+create view r_v as select id from r_t where b = 1;
+create view r_over as select id from r_v;
+create table r_m (id integer primary key) maintained as select id from r_v;
+create assertion r_a check ((select count(*) from r_v) < 4);
+
+declare schema main {
+	table r_v {
+		id integer primary key,
+		b integer,
+		constraint r_ub unique (b)
+	} with tags ("quereus.previous_name" = 'r_t')
+	table r_m { id integer primary key }
+}
+
+-- run
+
+apply schema main;
+-- error: r_ub
+
+select id, b from r_t order by id;
+→ [{"id": 1, "b": 1}, {"id": 2, "b": 1}, {"id": 3, "b": 2}]
+
+select id from r_over order by id;
+→ [{"id": 1}, {"id": 2}]
+
+-- The derivation is maintained again, and the assertion counts the view's rows.
+insert into r_t values (4, 1);
+
+select id from r_m order by id;
+→ [{"id": 1}, {"id": 2}, {"id": 4}]
+
+insert into r_t values (5, 1);
+-- error: r_a
+
+-- A restored catalog plans the same steps again.
+diff schema main;
+→ [{"ddl": "DROP ASSERTION IF EXISTS r_a"}, {"ddl": "ALTER TABLE r_m DROP MAINTAINED"}, {"ddl": "DROP VIEW IF EXISTS r_over"}, {"ddl": "DROP VIEW IF EXISTS r_v"}, {"ddl": "ALTER TABLE r_t RENAME TO r_v"}, {"ddl": "ALTER TABLE r_v ADD constraint r_ub unique (b)"}]
+
+drop assertion r_a;
+drop table r_m;
+drop view r_over;
+drop view r_v;
+drop table r_t;

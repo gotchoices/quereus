@@ -22,7 +22,7 @@ Modifies an existing table's structure or name.
 ALTER TABLE old_name RENAME TO new_name;
 ```
 
-Renames a table. The old name becomes invalid immediately. Fails if the new name already exists. References to the old name in dependent objects, in every schema, are rewritten in place. See [Rename propagation § RENAME TABLE](sql-alter-rename.md#rename-table).
+Renames a table. The old name becomes invalid immediately. Fails, before anything changes, if a table, view or materialized view in the schema already has the new name, in any letter case. References to the old name in dependent objects, in every schema, are rewritten in place. See [Rename propagation § RENAME TABLE](sql-alter-rename.md#rename-table).
 
 **RENAME COLUMN**
 

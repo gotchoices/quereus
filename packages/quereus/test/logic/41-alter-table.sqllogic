@@ -119,6 +119,32 @@ alter table t_renamed rename to t_conflict;
 drop table t_renamed;
 drop table t_conflict;
 
+-- Nor to a name a view holds, in any case. Refused before anything moves, so the table keeps its
+-- name and rows and the view still reads it.
+create table orders_old (id integer primary key);
+insert into orders_old values (1), (2);
+create view orders as select id from orders_old;
+
+alter table orders_old rename to orders;
+-- error: a view with that name already exists
+
+alter table orders_old rename to ORDERS;
+-- error: a view with that name already exists
+
+select id from orders_old order by id;
+→ [{"id": 1}, {"id": 2}]
+
+select id from orders order by id;
+→ [{"id": 1}, {"id": 2}]
+
+drop view orders;
+alter table orders_old rename to orders;
+
+select id from orders order by id;
+→ [{"id": 1}, {"id": 2}]
+
+drop table orders;
+
 -- ===================================
 -- 5. ADD COLUMN with NOT NULL + DEFAULT
 -- ===================================

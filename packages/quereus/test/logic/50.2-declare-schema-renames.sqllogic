@@ -1031,3 +1031,75 @@ diff schema main;
 drop table c29;
 drop table a29;
 drop table t29;
+
+-- ===================================
+-- 30. A renamed TABLE takes the name of a view the declaration removes
+-- ===================================
+
+-- The names share one namespace, so the drop has to come before the rename. s30 stays and reads the
+-- name, and the CHECK in temp, which the declaration does not cover, follows the renamed table.
+create table t30 (id integer primary key, qty integer);
+insert into t30 values (1, 5), (2, 50);
+create view v30 as select id from t30 where qty > 10;
+create view s30 as select id from v30;
+create table temp.x30 (id integer primary key, n integer, constraint c30 check (n <= (select count(*) from main.t30)));
+
+declare schema main {
+	table v30 { id integer primary key, qty integer } with tags ("quereus.previous_name" = 't30')
+	view s30 as select id from v30
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "DROP VIEW IF EXISTS v30"}, {"ddl": "ALTER TABLE t30 RENAME TO v30"}]
+
+apply schema main;
+
+-- run
+
+diff schema main;
+→ []
+
+select id, qty from v30 order by id;
+→ [{"id": 1, "qty": 5}, {"id": 2, "qty": 50}]
+
+select id from s30 order by id;
+→ [{"id": 1}, {"id": 2}]
+
+insert into temp.x30 values (1, 2);
+
+insert into temp.x30 values (2, 3);
+-- error: CHECK constraint failed: c30
+
+drop table temp.x30;
+drop view s30;
+
+-- A table and a view exchange their names.
+create view w30 as select id from v30 where qty > 10;
+
+declare schema main {
+	table w30 { id integer primary key, qty integer } with tags ("quereus.previous_name" = 'v30')
+	view v30 as select id from w30 where qty > 10
+}
+
+-- run
+
+diff schema main;
+→ [{"ddl": "DROP VIEW IF EXISTS w30"}, {"ddl": "ALTER TABLE v30 RENAME TO w30"}, {"ddl": "create view v30 as select id from w30 where qty > 10"}]
+
+apply schema main;
+
+-- run
+
+diff schema main;
+→ []
+
+select id, qty from w30 order by id;
+→ [{"id": 1, "qty": 5}, {"id": 2, "qty": 50}]
+
+select id from v30;
+→ [{"id": 2}]
+
+drop view v30;
+drop table w30;

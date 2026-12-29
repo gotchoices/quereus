@@ -165,6 +165,27 @@ describe('StoreModule view / materialized-view persistence', () => {
 		expect(await rows(db2, 'select id, amount from v')).to.deep.equal([{ id: 1, amount: 10 }]);
 	});
 
+	it('a table rename onto a view\'s name is refused before the rows move, so both survive reopen', async () => {
+		const { db, mod } = open();
+		await db.exec(`create table orders_old (id integer primary key) using store`);
+		await db.exec(`insert into orders_old values (1), (2)`);
+		await db.exec(`create view orders as select id from orders_old`);
+		let raised: unknown;
+		try {
+			await db.exec(`alter table orders_old rename to orders`);
+		} catch (e) {
+			raised = e;
+		}
+		expect(String(raised)).to.match(/a view with that name already exists/);
+		await mod.closeAll();
+
+		const { db: db2, result } = await reopen();
+		expect(result.errors, 'clean rehydrate after the refusal').to.have.lengthOf(0);
+		expect(result.views).to.deep.equal(['main.orders']);
+		expect(await rows(db2, 'select id from orders_old order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+		expect(await rows(db2, 'select id from orders order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+	});
+
 	// ── Reopen after a REFUSED rename ────────────────────────────────
 	//
 	// The mirror image of the two tests above. `alter table … rename` is refused up front

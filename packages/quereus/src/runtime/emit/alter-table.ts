@@ -268,9 +268,13 @@ async function runRenameTable(
 ): Promise<SqlValue> {
 	const oldName = tableSchema.name;
 
-	// Check for name conflict
+	// Tables and views share one set of names. `Schema.addTable` refuses a view's name too, but it
+	// runs only after the module has moved the storage and the old entry is gone.
 	if (schema.getTable(newName)) {
 		throw new QuereusError(`Table '${newName}' already exists`, StatusCode.ERROR);
+	}
+	if (schema.getView(newName)) {
+		throw new QuereusError(`Cannot rename table '${oldName}' to '${newName}': a view with that name already exists`, StatusCode.ERROR);
 	}
 
 	// Reference resolution for every walk this statement runs, snapshotted BEFORE

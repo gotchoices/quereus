@@ -105,6 +105,20 @@ function migrationCreate(sql: string): MigrationCreate {
 	return { sql, ast: new Parser().parse(sql) };
 }
 
+/** Table `a` takes the name of a view that an assertion and a derivation read. They go too, as does an unrelated view, and the derivation's table is renamed. */
+const RENAME_ONTO_VIEW_DDL = [
+	'create table a (id integer primary key, qty integer, constraint ck check (a.qty > 0))',
+	'create index ia on a (qty)',
+	'create view Orders as select id from a',
+	'create view other as select id from a',
+	'create table m (id integer primary key) maintained as select id from Orders',
+	'create assertion chk check (not exists (select 1 from Orders where id < 0))',
+];
+const RENAME_ONTO_VIEW_DECLARED = `
+	table orders { id integer primary key, qty integer } with tags ("quereus.previous_name" = 'a')
+	table m2 { id integer primary key } with tags ("quereus.previous_name" = 'm')
+`;
+
 describe('generateMigrationPlan undo', () => {
 	describe('when no pre-apply catalog is passed', () => {
 		it('carries neither undo nor irreversible on any step, and diff schema text is unchanged from before undo existed', () => {
@@ -459,6 +473,28 @@ describe('generateMigrationPlan undo', () => {
 			expectUndo(plan, 'DROP VIEW IF EXISTS v', ['create view v as select qty from t']);
 		});
 
+		it('a rename onto a dropped view\'s name follows every assertion drop, detach and view drop, which keep the pre-rename names', async () => {
+			const db = await databaseWith(RENAME_ONTO_VIEW_DDL);
+			const plan = planFor(db, RENAME_ONTO_VIEW_DECLARED);
+			expect(plan.map(s => s.sql)).to.deep.equal([
+				'DROP ASSERTION IF EXISTS chk',
+				'ALTER TABLE m DROP MAINTAINED',
+				'DROP VIEW IF EXISTS orders',
+				'DROP VIEW IF EXISTS other',
+				'ALTER TABLE a RENAME TO orders',
+				'ALTER TABLE m RENAME TO m2',
+				'ALTER TABLE orders DROP CONSTRAINT ck',
+				'DROP INDEX IF EXISTS ia',
+			]);
+			expectUndo(plan, 'DROP ASSERTION IF EXISTS chk', ['create assertion chk check (not exists (select 1 from Orders where id < 0))']);
+			expectUndo(plan, 'ALTER TABLE m DROP MAINTAINED', ['alter table m set maintained as select id from Orders']);
+			expectUndo(plan, 'DROP VIEW IF EXISTS orders', ['create view Orders as select id from a']);
+			expectUndo(plan, 'DROP VIEW IF EXISTS other', ['create view other as select id from a']);
+			// What follows the renames is spelled with the new name, as in any other plan.
+			expectUndo(plan, 'ALTER TABLE orders DROP CONSTRAINT ck', ['ALTER TABLE orders ADD constraint ck check on insert, update (orders.qty > 0)']);
+			expectUndo(plan, 'DROP INDEX IF EXISTS ia', ['create index ia on orders (qty collate binary)']);
+		});
+
 		it('a CHECK with a qualified self-reference follows the table rename, and not the later column rename', async () => {
 			const db = await databaseWith(['create table a (id integer primary key, qty integer, constraint ck check (a.qty > 0))']);
 			const plan = planFor(db, `table b { id integer primary key, cap integer with tags ("quereus.previous_name" = 'qty') } with tags ("quereus.previous_name" = 'a')`);
@@ -490,6 +526,9 @@ describe('generateMigrationPlan undo', () => {
 			'create assertion chk check (not exists (select 1 from a where qty < 0))',
 			'create index ia on a (qty)',
 		], `table b { id integer primary key, qty integer } with tags ("quereus.previous_name" = 'a')`));
+
+		it('a table rename onto a dropped view\'s name, with an assertion and a derivation over that view gone too', () =>
+			expectRoundTrip(RENAME_ONTO_VIEW_DDL, RENAME_ONTO_VIEW_DECLARED));
 
 		it('column attribute changes and tag edits on every object kind', () => expectRoundTrip([
 			`create table t (id integer primary key, a integer default 7, b text null, c text collate nocase, d integer with tags (pii = 'yes'), constraint ck check (a > 0) with tags (severity = 'high')) with tags (owner = 'a')`,

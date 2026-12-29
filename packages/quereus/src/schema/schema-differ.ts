@@ -71,9 +71,9 @@ export interface MigrationCreate {
  *
  * 1. **Spell the target the way the forward step spelled it.** The unwind runs in
  *    reverse, so when step K's undo runs every step after K has already been taken
- *    back and the catalog is in the state K left it in. Table renames are the plan's
- *    first steps, so a later `ALTER TABLE t …` step — and its undo — name the
- *    post-rename table.
+ *    back and the catalog is in the state K left it in. An `ALTER TABLE t …` step
+ *    after the table renames — and its undo — name the post-rename table; the drops
+ *    that can precede the renames, and theirs, name the pre-rename one.
  * 2. **Forward-apply the renames in force to anything taken from the pre-apply
  *    catalog.** A restored constraint / view / assertion / derivation body, a column
  *    default or the old primary key is spelled with pre-rename names in the catalog;
@@ -3761,7 +3761,9 @@ export function generateMigrationPlan(diff: SchemaDiff, schemaName?: string, act
 		for (const create of bucket) pushCreate(create, kind);
 	};
 
-	// Renames first — they free old names for subsequent creates and re-target
+	const tableRenames = diff.renames.filter(r => r.kind === 'table');
+
+	// Renames usually go first — they free old names for subsequent creates and re-target
 	// dependents (handled inside ALTER TABLE ... RENAME by the rename rewriter).
 	// Only tables have a rename primitive. The other RenameOp kinds are metadata
 	// here: a hinted view/index rename's convergence DDL is emitted by
@@ -3769,31 +3771,63 @@ export function generateMigrationPlan(diff: SchemaDiff, schemaName?: string, act
 	// standard viewsToDrop/viewsToCreate / indexesToDrop/indexesToCreate buckets
 	// (whether or not the definition also changed), and a constraint rename rides
 	// the table-alter channel (RENAME CONSTRAINT below).
-	for (const r of diff.renames) {
-		if (r.kind === 'table') {
+	const pushTableRenames = (): void => {
+		for (const r of tableRenames) {
 			pushText(`ALTER TABLE ${schemaPrefix}${quoteIdentifier(r.oldName)} RENAME TO ${quoteIdentifier(r.newName)}`,
 				() => ({ undo: [`ALTER TABLE ${schemaPrefix}${quoteIdentifier(r.newName)} RENAME TO ${quoteIdentifier(r.oldName)}`] }));
 		}
-		// Non-table rename ops emit no DDL here — see the note above.
-	}
-	// Every later step runs — and is undone — with the table renames in force, so
-	// from here on the undo renderer reads the pre-apply catalog through them.
-	undo?.tableRenamesLanded(diff.renames);
+		// Every later step runs — and is undone — with the table renames in force, so
+		// from here on the undo renderer reads the pre-apply catalog through them.
+		undo?.tableRenamesLanded(tableRenames);
+	};
 
-	// Drop assertions first (they may reference tables)
-	for (const name of diff.assertionsToDrop) {
-		pushText(`DROP ASSERTION IF EXISTS ${schemaPrefix}${quoteIdentifier(name)}`, u => u.recreateAssertion(name));
-	}
+	const pushAssertionDrops = (): void => {
+		for (const name of diff.assertionsToDrop) {
+			pushText(`DROP ASSERTION IF EXISTS ${schemaPrefix}${quoteIdentifier(name)}`, u => u.recreateAssertion(name));
+		}
+	};
 
 	// Detach maintained tables (`drop maintained`) EARLY — where MV drops ran
 	// before — so a detach precedes any column op on that table AND any drop of its
 	// former source in the same migration. This is the reshape leg of a re-attach
 	// (detach → column ops → re-attach) and the standalone detach transition; the
 	// flip's cross-table detach-v2 / attach-v1 pair falls out of this ordering.
-	for (const alter of diff.tablesToAlter) {
-		if (alter.dropMaintained) {
-			pushText(`ALTER TABLE ${schemaPrefix}${quoteIdentifier(alter.tableName)} DROP MAINTAINED`, u => u.reattachAsBefore(alter.tableName));
+	// `nameAtStep` turns the declared table name into the one the table has when the step runs.
+	const pushDetaches = (nameAtStep: (declaredName: string) => string): void => {
+		for (const alter of diff.tablesToAlter) {
+			if (!alter.dropMaintained) continue;
+			const table = nameAtStep(alter.tableName);
+			pushText(`ALTER TABLE ${schemaPrefix}${quoteIdentifier(table)} DROP MAINTAINED`, u => u.reattachAsBefore(table));
 		}
+	};
+
+	const pushViewDrops = (): void => {
+		for (const viewName of diff.viewsToDrop) {
+			pushText(`DROP VIEW IF EXISTS ${schemaPrefix}${quoteIdentifier(viewName)}`, u => u.recreateView(viewName));
+		}
+	};
+
+	// Tables and views share one set of names, so a rename onto a dropped view's name has to follow
+	// that drop. The assertion drops go ahead of it, because a view an assertion reads cannot be
+	// dropped. Every detach and view drop goes with it, not only that view's: a body that reads the
+	// view must come back after the rename is undone, or undoing the rename rewrites it to read the
+	// table. Constraint drops do not move, because the guard on the view's drop already lets it past
+	// a rule this plan removes (`SchemaDiff.releasedDrops`).
+	//
+	// NOTE: that rewrite still happens to a body that reads the view and is not taken off it here: a
+	// view or maintained table that stays, or a CHECK or DEFAULT this plan changes after the renames.
+	// If a step after the rename fails, the unwind leaves that body reading the table, and the apply
+	// reports the schema as partially migrated. The rows are kept.
+	const viewDropsFirst = tableRenames.some(r => diff.viewsToDrop.some(view => sameName(view, r.newName)));
+	if (viewDropsFirst) {
+		pushAssertionDrops();
+		pushDetaches(declaredName => preRenameName(tableRenames, declaredName) ?? declaredName);
+		pushViewDrops();
+		pushTableRenames();
+	} else {
+		pushTableRenames();
+		pushAssertionDrops();
+		pushDetaches(declaredName => declaredName);
 	}
 
 	const sink: AlterStepSink = { schemaName: schemaName ?? 'main', schemaPrefix, pushText, pushCreate, undo };
@@ -3817,9 +3851,7 @@ export function generateMigrationPlan(diff: SchemaDiff, schemaName?: string, act
 		pushText(`DROP TABLE IF EXISTS ${schemaPrefix}${quoteIdentifier(tableName)}`, u => u.droppedTable(tableName));
 	}
 
-	for (const viewName of diff.viewsToDrop) {
-		pushText(`DROP VIEW IF EXISTS ${schemaPrefix}${quoteIdentifier(viewName)}`, u => u.recreateView(viewName));
-	}
+	if (!viewDropsFirst) pushViewDrops();
 
 	for (const indexName of diff.indexesToDrop) {
 		pushText(`DROP INDEX IF EXISTS ${schemaPrefix}${quoteIdentifier(indexName)}`, u => u.recreateIndex(indexName));
@@ -3869,7 +3901,7 @@ export function generateMigrationPlan(diff: SchemaDiff, schemaName?: string, act
 	// column and an assertion over that column in the same round would fail if the
 	// create ran in the create block, before `ADD COLUMN`. Nothing in a migration
 	// depends on an assertion existing, so last is strictly safer. Assertion DROPs
-	// stay first (see the top of this function).
+	// stay early (see the top of this function).
 	//
 	// Index creates ride here for the same reason: `CREATE INDEX` resolves its
 	// columns against the live table, so an index over a column this plan adds
@@ -4316,8 +4348,8 @@ class UndoRenderer {
 
 	// --- Rename bookkeeping (Rule 1) ---
 
-	tableRenamesLanded(renames: ReadonlyArray<RenameOp>): void {
-		this.tableRenames = renames.filter(r => r.kind === 'table');
+	tableRenamesLanded(tableRenames: ReadonlyArray<RenameOp>): void {
+		this.tableRenames = tableRenames;
 	}
 
 	columnRenameLanded(table: string, r: ColumnRenameOp): void {
@@ -4678,7 +4710,7 @@ class UndoRenderer {
 
 	/**
 	 * Applies the renames in force to a body in place, in plan order: every table
-	 * rename first (they are the plan's first steps), then each column rename as its
+	 * rename first (they land together, before any column rename), then each column rename as its
 	 * step landed. Each call goes through the walker the live propagation uses for
 	 * that body kind: a body OWNED by a table (a CHECK, a column default — `owner`
 	 * set) takes the owning table's renames through the seeded CHECK walker in

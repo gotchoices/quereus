@@ -1033,11 +1033,16 @@ async function revalidateChecksOverRecreatedObjects(db: Database, schemaName: st
  * released, once every step has run, or `undefined` when none does. The guard let the object's drop
  * through because the declaration has no such rule, so one here is a rule the plan failed to drop or
  * rewrite. Released objects all belong to `schemaName`.
+ *
+ * A removed view whose name a table holds now is skipped: the plan renamed or created that table, and
+ * a rule reaching the name reads the table. Another schema's CHECK that followed the rename is one.
  */
 function ruleStillReachingReleasedObject(db: Database, schemaName: string): QuereusError | undefined {
 	const schemaPrefixLength = objectRefKey(schemaName, '').length;
 	for (const key of db._getSchemaReleasedObjects()) {
-		const dependent = findTableExpressionDependent(db, schemaName, key.slice(schemaPrefixLength));
+		const name = key.slice(schemaPrefixLength);
+		if (db.schemaManager.getTable(schemaName, name)) continue;
+		const dependent = findTableExpressionDependent(db, schemaName, name);
 		if (!dependent) continue;
 		const on = describeDependentTable(dependent.table, schemaName);
 		return new QuereusError(
