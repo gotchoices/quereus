@@ -600,3 +600,15 @@ select g, count(nullif(b,'A')) as c from wgl group by g order by count(nullif(b,
 → [{"g":2,"c":2},{"g":1,"c":1}]
 
 drop table wgl;
+
+-- ---------------------------------------------------------------------------
+-- Aggregates are matched by their emitted text, so two that differ only in
+-- grouping parentheses must not print alike: these are two different sums.
+-- ---------------------------------------------------------------------------
+create table wgp (id integer primary key, a integer, b integer, c integer);
+insert into wgp values (1, 2, 5, 3), (2, 4, 5, 3);
+
+select coalesce(sum(a * (b % c)), 0) as grouped, coalesce(sum(a * b % c), 0) as chained from wgp;
+→ [{"grouped":12,"chained":3}]
+
+drop table wgp;

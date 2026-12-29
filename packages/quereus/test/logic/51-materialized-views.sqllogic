@@ -374,3 +374,19 @@ select count(*) as n from bpk_mv;
 
 drop materialized view bpk_mv;
 drop table bpk_src;
+
+-- ===================================
+-- Grouping parentheses in the body survive the fill, which runs the emitted body text
+-- ===================================
+
+create table grp_src (id integer primary key, a integer, b integer, c integer);
+insert into grp_src values (1, 2, 5, 3), (2, 7, 4, 2);
+create materialized view grp_mv as select id, a * (b % c) as r from grp_src;
+
+select id, a * (b % c) as r from grp_src order by id;
+→ [{"id":1,"r":4},{"id":2,"r":0}]
+select id, r from grp_mv order by id;
+→ [{"id":1,"r":4},{"id":2,"r":0}]
+
+drop materialized view grp_mv;
+drop table grp_src;

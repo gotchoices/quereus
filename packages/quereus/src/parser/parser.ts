@@ -1451,7 +1451,11 @@ export class Parser {
 	}
 
 	/**
-	 * Parse an expression
+	 * Parse an expression.
+	 *
+	 * Each method from `logicalXorOr()` down to `primary()` is one binding level. Grouping
+	 * parentheses leave no node, so `PRECEDENCE` in `emit/ast-stringify.ts` repeats these
+	 * levels to write them back; change both together, or saved definitions change meaning.
 	 */
 	private expression(): AST.Expression {
 		return this.logicalXorOr();

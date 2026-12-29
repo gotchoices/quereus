@@ -12,7 +12,7 @@ SELECT i + 1, n * 2, i / 2.0, i % 2 FROM expr_t WHERE i = 2;
 
 -- Stacked unary operators
 SELECT - -1;
-→ [{"--1":1}]
+→ [{"- -1":1}]
 SELECT NOT NOT 1;
 → [{"not not 1":true}]
 SELECT ~-1;

@@ -16,7 +16,7 @@
 import { expect } from 'chai';
 import * as fc from 'fast-check';
 import { parse } from '../src/parser/index.js';
-import { astToString } from '../src/emit/ast-stringify.js';
+import { astToString, expressionToString } from '../src/emit/ast-stringify.js';
 import { ConflictResolution } from '../src/common/constants.js';
 import type * as AST from '../src/parser/ast.js';
 import type { SqlValue } from '../src/common/types.js';
@@ -187,6 +187,98 @@ const checkExprArb: fc.Arbitrary<AST.BinaryExpr> = fc.tuple(
 	left,
 	right,
 }));
+
+/** Every infix operator the parser produces, spelled as it stores them. */
+const PARSED_BINARY_OPERATORS = [
+	'OR', 'XOR', 'AND', '=', '==', '!=', '<', '<=', '>', '>=', 'LIKE', '+', '-', '*', '/', '%', '||',
+];
+
+const PARSED_UNARY_OPERATORS = [
+	'NOT', '-', '+', '~', 'IS NULL', 'IS NOT NULL', 'IS TRUE', 'IS NOT TRUE', 'IS FALSE', 'IS NOT FALSE',
+];
+
+/**
+ * Nested expressions in which any operator may hold any other, so that operator grouping is
+ * covered as well as field survival. Column names come from a fixed handful: identifier
+ * quoting is covered by `emit-roundtrip-positions.spec.ts`.
+ */
+const nestedExprArb: fc.Arbitrary<AST.Expression> = fc.letrec<{ expr: AST.Expression }>(tie => {
+	const expr = tie('expr');
+	const leaf = fc.oneof(
+		fc.constantFrom('a', 'b', 'c').map((name): AST.ColumnExpr => ({ type: 'column', name })),
+		literalArb,
+	);
+	return {
+		expr: fc.oneof(
+			{ maxDepth: 5, withCrossShrink: true },
+			leaf,
+			{
+				weight: 4,
+				arbitrary: fc.tuple(expr, fc.constantFrom(...PARSED_BINARY_OPERATORS), expr)
+					.map(([left, operator, right]): AST.BinaryExpr => ({ type: 'binary', operator, left, right })),
+			},
+			{
+				weight: 3,
+				arbitrary: fc.tuple(fc.constantFrom(...PARSED_UNARY_OPERATORS), expr)
+					.map(([operator, operand]): AST.UnaryExpr => ({ type: 'unary', operator, expr: operand })),
+			},
+			fc.tuple(expr, fc.array(expr, { minLength: 1, maxLength: 2 }))
+				.map(([operand, values]): AST.InExpr => ({ type: 'in', expr: operand, values })),
+			fc.tuple(expr, expr, expr, fc.boolean())
+				.map(([operand, lower, upper, not]): AST.BetweenExpr => ({ type: 'between', expr: operand, lower, upper, ...(not ? { not } : {}) })),
+			fc.tuple(expr, fc.constantFrom('nocase', 'rtrim'))
+				.map(([operand, collation]): AST.CollateExpr => ({ type: 'collate', expr: operand, collation })),
+			expr.map((operand): AST.CastExpr => ({ type: 'cast', expr: operand, targetType: 'text' })),
+			fc.tuple(expr, expr).map((args): AST.FunctionExpr => ({ type: 'function', name: 'coalesce', args })),
+			fc.tuple(fc.option(expr, { nil: undefined }), expr, expr, expr)
+				.map(([baseExpr, when, then, elseExpr]): AST.CaseExpr => ({
+					type: 'case', ...(baseExpr ? { baseExpr } : {}), whenThenClauses: [{ when, then }], elseExpr,
+				})),
+			expr.map((operand): AST.SubqueryExpr => ({
+				type: 'subquery', query: { type: 'select', columns: [{ type: 'column', expr: operand }] },
+			})),
+		),
+	};
+}).expr;
+
+const CHAINED_OPERATORS = new Set(['AND', 'OR', 'XOR', '||']);
+
+/**
+ * Regroups every chain of one associative operator to the left. The emitter writes such a
+ * chain without parentheses, so `a and (b and c)` comes back as `(a and b) and c`; this is
+ * the only grouping it may change.
+ */
+function leftAssociateChains<T>(node: T): T {
+	if (Array.isArray(node)) return node.map(leftAssociateChains) as T;
+	if (node === null || typeof node !== 'object') return node;
+	const copy = Object.fromEntries(Object.entries(node).map(([k, v]) => [k, leftAssociateChains(v)])) as T;
+	return isChain(copy) ? chainOperands(copy, copy.operator)
+		.reduce((left, right): AST.Expression => ({ type: 'binary', operator: copy.operator, left, right })) as T : copy;
+}
+
+function isChain(node: unknown): node is AST.BinaryExpr {
+	const candidate = node as Partial<AST.BinaryExpr>;
+	return candidate.type === 'binary' && CHAINED_OPERATORS.has(candidate.operator!);
+}
+
+function chainOperands(expr: AST.Expression, operator: string): AST.Expression[] {
+	return expr.type === 'binary' && expr.operator === operator
+		? [...chainOperands(expr.left, operator), ...chainOperands(expr.right, operator)]
+		: [expr];
+}
+
+/** `parse(text(expr))` is `expr`, up to {@link leftAssociateChains}. */
+function checkExpressionRoundTrip(expr: AST.Expression): void {
+	const sql = `select ${expressionToString(expr)}`;
+	let reparsed: AST.SelectStmt;
+	try {
+		reparsed = parse(sql) as AST.SelectStmt;
+	} catch (e) {
+		throw new Error(`Re-parse failed: ${sql}\n  err: ${e instanceof Error ? e.message : String(e)}`);
+	}
+	const column = reparsed.columns[0] as AST.ResultColumnExpr;
+	assertAstEquivalent(leftAssociateChains(expr), leftAssociateChains(column.expr), sql);
+}
 
 // ------------------------------------------------------------------------
 // Column constraints
@@ -1194,6 +1286,12 @@ describe('AST round-trip comparator: self-tests', () => {
 // ------------------------------------------------------------------------
 // Property suites — one `it` per AST family so failures localize.
 // ------------------------------------------------------------------------
+
+describe('AST round-trip property: expressions', () => {
+	it('nested expressions over every operator keep their grouping', () => {
+		fc.assert(fc.property(nestedExprArb, checkExpressionRoundTrip), { numRuns: 1000 });
+	});
+});
 
 describe('AST round-trip property: DDL', () => {
 	it('CREATE TABLE round-trips structurally', () => {

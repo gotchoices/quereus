@@ -217,28 +217,12 @@ export function expressionToString(expr: AST.Expression): string {
 		}
 
 		case 'binary': {
-			const leftStr = needsParens(expr.left, expr.operator, 'left')
-				? `(${expressionToString(expr.left)})`
-				: expressionToString(expr.left);
-			const rightStr = needsParens(expr.right, expr.operator, 'right')
-				? `(${expressionToString(expr.right)})`
-				: expressionToString(expr.right);
-			return `${leftStr} ${expr.operator.toLowerCase()} ${rightStr}`;
+			const leftStr = operandToString(expr.left, binaryOperatorPrecedence(expr.operator));
+			return `${leftStr} ${expr.operator.toLowerCase()} ${rightOperandToString(expr)}`;
 		}
 
-		case 'unary': {
-			const exprStr = unaryBodyNeedsParens(expr)
-				? `(${expressionToString(expr.expr)})`
-				: expressionToString(expr.expr);
-			// Handle postfix operators: IS [NOT] NULL/TRUE/FALSE
-			const upperOp = expr.operator.toUpperCase();
-			if (POSTFIX_IS_OPERATORS.has(upperOp)) {
-				return `${exprStr} ${expr.operator.toLowerCase()}`;
-			} else if (upperOp === 'NOT') {
-				return `not ${exprStr}`;
-			}
-			return `${expr.operator.toLowerCase()}${exprStr}`;
-		}
+		case 'unary':
+			return unaryToString(expr);
 
 		case 'function': {
 			if (expr.name.toLowerCase() === 'count' && expr.args.length === 0) {
@@ -271,7 +255,7 @@ export function expressionToString(expr: AST.Expression): string {
 
 		case 'in': {
 			const inExpr = expr as AST.InExpr;
-			let result = expressionToString(inExpr.expr) + ' in ';
+			let result = operandToString(inExpr.expr, PRECEDENCE.comparison) + ' in ';
 			if (inExpr.values) {
 				result += `(${inExpr.values.map(expressionToString).join(', ')})`;
 			} else if (inExpr.subquery) {
@@ -282,15 +266,15 @@ export function expressionToString(expr: AST.Expression): string {
 
 		case 'between': {
 			const betweenExpr = expr as AST.BetweenExpr;
-			const exprStr = expressionToString(betweenExpr.expr);
-			const lowerStr = expressionToString(betweenExpr.lower);
-			const upperStr = expressionToString(betweenExpr.upper);
+			const exprStr = operandToString(betweenExpr.expr, PRECEDENCE.comparison);
+			const lowerStr = operandToString(betweenExpr.lower, PRECEDENCE.additive);
+			const upperStr = operandToString(betweenExpr.upper, PRECEDENCE.additive);
 			const notStr = betweenExpr.not ? 'not ' : '';
 			return `${exprStr} ${notStr}between ${lowerStr} and ${upperStr}`;
 		}
 
 		case 'collate':
-			return `${expressionToString(expr.expr)} collate ${quoteIdentifier(expr.collation.toLowerCase())}`;
+			return `${operandToString(expr.expr, PRECEDENCE.primary)} collate ${quoteIdentifier(expr.collation.toLowerCase())}`;
 
 		case 'case': {
 			// TODO: preserve and emit with original case
@@ -329,50 +313,140 @@ const POSTFIX_IS_OPERATORS = new Set([
 	'IS FALSE', 'IS NOT FALSE',
 ]);
 
-// Determines whether the body of a unary expression must be parenthesised so
-// the emitted SQL re-parses to the same AST. With prefix NOT bound above all
-// predicates (IS [NOT] NULL, IN, BETWEEN, LIKE, comparison), most inner shapes
-// round-trip cleanly without parens — only a `binary` body could re-associate
-// (e.g. `not a and b` would be read as `(not a) and b`).
-function unaryBodyNeedsParens(expr: AST.UnaryExpr): boolean {
-	return expr.expr.type === 'binary';
-}
+/**
+ * How tightly each expression form binds, loosest first: one level for each method of the
+ * parser's expression chain, `logicalXorOr()` down to `primary()`.
+ *
+ * The parser keeps no node for grouping parentheses, so these levels alone decide where the
+ * emitter writes them, and saved definitions are read back from the result. A level added,
+ * removed or reordered in `parser.ts` must change here in the same commit; otherwise a saved
+ * check, view or generated column can mean something else after a reopen.
+ */
+const PRECEDENCE = {
+	or: 1, // `or` and `xor` share a level
+	and: 2,
+	not: 3,
+	postfixIs: 4,
+	equality: 5,
+	comparison: 6, // also `in` and `between`
+	additive: 7,
+	multiplicative: 8,
+	sign: 9, // prefix `-`, `+` and `~`
+	concat: 10,
+	collate: 11,
+	primary: 12,
+} as const;
 
-// Binary-operator precedence for round-trip parenthesization; higher binds tighter.
-// Module-level (built once) because `needsParens` runs hot during canonical-DDL /
-// body-hash stringification. These are the emitter's own round-trip precedences (NOT
-// SQLite's exact grammar table) — do not renumber existing operators or emitted SQL
-// shifts. The keys must match the `operator` strings the parser actually stores on a
-// `binary` node: `<>` is normalized to `!=` at parse time (never stored), and `IS` /
-// `IS NOT` only ever form *unary* nodes (`IS NULL` / `IS [NOT] TRUE|FALSE`) — there is
-// no binary distinct-from operator — so none of those appear here.
+// The parser stores `!=` for both spellings; `<>` comes from nodes the planner builds.
 const BINARY_OPERATOR_PRECEDENCE: Record<string, number> = {
-	'OR': 1, 'XOR': 1,
-	'AND': 2,
-	'=': 3, '==': 3, '!=': 3,
-	'<': 4, '<=': 4, '>': 4, '>=': 4, 'LIKE': 4, 'GLOB': 4, 'MATCH': 4, 'REGEXP': 4,
-	'+': 5, '-': 5,
-	'*': 6, '/': 6, '%': 6,
-	'||': 7,
+	'OR': PRECEDENCE.or, 'XOR': PRECEDENCE.or,
+	'AND': PRECEDENCE.and,
+	'=': PRECEDENCE.equality, '==': PRECEDENCE.equality, '!=': PRECEDENCE.equality, '<>': PRECEDENCE.equality,
+	'<': PRECEDENCE.comparison, '<=': PRECEDENCE.comparison, '>': PRECEDENCE.comparison, '>=': PRECEDENCE.comparison,
+	'LIKE': PRECEDENCE.comparison, 'GLOB': PRECEDENCE.comparison, 'MATCH': PRECEDENCE.comparison, 'REGEXP': PRECEDENCE.comparison,
+	'+': PRECEDENCE.additive, '-': PRECEDENCE.additive,
+	'*': PRECEDENCE.multiplicative, '/': PRECEDENCE.multiplicative, '%': PRECEDENCE.multiplicative,
+	'||': PRECEDENCE.concat,
 };
 
-const ASSOCIATIVE_BINARY_OPERATORS = new Set(['AND', 'OR', 'XOR', '+', '*', '||']);
+/**
+ * Operators whose right-nested chain is written without parentheses. `+` and `*` are not
+ * here: `a + (b + c)` can round differently from `(a + b) + c`, and adding two spans of
+ * months one after the other can end on another day than adding their sum.
+ */
+const CHAINING_OPERATORS = new Set(['AND', 'OR', 'XOR', '||']);
 
-// Helper to determine if parentheses are needed for binary operations
-function needsParens(expr: AST.Expression, parentOp: string, side: 'left' | 'right'): boolean {
-	if (expr.type !== 'binary') return false;
-
-	const parentPrec = BINARY_OPERATOR_PRECEDENCE[parentOp.toUpperCase()] || 0;
-	const childPrec = BINARY_OPERATOR_PRECEDENCE[expr.operator.toUpperCase()] || 0;
-
-	if (childPrec < parentPrec) return true;
-	if (childPrec === parentPrec && side === 'right' && !isAssociative(parentOp)) return true;
-
-	return false;
+function binaryOperatorPrecedence(operator: string): number {
+	return BINARY_OPERATOR_PRECEDENCE[operator.toUpperCase()] ?? 0;
 }
 
-function isAssociative(op: string): boolean {
-	return ASSOCIATIVE_BINARY_OPERATORS.has(op.toUpperCase());
+function expressionPrecedence(expr: AST.Expression): number {
+	switch (expr.type) {
+		case 'binary': return binaryOperatorPrecedence(expr.operator);
+		case 'unary': return unaryOperatorPrecedence(expr.operator);
+		case 'in':
+		case 'between': return PRECEDENCE.comparison;
+		case 'collate': return PRECEDENCE.collate;
+		case 'literal': return isNegativeNumber(expr) ? PRECEDENCE.sign : PRECEDENCE.primary;
+		default: return PRECEDENCE.primary;
+	}
+}
+
+function unaryOperatorPrecedence(operator: string): number {
+	const upperOp = operator.toUpperCase();
+	if (upperOp === 'NOT') return PRECEDENCE.not;
+	return POSTFIX_IS_OPERATORS.has(upperOp) ? PRECEDENCE.postfixIs : PRECEDENCE.sign;
+}
+
+/** Only code builds such a literal; the parser reads `-5` as a sign applied to `5`. */
+function isNegativeNumber(expr: AST.LiteralExpr): boolean {
+	return (typeof expr.value === 'number' || typeof expr.value === 'bigint') && expr.value < 0;
+}
+
+/** Renders an operand, in parentheses when it binds looser than `minimum`, the loosest level its place accepts. */
+function operandToString(expr: AST.Expression, minimum: number): string {
+	const exprStr = expressionToString(expr);
+	return expressionPrecedence(expr) < minimum ? `(${exprStr})` : exprStr;
+}
+
+/** Binary chains group to the left, so the right operand must bind tighter than the operator, or continue its chain. */
+function rightOperandToString(expr: AST.BinaryExpr): string {
+	return continuesChain(expr.right, expr.operator)
+		? expressionToString(expr.right)
+		: operandToString(expr.right, binaryOperatorPrecedence(expr.operator) + 1);
+}
+
+/**
+ * True when `operand` is itself a chain of `operator` that can follow it unparenthesised.
+ * Without parentheses the preceding operand attaches to the leftmost one of the chain, so
+ * every operator of this level down the left edge has to be the same one: in
+ * `a or ((b xor c) or d)` the `xor` would otherwise take `a or b` as its left side.
+ */
+function continuesChain(operand: AST.Expression, operator: string): boolean {
+	const upperOp = operator.toUpperCase();
+	if (!CHAINING_OPERATORS.has(upperOp)) return false;
+
+	const precedence = binaryOperatorPrecedence(operator);
+	let edge = operand;
+	while (edge.type === 'binary' && binaryOperatorPrecedence(edge.operator) === precedence) {
+		if (edge.operator.toUpperCase() !== upperOp) return false;
+		edge = edge.left;
+	}
+	return edge !== operand;
+}
+
+function unaryToString(expr: AST.UnaryExpr): string {
+	const operator = expr.operator.toLowerCase();
+	const precedence = unaryOperatorPrecedence(expr.operator);
+	switch (precedence) {
+		case PRECEDENCE.postfixIs:
+			// One level tighter than itself: `a is null is null` does not parse.
+			return `${unaryOperandToString(expr.expr, PRECEDENCE.equality)} ${operator}`;
+		case PRECEDENCE.not:
+			return `not ${unaryOperandToString(expr.expr, precedence)}`;
+		default: {
+			// `--` would start a comment.
+			const separator = isPlusOrMinus(operator) && startsWithSign(expr.expr) ? ' ' : '';
+			return `${operator}${separator}${unaryOperandToString(expr.expr, precedence)}`;
+		}
+	}
+}
+
+/**
+ * A binary operand of a unary operator is always parenthesised, needed or not. Saved text
+ * therefore never depends on whether a sign or `||` binds tighter, and the parser could
+ * change that order without giving old definitions another meaning.
+ */
+function unaryOperandToString(expr: AST.Expression, minimum: number): string {
+	return expr.type === 'binary' ? `(${expressionToString(expr)})` : operandToString(expr, minimum);
+}
+
+function startsWithSign(expr: AST.Expression): boolean {
+	return expr.type === 'unary' ? isPlusOrMinus(expr.operator) : expr.type === 'literal' && isNegativeNumber(expr);
+}
+
+function isPlusOrMinus(operator: string): boolean {
+	return operator === '-' || operator === '+';
 }
 
 // Helper for window definitions
