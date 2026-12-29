@@ -3,6 +3,7 @@ import { QuereusError, StatusCode, foldDefaultToType, columnDefToSchema, isConst
 import type { ConnectionOverlayState, Predicate } from './isolation-types.js';
 import { makeFullScanFilterInfo } from './filter-info.js';
 import { makePkKeySerializer } from './overlay-rows.js';
+import { insertColumnId, removeColumnId } from './changed-columns.js';
 
 /**
  * Carrying a connection's open staging area (its "overlay") forward across an ALTER TABLE.
@@ -16,8 +17,8 @@ import { makePkKeySerializer } from './overlay-rows.js';
  *
  * The flow, in the order `alterTable` runs it:
  *
- * 1. {@link assertColumnNameNotTombstone} — reject a column name that would collide with the
- *    overlay's private deletion-marker flag, before anything mutates.
+ * 1. {@link assertColumnNameNotPrivate} — reject a column name that would collide with one of
+ *    the overlay's private columns, before anything mutates.
  * 2. {@link deriveAlterMigrationPlan} — precompute every per-change-type constant the later
  *    passes need, from the PRE-alter schema (so it is valid before the underlying mutates).
  * 3. {@link validateOverlayMigration} — dry-run one overlay's fallible work without mutating
@@ -33,11 +34,13 @@ import { makePkKeySerializer } from './overlay-rows.js';
 /**
  * What the ALTER-migration helpers need back from the module that owns the overlays.
  * `IsolationModule` satisfies it structurally; nothing here reaches for more of the class
- * than these three members.
+ * than these members.
  */
 export interface AlterMigrationHost {
 	/** Name of the extra column every overlay carries as its deletion-marker flag. */
 	readonly tombstoneColumn: string;
+	/** Name of the extra column after it, which lists the columns a staged row changed. */
+	readonly changedColumnsColumn: string;
 	/** `<base predicate, rescoped to the overlay> AND <tombstone> = 0`. */
 	overlayPredicate(base: Predicate | undefined, baseName: string, overlayName: string): Predicate;
 	/** Case-insensitive "does `schema` declare an index named `indexName`". */
@@ -172,12 +175,12 @@ export interface AlterMigrationPlan {
 }
 
 /**
- * Rejects an ADD / RENAME COLUMN that would give a base column the same name as the
- * overlay's private tombstone flag, BEFORE `underlying.alterTable` runs.
+ * Rejects an ADD / RENAME COLUMN that would give a base column the same name as one of the
+ * overlay's private columns, BEFORE `underlying.alterTable` runs.
  *
- * Every overlay carries one extra column named `AlterMigrationHost.tombstoneColumn`, so a base
- * column of that name collides with it. Forwarding the change to an open overlay makes the
- * overlay module raise a duplicate-name `ERROR`, which is not a data condition and so
+ * Every overlay carries two extra columns, named `AlterMigrationHost.tombstoneColumn` and
+ * `.changedColumnsColumn`, so a base column of either name collides. Forwarding the change to
+ * an open overlay makes the overlay module raise a duplicate-name `ERROR`, which is not a data condition and so
  * rethrows out of `IsolationModule.applyInPlaceOverlayChange` — after the underlying has already
  * (irreversibly) applied. The catalog then keeps the pre-alter column set while the base
  * holds the new one, and the next write to the table lands values against the wrong
@@ -190,7 +193,7 @@ export interface AlterMigrationPlan {
  * `IsolationModule.createOverlaySchema`'s (silent) duplicate at the next BEGIN. A CREATE TABLE
  * declaring the name still gets that duplicate — tracked separately.
  */
-export function assertColumnNameNotTombstone(
+export function assertColumnNameNotPrivate(
 	host: AlterMigrationHost,
 	schemaName: string,
 	tableName: string,
@@ -199,9 +202,11 @@ export function assertColumnNameNotTombstone(
 	const newName = change.type === 'addColumn' ? change.columnDef.name
 		: change.type === 'renameColumn' ? change.newName
 		: undefined;
-	if (newName?.toLowerCase() !== host.tombstoneColumn.toLowerCase()) return;
+	const isPrivate = [host.tombstoneColumn, host.changedColumnsColumn]
+		.some(name => name.toLowerCase() === newName?.toLowerCase());
+	if (!isPrivate) return;
 	throw new QuereusError(
-		`Cannot name a column of '${schemaName}.${tableName}' '${newName}': the transaction-isolation layer reserves that name for its per-connection overlay's deletion marker.`,
+		`Cannot name a column of '${schemaName}.${tableName}' '${newName}': the transaction-isolation layer reserves that name for a private column of its per-connection overlay.`,
 		StatusCode.UNSUPPORTED,
 	);
 }
@@ -792,30 +797,46 @@ export async function migrateOverlayForward(
  *
  * `dropColumn` / `renameColumn` forward the caller's change unchanged. `addColumn`
  * forwards an overlay-flavoured copy — see {@link buildOverlayAddColumnChange}.
+ *
+ * The overlay's column ids follow, so the staged rows' lists of changed columns keep naming
+ * the right columns, also in the rows of a savepoint taken before the change.
  */
 async function forwardColumnShapeToOverlay(
 	host: AlterMigrationHost,
 	overlayState: ConnectionOverlayState,
-	change: SchemaChangeInfo,
+	change: Extract<SchemaChangeInfo, { type: 'addColumn' | 'dropColumn' | 'renameColumn' }>,
 	addColumnCtx: AddColumnBackfillContext | undefined,
 ): Promise<void> {
-	const overlayTable = overlayState.overlayTable;
+	const { overlayTable, columnIds } = overlayState;
 	if (!overlayTable.alterSchema) return;
-	// `deriveAddColumnBackfill` returns a context for every addColumn, so the assertion
-	// cannot fire when the change type matches.
-	const overlayChange = change.type === 'addColumn'
-		? buildOverlayAddColumnChange(host, change, addColumnCtx!, overlayTable)
-		: change;
-	await overlayTable.alterSchema(overlayChange);
+	switch (change.type) {
+		case 'addColumn': {
+			const position = change.insertAtIndex ?? requireTombstoneIndex(host, overlayTable.tableSchema);
+			// `deriveAddColumnBackfill` returns a context for every addColumn, so the assertion
+			// cannot fire when the change type matches.
+			await overlayTable.alterSchema(buildOverlayAddColumnChange(host, change, addColumnCtx!, overlayTable));
+			if (columnIds) insertColumnId(columnIds, position, change.backfillEvaluator !== undefined);
+			return;
+		}
+		case 'dropColumn': {
+			const position = overlayTable.tableSchema?.columnIndexMap.get(change.columnName.toLowerCase());
+			await overlayTable.alterSchema(change);
+			if (columnIds && position !== undefined) removeColumnId(columnIds, position);
+			return;
+		}
+		case 'renameColumn':
+			await overlayTable.alterSchema(change);
+			return;
+	}
 }
 
 /**
  * The overlay-flavoured form of one `addColumn` change:
  *
  * - `insertAtIndex` = the overlay's current tombstone column index, so the new data
- *   column lands ahead of the tombstone flag and the flag stays LAST — the layout
+ *   column lands ahead of the tombstone flag and the private columns stay LAST — the layout
  *   every read/write path of this package assumes. A bare forward would append after
- *   the flag and every value written to the new column would be dropped on read.
+ *   them and every value written to the new column would be dropped on read.
  *   A caller that named its own position keeps it: the overlay's data columns mirror
  *   the base's one-for-one below the flag, so the base's index is the overlay's too.
  *   (SQL always appends, so today the caller never names one — but silently ignoring
@@ -828,7 +849,7 @@ async function forwardColumnShapeToOverlay(
  *   `validateNotNullBackfill` and the underlying's own ADD (both judged the issuer's
  *   effective rows), and per staged row by {@link computeAddColumnValue}'s
  *   evaluator-path check.
- * - `backfillEvaluator` receives an OVERLAY row (data columns plus the flag) and
+ * - `backfillEvaluator` receives an OVERLAY row (data columns plus the private ones) and
  *   routes through {@link computeAddColumnValue} — the same helper
  *   {@link validateOverlayMigration} dry-runs, so validation and forward cannot
  *   drift: NULL for a tombstone row, else the engine's per-row `new.<col>` evaluator

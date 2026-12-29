@@ -1226,6 +1226,30 @@ describe('Isolated Store Module', () => {
 			expect(rows.map(r => [r.id, r.email])).to.deep.equal([[1, 'b'], [2, 'a']]);
 		});
 
+		it('a UNIQUE-value swap still commits when another connection changed a different column of both rows', async () => {
+			// The commit merges the other connection's notes into both rows. No UNIQUE constraint reads
+			// that column, so the merged rows need no second check, which a swap could not pass.
+			await db.exec(`CREATE TABLE sw (id INTEGER PRIMARY KEY, email TEXT NOT NULL, note TEXT, UNIQUE (email)) USING store`);
+			await db.exec(`INSERT INTO sw VALUES (1, 'a', 'n'), (2, 'b', 'n')`);
+			const other = new Database();
+			try {
+				other.registerModule('store', isolatedModule);
+				other.schemaManager.getMainSchema().addTable(db.schemaManager.getTable('main', 'sw')!);
+
+				await db.exec('BEGIN');
+				await db.exec(`UPDATE sw SET email = 'tmp' WHERE id = 1`);
+				await db.exec(`UPDATE sw SET email = 'a'   WHERE id = 2`);
+				await db.exec(`UPDATE sw SET email = 'b'   WHERE id = 1`);
+				await other.exec(`UPDATE sw SET note = 'theirs'`);
+				await db.exec('COMMIT');
+			} finally {
+				await other.close();
+			}
+
+			const rows = await asyncIterableToArray(db.eval(`SELECT id, email, note FROM sw ORDER BY id`));
+			expect(rows.map(r => [r.id, r.email, r.note])).to.deep.equal([[1, 'b', 'theirs'], [2, 'a', 'theirs']]);
+		});
+
 		// store-index-collation-guard-collapse widened `IsolatedTable.seekableUniqueIndex`
 		// past BINARY-only, so Phase 2 now answers a COLLATED index-derived UNIQUE through
 		// an index seek instead of a full underlying scan. The seek REPLACES the scan, so a

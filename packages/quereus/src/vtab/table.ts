@@ -29,6 +29,17 @@ export interface UpdateArgs {
 	 * happen to be the table's leading columns in PK order.
 	 */
 	oldKeyValues?: Row;
+	/**
+	 * For UPDATE only: the names of the columns whose value this update changes, including a
+	 * generated column whose value moved. Empty when it changes none (`set x = x`). Absent
+	 * means unknown: take every column as changed.
+	 *
+	 * `values` is always the whole row, but its other columns hold what the caller last read,
+	 * which another writer may have changed since. A module that can write single columns, or
+	 * whose reads do not show the latest committed row, writes only the listed ones. See
+	 * docs/module-authoring-mutations.md § Changed columns.
+	 */
+	changedColumns?: readonly string[];
 	/** Conflict resolution mode (defaults to ABORT if unspecified) */
 	onConflict?: ConflictResolution;
 	/** Optional: Deterministic SQL statement that reproduces this mutation (if logMutations is enabled) */

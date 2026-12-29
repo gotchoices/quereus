@@ -3,9 +3,9 @@ import { QuereusError, StatusCode, makePkIdentitySerializer } from '@quereus/que
 import { makeFullScanFilterInfo } from './filter-info.js';
 
 /**
- * One staged overlay row, decomposed into the three things every consumer of the overlay
- * needs: whether it is a deletion marker, its primary key, and its data columns with the
- * trailing tombstone column stripped.
+ * One staged overlay row, decomposed into what consumers of the overlay need: whether it is a
+ * deletion marker, its primary key, its data columns with the trailing private columns
+ * stripped, and its stored list of changed columns (see `changed-columns.ts`).
  *
  * A tombstone row's `dataRow` carries the PK values and NULL everywhere else — see the
  * tombstone-insert branch of `IsolatedTable.update` — so only its `pk` is meaningful.
@@ -14,6 +14,8 @@ export interface OverlayEntry {
 	isTombstone: boolean;
 	pk: SqlValue[];
 	dataRow: Row;
+	/** As stored: read it with `changedColumnPositions`. */
+	changedColumns: SqlValue | undefined;
 }
 
 /** Resolves the tombstone column's position in an overlay table's schema. */
@@ -27,6 +29,14 @@ export function resolveTombstoneIndex(overlayTable: VirtualTable, tombstoneColum
 		throw new QuereusError(`Tombstone column '${tombstoneColumn}' not found in overlay schema`, StatusCode.INTERNAL);
 	}
 	return tombstoneIndex;
+}
+
+/**
+ * Where a staged row keeps its list of changed columns: right after the tombstone. Addressed by
+ * position because a table created with a column of the private name keeps that name too.
+ */
+export function changedColumnsIndex(tombstoneIndex: number): number {
+	return tombstoneIndex + 1;
 }
 
 /**
@@ -47,7 +57,7 @@ export async function collectOverlayEntries(
 }
 
 /**
- * Decomposes a stream of overlay-shaped rows (data columns plus the trailing tombstone column)
+ * Decomposes a stream of overlay-shaped rows (data columns plus the trailing private columns)
  * into {@link OverlayEntry}s. The row-shaped half of {@link collectOverlayEntries}, so the same
  * decomposition serves the live overlay and a savepoint frame of it
  * (`VirtualTable.savepointRowSources`).
@@ -63,6 +73,7 @@ export async function collectEntriesFromRows(
 			isTombstone: overlayRow[tombstoneIndex] === 1,
 			pk: pkIndices.map(i => overlayRow[i]),
 			dataRow: overlayRow.slice(0, tombstoneIndex),
+			changedColumns: overlayRow[changedColumnsIndex(tombstoneIndex)],
 		});
 	}
 	return entries;

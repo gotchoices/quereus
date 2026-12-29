@@ -119,8 +119,9 @@ read-your-own-writes** than to snapshot isolation:
   connection commits mid-transaction, the next read in this transaction can observe
   that write. Reads are **not** isolated from concurrent commits.
 - **No write-write conflict detection** — two connections that write the same row in
-  overlapping transactions are not detected as conflicting; whichever connection
-  flushes (commits) last overwrites the other.
+  overlapping transactions are not detected as conflicting. For a column both changed,
+  whichever connection flushes (commits) last overwrites the other; a column only one
+  of them changed keeps that change.
 - **Snapshotting is delegated downward** — if a consumer needs a stable, point-in-time
   view of the data, that guarantee must come from the module wrapped *beneath* this
   layer (the `underlying` module), not from `IsolationModule` itself. A future
@@ -184,7 +185,7 @@ interface IsolationModuleConfig {
 	/** Optional overlay module (defaults to MemoryTableModule) */
 	overlay?: VirtualTableModule<any, any>;
 
-	/** Optional tombstone column name (defaults to '_tombstone') */
+	/** Optional tombstone column name (defaults to '_tombstone'); a second private column is named after it */
 	tombstoneColumn?: string;
 }
 ```

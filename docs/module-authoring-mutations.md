@@ -2,7 +2,7 @@
 
 > **Stability: Stable** — see [Stability Tiers](stability.md#tiers).
 
-The `wantStatements` opt-in: the literal, fully resolved `mutationStatement` SQL the engine passes with each `update()` call, its format, its determinism guarantees, and replay at the module boundary; and the `UpdateResult` an `update()` call returns, including REPLACE displacement. A satellite of [Virtual Table Module Authoring Guide](module-authoring.md).
+The `wantStatements` opt-in: the literal, fully resolved `mutationStatement` SQL the engine passes with each `update()` call, its format, its determinism guarantees, and replay at the module boundary; the columns an update changed (`changedColumns`); and the `UpdateResult` an `update()` call returns, including REPLACE displacement. A satellite of [Virtual Table Module Authoring Guide](module-authoring.md).
 
 ## Mutation Statements
 
@@ -166,6 +166,21 @@ auto-event path produces both for it.
 
 Both are what lets a listener retire a row's old identity without knowing which columns form
 the key — see [Event System § Subscribing to Data Changes](usage-events.md#subscribing-to-data-changes).
+
+## Changed columns
+
+An `update` call carries the whole new row in `values`, and in `UpdateArgs.changedColumns` the names of the columns whose value this update changes. The engine always sends it, for `update` statements, for the `do update` arm of an upsert and for foreign key cascades. A generated column whose value moved is listed. `set x = x` gives an empty list. The field is absent for inserts and deletes. On an `update`, absent means **unknown: take every column as changed**. A direct caller may leave it out, and `@quereus/isolation` does when it writes a row whole.
+
+The columns that are not listed hold what the statement last read, which another writer may have replaced since. What a module does about that depends on how it works:
+
+| Module | What to do |
+|---|---|
+| Stores whole rows, and its reads show the latest committed row | Ignore the field. Behind `@quereus/isolation`, the layer merges the listed columns onto the committed row before it calls `update()` ([design](design-isolation-layer.md#changed-columns)). |
+| Its reads show the state as of the transaction's begin | Write only the listed columns. The layer's merge finds the old row, so without this an update still puts old values back. |
+| Stores or replicates each column by itself | Write only the listed columns. Another change can arrive between the layer's lookup and your write, and comparing whole rows would then record an old value as a new edit. |
+| Used without `@quereus/isolation` | The list arrives with each statement. A module that buffers whole rows until commit overwrites other writers' columns unless it keeps the lists too. |
+
+A unique key over several columns can be broken by two updates that each changed one of them. Behind the isolation layer such a row arrives without `trustedWrite`, so check it and return a `constraint` result; the commit then fails.
 
 ## Update results and REPLACE displacement
 

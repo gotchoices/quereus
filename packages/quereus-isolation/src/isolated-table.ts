@@ -8,7 +8,8 @@ import { mergeStreams, createMergeEntry, createTombstone } from './merge-iterato
 import type { MergeEntry, MergeConfig, SortKeyComparator } from './merge-types.js';
 import { indexKeyOf, makeFullScanFilterInfo, makeSecondaryIndexEqSeekFilter } from './filter-info.js';
 import { type PkEquals, type PkKeyShape, EMPTY_PK_KEY_SHAPE, makePkKeyShape, pkEqualsFromShape, probeRowByPk } from './pk-probe.js';
-import { makePkKeySerializer } from './overlay-rows.js';
+import { changedColumnsIndex, makePkKeySerializer } from './overlay-rows.js';
+import { createColumnIds, encodeChangedColumns, unionChangedColumns } from './changed-columns.js';
 import { type OverlayKeyIndex, type PkKeyOf, invalidateOverlayKeyIndex, recordOverlayKey, resolveOverlayKeyIndex } from './overlay-key-index.js';
 import { keyHonorsCollation, planOverlayIndexSeeks } from './overlay-seek.js';
 
@@ -1405,9 +1406,10 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		// own. Harmless while checkMergedUniqueConstraints catches the conflict first on
 		// every write path; if a path ever skips it, the overlay would report the wrong action.
 		const effectiveOR = args.onConflict ?? resolvePkDefaultConflict(this.tableSchema!);
-		const argsForOverlay: UpdateArgs = effectiveOR !== undefined
-			? { ...args, onConflict: effectiveOR }
-			: args;
+		// `changedColumns` stays behind: it does not name the overlay's private columns, so an
+		// overlay module that writes only the listed columns would miss them. The overlay row
+		// carries the list instead (see `changed-columns.ts`).
+		const argsForOverlay: UpdateArgs = { ...args, onConflict: effectiveOR, changedColumns: undefined };
 
 		switch (operation) {
 			case 'insert': {
@@ -1434,7 +1436,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 							overlay, coercedValues!, [pk], tombstoneIndex, args.onConflict, evicted);
 						if (ucResult !== null) return ucResult;
 
-						const overlayRow = [...(values ?? []), 0];
+						const overlayRow = toOverlayRow(values ?? [], null);
 						const result = await this.writeOverlay(overlay, {
 							operation: 'update',
 							values: overlayRow,
@@ -1484,8 +1486,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					}
 				}
 
-				// Normal insert into overlay with tombstone = 0
-				const overlayRow = [...(values ?? []), 0];
+				const overlayRow = toOverlayRow(values ?? [], null);
 				const result = await this.writeOverlay(overlay, {
 					...argsForOverlay,
 					values: overlayRow,
@@ -1508,7 +1509,6 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 				}
 
 				const existingOverlayRow = await this.getOverlayRow(overlay, targetPK);
-				const overlayRow = [...values, 0]; // tombstone = 0
 				// Secondary-UNIQUE REPLACE evictions surfaced via `evictedRows`.
 				const evicted: Row[] = [];
 
@@ -1529,7 +1529,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 						await this.restageAsTombstone(overlay, targetPK, tombstoneIndex);
 						// Reuse a tombstone already at newPK (a PK freed earlier in this txn)
 						// instead of colliding with it — see writeRelocatedRow.
-						const result = await this.writeRelocatedRow(overlay, newPK, overlayRow, tombstoneIndex, effectiveOR, args.preCoerced);
+						const result = await this.writeRelocatedRow(overlay, newPK, toOverlayRow(values, null), tombstoneIndex, effectiveOR, args.preCoerced);
 						const stripped = this.stripTombstoneFromResult(result, tombstoneIndex);
 						return this.attachEvicted(this.attachReplacedUnderlying(stripped, pkOutcome.replacedUnderlyingRow), evicted, tombstoneIndex);
 					}
@@ -1552,9 +1552,11 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// The PK-folded action handed to the overlay is now inert: a same-PK
 					// update cannot conflict on the PK, and the merged check above has
 					// already cleared (or REPLACE-tombstoned) every live UNIQUE conflict.
+					const changed = reviving ? null : unionChangedColumns(
+						existingOverlayRow[changedColumnsIndex(tombstoneIndex)], this.encodeChangedColumns(args.changedColumns));
 					const result = await this.writeOverlay(overlay, {
 						...argsForOverlay,
-						values: overlayRow,
+						values: toOverlayRow(values, changed),
 						oldKeyValues: targetPK,
 					});
 					const stripped = this.stripTombstoneFromResult(result, tombstoneIndex);
@@ -1589,6 +1591,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// in this txn) instead of colliding with it — see writeRelocatedRow.
 					// A same-PK update has no overlay row at newPK (=== targetPK), so the
 					// helper's insert path matches the prior behavior.
+					const overlayRow = toOverlayRow(values, pkChanged ? null : this.encodeChangedColumns(args.changedColumns));
 					const result = pkChanged
 						? await this.writeRelocatedRow(overlay, newPK, overlayRow, tombstoneIndex, effectiveOR, args.preCoerced)
 						: checked
@@ -1619,7 +1622,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					// Convert to tombstone by updating the tombstone flag. The row is sliced
 					// from a row the overlay itself already wrote/coerced — mark preCoerced
 					// so the overlay doesn't re-run (non-idempotent) JSON coercion on it.
-					const tombstoneRow = [...existingOverlayRow.slice(0, tombstoneIndex), 1];
+					const tombstoneRow = [...existingOverlayRow.slice(0, tombstoneIndex), 1, null];
 					await this.writeOverlay(overlay, {
 						operation: 'update',
 						values: tombstoneRow,
@@ -1632,15 +1635,9 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 					return { status: 'ok', row: deletedRow };
 				} else {
 					// Insert tombstone to shadow underlying row
-					// Build a minimal row with PK values and tombstone = 1
 					const schema = this.tableSchema;
 					if (!schema) throw new Error('No table schema');
-
-					const tombstoneRow: SqlValue[] = new Array(schema.columns.length + 1).fill(null);
-					pkIndices.forEach((colIdx, i) => {
-						tombstoneRow[colIdx] = targetPK[i];
-					});
-					tombstoneRow[tombstoneIndex] = 1; // Set tombstone flag
+					const tombstoneRow = this.makeTombstoneRow(schema, targetPK);
 
 					// targetPK cells come from oldKeyValues (already coerced, read from the
 					// source scan) — mark preCoerced so the overlay doesn't re-run (non-idempotent)
@@ -1710,6 +1707,25 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		const pk = this.getPrimaryKeyIndices().map(i => row[i]);
 		if (args.operation === 'update' && args.oldKeyValues && keyOf && keyOf(args.oldKeyValues) !== keyOf(pk)) return undefined;
 		return pk;
+	}
+
+	/**
+	 * What a staged row stores for a statement that changed `names`; see `changed-columns.ts`.
+	 * The first list an overlay stores creates its column ids.
+	 */
+	private encodeChangedColumns(names: readonly string[] | undefined): string | null {
+		const state = this.getOverlayState();
+		const schema = this.tableSchema;
+		if (!names || !state || !schema) return null;
+		state.columnIds ??= createColumnIds(schema.columns.length);
+		return encodeChangedColumns(names, schema, state.columnIds);
+	}
+
+	/** The overlay row that marks `pk` as deleted: the key, NULL in every other column. */
+	private makeTombstoneRow(schema: TableSchema, pk: readonly SqlValue[]): SqlValue[] {
+		const dataRow: SqlValue[] = new Array(schema.columns.length).fill(null);
+		this.getPrimaryKeyIndices().forEach((colIdx, i) => { dataRow[colIdx] = pk[i]; });
+		return [...dataRow, 1, null];
 	}
 
 	/** Discards this connection's overlay key index; the next merged read rebuilds it. */
@@ -1956,10 +1972,7 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 	private async insertTombstoneForPK(overlay: VirtualTable, pk: SqlValue[], tombstoneIndex: number): Promise<void> {
 		const schema = this.tableSchema;
 		if (!schema) throw new Error('No table schema');
-		const pkIndices = this.getPrimaryKeyIndices();
-		const tombstoneRow: SqlValue[] = new Array(schema.columns.length + 1).fill(null);
-		pkIndices.forEach((colIdx, i) => { tombstoneRow[colIdx] = pk[i]; });
-		tombstoneRow[tombstoneIndex] = 1;
+		const tombstoneRow = this.makeTombstoneRow(schema, pk);
 		const existing = await this.getOverlayRow(overlay, pk);
 		// `pk` is already coerced (callers pass targetPK/coercedValues cells) — mark
 		// preCoerced so the overlay doesn't re-run (non-idempotent) JSON coercion on it.
@@ -2541,6 +2554,14 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		}
 		// If overlay's registered connection has this savepoint, it handles rollback
 	}
+}
+
+/**
+ * The overlay row for a live staged row. `changedColumns` is its stored list, or null when the
+ * commit must write every column.
+ */
+function toOverlayRow(values: Row, changedColumns: string | null): SqlValue[] {
+	return [...values, 0, changedColumns];
 }
 
 /**

@@ -3,13 +3,13 @@ import { describeAlterColumn, rolledBackRowsWouldViolate, MemoryTableModule, Phy
 import type { ConnectionOverlayState, IsolationModuleConfig, Predicate, UnderlyingTableState } from './isolation-types.js';
 import { IsolatedTable } from './isolated-table.js';
 import { applyOverlayToUnderlying } from './flush.js';
-import { collectEntriesFromRows, collectOverlayEntries, iterateEffectiveRows, makePkKeySerializer, resolveTombstoneIndex, type OverlayEntry } from './overlay-rows.js';
+import { changedColumnsIndex, collectEntriesFromRows, collectOverlayEntries, iterateEffectiveRows, makePkKeySerializer, resolveTombstoneIndex, type OverlayEntry } from './overlay-rows.js';
 import { makeFullScanFilterInfo } from './filter-info.js';
 import { invalidateOverlayKeyIndex } from './overlay-key-index.js';
 import type { AlterMigrationHost } from './alter-migration.js';
 import {
 	applyPkRekeyMarkerDrops,
-	assertColumnNameNotTombstone,
+	assertColumnNameNotPrivate,
 	buildAlterPoisonMessage,
 	deriveAlterMigrationPlan,
 	migrateOverlayForward,
@@ -112,6 +112,8 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	readonly underlying: VirtualTableModule<any, any>;
 	readonly overlayModule: VirtualTableModule<any, any>;
 	readonly tombstoneColumn: string;
+	/** Name of the overlay column that lists the columns a staged row changed. */
+	readonly changedColumnsColumn: string;
 
 	/** Underlying table state per table, keyed by "schemaName.tableName" */
 	private readonly underlyingTables = new Map<string, UnderlyingTableState>();
@@ -243,6 +245,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 		this.underlying = config.underlying;
 		this.overlayModule = config.overlay ?? new MemoryTableModule();
 		this.tombstoneColumn = config.tombstoneColumn ?? '_tombstone';
+		this.changedColumnsColumn = `${this.tombstoneColumn}_changed_columns`;
 		this.underlying.beforeEarlyCommit = db => this.applyOverlaysForEarlyCommit(db);
 
 		const underlyingGetBackingHost = this.underlying.getBackingHost;
@@ -722,7 +725,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 				// Track BEFORE applying: applyOverlayToUnderlying begins the underlying up
 				// front, so a mid-apply throw still needs this table in the rollback set.
 				applied.push(underlyingTable);
-				await applyOverlayToUnderlying(underlyingTable, state.overlayTable, this.tombstoneColumn);
+				await applyOverlayToUnderlying(underlyingTable, state, this.tombstoneColumn);
 			}
 		} catch (error) {
 			// Nothing committed yet — roll back every underlying we began so no table is
@@ -767,7 +770,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 			for (const { state, underlyingTable } of overlays) {
 				if (!state.hasChanges || !underlyingTable) continue;
 				await this.restoreWithheldMarkers(state);
-				await applyOverlayToUnderlying(underlyingTable, state.overlayTable, this.tombstoneColumn);
+				await applyOverlayToUnderlying(underlyingTable, state, this.tombstoneColumn);
 			}
 		} catch (error) {
 			// Rows already applied stay pending in the underlying beside the overlay that holds
@@ -1981,7 +1984,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 			);
 		}
 
-		assertColumnNameNotTombstone(this, schemaName, tableName, change);
+		assertColumnNameNotPrivate(this, schemaName, tableName, change);
 
 		const underlyingState = this.getUnderlyingState(schemaName, tableName);
 
@@ -2411,7 +2414,8 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 
 	/**
 	 * Creates overlay schema from underlying schema.
-	 * Adds tombstone column and uses unique name to avoid conflicts.
+	 * Adds the two private columns and uses unique name to avoid conflicts. They come last, the
+	 * tombstone first; see `changed-columns.ts` for what the second one holds.
 	 *
 	 * Called by IsolatedTable when lazily creating its overlay, and by the ALTER PRIMARY KEY
 	 * clean-overlay swap (`replaceOverlayForPrimaryKeyChange`). Index DDL and every other ALTER
@@ -2433,13 +2437,13 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * then holds only the live rows its base predicate admits, as the underlying's does.
 	 *
 	 * NOTE: a base column already named {@link tombstoneColumn} lands here as a SECOND column
-	 * of that name, and `columnIndexMap` resolves the name to the appended flag. Harmless
+	 * of that name (likewise {@link changedColumnsColumn}), and `columnIndexMap` resolves the name to the appended flag. Harmless
 	 * today — every consumer reaches the flag by index, and reads, merged scans, a unique
 	 * secondary index over that column and a staged deletion all behave exactly as they do
 	 * for a non-colliding name. If anything ever resolves the overlay's columns BY NAME (a
 	 * hand-built overlay predicate, a module that re-derives its own index map from the
 	 * column list), give the overlay a collision-free flag name here instead. ALTER into the
-	 * name is rejected outright — see {@link assertColumnNameNotTombstone} for why that one
+	 * name is rejected outright — see {@link assertColumnNameNotPrivate} for why that one
 	 * cannot be tolerated.
 	 */
 	createOverlaySchema(baseSchema: TableSchema): TableSchema {
@@ -2457,9 +2461,21 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 			generated: false,
 		};
 
-		const newColumns = [...baseSchema.columns, tombstoneColumn];
+		const changedColumnsColumn = {
+			...tombstoneColumn,
+			name: this.changedColumnsColumn,
+			logicalType: {
+				name: 'TEXT',
+				physicalType: PhysicalType.TEXT,
+			},
+			notNull: false,
+		};
+
+		const tombstoneIndex = baseSchema.columns.length;
+		const newColumns = [...baseSchema.columns, tombstoneColumn, changedColumnsColumn];
 		const newColumnIndexMap = new Map(baseSchema.columnIndexMap);
-		newColumnIndexMap.set(this.tombstoneColumn.toLowerCase(), newColumns.length - 1);
+		newColumnIndexMap.set(this.tombstoneColumn.toLowerCase(), tombstoneIndex);
+		newColumnIndexMap.set(this.changedColumnsColumn.toLowerCase(), changedColumnsIndex(tombstoneIndex));
 
 		// Use unique ID to avoid conflicts when multiple overlays exist
 		const overlayId = generateOverlayId();

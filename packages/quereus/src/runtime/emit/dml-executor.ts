@@ -939,6 +939,7 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 			operation: 'update',
 			values: updatedRow,
 			oldKeyValues: keyValues,
+			changedColumns: changedColumnNames(existingRow, updatedRow),
 			onConflict: ConflictResolution.ABORT,
 			preCoerced: true,
 			mutationStatement: vtab.wantStatements ?
@@ -1359,13 +1360,18 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 			return;
 		}
 
-		const changedColumns: string[] = [];
+		emitAutoDataEvent(ctx, tableSchema, 'update', newKeyValues, [...oldRow], [...newRow], changedColumnNames(oldRow, newRow));
+	}
+
+	/** The names of the columns whose value differs between two images of one row. */
+	function changedColumnNames(oldRow: Row, newRow: Row): string[] {
+		const changed: string[] = [];
 		for (let i = 0; i < tableSchema.columns.length; i++) {
 			if (!sqlValueIdentical(oldRow[i], newRow[i])) {
-				changedColumns.push(tableSchema.columns[i].name);
+				changed.push(tableSchema.columns[i].name);
 			}
 		}
-		emitAutoDataEvent(ctx, tableSchema, 'update', newKeyValues, [...oldRow], [...newRow], changedColumns);
+		return changed;
 	}
 
 	/**
@@ -1662,6 +1668,7 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 			operation: 'update',
 			values: newRow,
 			oldKeyValues: keyValues,
+			changedColumns: changedColumnNames(oldRow, newRow),
 			// Pass undefined when there's no statement-level OR clause so the vtab
 			// can fall back to per-constraint defaultConflict directives. The memory
 			// module treats undefined as ABORT when no constraint default is set.

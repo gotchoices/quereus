@@ -1,7 +1,25 @@
-import type { SqlValue, UpdateResult, RowOp, VirtualTable } from '@quereus/quereus';
-import { QuereusError, StatusCode, isConstraintViolation } from '@quereus/quereus';
-import { makePkEquals, probeExistingPks } from './pk-probe.js';
+import type { Row, SqlValue, TableSchema, UpdateArgs, UpdateResult, RowOp, UniqueConstraintSchema, VirtualTable } from '@quereus/quereus';
+import { ConflictResolution, ConstraintError, QuereusError, StatusCode, compilePredicate, isConstraintViolation, uniqueColumnsChanged } from '@quereus/quereus';
+import { lookupRowsByPk, makePkEquals } from './pk-probe.js';
 import { type OverlayEntry, collectOverlayEntries } from './overlay-rows.js';
+import { type OverlayColumnIds, changedColumnPositions, mergeOntoCommitted } from './changed-columns.js';
+import type { ConnectionOverlayState } from './isolation-types.js';
+
+/** How one live staged row reaches the underlying table. */
+interface LiveWrite {
+	operation: 'insert' | 'update';
+	/** The staged row's key. */
+	pk: SqlValue[];
+	/** The whole row to write. */
+	row: Row;
+	/** `UpdateArgs.changedColumns`; undefined = every column. */
+	changedColumns?: readonly string[];
+	/**
+	 * The row combines this transaction's columns with another connection's in a way a UNIQUE
+	 * constraint reads, so no check has seen it yet and the module must make one.
+	 */
+	owesUniqueCheck: boolean;
+}
 
 /**
  * Applies every staged overlay row to the underlying table WITHOUT committing.
@@ -19,19 +37,20 @@ import { type OverlayEntry, collectOverlayEntries } from './overlay-rows.js';
  * - Deletes (tombstones) are applied before inserts/updates so a write colliding
  *   on a secondary UNIQUE with a row being deleted in the same flush sees the
  *   slot freed first. Each PK appears at most once in the overlay, so there is no
- *   same-PK delete-then-insert pair this reordering could invert; sort() is
- *   stable in V8/Node, preserving the original PK order within each group.
+ *   same-PK delete-then-insert pair this reordering could invert.
  * - Data writes use `preCoerced`/`trustedWrite` (the overlay already coerced and
- *   constraint-checked them in the merged view).
+ *   constraint-checked them in the merged view), except the rows that owe a check:
+ *   see {@link LiveWrite.owesUniqueCheck}. Those go last, so the check sees the values this
+ *   flush freed and the ones it took.
  * - A post-precheck constraint result is a loud INTERNAL error (see
  *   {@link assertFlushWriteOk}), never silently dropped.
  */
 export async function applyOverlayToUnderlying(
 	underlyingTable: VirtualTable,
-	overlayTable: VirtualTable,
+	overlay: ConnectionOverlayState,
 	tombstoneColumn: string,
 ): Promise<void> {
-	if (!overlayTable.query) {
+	if (!overlay.overlayTable.query) {
 		// No overlay rows to read — still begin so the coordinator has a live
 		// underlying transaction to commit/roll back consistently with peers.
 		await underlyingTable.begin?.();
@@ -46,7 +65,7 @@ export async function applyOverlayToUnderlying(
 	const tableName = underlyingSchema.name;
 
 	// Collect all overlay entries first.
-	const overlayEntries = await collectOverlayEntries(overlayTable, tombstoneColumn, pkIndices);
+	const overlayEntries = await collectOverlayEntries(overlay.overlayTable, tombstoneColumn, pkIndices);
 
 	// Begin the underlying transaction (idempotent for a shared-coordinator store)
 	// before applying — and unconditionally, so the coordinator's applied-table set
@@ -54,49 +73,56 @@ export async function applyOverlayToUnderlying(
 	await underlyingTable.begin?.();
 	if (overlayEntries.length === 0) return;
 
-	// Deletes before inserts/updates (see doc comment above).
-	const ordered = [...overlayEntries].sort((a, b) =>
-		(a.isTombstone === b.isTombstone ? 0 : a.isTombstone ? -1 : 1));
+	// Before the first write below: see planLiveWrites.
+	const liveWrites = await planLiveWrites(
+		underlyingTable, underlyingSchema, pkIndices, overlayEntries.filter(entry => !entry.isTombstone), overlay);
 
-	// Before the first write below: see findEntriesInUnderlying.
-	const existsInUnderlying = await findEntriesInUnderlying(
-		underlyingTable, pkIndices, ordered.filter(entry => !entry.isTombstone));
+	for (const entry of overlayEntries) {
+		if (!entry.isTombstone) continue;
+		const result = await underlyingTable.update({
+			operation: 'delete',
+			values: undefined,
+			oldKeyValues: entry.pk,
+		});
+		assertFlushWriteOk(result, 'delete', entry.pk, tableName);
+	}
 
-	for (const entry of ordered) {
-		if (entry.isTombstone) {
-			const result = await underlyingTable.update({
-				operation: 'delete',
-				values: undefined,
-				oldKeyValues: entry.pk,
-			});
-			assertFlushWriteOk(result, 'delete', entry.pk, tableName);
-		} else {
-			// Insert vs update decided by the pre-write probe above.
-			if (existsInUnderlying.has(entry)) {
-				const result = await underlyingTable.update({
-					operation: 'update',
-					values: entry.dataRow,
-					oldKeyValues: entry.pk,
-					preCoerced: true,
-					trustedWrite: true,
-				});
-				assertFlushWriteOk(result, 'update', entry.pk, tableName);
-			} else {
-				const result = await underlyingTable.update({
-					operation: 'insert',
-					values: entry.dataRow,
-					preCoerced: true,
-					trustedWrite: true,
-				});
-				assertFlushWriteOk(result, 'insert', entry.pk, tableName);
-			}
-		}
+	for (const write of liveWrites) {
+		if (write.owesUniqueCheck) continue;
+		const result = await underlyingTable.update({ ...liveWriteArgs(write), trustedWrite: true });
+		assertFlushWriteOk(result, write.operation, write.pk, tableName);
+	}
+
+	// NOTE: two of these rows can collide in passing: each takes a value the other is about to give
+	// up, and the first one checked still sees the second one's old value. The commit then fails
+	// although the final rows are valid, and running the transaction again succeeds. If that is
+	// ever seen in practice, check the final rows together instead of one by one.
+	for (const write of liveWrites) {
+		if (!write.owesUniqueCheck) continue;
+		const result = await underlyingTable.update({ ...liveWriteArgs(write), onConflict: ConflictResolution.ABORT });
+		assertMergedWriteOk(result, write.pk, tableName);
 	}
 }
 
+function liveWriteArgs(write: LiveWrite): UpdateArgs {
+	return {
+		operation: write.operation,
+		values: write.row,
+		oldKeyValues: write.operation === 'update' ? write.pk : undefined,
+		changedColumns: write.changedColumns,
+		preCoerced: true,
+	};
+}
+
 /**
- * The subset of `liveEntries` whose primary key already has a row in the underlying table —
- * the ones the flush writes as updates; it inserts the rest.
+ * Decides for each live staged row whether the flush inserts or updates, by looking its key up
+ * in the underlying table, and builds the row to write:
+ *
+ * - A row that lists its changed columns is an update of a committed row. It writes the row found
+ *   with only those columns taken from the staged row, so that another connection's change to a
+ *   different column stays. When no row is found, another connection deleted it, and nothing is
+ *   written, just as an `update` that finds no row changes nothing.
+ * - Any other row is written whole.
  *
  * Must run BEFORE any write of the flush lands. The lookup drives the underlying's PK
  * index, and a module whose read path cannot serve an index-driven scan over its own
@@ -108,14 +134,85 @@ export async function applyOverlayToUnderlying(
  * The staging-time conflict check read the same keys, but its answers cannot be reused:
  * another connection may have committed in between.
  */
-async function findEntriesInUnderlying(
+async function planLiveWrites(
 	underlyingTable: VirtualTable,
+	schema: TableSchema,
 	pkIndices: readonly number[],
 	liveEntries: readonly OverlayEntry[],
-): Promise<Set<OverlayEntry>> {
-	const pkEquals = makePkEquals(underlyingTable.tableSchema, underlyingTable.db.getCollationResolver());
-	const exists = await probeExistingPks(underlyingTable, pkIndices, liveEntries.map(entry => entry.pk), pkEquals);
-	return new Set(liveEntries.filter((_, i) => exists[i]));
+	overlay: ConnectionOverlayState,
+): Promise<LiveWrite[]> {
+	const pkEquals = makePkEquals(schema, underlyingTable.db.getCollationResolver());
+	const touchesUnique = makeUniqueColumnsTest(schema);
+	const resolveChanged = makeChangedColumnsResolver(schema, overlay.columnIds);
+	const writes: LiveWrite[] = [];
+	let next = 0;
+	for await (const committed of lookupRowsByPk(underlyingTable, pkIndices, liveEntries.map(entry => entry.pk), pkEquals)) {
+		const { pk, dataRow, changedColumns } = liveEntries[next++];
+		const changed = resolveChanged(changedColumns);
+		if (!changed) {
+			writes.push({ operation: committed ? 'update' : 'insert', pk, row: dataRow, owesUniqueCheck: false });
+			continue;
+		}
+		if (!committed) continue;
+		const row = mergeOntoCommitted(dataRow, committed, changed.positions);
+		writes.push({
+			operation: 'update',
+			pk,
+			row,
+			changedColumns: changed.names,
+			owesUniqueCheck: row !== dataRow && touchesUnique(dataRow, row),
+		});
+	}
+	return writes;
+}
+
+interface ResolvedChange {
+	positions: ReadonlySet<number>;
+	names: readonly string[];
+}
+
+/**
+ * Reads a staged row's stored list as columns of `schema`; undefined = every column. Resolves each
+ * distinct list once, because all rows of one statement usually store the same one.
+ */
+function makeChangedColumnsResolver(
+	schema: TableSchema,
+	columnIds: OverlayColumnIds | undefined,
+): (stored: SqlValue | undefined) => ResolvedChange | undefined {
+	const resolved = new Map<SqlValue | undefined, ResolvedChange | undefined>();
+	return stored => {
+		if (!resolved.has(stored)) {
+			const positions = changedColumnPositions(stored, columnIds);
+			resolved.set(stored, positions && { positions, names: [...positions].map(position => schema.columns[position].name) });
+		}
+		return resolved.get(stored);
+	};
+}
+
+/** The engine's same-key update gate over `schema`: do two images of a row differ where a UNIQUE constraint reads? */
+function makeUniqueColumnsTest(schema: TableSchema): (a: Row, b: Row) => boolean {
+	const predicateColumns = new Map<UniqueConstraintSchema, Iterable<number>>();
+	const columnsOf = (uc: UniqueConstraintSchema): Iterable<number> | undefined => {
+		if (!uc.predicate) return undefined;
+		let columns = predicateColumns.get(uc);
+		if (!columns) {
+			columns = compilePredicate(uc.predicate, schema.columns, schema.name).referencedColumns;
+			predicateColumns.set(uc, columns);
+		}
+		return columns;
+	};
+	return (a, b) => uniqueColumnsChanged(schema.uniqueConstraints, a, b, columnsOf);
+}
+
+/**
+ * Fails the commit when a row that combines two connections' changes breaks a constraint. Unlike
+ * {@link assertFlushWriteOk} this is an ordinary outcome: neither change broke it alone.
+ */
+function assertMergedWriteOk(result: UpdateResult, pk: SqlValue[], tableName: string): void {
+	if (!isConstraintViolation(result)) return;
+	throw new ConstraintError(
+		`${result.message ?? `${result.constraint} constraint failed: ${tableName}`}. Another connection changed the row at key [${pk.join(', ')}] of '${tableName}' while this transaction was open, and the two changes together break the constraint. Nothing was committed.`,
+	);
 }
 
 /**

@@ -11,7 +11,7 @@ import { makePkEquals, probeRowByPk } from '../src/pk-probe.js';
  * **The flush must not read an underlying table after it has begun writing that
  * table.** An underlying module is not obliged to serve reads — least of all
  * index-driven ones — over its own uncommitted writes. So every insert-vs-update
- * probe (`findEntriesInUnderlying`, a full-PK lookup driving the underlying's primary
+ * probe (`planLiveWrites`, a full-PK lookup driving the underlying's primary
  * index) has to be resolved BEFORE the first write of that flush lands. That holds for
  * both of its paths: one `query()` per key, and `getRowsByPrimaryKeys` in groups where
  * the underlying offers it (the memory module does not, so a test supplies it).

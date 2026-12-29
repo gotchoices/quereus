@@ -1,5 +1,6 @@
 import type { Database, TableIndexSchema as IndexSchema, VirtualTable, VirtualTableModule } from '@quereus/quereus';
 import type { OverlayKeyIndex } from './overlay-key-index.js';
+import type { OverlayColumnIds } from './changed-columns.js';
 
 /** Partial-index predicate AST, as `IndexSchema`/`UniqueConstraintSchema` carry it. */
 export type Predicate = NonNullable<IndexSchema['predicate']>;
@@ -29,7 +30,8 @@ export interface IsolationModuleConfig {
 
 	/**
 	 * Column name to use for tombstone marker in overlay tables.
-	 * Defaults to '_tombstone'.
+	 * Defaults to '_tombstone'. The overlay's second private column is named after it, with
+	 * '_changed_columns' appended. No user column may be renamed to or added under either name.
 	 */
 	tombstoneColumn?: string;
 }
@@ -82,4 +84,11 @@ export interface ConnectionOverlayState {
 	keyIndex?: OverlayKeyIndex;
 	/** Advanced by every invalidation and by every write made while `keyIndex` is stale. */
 	keyIndexEpoch?: number;
+	/**
+	 * What the staged rows' lists of changed columns refer to (see `changed-columns.ts`).
+	 * Created with the first list this overlay stores; `undefined` = no row has one. Kept in
+	 * step by every ALTER that reshapes the overlay. A rollback to a savepoint does not touch
+	 * it, because it does not undo the ALTER either.
+	 */
+	columnIds?: OverlayColumnIds;
 }

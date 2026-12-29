@@ -133,32 +133,29 @@ export async function probeRowByPk(
 const PK_LOOKUP_BATCH = 256;
 
 /**
- * Whether `table` holds a row under each of `pks`: `result[i]` answers `pks[i]`.
+ * Looks up the row of `table` under each of `pks`, in order: yields the row for `pks[0]`, then
+ * for `pks[1]`, and so on, with undefined where there is none.
  *
  * Asks in groups of {@link PK_LOOKUP_BATCH} when the module offers
- * `getRowsByPrimaryKeys`, else one {@link probeRowByPk} per key. Only the yes/no answers
- * are kept, so at most one group of decoded rows is held at a time.
+ * `getRowsByPrimaryKeys`, else one {@link probeRowByPk} per key. A generator, so at most one
+ * group of decoded rows is held at a time unless the caller keeps them.
  */
-export async function probeExistingPks(
+export async function* lookupRowsByPk(
 	table: VirtualTable,
 	pkIndices: readonly number[],
 	pks: readonly (readonly SqlValue[])[],
 	pkEquals: PkEquals,
-): Promise<boolean[]> {
-	const exists: boolean[] = [];
+): AsyncGenerator<Row | undefined> {
 	if (!table.getRowsByPrimaryKeys) {
-		for (const pk of pks) {
-			exists.push((await probeRowByPk(table, pkIndices, pk, pkEquals)) !== undefined);
-		}
-		return exists;
+		for (const pk of pks) yield await probeRowByPk(table, pkIndices, pk, pkEquals);
+		return;
 	}
 	for (let start = 0; start < pks.length; start += PK_LOOKUP_BATCH) {
 		const batch = pks.slice(start, start + PK_LOOKUP_BATCH);
 		const rows = await table.getRowsByPrimaryKeys(batch);
 		assertRowsAnswerPks(table, pkIndices, batch, rows, pkEquals);
-		for (const row of rows) exists.push(row !== undefined);
+		yield* rows;
 	}
-	return exists;
 }
 
 /**
@@ -166,7 +163,7 @@ export async function probeExistingPks(
  * `getRowsByPrimaryKeys` promises and `query()` does not.
  *
  * A row under another key is an error here, never "no such row": the caller would then
- * insert over whatever row the module does hold at that key.
+ * insert over whatever row the module does hold at that key, or drop the update.
  */
 function assertRowsAnswerPks(
 	table: VirtualTable,

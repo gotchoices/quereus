@@ -2554,25 +2554,27 @@ describe('IsolationModule', () => {
 			expect(rows.map((r: any) => [r.id, r.v, r.w]), 'pre-savepoint DELETE still lands').to.deep.equal([[2, 'b', 'z']]);
 		});
 
-		// A base column named exactly like the overlay's private tombstone flag collides with
+		// A base column named exactly like one of the overlay's private columns collides with
 		// it. The forward would make the overlay module raise a duplicate-name ERROR — not a
 		// data condition, so it rethrows — AFTER the underlying has irreversibly applied,
 		// leaving the catalog a column behind the base. Both directions are rejected up front
-		// instead (`assertColumnNameNotTombstone`).
+		// instead (`assertColumnNameNotPrivate`).
 		const expectTombstoneNameRejected = (err: unknown): void => {
 			expect(err, 'the reserved overlay column name must be rejected').to.be.instanceOf(QuereusError);
 			expect((err as QuereusError).code).to.equal(StatusCode.UNSUPPORTED);
 			expect((err as QuereusError).message).to.contain('_tombstone');
 		};
 
-		it('ADD COLUMN named like the tombstone flag is rejected before the underlying mutates', async () => {
+		it('ADD COLUMN named like a private overlay column is rejected before the underlying mutates', async () => {
 			await db.exec(`CREATE TABLE asp_res (id INTEGER PRIMARY KEY, v TEXT) USING isolated`);
 
 			await db.exec(`BEGIN`);
 			await db.exec(`INSERT INTO asp_res VALUES (1, 'a')`);
-			let err: unknown;
-			try { await db.exec(`ALTER TABLE asp_res ADD COLUMN _tombstone TEXT DEFAULT 'z'`); } catch (e) { err = e; }
-			expectTombstoneNameRejected(err);
+			for (const name of ['_tombstone', '_tombstone_changed_columns']) {
+				let err: unknown;
+				try { await db.exec(`ALTER TABLE asp_res ADD COLUMN ${name} TEXT DEFAULT 'z'`); } catch (e) { err = e; }
+				expectTombstoneNameRejected(err);
+			}
 
 			// Atomic abort: base and catalog both still hold the pre-alter column set.
 			const underlying = isolatedModule.getUnderlyingState('main', 'asp_res')!.underlyingTable;
@@ -3955,7 +3957,7 @@ describe('IsolationModule', () => {
 			const bState = iso.getConnectionOverlay(dbB, 'main', 'pos_cross')!;
 			expect(bState.poison, 'B must not be poisoned by a satisfiable caller-named position').to.be.undefined;
 			expect(bState.overlayTable.tableSchema!.columns.map(col => col.name), "B's overlay mirrors the base layout ahead of the tombstone flag")
-				.to.deep.equal(['c', 'id', 'x', '_tombstone']);
+				.to.deep.equal(['c', 'id', 'x', '_tombstone', '_tombstone_changed_columns']);
 
 			const bRows = await asyncIterableToArray(bState.overlayTable.query!(makeFullScanFilterInfo()));
 			expect(bRows, 'live row backfilled at slot 0; marker stays NULL there; flag stays last')

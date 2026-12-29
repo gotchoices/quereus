@@ -242,9 +242,10 @@ provide that. The actual guarantee is **read-committed reads plus read-your-own-
   observe that commit. There is no point-in-time view captured at `BEGIN`.
 - **No write-write conflict detection** — this layer does not detect when two
   connections write the same row in overlapping transactions. At commit, each
-  connection's overlay is flushed to the underlying independently
-  (`flushOverlayToUnderlying`); whichever connection flushes last wins, silently
-  overwriting the other's write.
+  connection's overlay is flushed to the underlying independently. For a **column**
+  both changed, whichever connection flushes last wins, silently overwriting the
+  other's value. A column only the other connection changed keeps that connection's
+  value ([Changed columns](#changed-columns)).
 - **Snapshotting, if needed, is the underlying module's job** — a module wrapped by
   this layer (the `underlying` module) is free to provide its own stable-snapshot
   reads; the isolation layer neither provides nor blocks that. If a consumer needs
@@ -268,7 +269,7 @@ The overlay is a virtual table instance (typically from the memory vtab module) 
 - All data columns
 - Secondary indexes
 
-The overlay table has an additional hidden column or marker to distinguish tombstones (deleted rows) from regular rows.
+The overlay table has two additional private columns: a marker to distinguish tombstones (deleted rows) from regular rows, and the list of columns the transaction changed in the row.
 
 ### Change Types
 
@@ -278,7 +279,7 @@ The overlay stores three types of changes as rows:
 2. **Update** — Modified row replacing one in underlying module (stored as regular row)
 3. **Delete** — Tombstone marking a row as removed (stored with tombstone marker)
 
-The isolation layer doesn't distinguish inserts from updates—both are simply "this PK should return this row." The distinction only matters at commit time when applying to the underlying module.
+Reads don't distinguish inserts from updates—both are simply "this PK should return this row." The distinction only matters at commit time when applying to the underlying module.
 
 ### Merge Semantics
 
@@ -408,13 +409,15 @@ has no conflict-free row-by-row apply order — an intermediate row would transi
 UNIQUE value and a naive per-write check would wrongly reject it. The merged-view pre-checks are
 therefore the sole authority for the final committed state; secondary-index maintenance still
 runs incrementally per write, and a transient duplicate index value is harmless because index
-keys are suffixed with the PK. Any `constraint` result returned by an underlying `update()` here
-is a violated invariant (the merged-view pre-checks should have resolved it before commit) and
+keys are suffixed with the PK. Rows whose UNIQUE columns were merged with another connection's
+change are the exception ([Changed columns](#changed-columns)). Any `constraint` result returned
+by a trusted `update()` here is a violated invariant (the merged-view pre-checks should have resolved it before commit) and
 is thrown as an INTERNAL error rather than silently swallowed.
 
 **Phase-1 invariant — the flush must not read an underlying table once it has begun writing
 that table.** Deciding insert-vs-update for a live overlay row is a read: a full-PK lookup that
-drives the underlying's primary index (`findEntriesInUnderlying`). Every one of those lookups
+drives the underlying's primary index (`planLiveWrites`), and it also supplies the committed row an
+update is merged onto. Every one of those lookups
 is therefore resolved **up front**, before the first `update()` of that table's flush lands. An
 underlying module is under no obligation to serve reads — least of all index-driven ones — over
 its own uncommitted writes: a module that only authors its compound/secondary index entries when
@@ -432,7 +435,7 @@ N rows take about N / 256 storage round trips rather than N. The store offers it
 The memory module does not, since its lookups make no round trip, and a module without it gets
 one `probeRowByPk` per key. The method's contract is exact and positional, which `query()`'s is
 not, so a result of the wrong length or a row under another key throws an INTERNAL error: read as
-"no such row", it would make the flush insert over a row that exists. `IsolatedTable` does not
+"no such row", it would make the flush insert over a row that exists, or drop an update. `IsolatedTable` does not
 forward the method, because the underlying table's answer leaves out the staged rows. Declined
 alternative: a list-of-keys `FilterInfo` through `query()`. The layer cannot tell whether a module
 serves an un-negotiated one correctly, and the store does not serve one for `TIMESPAN` or `JSON`
@@ -461,6 +464,44 @@ default memory vtab) each table commits independently.
 committed, so the transaction aborts atomically.
 
 Finally, clear all overlay state (and, per connection, its pre-overlay savepoint set).
+
+### Changed columns
+
+A staged row is a whole row, but most of its columns only repeat what the transaction read. So
+that a commit writes no more than its transaction changed, each update carries the names of the
+columns it changed (`UpdateArgs.changedColumns`, computed by the engine), and the overlay keeps
+them with the staged row, in the private column after the tombstone (`changed-columns.ts`):
+
+- The first update of a committed row stores its list; a later update of the same staged row
+  stores the union.
+- `NULL` means **every column**: an inserted or replaced row, a row moved to another key, a
+  tombstone, a deleted key written again, and an update whose caller sent no list. A union with
+  `NULL` is `NULL`.
+
+At commit, a row **without** a list is written whole, as an insert or an update. For a row **with**
+a list, the flush takes the committed row it finds and replaces only the listed columns, and passes
+the list on as `changedColumns`. When it finds no row, another connection deleted it, and nothing is
+written, just as an `update` that finds no row changes nothing.
+
+The list is stored in the row so that `rollback to savepoint` restores it together with the row. It
+holds column **ids** that `ConnectionOverlayState.columnIds` maps to positions, and every
+in-transaction ADD or DROP COLUMN updates that map. Positions would shift under a DROP COLUMN, also
+in the rows a savepoint still holds. Names would go wrong when a column is renamed and another one
+takes its old name. A dropped column falls out of the list. A column added in mid-transaction with a
+value computed per row (`default (new.x || '!')`) counts as changed in every list, because the
+staged row's value was computed from the staged row.
+
+**Rules that span columns.** The checks ran against the staged row, so a merged row can break a rule
+that neither change broke alone. When the merge altered a column that a UNIQUE constraint or its
+partial predicate reads, the row is written without `trustedWrite`, after all others and under
+ABORT, and a conflict fails the commit with a CONSTRAINT error that names the other connection.
+Other merged rows stay trusted, since a swap of UNIQUE values could not pass a row-by-row check. A
+`check` over two columns, a foreign key over several columns and a stored generated column are
+**not** evaluated again. Replicas that merge column by column have the same limit.
+
+**What it depends on.** The merge uses the row the underlying's reads return. A module whose reads
+show the state as of the transaction's begin returns the old row, so it must itself write only the
+listed columns ([Changed columns in the module contract](module-authoring-mutations.md#changed-columns)).
 
 ### Rollback
 
@@ -577,7 +618,7 @@ The isolation layer creates an overlay table with:
 - Same columns as underlying table
 - Same primary key
 - Same secondary indexes and UNIQUE constraints, each narrowed to live rows (below)
-- Additional tombstone marker column
+- Two private columns after the table's own: the tombstone marker, then the list of [changed columns](#changed-columns)
 
 This is handled automatically when the isolation layer creates the overlay table instance.
 
