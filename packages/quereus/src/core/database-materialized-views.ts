@@ -150,6 +150,12 @@ export interface RegisterMaterializedViewOptions {
 	 * refusal there would leave it silently unmaintained, so it is maintained and a warning logged.
 	 */
 	readonly attachesBody?: boolean;
+
+	/**
+	 * The table is about to be reshaped and the view registered again. The plan built now may need
+	 * a full rebuild only because of the old shape, so no size warning is logged for it.
+	 */
+	readonly beforeReshape?: boolean;
 }
 
 export class MaterializedViewManager {
@@ -459,7 +465,7 @@ export class MaterializedViewManager {
 		// shows up; if a workload ever re-registers drifted views in bulk, split the gate out
 		// of `buildMaintenancePlan` and run it alone on the drift path.
 		const drifted = this.applyBodyFunctionDrift(mv, priorFunctions, bodyFunctions, backingRecomputed);
-		if (this.rowTime.has(key)) this.warnWhenOutgrown(mv, plan);
+		if (!options?.beforeReshape && this.rowTime.has(key)) this.warnWhenOutgrown(mv, plan);
 		return drifted;
 	}
 

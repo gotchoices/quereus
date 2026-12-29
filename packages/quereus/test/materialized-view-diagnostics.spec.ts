@@ -678,4 +678,17 @@ describe('Materialized view kept by full rebuild whose source outgrows the size 
 		await db.exec('insert into src values (6, 6);');
 		expect(await values(), 'the body before the refused statement').to.deep.equal([1, 2, 3, 4, 5, 6]);
 	});
+
+	// Before the reshape the key `id` is the second column, where the new body has a computed one:
+	// judged against that record, the body would look like one that needs a full rebuild.
+	it('is judged on the new shape when `set maintained` moves the key', async () => {
+		await db.exec('create materialized view keyed as select v, id from src;');
+		await outgrowLimit();
+		const warnings = await sizeWarnings(() =>
+			db.exec('alter table keyed set maintained as select id, v + 1 as v1 from src;'));
+		expect(warnings).to.deep.equal([]);
+		await db.exec('insert into src values (6, 6);');
+		const row = await db.get('select v1 from keyed where id = 6');
+		expect(row?.v1).to.equal(7);
+	});
 });

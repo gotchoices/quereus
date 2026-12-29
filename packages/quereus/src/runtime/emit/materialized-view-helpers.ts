@@ -36,6 +36,7 @@ import { carryConstraintVerification } from '../../schema/constraint-verificatio
 import { compareSqlValuesFast, resolveCollationFunctions } from '../../util/comparison.js';
 import type { CollationResolver, LogicalType } from '../../types/logical-type.js';
 import { getBackingConnection } from '../../core/database-materialized-views-apply.js';
+import { buildMaintenancePlan } from '../../core/database-materialized-views-plan-builders.js';
 import { collectSemanticDependencies, type SemanticDependencies } from '../../planner/analysis/semantic-dependencies.js';
 
 const log = createLogger('runtime:emit:materialized-view');
@@ -322,6 +323,15 @@ export function computeBackingPrimaryKey(shape: BackingShape): ReadonlyArray<{ i
 	return seeded.length > 0 ? seeded : shape.primaryKey;
 }
 
+/** {@link computeBackingPrimaryKey} as a table record holds it: each column with its collation. */
+function backingPrimaryKeyDefinition(shape: BackingShape): PrimaryKeyColumnDefinition[] {
+	return computeBackingPrimaryKey(shape).map(pk => ({
+		index: pk.index,
+		desc: pk.desc,
+		collation: shape.columns[pk.index]?.collation,
+	}));
+}
+
 /**
  * The registration of the module `resolvedModuleName`, which must be able to host a backing table.
  * The create builder has checked that already; the catalog-import path gets here without it.
@@ -359,15 +369,10 @@ export function buildBackingTableSchema(
 	const resolvedModuleName = normalizeBackingModuleName(moduleName);
 	const moduleInfo = requireBackingModule(db, resolvedModuleName);
 
-	const backingPk = computeBackingPrimaryKey(shape);
-	const pkDefinition: PrimaryKeyColumnDefinition[] = backingPk.map(pk => ({
-		index: pk.index,
-		desc: pk.desc,
-		collation: shape.columns[pk.index]?.collation,
-	}));
+	const pkDefinition = backingPrimaryKeyDefinition(shape);
 	// Reflect the physical PK in the column flags (cosmetic; the memory table reads
 	// `primaryKeyDefinition`, but catalog/introspection consults column flags).
-	backingPk.forEach((pk, order) => {
+	pkDefinition.forEach((pk, order) => {
 		const col = shape.columns[pk.index];
 		if (col) { col.primaryKey = true; col.pkOrder = order + 1; }
 	});
@@ -1337,6 +1342,42 @@ async function scanDeclaredConstraintsOverContents(
 	}
 }
 
+/**
+ * Runs the create-time gates, the full-rebuild size limit among them, for a body whose attach
+ * reshapes its table, against the record the reshape will land. The current record would misjudge
+ * the size limit: its key columns sit at other positions, so a body an incremental arm maintains
+ * can look like one that needs a full rebuild. Throws before the catalog or the module changed.
+ *
+ * The final record is in the catalog only for this synchronous plan build, as silently as the
+ * stripped record of {@link scanDeclaredConstraintsOverContents}, and without the declarations
+ * that name columns by their current names or positions.
+ */
+function assertReshapedBodyMaintainable(
+	db: Database,
+	schema: Schema,
+	current: TableSchema,
+	shape: BackingShape,
+	derivation: TableDerivation,
+): void {
+	const reshaped: MaintainedTableSchema = {
+		...current,
+		columns: shape.columns,
+		columnIndexMap: buildColumnIndexMap(shape.columns),
+		primaryKeyDefinition: backingPrimaryKeyDefinition(shape),
+		checkConstraints: [],
+		foreignKeys: undefined,
+		uniqueConstraints: undefined,
+		indexes: undefined,
+		derivation,
+	};
+	schema.addTable(reshaped);
+	try {
+		buildMaintenancePlan(db, reshaped, /*attachesBody*/ true);
+	} finally {
+		schema.addTable(current);
+	}
+}
+
 let attachSavepointCounter = 0;
 
 /**
@@ -1357,7 +1398,8 @@ let attachSavepointCounter = 0;
  *  5. catalog flip (`attachDerivation`) + maintenance registration — the
  *     create-time gates (determinism, keyed-or-coarsened body, full-rebuild
  *     size threshold) run inside `registerMaterializedView`, before any row is
- *     written; a throw restores the prior record (and the prior plan, on
+ *     written (a reshape judges the size threshold just before, on the final
+ *     shape: {@link assertReshapedBodyMaintainable}); a throw restores the prior record (and the prior plan, on
  *     re-attach);
  *  6. reconcile-by-diff: one `'replace-all'` op against the table's effective
  *     contents through the backing host — collation-aware pairing,
@@ -1522,9 +1564,7 @@ export async function attachMaintainedDerivation(
 	const rows: Row[] = await collectBodyRows(db, schemaName, bodySql);
 	// Shape-derived physical key (see assertDerivedRowsAreSet): under a reshape the
 	// table's own PK definition may carry pre-reshape indices; equivalent otherwise.
-	const shapePk = computeBackingPrimaryKey(shape)
-		.map(c => ({ index: c.index, collation: shape.columns[c.index]?.collation }));
-	assertDerivedRowsAreSet(rows, shapePk, db.getCollationResolver(), schemaName, name);
+	assertDerivedRowsAreSet(rows, backingPrimaryKeyDefinition(shape), db.getCollationResolver(), schemaName, name);
 
 	const def: MaterializeViewDefinition = {
 		schemaName,
@@ -1573,17 +1613,22 @@ export async function attachMaintainedDerivation(
 
 	// An unwind re-attaches the derivation the table already had, whose source may have grown, or
 	// the size limit dropped, since (docs/schema-undo-plan.md § Guards during an unwind).
-	const registration = { backingRecomputed: true, attachesBody: !db._isSchemaUnwinding() };
-	const maintained = sm.attachDerivation(schemaName, name, buildTableDerivation(def, shape, behind));
+	const attachesBody = !db._isSchemaUnwinding();
+	const derivation = buildTableDerivation(def, shape, behind);
+	if (reshapePlan && attachesBody) assertReshapedBodyMaintainable(db, schema, prior, shape, derivation);
+	const maintained = sm.attachDerivation(schemaName, name, derivation);
 	try {
 		// The create-time gates (determinism, keyed-or-coarsened body, relational
 		// output, full-rebuild size threshold) run here — identical to create.
 		// Under a reshape this registration is a GATE only: the catalog still
 		// holds the pre-reshape columns, so the plan it builds may classify into
-		// the full-rebuild floor where the final record fits a bounded-delta arm;
+		// the full-rebuild floor where the final record fits a bounded-delta arm
+		// (hence the size threshold was judged on the final shape above);
 		// the post-reshape re-registration below rebuilds the binding plan, and
 		// nothing exercises the interim plan inside this DDL statement.
-		db.registerMaterializedView(maintained, registration);
+		db.registerMaterializedView(maintained, reshapePlan
+			? { backingRecomputed: true, beforeReshape: true }
+			: { backingRecomputed: true, attachesBody });
 	} catch (e) {
 		restorePrior();
 		throw e;
@@ -1726,8 +1771,9 @@ export async function attachMaintainedDerivation(
 		if (reshapePlan) {
 			// Final binding: the early registration gated against the pre-reshape
 			// record; re-register (idempotent) so the row-time plan binds the
-			// RESHAPED backing's columns and physical PK.
-			db.registerMaterializedView(live, registration);
+			// RESHAPED backing's columns and physical PK. The size limit was judged before the
+			// table was touched; refusing here would strand the reshaped table.
+			db.registerMaterializedView(live, { backingRecomputed: true });
 		}
 	} catch (e) {
 		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
