@@ -24,7 +24,8 @@
  * The row-rewriting paths (ADD / DROP COLUMN, ALTER PRIMARY KEY, and the ALTER COLUMN shapes
  * that re-encode values or keys) deliberately do NOT unwind — they have already re-encoded the
  * data store — and are out of scope here; see the accepted-tradeoff `NOTE:` in
- * `StoreModuleAlter.alterDropColumn`.
+ * `StoreModuleAlter.alterDropColumn`. DROP COLUMN on a provider with atomic batches is
+ * one write instead, covered by `interrupted-column-change.spec.ts`.
  *
  * The failure is injected the general way: the provider's catalog `put` throws for exactly the
  * one statement under test, standing in for any durable-write IO error.

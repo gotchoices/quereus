@@ -41,7 +41,7 @@ export interface StoreModuleConfig extends BaseModuleConfig {
 	collation?: 'BINARY' | 'NOCASE';
 	/**
 	 * Serialized-byte budget for a single index-build write batch (see
-	 * `buildIndexEntries` (store-module-index-build.ts)). Set from the `max_batch_bytes`
+	 * `IndexStoreWriter` (store-module-index-build.ts)). Set from the `max_batch_bytes`
 	 * module arg; a missing / non-positive value falls back to
 	 * {@link DEFAULT_MAX_BATCH_BYTES}. Module-wide, not per-index.
 	 */
@@ -52,7 +52,7 @@ export interface StoreModuleConfig extends BaseModuleConfig {
 
 /**
  * Default serialized-byte budget for a single index-build write batch. Bounds
- * heap directly: `buildIndexEntries` (store-module-index-build.ts) flushes and starts a fresh
+ * heap directly: `IndexStoreWriter` (store-module-index-build.ts) flushes and starts a fresh
  * batch whenever the accumulated key bytes cross this, so a table larger than
  * memory never buffers its whole index in one batch. A byte budget (rather than a
  * fixed entry count) is used because index entries vary in size, so bytes bound

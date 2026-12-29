@@ -31,6 +31,7 @@ import {
 	generateIndexDDL,
 	judgeRestorableStates,
 } from '@quereus/quereus';
+import type { AtomicBatch, KVEntry } from './kv-store.js';
 import { StoreTable } from './store-table.js';
 import { findReusableIndexForUnique, implicitUniqueIndexName } from './implicit-unique-index.js';
 import { buildFullScanBounds, buildIndexStoreName } from './key-builder.js';
@@ -40,8 +41,10 @@ import {
 	bufferedRestorableRowStates,
 	buildIndexEntries,
 	effectiveDdlRows,
+	IndexStoreWriter,
 	populateIndexStore,
 	rollbackStates,
+	tableKeyCollation,
 	validateUniqueIndexOverRows,
 } from './store-module-index-build.js';
 
@@ -391,8 +394,9 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 	 * them touches row data before the catalog write, so restoring the previous cached
 	 * schema is a COMPLETE undo.
 	 *
-	 * A path that HAS re-encoded the data store by this point (ADD / DROP COLUMN, ALTER
-	 * PRIMARY KEY, and the row-rewriting `ALTER COLUMN` shapes) must NOT use this:
+	 * A path that HAS re-encoded the data store by this point (ADD COLUMN, ALTER PRIMARY KEY,
+	 * the row-rewriting `ALTER COLUMN` shapes, and DROP COLUMN on a provider without atomic
+	 * batches) must NOT use this:
 	 * putting the old schema back would leave the table reading re-encoded rows through
 	 * the old layout — strictly worse than the divergence it repairs. Their window is an
 	 * accepted tradeoff whose real fix is one durable marker covering the whole physical
@@ -535,7 +539,7 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 		normalizers: KeyNormalizerResolver,
 		skipDuplicateCheck = false,
 	): Promise<void> {
-		const keyCollation = (table.getConfig().collation || 'NOCASE').toUpperCase();
+		const keyCollation = tableKeyCollation(table);
 		const dataStore = await this.getStore(schemaName, tableName, table.getConfig());
 		const maxBatchBytes = table.getConfig().maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES;
 		for (const indexSchema of schema.indexes ?? []) {
@@ -552,17 +556,45 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 				clearBatch.delete(entry.key);
 			}
 			await clearBatch.write();
+			const writer = new IndexStoreWriter(indexStore, maxBatchBytes);
 			await buildIndexEntries(
 				dataStore.iterate(buildFullScanBounds()),
-				indexStore,
+				writer,
 				schema,
 				indexSchema,
 				keyCollation,
 				normalizers,
 				skipDuplicateCheck,
-				maxBatchBytes,
 			);
+			await writer.finish();
 		}
+	}
+
+	/**
+	 * Queue on `batch` what {@link rebuildSecondaryIndexes} writes for one index: a delete of every
+	 * key its store holds, then its entries for `rows`. The caller supplies the rows, in `schema`'s
+	 * layout, because those it queued on the same batch cannot be read back before the write.
+	 */
+	protected async queueIndexRebuild(
+		batch: AtomicBatch,
+		table: StoreTable,
+		schema: TableSchema,
+		indexSchema: TableIndexSchema,
+		rows: AsyncIterable<KVEntry>,
+		normalizers: KeyNormalizerResolver,
+	): Promise<void> {
+		const indexStore = await this.getIndexStore(schema.schemaName, schema.name, indexSchema.name);
+		for await (const entry of indexStore.iterate(buildFullScanBounds())) {
+			batch.delete(indexStore, entry.key);
+		}
+		await buildIndexEntries(
+			rows,
+			{ put: (key, value) => batch.put(indexStore, key, value) },
+			schema,
+			indexSchema,
+			tableKeyCollation(table),
+			normalizers,
+		);
 	}
 
 	/**

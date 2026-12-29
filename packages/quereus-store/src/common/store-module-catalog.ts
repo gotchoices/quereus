@@ -167,7 +167,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * The guard is {@link assertPersistableDdlText} — see it for why the FULL text
 	 * is checked, not just the object's name.
 	 */
-	private encodeCatalogDDL(ddl: string): Uint8Array {
+	protected encodeCatalogDDL(ddl: string): Uint8Array {
 		assertPersistableDdlText(ddl);
 		return new TextEncoder().encode(ddl);
 	}
@@ -180,7 +180,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * ({@link saveTableDDL}, {@link persistTableCatalogEntryIfChanged}) and by the
 	 * pre-flight veto ({@link assertCatalogObjectPersistable}) — so they cannot drift.
 	 */
-	private tableCatalogEntry(tableSchema: TableSchema): CatalogEntry {
+	protected tableCatalogEntry(tableSchema: TableSchema): CatalogEntry {
 		return {
 			key: buildCatalogKey(tableSchema.schemaName, tableSchema.name),
 			ddl: this.buildCatalogEntry(tableSchema),

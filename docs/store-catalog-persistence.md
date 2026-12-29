@@ -156,6 +156,16 @@ does not make the whole rename atomic. Two accepted residues remain, both safer 
 Full cross-table atomicity would remove even these residues; it is unimplemented — see
 `docs/todo.md`.
 
+### Dropping a column
+
+`ALTER TABLE … DROP COLUMN` changes three things that must agree: every stored row, the entries of each index the drop *narrows* (one that keeps other columns), and the table's catalog entry. Rows carry no column names, so rows in the new layout read under the old entry show each value in the wrong column.
+
+**On a provider with `beginAtomicBatch`** (LevelDB, IndexedDB) all three go in one atomic batch (`StoreModuleAlter.writeDroppedColumn`). A stop at any point leaves the table entirely old or entirely new. The connected table takes the new schema only after the write, so a failed write leaves it usable in the same session. The narrowed indexes are encoded from the rewritten rows themselves, because nothing in the batch can be read back before it is written. The stores of the indexes the drop removes are deleted afterwards; a stop before that leaves an unused store behind. The batch holds the whole table in memory.
+
+**On any other provider** each store is written on its own: rows, then indexes, then the catalog entry. A stop in between leaves the rows ahead of the entry.
+
+**A short row is refused, on every provider.** `ADD COLUMN` and `DROP COLUMN` rewrite rows by position (`StoreTable.migratedEntries`). A row with fewer values than the catalog declares columns is what an interrupted `DROP COLUMN` leaves, and dropping the column again would destroy a different one. Either statement then fails with `CORRUPT` and writes nothing: `'main.t' declares 4 columns but stores a row of 3 values: an earlier schema change was interrupted`. Every row is checked, because rows written after the interruption have the full length. Which column is missing is not recorded, so the store cannot repair such a table by itself. A *longer* row is accepted: an interrupted `ADD COLUMN` leaves those, and running it again repairs the table.
+
 ## Per-column PK key collation
 
 The store enforces PRIMARY KEY uniqueness/ordering

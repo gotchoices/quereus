@@ -13,6 +13,7 @@ import type {
 	ColumnSchema,
 	Database,
 	IssuerRowSources,
+	KeyNormalizerResolver,
 	ResolveColumnInSource,
 	SchemaChangeInfo,
 	SqlValue,
@@ -290,9 +291,9 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		// already re-encoded every row under the new column layout, so restoring the old
 		// cached schema on a persist failure would leave the table reading re-encoded rows
 		// through the pre-ALTER layout — worse than the divergence it repairs. Same for every
-		// other row-rewriting arm (DROP COLUMN, ALTER PRIMARY KEY, ALTER COLUMN); the accepted
-		// tradeoff and its real fix are recorded in the `NOTE:` above `rebuildSecondaryIndexes`
-		// in `alterDropColumn`.
+		// other row-rewriting arm (ALTER PRIMARY KEY, ALTER COLUMN, and DROP COLUMN on a provider
+		// without atomic batches); the accepted tradeoff and its real fix are recorded in the
+		// `NOTE:` above `rebuildSecondaryIndexes` in `alterDropColumn`.
 		table.updateSchema(updatedSchema);
 		await this.saveTableDDL(updatedSchema);
 
@@ -301,7 +302,8 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 
 	/** DROP COLUMN arm of {@link alterTable}: drop the column slot, reindex PK / indexes /
 	 *  UNIQUE, migrate rows, re-encode or tear down the affected physical index stores,
-	 *  and persist. */
+	 *  and persist. On an atomic provider the rows, the re-encoded indexes and the catalog
+	 *  entry are one write ({@link writeDroppedColumn}). */
 	private async alterDropColumn(
 		db: Database,
 		schemaName: string,
@@ -355,60 +357,109 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		// this transaction's rows too. See `StoreModuleBase.ddlCommitPendingOps`.
 		await this.ddlCommitPendingOps();
 
-		// Migrate rows: remove the dropped column slot
+		// The new layout, for either path below: the dropped column's slot removed.
+		//
+		// Both paths re-encode the narrowed indexes from rows in that layout. A narrowed index
+		// is necessarily non-UNIQUE (a UNIQUE one spanning the slot was removed outright), so
+		// the build's in-pass duplicate check is never exercised; and the engine rejects a DROP
+		// COLUMN whose column is named by a partial index's WHERE clause, so the build can never
+		// meet a predicate over the departed column.
 		const remap = buildColumnRemap(
 			oldSchema.columns.map(c => c.name),
 			shifted.columns.map(c => c.name),
 		);
-		await table.migrateRows(remap, null);
+		const keyNormalizers = db.getKeyNormalizerResolver();
 
-		// Re-encode every narrowed index against the now-re-encoded data store. AFTER
-		// `migrateRows`: the rebuild reads the data store and encodes each entry from the
-		// NEW column layout. `rebuildSecondaryIndexes` clears and rebuilds every index in
-		// the schema it is handed, so a schema whose `.indexes` holds only the narrowed ones
-		// keeps the pass off the untouched indexes. A narrowed index is necessarily
-		// non-UNIQUE (a UNIQUE one spanning the slot was removed outright), so the build's
-		// in-pass duplicate check is never exercised; and the engine rejects a DROP COLUMN
-		// whose column is named by a partial index's WHERE clause, so the pass can never
-		// meet a predicate over the departed column.
-		//
-		// NOTE: this widens a failure window the arm already had — `migrateRows` above has
-		// already re-encoded the rows outside the coordinator while the catalog still
-		// describes the OLD schema, so an IO error anywhere from there to `saveTableDDL`
-		// leaves the two diverged until the statement is re-run. Same shape as
-		// `alterPrimaryKeyChange` (rekey → rebuild → persist). If either arm ever needs to
-		// be crash-safe, the fix is one durable marker covering the whole physical rewrite,
-		// not a reordering here.
-		if (narrowedIndexes.length > 0) {
-			await this.rebuildSecondaryIndexes(
-				schemaName,
-				tableName,
-				table,
-				{ ...updatedSchema, indexes: narrowedIndexes },
-				db.getKeyNormalizerResolver(),
-			);
+		if (this.atomicProvider) {
+			// Adopted only once the write has succeeded: until then the old schema still
+			// describes what is stored, and a failed write leaves the table usable.
+			await this.writeDroppedColumn(table, updatedSchema, remap, narrowedIndexes, keyNormalizers);
+			table.updateSchema(updatedSchema);
+		} else {
+			await table.migrateRows(remap, null);
+
+			// AFTER `migrateRows`, because the rebuild reads the data store. It clears and
+			// rebuilds every index in the schema it is handed, so a schema whose `.indexes`
+			// holds only the narrowed ones keeps the pass off the untouched indexes.
+			//
+			// NOTE: accepted tradeoff — from the first row write to `saveTableDDL` the stored rows
+			// are ahead of the catalog, so a stop or a failed write in between leaves the two
+			// diverged. The same goes, on every provider, for `add column`, `alter primary key`
+			// and the row-rewriting `alter column` shapes, where running the statement again
+			// repairs the table. It does not repair this one: the rows are already short, so
+			// `StoreTable.migratedEntries` refuses them, which keeps the data but leaves the
+			// table unusable. The fix for any of them is one durable marker covering the whole
+			// physical rewrite, not a reordering here.
+			if (narrowedIndexes.length > 0) {
+				await this.rebuildSecondaryIndexes(
+					schemaName,
+					tableName,
+					table,
+					{ ...updatedSchema, indexes: narrowedIndexes },
+					keyNormalizers,
+				);
+			}
+
+			// The bare pair, not `adoptAndPersistSchema` — the rows and index stores above are
+			// already re-encoded, so a cached-schema restore would misread them.
+			table.updateSchema(updatedSchema);
+			await this.saveTableDDL(updatedSchema);
 		}
-
-		// Update table schema and persist DDL. The bare pair, not `adoptAndPersistSchema` —
-		// the rows and index stores above are already re-encoded, so a cached-schema restore
-		// would misread them (see the accepted-tradeoff `NOTE:` above).
-		table.updateSchema(updatedSchema);
-		await this.saveTableDDL(updatedSchema);
 
 		// Tear down each removed index's physical store — after the catalog write, for the
 		// same reason `dropIndex` orders it that way: the bundle must already omit the index
 		// so a failed physical delete cannot resurrect it on reopen.
 		//
 		// No second `ddlCommitPendingOps()` here (unlike `dropIndex`, which flushes
-		// immediately before its own teardown): the flush above already ran, and both
-		// `migrateRows` and `rebuildSecondaryIndexes` write straight to their stores outside
-		// the coordinator — so no buffered ops have accumulated against the doomed index
-		// handles in between, and the teardown cannot strand any at commit.
+		// immediately before its own teardown): the flush above already ran, and both paths
+		// write straight to their stores outside the coordinator's transaction — so no buffered
+		// ops have accumulated against the doomed index handles in between, and the teardown
+		// cannot strand any at commit.
 		for (const removed of removedIndexes) {
 			await this.tearDownIndexStore(schemaName, tableName, table, removed.name);
 		}
 
 		return updatedSchema;
+	}
+
+	/**
+	 * DROP COLUMN's physical rewrite as one atomic batch: every row laid out by `remap`, every
+	 * index in `narrowedIndexes` re-encoded from those rows, and the catalog entry of
+	 * `updatedSchema`. A stop at any point leaves the table entirely old or entirely new.
+	 *
+	 * NOTE: the batch holds the whole table and the narrowed indexes in memory. Writing in chunks
+	 * would need a durable record of how far it got; `debt-store-atomic-batch-bounded-memory`
+	 * tracks the limit.
+	 */
+	private async writeDroppedColumn(
+		table: StoreTable,
+		updatedSchema: TableSchema,
+		remap: number[],
+		narrowedIndexes: readonly TableIndexSchema[],
+		keyNormalizers: KeyNormalizerResolver,
+	): Promise<void> {
+		const dataStore = await table.openDataStore();
+		const catalogStore = await this.provider.getCatalogStore();
+		const { key: catalogKey, ddl } = this.tableCatalogEntry(updatedSchema);
+		const catalogValue = this.encodeCatalogDDL(ddl);
+
+		const batch = this.getCoordinator().beginWriteBatch();
+		try {
+			for await (const { key, value } of table.migratedEntries(remap, null)) {
+				batch.put(dataStore, key, value);
+			}
+			// Each index reads the rows again rather than keeping a second copy of them: nothing
+			// is written yet, so the store still yields the old rows for `migratedEntries` to map.
+			for (const index of narrowedIndexes) {
+				await this.queueIndexRebuild(
+					batch, table, updatedSchema, index, table.migratedEntries(remap, null), keyNormalizers);
+			}
+			batch.put(catalogStore, catalogKey, catalogValue);
+		} catch (e) {
+			batch.clear();
+			throw e;
+		}
+		await batch.write();
 	}
 
 	/** RENAME COLUMN arm of {@link alterTable}: schema-only rewrite (columns, indexes, self-FK,

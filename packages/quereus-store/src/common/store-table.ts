@@ -34,6 +34,7 @@ import {
 } from '@quereus/quereus';
 
 import { bytesEqual, bytesToHex } from './bytes.js';
+import type { KVEntry } from './kv-store.js';
 import {
 	buildDataKey,
 	buildFullScanBounds,
@@ -65,6 +66,13 @@ function resolvePkDefaultConflict(schema: TableSchema): ConflictResolution | und
 		if (col?.defaultConflict !== undefined) return col.defaultConflict;
 	}
 	return undefined;
+}
+
+/** Derives the value of an added column from each existing row; `notNull` refuses a NULL it returns. */
+export interface ColumnBackfill {
+	evaluator: (row: Row) => SqlValue | Promise<SqlValue>;
+	notNull: boolean;
+	columnName: string;
 }
 
 /**
@@ -358,27 +366,48 @@ export class StoreTable extends StoreTableConstraints {
 	}
 
 	/**
-	 * Migrate all stored rows from the old column layout to a new one.
+	 * Migrate all stored rows from the old column layout to a new one, as {@link migratedEntries}
+	 * lays them out. The batch is only written once every row migrates, so a refused row, a
+	 * throwing evaluator or a NOT NULL violation leaves the store untouched.
+	 */
+	async migrateRows(remap: number[], defaultValue: SqlValue, backfill?: ColumnBackfill): Promise<void> {
+		const store = await this.ensureStore();
+		const batch = store.batch();
+		for await (const { key, value } of this.migratedEntries(remap, defaultValue, backfill)) {
+			batch.put(key, value);
+		}
+		await batch.write();
+	}
+
+	/**
+	 * Every stored row in a new column layout, under its unchanged key. Writes nothing.
 	 * The remap array maps newColumnIndex -> oldColumnIndex | -1.
 	 * -1 means the column is new (fill with defaultValue).
 	 *
 	 * `backfill`, when supplied (ADD COLUMN with a non-foldable DEFAULT such as
 	 * `new.<col>`), derives the new column's value from each existing row instead of the
-	 * single `defaultValue`, and rejects a NULL it produces for a NOT NULL column. The
-	 * batch is only written once every row migrates, so a throwing evaluator / NOT NULL
-	 * violation leaves the store untouched for the caller's rollback.
+	 * single `defaultValue`, and rejects a NULL it produces for a NOT NULL column.
+	 *
+	 * Refuses a row with fewer values than the table declares columns: a `drop column` that was
+	 * interrupted before its catalog write left it, and mapping it by the declared layout would
+	 * destroy another column. Which column is missing is recorded nowhere. A longer row is
+	 * accepted, because an interrupted `add column` leaves those and running it again repairs them.
+	 *
+	 * Reads the committed store, so the caller flushes first; see {@link mapRowsAtIndex}.
 	 */
-	async migrateRows(
-		remap: number[],
-		defaultValue: SqlValue,
-		backfill?: { evaluator: (row: Row) => SqlValue | Promise<SqlValue>; notNull: boolean; columnName: string },
-	): Promise<void> {
+	async *migratedEntries(remap: number[], defaultValue: SqlValue, backfill?: ColumnBackfill): AsyncIterable<KVEntry> {
 		const store = await this.ensureStore();
-		const bounds = buildFullScanBounds();
-		const batch = store.batch();
+		const declared = this.tableSchema!.columns.length;
 
-		for await (const entry of store.iterate(bounds)) {
+		for await (const entry of store.iterate(buildFullScanBounds())) {
 			const oldRow = deserializeRow(entry.value);
+			if (oldRow.length < declared) {
+				throw new QuereusError(
+					`'${this.schemaName}.${this.tableName}' declares ${declared} columns but stores a row of ${oldRow.length} values: `
+						+ `an earlier schema change was interrupted`,
+					StatusCode.CORRUPT,
+				);
+			}
 			let newColumnValue = defaultValue;
 			if (backfill) {
 				newColumnValue = await backfill.evaluator(oldRow);
@@ -393,10 +422,8 @@ export class StoreTable extends StoreTableConstraints {
 			for (let i = 0; i < remap.length; i++) {
 				newRow[i] = remap[i] === -1 ? newColumnValue : oldRow[remap[i]];
 			}
-			batch.put(entry.key, serializeRow(newRow));
+			yield { key: entry.key, value: serializeRow(newRow) };
 		}
-
-		await batch.write();
 	}
 
 	/** Perform an update operation (INSERT, UPDATE, DELETE). */

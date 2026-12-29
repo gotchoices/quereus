@@ -22,7 +22,7 @@ import type {
 	UniqueConstraintSchema,
 } from '@quereus/quereus';
 import { QuereusError, StatusCode, compilePredicate, judgeRestorableStates, logicalTypeCanHoldText, serializeKey } from '@quereus/quereus';
-import type { KVEntry, KVStore } from './kv-store.js';
+import type { KVEntry, KVStore, WriteBatch } from './kv-store.js';
 import {
 	resolveIndexKeyCollations,
 	resolveDedupeKeyTransforms,
@@ -39,6 +39,47 @@ import type { DerivedOp } from './transaction.js';
 // loading the chain, move `DEFAULT_MAX_BATCH_BYTES` to a constants leaf and have the base
 // import it from there instead.
 import { DEFAULT_MAX_BATCH_BYTES } from './store-module-base.js';
+
+/** The collation a table's text keys fall back to where nothing more specific applies. */
+export function tableKeyCollation(table: StoreTable): string {
+	return (table.getConfig().collation || 'NOCASE').toUpperCase();
+}
+
+/** Where {@link buildIndexEntries} puts the entries it encodes. */
+export interface IndexEntryTarget {
+	put(key: Uint8Array, value: Uint8Array): void | Promise<void>;
+}
+
+/**
+ * Writes entries to one index store in batches of about `maxBatchBytes`, so that a table larger
+ * than memory never has its whole index buffered. `finish` writes the last batch.
+ *
+ * A write in mid-stream is safe on every provider because the rows come from another store, the
+ * data store. One that fails leaves a partial index: `createIndex` then deletes the store, and
+ * `rebuildSecondaryIndexes` can be run again, since it clears the store first.
+ */
+export class IndexStoreWriter implements IndexEntryTarget {
+	private batch: WriteBatch;
+	private batchBytes = 0;
+
+	constructor(private readonly indexStore: KVStore, private readonly maxBatchBytes: number) {
+		this.batch = indexStore.batch();
+	}
+
+	async put(key: Uint8Array, value: Uint8Array): Promise<void> {
+		this.batch.put(key, value);
+		this.batchBytes += key.length + value.length;
+		if (this.batchBytes < this.maxBatchBytes) return;
+		await this.batch.write();
+		this.batch = this.indexStore.batch();
+		this.batchBytes = 0;
+	}
+
+	/** The last batch may be empty; providers accept an empty write. */
+	async finish(): Promise<void> {
+		await this.batch.write();
+	}
+}
 
 /** Encodes a row's entry in one secondary index; undefined for a row a partial index omits. */
 type IndexEntryEncoder = (row: Row) => { key: Uint8Array; value: Uint8Array } | undefined;
@@ -121,17 +162,18 @@ export async function populateIndexStore(
 	normalizers: KeyNormalizerResolver,
 	skipDuplicateCheck: boolean,
 ): Promise<void> {
-	const keyCollation = (table.getConfig().collation || 'NOCASE').toUpperCase();
+	const keyCollation = tableKeyCollation(table);
+	const writer = new IndexStoreWriter(indexStore, table.getConfig().maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES);
 	await buildIndexEntries(
 		table.iterateCommittedEntries(buildFullScanBounds()),
-		indexStore,
+		writer,
 		tableSchema,
 		indexSchema,
 		keyCollation,
 		normalizers,
 		skipDuplicateCheck,
-		table.getConfig().maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES,
 	);
+	await writer.finish();
 	const entryOf = indexEntryEncoder(tableSchema, indexSchema, keyCollation, normalizers);
 	await table.queueIndexOpsForBufferedWrites(indexSchema.name, (before, after) => {
 		const ops: DerivedOp[] = [];
@@ -144,12 +186,13 @@ export async function populateIndexStore(
 }
 
 /**
- * Build index entries for all existing rows in a table.
+ * Build index entries for all existing rows in a table and put them on `target`.
  *
- * `dataEntries` is the row stream to index, always this module's committed rows:
- * {@link populateIndexStore} covers the open transaction's writes through the coordinator, and
- * `rebuildSecondaryIndexes` runs immediately after an ALTER has re-encoded the data store in
- * place, its flush having left nothing pending.
+ * `dataEntries` is the row stream to index, always this module's committed rows, in the layout of
+ * `tableSchema`: {@link populateIndexStore} covers the open transaction's writes through the
+ * coordinator, `rebuildSecondaryIndexes` runs immediately after an ALTER has re-encoded the data
+ * store in place, its flush having left nothing pending, and `queueIndexRebuild` is handed the
+ * rows as the batch it queues on will store them.
  *
  * For UNIQUE indexes, performs an in-pass duplicate check (honoring partial
  * predicates and SQL NULL semantics: multiple NULLs are allowed) and throws
@@ -166,17 +209,16 @@ export async function populateIndexStore(
  */
 export async function buildIndexEntries(
 	dataEntries: AsyncIterable<KVEntry>,
-	indexStore: KVStore,
+	target: IndexEntryTarget,
 	tableSchema: TableSchema,
 	indexSchema: TableIndexSchema,
 	keyCollation: string,
 	normalizers: KeyNormalizerResolver,
 	skipDuplicateCheck = false,
-	maxBatchBytes: number = DEFAULT_MAX_BATCH_BYTES,
 ): Promise<void> {
 	const entryOf = indexEntryEncoder(tableSchema, indexSchema, keyCollation, normalizers);
 	// NOTE: `seen` holds one signature per DISTINCT indexed key for the WHOLE build and
-	// is NOT bounded by the maxBatchBytes chunking below (that bounds only the write
+	// is NOT bounded by `IndexStoreWriter`'s chunking (that bounds only the write
 	// batch). A very large UNIQUE index still spikes memory on this set. Bounding it
 	// needs a sort- or store-probe-based dedup (a separate design), not a batch knob.
 	const seen: Set<string> | undefined = (indexSchema.unique && !skipDuplicateCheck) ? new Set() : undefined;
@@ -192,11 +234,6 @@ export async function buildIndexEntries(
 	const dedupeTransforms = seen
 		? resolveDedupeKeyTransforms(indexColIndices, tableSchema.columns)
 		: undefined;
-
-	let batch = indexStore.batch();
-	// Serialized key bytes accumulated in the CURRENT batch. Flushed and reset once it
-	// crosses maxBatchBytes so a table larger than memory never buffers its whole index.
-	let batchBytes = 0;
 
 	for await (const entry of dataEntries) {
 		const row = deserializeRow(entry.value);
@@ -221,26 +258,8 @@ export async function buildIndexEntries(
 			}
 		}
 
-		batch.put(indexEntry.key, indexEntry.value);
-
-		// Bound heap: once the accumulated serialized key bytes cross the budget, flush
-		// the batch and start a fresh one. Both callers ITERATE the data store and WRITE
-		// the index store — different stores — so a mid-stream flush never mutates the
-		// stream being read, and this is safe on every provider. A mid-stream flush
-		// failure in `createIndex` is torn down by its try/catch (the whole fresh index
-		// store is deleted); in `rebuildSecondaryIndexes` it leaves a partial-but-
-		// recoverable index (re-run the rebuild — clear + rebuild is idempotent).
-		batchBytes += indexEntry.key.length + indexEntry.value.length;
-		if (batchBytes >= maxBatchBytes) {
-			await batch.write();
-			batch = indexStore.batch();
-			batchBytes = 0;
-		}
+		await target.put(indexEntry.key, indexEntry.value);
 	}
-
-	// Final flush of the residual. May be empty (an empty table, or a build whose last
-	// row exactly hit the budget and flushed) — providers accept an empty write.
-	await batch.write();
 }
 
 /**
