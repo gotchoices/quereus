@@ -374,6 +374,31 @@ export function isDecomposableJoinBody(selectAst: AST.QueryExpr): boolean {
 }
 
 /**
+ * Whether an insert or update through this join body can succeed at all. `false` for a shape
+ * {@link analyzeJoinView} refuses (LIMIT/OFFSET, DISTINCT, or not
+ * {@link isDecomposableJoinBody}), for a GROUP BY body (every output column is read-only),
+ * and for one with no preserved side to anchor a row (every table under a FULL join).
+ *
+ * An AST check like its neighbours: a body it accepts may still refuse one particular write.
+ */
+export function joinBodyTakesWrites(selectAst: AST.SelectStmt): boolean {
+	if (selectAst.limit || selectAst.offset || selectAst.distinct) return false;
+	if (selectAst.groupBy && selectAst.groupBy.length > 0) return false;
+	return isDecomposableJoinBody(selectAst) && hasPreservedTable(selectAst.from![0]);
+}
+
+/** Whether some table under `fc` is never null-extended — the AST form of `JoinSourceInfo.preserved`. */
+function hasPreservedTable(fc: AST.FromClause): boolean {
+	if (fc.type !== 'join') return true;
+	switch (fc.joinType) {
+		case 'left': return hasPreservedTable(fc.left);
+		case 'right': return hasPreservedTable(fc.right);
+		case 'full': return false;
+		default: return hasPreservedTable(fc.left) || hasPreservedTable(fc.right);
+	}
+}
+
+/**
  * True iff `selectAst` is a decomposable join body ({@link isDecomposableJoinBody}) whose
  * joins are **all INNER**. The set-op join-leg compose
  * (`set-op-write-multisource-leg-compose`) ships INNER join legs — the gate is purely

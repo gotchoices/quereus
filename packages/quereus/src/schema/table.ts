@@ -1548,6 +1548,12 @@ export function findPKDefinition(
 	};
 }
 
+/** Whether a table declaration writes a primary key, rather than leaving {@link findPKDefinition} to fill one in. */
+export function declaresPrimaryKey(stmt: AST.CreateTableStmt): boolean {
+	return (stmt.constraints ?? []).some(c => c.type === 'primaryKey')
+		|| stmt.columns.some(col => (col.constraints ?? []).some(c => c.type === 'primaryKey'));
+}
+
 /**
  * Resolves the per-constraint default conflict action for PK conflicts, per the
  * precedence documented on {@link TableSchema.primaryKeyDefaultConflict}:

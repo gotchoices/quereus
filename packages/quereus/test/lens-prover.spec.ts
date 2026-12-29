@@ -19,6 +19,8 @@ import { proveLens, type ConstraintObligation, type LensDeployReport } from '../
 import type { LensSlot } from '../src/schema/lens.js';
 import { Parser } from '../src/parser/parser.js';
 import { astToString } from '../src/emit/ast-stringify.js';
+import { MemoryTableModule } from '../src/vtab/memory/module.js';
+import type { MappingAdvertisement } from '../src/vtab/mapping-advertisement.js';
 
 async function expectThrows(fn: () => Promise<unknown>, matcher?: RegExp): Promise<void> {
 	let threw = false;
@@ -1250,6 +1252,193 @@ describe('lens prover: round-trip (computed deploy-time predicate)', () => {
 			await expectThrows(() => db.exec('apply schema x'), /blocked by 2 error\(s\)/);
 			// Atomicity: a blocked deploy leaves no report behind.
 			expect(db.declaredSchemaManager.getDeployedLensReport('x'), 'no report after a blocked deploy').to.be.undefined;
+		} finally {
+			await db.close();
+		}
+	});
+});
+
+describe('lens prover: rules over columns of two storage tables', () => {
+	const BASIS = `declare schema y {
+		table core (id integer primary key, placed integer null, due integer null)
+		table extra (id integer primary key, shipped integer null)
+	}`;
+	const JOIN = 'from y.core c join y.extra e on e.id = c.id';
+	const BODY = `select c.id, c.placed, c.due, e.shipped ${JOIN}`;
+	const COLUMNS = 'id integer primary key, placed integer null, due integer null, shipped integer null';
+
+	async function deploy(db: Database, tables: string, body: string, basis = BASIS): Promise<void> {
+		await db.exec(basis);
+		await db.exec('apply schema y');
+		await db.exec(`declare logical schema x { ${tables} }`);
+		await db.exec(`declare lens for x over y { view orders as ${body} }`);
+		await db.exec('apply schema x');
+	}
+
+	async function ids(db: Database): Promise<unknown[]> {
+		const out: unknown[] = [];
+		for await (const row of db.eval('select id from x.orders order by id')) out.push(row.id);
+		return out;
+	}
+
+	it('refuses each such rule over a hand-written join, and leaves the previous deploy working', async () => {
+		const db = new Database();
+		try {
+			await deploy(db, `table orders (${COLUMNS})`, BODY);
+			await db.exec('insert into x.orders values (1, 1, 1, 2)');
+
+			// `id` is read from core, so a rule pairing it with `shipped` spans both tables too.
+			await db.exec(`declare logical schema x {
+				table pair (a integer, b integer null, primary key (a, b)),
+				table orders (${COLUMNS},
+					constraint ship_after check (placed <= shipped),
+					constraint id_first check (id < shipped),
+					constraint once unique (placed, shipped),
+					constraint known foreign key (placed, shipped) references pair(a, b)) }`);
+			await db.exec(`declare lens for x over y { view pair as select id as a, placed as b from y.core; view orders as ${BODY} }`);
+			let message = '';
+			await db.exec('apply schema x').catch((e: Error) => { message = e.message; });
+			expect(message).to.include('blocked by 4 error(s)');
+			for (const [rule, column] of [["check 'ship_after'", 'placed'], ["check 'id_first'", 'id'], ["unique 'once'", 'placed'], ["foreign key 'known'", 'placed']]) {
+				expect(message).to.include(`[lens.unrealizable-constraint] lens: ${rule} on 'orders' reads columns of two storage tables ('${column}' in y.core, 'shipped' in y.extra), and no single write carries both; the rule cannot be enforced.`);
+			}
+
+			await db.exec('insert into x.orders values (2, 9, 9, 2)');
+			expect(await ids(db)).to.deep.equal([1, 2]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('deploys and enforces rules that one side can carry, on insert and update', async () => {
+		const db = new Database();
+		try {
+			// Reading the join column from extra puts `id < shipped` on one table.
+			await deploy(db, `table orders (${COLUMNS},
+				constraint due_after check (placed <= due),
+				constraint placed_pos check (placed > 0),
+				constraint shipped_pos check (shipped > 0),
+				constraint id_first check (id < shipped))`,
+			`select e.id, c.placed, c.due, e.shipped ${JOIN}`);
+			await db.exec('insert into x.orders values (1, 1, 2, 5)');
+			await expectThrows(() => db.exec('insert into x.orders values (2, 3, 2, 5)'), /lens:due_after/);
+			await expectThrows(() => db.exec('insert into x.orders values (2, 0, 2, 5)'), /lens:placed_pos/);
+			await expectThrows(() => db.exec('insert into x.orders values (2, 1, 2, 0)'), /lens:shipped_pos/);
+			await expectThrows(() => db.exec('insert into x.orders values (7, 1, 2, 5)'), /lens:id_first/);
+			await expectThrows(() => db.exec('update x.orders set placed = 3 where id = 1'), /lens:due_after/);
+			await expectThrows(() => db.exec('update x.orders set placed = 0 where id = 1'), /lens:placed_pos/);
+			await expectThrows(() => db.exec('update x.orders set shipped = 0 where id = 1'), /lens:shipped_pos/);
+			expect(await ids(db)).to.deep.equal([1]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	// The prover's read-only verdict looks at the key only; each of these refuses every write.
+	for (const [shape, body] of [
+		['distinct', `select distinct c.id, c.placed, c.due, e.shipped ${JOIN}`],
+		['limit', `${BODY} limit 5`],
+		['group by', `${BODY} group by c.id, c.placed, c.due, e.shipped`],
+		['cross join', 'select c.id, c.placed, c.due, e.shipped from y.core c cross join y.extra e where e.id = c.id'],
+		['full join', 'select c.id, c.placed, c.due, e.shipped from y.core c full join y.extra e on e.id = c.id'],
+	]) {
+		it(`deploys such a rule over a join that takes no writes (${shape})`, async () => {
+			const db = new Database();
+			try {
+				await deploy(db, `table orders (${COLUMNS.replace('id integer', 'id integer null')}, constraint ship_after check (placed <= shipped))`, body,
+					BASIS.replaceAll('id integer primary key', 'id integer default (mutation_ordinal()) primary key'));
+				await db.exec('insert into y.core values (1, 1, 1)');
+				await db.exec('insert into y.extra values (1, 2)');
+				await expectThrows(() => db.exec('insert into x.orders values (2, 9, 9, 2)'));
+				await expectThrows(() => db.exec('update x.orders set placed = 9 where id = 1'));
+				await expectThrows(() => db.exec('update x.orders set shipped = 0 where id = 1'));
+				expect(await ids(db)).to.deep.equal([1]);
+			} finally {
+				await db.close();
+			}
+		});
+	}
+
+	it('accepts a key the join already keeps unique, and refuses the same key where it does not', async () => {
+		const LINES = 'table orders (id integer, n integer, placed integer null, primary key (id, n))';
+		const LINE_BODY = 'select c.id, l.n, c.placed from y.core c join y.line l on l.id = c.id';
+		const basis = (key: string): string => `declare schema y { table core (id integer primary key, placed integer null) table line (${key}) }`;
+		const kept = new Database();
+		const open = new Database();
+		try {
+			// line (id, n) is a storage key and line.id = core.id, so (core.id, n) cannot repeat.
+			await deploy(kept, LINES, LINE_BODY, basis('id integer, n integer, primary key (id, n)'));
+			expect(warningCodes(kept)).to.deep.equal([]);
+			await expectThrows(() => deploy(open, LINES, LINE_BODY, basis('pk integer primary key, id integer, n integer')),
+				/lens\.unrealizable-constraint\] lens: primary key on 'orders'/);
+		} finally {
+			await kept.close();
+			await open.close();
+		}
+	});
+
+	it('only warns about a primary key the table does not declare', async () => {
+		const db = new Database();
+		try {
+			await deploy(db, 'table orders (placed integer null, shipped integer null)', `select c.placed, e.shipped ${JOIN}`);
+			const warnings = report(db).warnings;
+			expect(warnings.map(w => w.code)).to.deep.equal(['lens.unenforced-constraint']);
+			expect(warnings[0].message).to.match(/declares no primary key/);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('warns, acknowledgeably, when a storage module chose the split; a check is still enforced', async () => {
+		const column = (name: string) => ({ logicalColumn: name, basisExpr: { type: 'column' as const, name } });
+		const ad: MappingAdvertisement = {
+			id: 'core', logicalTable: 'orders', role: 'primary-storage',
+			storage: {
+				anchorRelationId: 'core',
+				members: [
+					{ relationId: 'core', relation: { schema: 'main', table: 'core' }, presence: 'mandatory', columns: [column('id'), column('placed')] },
+					{ relationId: 'extra', relation: { schema: 'main', table: 'extra' }, presence: 'mandatory', columns: [column('shipped')] },
+				],
+				sharedKey: { kind: 'logical-tuple', keyColumnsByRelation: new Map([['core', ['id']], ['extra', ['id']]]) },
+			},
+		};
+		class SplittingModule extends MemoryTableModule {
+			override getMappingAdvertisements(): readonly MappingAdvertisement[] { return [ad]; }
+		}
+		const declare = (tags: string): string => `declare logical schema x {
+			table orders (id integer primary key, placed integer null, shipped integer null,
+				constraint ship_after check (placed <= shipped),
+				constraint once unique (placed, shipped),
+				constraint known foreign key (placed, shipped) references pair(a, b)) ${tags},
+			table pair (a integer, b integer, primary key (a, b)) }`;
+		const db = new Database();
+		try {
+			db.registerModule('splitting', new SplittingModule());
+			await db.exec('create table core (id integer primary key, placed integer null) using splitting');
+			await db.exec('create table extra (id integer primary key, shipped integer null) using splitting');
+			await db.exec('create table pair (a integer, b integer, primary key (a, b)) using splitting');
+			await db.exec(declare(''));
+			await db.exec('apply schema x');
+			const found = report(db).warnings;
+			expect(found.map(w => [w.code, w.site.constraint])).to.deep.equal([
+				['lens.unenforced-constraint', "unique 'once'"],
+				['lens.unenforced-constraint', "foreign key 'known'"],
+			]);
+			expect(found[0].message).to.include("('placed' in main.core, 'shipped' in main.extra)").and.to.include('is not enforced');
+
+			await db.exec('pragma foreign_keys = true');
+			await expectThrows(() => db.exec('insert into x.orders values (1, 9, 2)'), /lens:ship_after/);
+			// Neither the key nor the reference is checked: what the warnings say.
+			await db.exec('insert into x.orders values (1, 1, 2), (2, 1, 2)');
+			expect(await ids(db)).to.deep.equal([1, 2]);
+
+			await db.exec(declare(`with tags ("quereus.lens.ack.unenforced-constraint" = 'checked by the importer')`));
+			await db.exec('apply schema x');
+			expect(report(db).warnings).to.deep.equal([]);
+			expect(report(db).acknowledged.map(a => a.code)).to.deep.equal(['lens.unenforced-constraint', 'lens.unenforced-constraint']);
+
+			await db.exec(declare(`with tags ("quereus.lens.policy.error-on" = 'lens.unenforced-constraint')`));
+			await expectThrows(() => db.exec('apply schema x'), /blocked by 2 error\(s\)/);
 		} finally {
 			await db.close();
 		}

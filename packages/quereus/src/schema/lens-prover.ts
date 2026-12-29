@@ -109,6 +109,8 @@ const ADVISORY_CODE_LIST = [
 	'lens.partial-override',
 	'lens.getput-lossy',
 	'lens.over-restrictive-basis-key',
+	// Emitted by the compiler step after the prover (`lens-unridable-rules.ts`).
+	'lens.unenforced-constraint',
 	// Dual-severity: a hard error by default, an advisory where the column's
 	// stored rows are merely unverified (`nullabilityDemotion`) — listed here so
 	// the demoted form is ack/escalation-governable like any other advisory.
@@ -502,7 +504,7 @@ function buildOutputIndex(slot: LensSlot): { outputIndex: Map<string, number>; o
  * planning throws — the body the compiler produced should plan, but a prover that
  * itself crashes the deploy is worse than one that skips plan-derived checks.
  */
-function planBody(db: Database, body: AST.SelectStmt): { root: RelationalPlanNode | undefined; dependencies: SchemaDependency[] } | undefined {
+export function planBody(db: Database, body: AST.SelectStmt): { root: RelationalPlanNode | undefined; dependencies: SchemaDependency[] } | undefined {
 	try {
 		const { plan, schemaDependencies } = db._getPlanWithDependencies(astToString(body));
 		return { root: plan.getRelations()[0], dependencies: schemaDependencies.getDependencies() };
@@ -1648,7 +1650,7 @@ function classifyConstraint(
 }
 
 /** A short human label for a constraint, for sited messages. */
-function constraintLabel(constraint: LogicalConstraint): string {
+export function constraintLabel(constraint: LogicalConstraint): string {
 	switch (constraint.kind) {
 		case 'primaryKey': return 'primary key';
 		case 'check': return constraint.constraint.name ? `check '${constraint.constraint.name}'` : 'check';

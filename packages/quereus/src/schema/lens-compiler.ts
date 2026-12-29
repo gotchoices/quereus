@@ -1,7 +1,7 @@
 import type { Database } from '../core/database.js';
 import type { Schema } from './schema.js';
 import type { SchemaManager } from './manager.js';
-import { columnsFormDeclaredKey, type TableSchema } from './table.js';
+import { columnsFormDeclaredKey, declaresPrimaryKey, type TableSchema } from './table.js';
 import type { ColumnSchema } from './column.js';
 import type { ViewSchema } from './view.js';
 import type * as AST from '../parser/ast.js';
@@ -16,6 +16,7 @@ import { raiseReservedTagDiagnostics } from './reserved-tags-policy.js';
 import { proveLens, recordLensVerdict, collectColumnRefNames, type LensDeployReport, type LensDiagnostic, type ConstraintObligation } from './lens-prover.js';
 import { applyAckGovernance, resolveEscalationPolicy, type AcknowledgedAdvisory } from './lens-ack.js';
 import { unenforceableLogicalFkDiagnostics } from './lens-fk-discovery.js';
+import { reportUnridableRules } from './lens-unridable-rules.js';
 import { createLogger } from '../common/logger.js';
 import type { MappingAdvertisement, DecompositionMember, StorageShape, BasisRelationRef } from '../vtab/mapping-advertisement.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
@@ -229,14 +230,19 @@ export function deployLogicalSchema(
 		const prove = proveLens(slot, db);
 		recordLensVerdict(slot, prove);
 
+		// Rules over columns of two storage tables, which no write can check
+		// (docs/lens-constraints.md § Which member op a constraint rides). Before the
+		// governance step, so its warnings can be acknowledged and escalated.
+		const unridable = reportUnridableRules(slot, prove, declaresPrimaryKey(item.tableStmt), db);
+
 		// Acknowledgment + escalation governance (docs/lens-prover.md § Acknowledging
 		// advisories). Coded+sited advisories the prover emitted become
 		// acknowledgeable in source (the `quereus.lens.ack.<code>` tag, with a
 		// recorded fingerprint that re-surfaces them on material change), and the
 		// per-table escalation policy promotes specific codes to blocking errors.
 		// Escalation errors aggregate with the prover's and throw atomically below.
-		const governance = applyAckGovernance(slot, prove.warnings, resolveEscalationPolicy(logicalTable));
-		proveErrors.push(...prove.errors, ...governance.errors);
+		const governance = applyAckGovernance(slot, unridable.warnings, resolveEscalationPolicy(logicalTable));
+		proveErrors.push(...prove.errors, ...unridable.errors, ...governance.errors);
 		proveWarnings.push(...governance.warnings);
 		acknowledged.push(...governance.acknowledged);
 		obligationsByTable.set(logicalTable.name.toLowerCase(), prove.obligations);

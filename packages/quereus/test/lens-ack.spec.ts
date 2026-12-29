@@ -360,7 +360,7 @@ describe('lens ack: escalation policy', () => {
 });
 
 describe('lens ack: advisory vocabulary (drift guard)', () => {
-	it('ACKNOWLEDGEABLE_ADVISORY_CODES is exactly the seven governable warning codes', () => {
+	it('ACKNOWLEDGEABLE_ADVISORY_CODES is exactly the eight governable warning codes', () => {
 		expect([...ACKNOWLEDGEABLE_ADVISORY_CODES].sort()).to.deep.equal([
 			'lens.getput-lossy',
 			'lens.no-answering-structure',
@@ -371,6 +371,7 @@ describe('lens ack: advisory vocabulary (drift guard)', () => {
 			'lens.over-restrictive-basis-key',
 			'lens.partial-override',
 			'lens.pk-not-reconstructible',
+			'lens.unenforced-constraint',
 		]);
 	});
 });
