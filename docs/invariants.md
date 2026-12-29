@@ -350,10 +350,10 @@ through unchanged so a higher Filter can still activate it.
 - guard: `packages/quereus/test/optimizer/conditional-fds.spec.ts` — `projectFds`
 - doc: [Functional Dependencies § Guard activation](optimizer-fd.md#guard-activation)
 
-`projectFds` drops a guarded FD whose guard references any column absent from the output
-mapping: the guard becomes unobservable, so no downstream Filter could ever discharge it, and
-a fact nobody can activate is worse than useless — it survives cap eviction while carrying no
-information. `shiftFds` shifts guard column indices alongside determinants and dependents.
+`projectFds` drops a guarded FD whose guard references any column the output does not pass on
+unchanged. No Filter could discharge a guard on an absent column, and one on `x` is false of
+`x + 1`. The same holds for every value or order fact. `shiftFds` shifts guard column indices
+alongside determinants and dependents.
 `addFd`'s subsumption applies only between FDs with equal guards; a guarded and an unguarded
 twin coexist.
 

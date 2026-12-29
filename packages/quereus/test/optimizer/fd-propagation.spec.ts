@@ -20,13 +20,16 @@ import {
 import { EmptyScope } from '../../src/planner/scopes/empty.js';
 import { BinaryOpNode, LiteralNode } from '../../src/planner/nodes/scalar.js';
 import { ColumnReferenceNode } from '../../src/planner/nodes/reference.js';
-import type { ScalarPlanNode, FunctionalDependency } from '../../src/planner/nodes/plan-node.js';
+import type { ConstantBinding, DomainConstraint, ScalarPlanNode, FunctionalDependency } from '../../src/planner/nodes/plan-node.js';
 import type * as AST from '../../src/parser/ast.js';
 import { INTEGER_TYPE } from '../../src/types/builtin-types.js';
 
 interface PhysicalProps {
 	fds?: FunctionalDependency[];
 	equivClasses?: number[][];
+	constantBindings?: ConstantBinding[];
+	domainConstraints?: DomainConstraint[];
+	ordering?: { column: number; desc: boolean }[];
 }
 
 interface PlanRow { node_type: string; op: string; detail: string; physical: string | null }
@@ -440,7 +443,7 @@ describe('FD propagation per operator', () => {
 		expect(fdHas(props!.fds, [1], [0])).to.equal(false);
 	});
 
-	it('Project: injective unary projection (id + 1) is treated as a synonym of id', async () => {
+	it('Project: injective unary projection (id + 1) carries the key of id', async () => {
 		await db.exec("CREATE TABLE pi (id INTEGER PRIMARY KEY, v INTEGER) USING memory");
 		// Source FD `idx(id) → idx(v)` should survive as `{0} → {1}` because
 		// `id + 1` is injectively derived from `id` and shares its mapping.
@@ -448,6 +451,40 @@ describe('FD propagation per operator', () => {
 		const props = physicalOf(rows, r => r.op === 'PROJECT');
 		expect(props).to.not.equal(undefined);
 		expect(fdHas(props!.fds, [0], [1])).to.equal(true);
+	});
+
+	describe('Project: facts about a value or an order need the column itself', () => {
+		async function projectProps(sql: string): Promise<PhysicalProps> {
+			await db.exec('create table vf (id integer primary key, x integer not null check (x >= 1), y integer not null) using memory');
+			const props = physicalOf(await planRows(db, sql), r => r.op === 'PROJECT');
+			expect(props, 'expected Project physical props').to.not.equal(undefined);
+			return props!;
+		}
+
+		it('a renamed column keeps its constant, its range and its equality', async () => {
+			const props = await projectProps('select x as c, y from vf where x = 5 and x = y');
+			expect(props.constantBindings).to.deep.equal([{ attrs: [0, 1], value: { kind: 'literal', value: 5 } }]);
+			expect(props.domainConstraints?.map(d => d.column)).to.deep.equal([0]);
+			expect(props.equivClasses).to.deep.equal([[0, 1]]);
+		});
+
+		it('a computed column has none of them, but is still known to be constant', async () => {
+			const props = await projectProps('select x + 1 as c, y from vf where x = 5 and x = y');
+			expect(props.constantBindings).to.deep.equal([{ attrs: [1], value: { kind: 'literal', value: 5 } }]);
+			expect(props.domainConstraints).to.equal(undefined);
+			expect(props.equivClasses).to.equal(undefined);
+			expect(fdHas(props.fds, [], [0])).to.equal(true);
+		});
+
+		it('a renamed column keeps the sort order', async () => {
+			const props = await projectProps('select id as k, x from vf order by id');
+			expect(props.ordering).to.deep.equal([{ column: 0, desc: false }]);
+		});
+
+		it('a computed column has no sort order', async () => {
+			const props = await projectProps('select -id as k, x from vf order by id');
+			expect(props.ordering).to.equal(undefined);
+		});
 	});
 
 	it('Project: SELECT id, id + 1 emits bi-directional FDs between the two output columns', async () => {

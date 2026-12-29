@@ -212,7 +212,7 @@ export class ProjectNode extends PlanNode implements UnaryRelationalNode, Projec
 			}
 		}
 
-		const { map, injectivePairs } = deriveProjectionColumnMap(
+		const { map, bareMap, injectivePairs } = deriveProjectionColumnMap(
 			sourceAttrs,
 			this.projections.map((p, outIndex) => ({ expr: p.node, outIndex })),
 		);
@@ -248,12 +248,11 @@ export class ProjectNode extends PlanNode implements UnaryRelationalNode, Projec
 			projectedKeys.push(...variants);
 		}
 
-		// FDs/ECs project through the same column mapping. Non-trivial expressions
-		// drop out of the mapping, so any FD/EC that references them is dropped —
-		// except for injective unary projections (`id + 1`, `-id`, ...) which the
-		// augmented map carries through and which additionally emit a
-		// bi-directional FD when both the bare and derived columns are projected.
-		let fds = projectFds(sourcePhysical?.fds ?? [], map);
+		// Keys and FDs also survive on an injective unary projection (`id + 1`, `-id`, ...),
+		// which additionally emits a bi-directional FD when both the bare and derived columns
+		// are projected. Facts about a value or an order survive only on a column passed on
+		// unchanged, hence `bareMap` for everything below (see ProjectionMappingResult).
+		let fds = projectFds(sourcePhysical?.fds ?? [], map, bareMap);
 		// Key FDs from the projected source keys — the projection's *real* keys
 		// (`kind: 'unique'` via superkeyToFd), independent of the injective
 		// determination FDs emitted below.
@@ -283,16 +282,16 @@ export class ProjectNode extends PlanNode implements UnaryRelationalNode, Projec
 		for (const cls of sourcePhysical?.equivClasses ?? []) {
 			const mapped: number[] = [];
 			for (const c of cls) {
-				const out = map.get(c);
+				const out = bareMap.get(c);
 				if (out !== undefined && !mapped.includes(out)) mapped.push(out);
 			}
 			if (mapped.length >= 2) projectedEquiv.push(mapped.sort((a, b) => a - b));
 		}
-		const projectedBindings = projectConstantBindings(sourcePhysical?.constantBindings ?? [], map);
-		const projectedDomains = projectDomainConstraints(sourcePhysical?.domainConstraints ?? [], map);
-		// INDs project all-or-nothing through the same column map: an IND survives
-		// only when every witnessing column is still present in the output.
-		const projectedInds = projectInds(sourcePhysical?.inds ?? [], map);
+		const projectedBindings = projectConstantBindings(sourcePhysical?.constantBindings ?? [], bareMap);
+		const projectedDomains = projectDomainConstraints(sourcePhysical?.domainConstraints ?? [], bareMap);
+		// INDs project all-or-nothing: an IND survives only when every witnessing
+		// column is still present, unchanged, in the output.
+		const projectedInds = projectInds(sourcePhysical?.inds ?? [], bareMap);
 
 		// Backward update-lineage: thread each output column's UpdateSite from the
 		// child along the invertible-transform chain (`scalar-invertibility`),
@@ -307,7 +306,7 @@ export class ProjectNode extends PlanNode implements UnaryRelationalNode, Projec
 
 		return {
 			estimatedRows: physicalSourceRows(sourcePhysical, this.source),
-			ordering: projectOrdering(sourcePhysical?.ordering, map),
+			ordering: projectOrdering(sourcePhysical?.ordering, bareMap),
 			monotonicOn: projectMonotonicOnByAttrId(sourcePhysical?.monotonicOn, preservedAttrIds),
 			fds: fds.length > 0 ? fds : undefined,
 			equivClasses: projectedEquiv.length > 0 ? projectedEquiv : undefined,

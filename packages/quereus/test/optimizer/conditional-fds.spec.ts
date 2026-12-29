@@ -816,6 +816,25 @@ describe('fd-utils: guarded FD helpers', () => {
 		expect(c.column).to.equal(50);
 	});
 
+	it('projectFds drops a guarded FD whose guard column is only passed on computed', () => {
+		const mapping = new Map<number, number>([[0, 50], [1, 100], [2, 200]]);
+		const bareMapping = new Map<number, number>([[1, 100], [2, 200]]); // col 0 is `x + 1`
+		expect(projectFds([fd], mapping, bareMapping)).to.have.length(0);
+		// Without a guard it says only which rows agree, which `x + 1` keeps.
+		expect(projectFds([stripGuard(fd)], mapping, bareMapping)).to.have.length(1);
+	});
+
+	it('projectFds keeps the value-equality marker only when both columns are passed on unchanged', () => {
+		const equality: FunctionalDependency = { ...fd, determinants: [1], dependents: [2], valueEquality: true };
+		const mapping = new Map<number, number>([[0, 50], [1, 100], [2, 200]]);
+		expect(projectFds([equality], mapping)[0].valueEquality).to.equal(true);
+		const bareMapping = new Map<number, number>([[0, 50], [2, 200]]); // col 1 is `x + 1`
+		const [out] = projectFds([equality], mapping, bareMapping);
+		expect(out).to.not.have.property('valueEquality');
+		expect(out.determinants).to.deep.equal([100]);
+		expect(out.dependents).to.deep.equal([200]);
+	});
+
 	it('stripGuard removes the guard while preserving det/dep', () => {
 		const stripped = stripGuard(fd);
 		expect(stripped.guard).to.equal(undefined);

@@ -362,7 +362,14 @@ export function mergeFds(
  * to be in the mapping — if any guard column is dropped the guard becomes
  * unobservable and the FD can never be re-activated downstream.
  *
- * Rebuilds via spread so `kind` / `source` / `valueEquality` survive verbatim.
+ * `bareMapping` is the part of `mapping` whose columns are passed on unchanged (`bareMap`
+ * of `deriveProjectionColumnMap`); omit it when that is all of `mapping`. An FD says which
+ * rows agree, so it holds through any one-to-one column (`x → y` gives `x + 1 → y`). Two
+ * parts of it speak of values and so use `bareMapping` only: a guard (`x = 5` is not
+ * `x + 1 = 5`), without which the FD is dropped, and `valueEquality` (`x = y` is not
+ * `x + 1 = y`), without which the FD stays as a plain one.
+ *
+ * Otherwise rebuilds via spread so `kind` / `source` / `valueEquality` survive verbatim.
  * Preserving `kind` is sound: a projection maps rows 1:1 (no merge, no
  * duplication), so determinant row-uniqueness survives whenever the
  * determinants survive — which the determinant-loss drop above already
@@ -373,7 +380,9 @@ export function mergeFds(
 export function projectFds(
 	fds: ReadonlyArray<FunctionalDependency>,
 	mapping: ReadonlyMap<number, number>,
+	bareMapping: ReadonlyMap<number, number> = mapping,
 ): FunctionalDependency[] {
+	const passedUnchanged = (col: number): boolean => bareMapping.get(col) === mapping.get(col);
 	const result: FunctionalDependency[] = [];
 	for (const fd of fds) {
 		const newDet: number[] = [];
@@ -394,16 +403,26 @@ export function projectFds(
 
 		let newGuard: GuardPredicate | undefined;
 		if (fd.guard !== undefined) {
-			const mappedGuard = projectGuard(fd.guard, mapping);
+			const mappedGuard = projectGuard(fd.guard, bareMapping);
 			if (!mappedGuard) continue;
 			newGuard = mappedGuard;
 		}
 
+		const base = fd.determinants.every(passedUnchanged) && fd.dependents.every(passedUnchanged)
+			? fd
+			: stripValueEquality(fd);
 		result.push(newGuard
-			? { ...fd, determinants: newDet, dependents: newDep, guard: newGuard }
-			: { ...fd, determinants: newDet, dependents: newDep });
+			? { ...base, determinants: newDet, dependents: newDep, guard: newGuard }
+			: { ...base, determinants: newDet, dependents: newDep });
 	}
 	return result;
+}
+
+/** `fd` as a plain dependency, without the claim that its two columns hold equal values. */
+function stripValueEquality(fd: FunctionalDependency): FunctionalDependency {
+	if (fd.valueEquality === undefined) return fd;
+	const { valueEquality: _valueEquality, ...rest } = fd;
+	return rest;
 }
 
 function projectGuard(

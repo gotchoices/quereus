@@ -404,6 +404,10 @@ describe('IND seeding + propagation (end-to-end)', () => {
 		expect(hasParentInd(rootInds('select cid, pid from child'))).to.equal(true);
 	});
 
+	it('projection computing from the FK column drops the IND', () => {
+		expect(hasParentInd(rootInds('select cid, pid + 1 as next from child'))).to.equal(false);
+	});
+
 	it('projection dropping the FK column drops the IND (on the output node)', () => {
 		expect(hasParentInd(rootInds('select cid from child'))).to.equal(false);
 	});

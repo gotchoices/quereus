@@ -44,10 +44,23 @@ export interface InjectiveProjectionEntry {
 }
 
 /**
- * Result of `deriveProjectionColumnMap`. `map` carries the source→output column
- * mapping that key/FD/EC propagation should walk; `injectivePairs` lists the
- * extra `[sourceIdx, outIdx]` entries that originate from an *injective unary*
- * projection over a single source attribute (e.g. `id + 1` over PK `id`).
+ * Result of `deriveProjectionColumnMap`: two source→output column mappings, because
+ * `x + 1` tells the rows apart exactly as `x` does but holds other values, in what may
+ * be another order (`-x`).
+ *
+ *   - `map`: bare columns and injectively derived ones. Only for facts about which rows
+ *     agree with each other: unique keys, and unconditional FDs (`x → y` gives
+ *     `x + 1 → y`, and `∅ → x` gives `∅ → x + 1`).
+ *   - `bareMap`: the entries of `map` whose output column is the source column passed on
+ *     unchanged. For every fact about a value or an order: equivalence classes, constant
+ *     bindings, domain constraints, inclusion dependencies, the sort order, and the two
+ *     value claims an FD can carry — its guard and `valueEquality` (see `projectFds`).
+ *
+ * Reading a value fact through `map` makes the optimizer apply a claim about `x` to
+ * `x + 1`, which loses rows. When unsure which one a new kind of fact needs, use `bareMap`.
+ *
+ * `injectivePairs` lists the `[sourceIdx, outIdx]` entries that originate from an
+ * *injective unary* projection over a single source attribute (e.g. `id + 1` over PK `id`).
  *
  * `injectivePairs` is reported separately so callers can emit a bi-directional
  * FD between the bare-source output column and the injectively-derived output
@@ -57,6 +70,7 @@ export interface InjectiveProjectionEntry {
  */
 export interface ProjectionMappingResult {
 	map: Map<number, number>;
+	bareMap: Map<number, number>;
 	injectivePairs: Array<[number, number]>;
 }
 
@@ -103,8 +117,8 @@ function analyzeProjectionLeaves(expr: ScalarPlanNode): { attrIds: Set<number>; 
  *   - injective unary projections: the expression references exactly one source
  *     attribute `a`, `expr.isInjectiveIn(a).injective === true`, and every other
  *     leaf is a compile-time constant (`LiteralNode` / `ParameterReferenceNode`).
- *     For those, the output column is treated as a synonym of source column
- *     `src(a)`.
+ *     For those, the output column stands in for source column `src(a)` in `map`
+ *     only — see {@link ProjectionMappingResult} for which facts may use it.
  *
  * The bare-column rule wins on collisions: if the same source column is also
  * projected directly, that mapping is preserved (first-occurrence wins, matching
@@ -117,20 +131,21 @@ export function deriveProjectionColumnMap(
 	sourceAttrs: readonly Attribute[],
 	projections: readonly InjectiveProjectionEntry[],
 ): ProjectionMappingResult {
-	const map = new Map<number, number>();
+	const bareMap = new Map<number, number>();
 	const injectivePairs: Array<[number, number]> = [];
 
 	// Pass 1: bare column references (highest priority for `map`).
 	for (const { expr, outIndex } of projections) {
 		if (expr instanceof ColumnReferenceNode) {
 			const srcIndex = sourceAttrs.findIndex(a => a.id === expr.attributeId);
-			if (srcIndex >= 0 && !map.has(srcIndex)) {
-				map.set(srcIndex, outIndex);
+			if (srcIndex >= 0 && !bareMap.has(srcIndex)) {
+				bareMap.set(srcIndex, outIndex);
 			}
 		}
 	}
 
 	// Pass 2: injectively-derived columns.
+	const map = new Map(bareMap);
 	for (const { expr, outIndex } of projections) {
 		if (expr instanceof ColumnReferenceNode) continue;
 
@@ -153,7 +168,7 @@ export function deriveProjectionColumnMap(
 		injectivePairs.push([srcIndex, outIndex]);
 	}
 
-	return { map, injectivePairs };
+	return { map, bareMap, injectivePairs };
 }
 
 /**

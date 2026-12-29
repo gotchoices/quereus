@@ -790,6 +790,11 @@ describe('Key propagation and estimatedRows reduction', () => {
 			await assertHasUniqueKey('SELECT id + 1 FROM t');
 		});
 
+		it('SELECT id - 1 FROM t — column minus literal preserves the PK', async () => {
+			await setup();
+			await assertHasUniqueKey('SELECT id - 1 FROM t');
+		});
+
 		it('SELECT -id FROM t — unary minus preserves the PK', async () => {
 			await setup();
 			await assertHasUniqueKey('SELECT -id FROM t');
@@ -896,17 +901,19 @@ describe('deriveProjectionColumnMap', () => {
 			{ expr: colRef(100, 0), outIndex: 0 },
 			{ expr: colRef(101, 1), outIndex: 1 },
 		];
-		const { map, injectivePairs } = deriveProjectionColumnMap(sourceAttrs, projections);
+		const { map, bareMap, injectivePairs } = deriveProjectionColumnMap(sourceAttrs, projections);
 		expect(map.get(0)).to.equal(0);
 		expect(map.get(1)).to.equal(1);
+		expect(bareMap).to.deep.equal(map);
 		expect(injectivePairs).to.have.length(0);
 	});
 
-	it('injective expression (col + 1) adds the source→output entry and an injective pair', () => {
+	it('injective expression (col + 1) adds the source→output entry to `map` only, and an injective pair', () => {
 		const sourceAttrs = [attr(100, 'id')];
 		const expr = binOp('+', colRef(100, 0), lit(1));
-		const { map, injectivePairs } = deriveProjectionColumnMap(sourceAttrs, [{ expr, outIndex: 0 }]);
+		const { map, bareMap, injectivePairs } = deriveProjectionColumnMap(sourceAttrs, [{ expr, outIndex: 0 }]);
 		expect(map.get(0)).to.equal(0);
+		expect(bareMap.size).to.equal(0);
 		expect(injectivePairs).to.deep.equal([[0, 0]]);
 	});
 

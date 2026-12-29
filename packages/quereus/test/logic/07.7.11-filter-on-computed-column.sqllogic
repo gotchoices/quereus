@@ -1,0 +1,196 @@
+-- 07.7.11-filter-on-computed-column.sqllogic - a filter or join on `x + c`, `x - c`,
+-- `c - x` or `-x` returns every matching row when `x` itself is not returned
+--
+-- Each of the four forms gives a different result for each different `x`, so a key on `x`
+-- is a key on the computed column. What is known about the VALUE of `x` (a check, a
+-- filter, an equality, a foreign key) and its sort order does not hold for the computed
+-- column. Every expected result here is what the unfiltered query, filtered afterwards,
+-- returns.
+--
+-- Sections:
+--   1. A check constraint on the source column
+--   2. A constant from a filter, and an equality between columns
+--   3. A check that holds under a condition
+--   4. Joins, which may rely on the sort order
+--   5. Views, common table expressions, writes
+--   6. returning
+--   7. Materialized views: rows, key and upkeep
+
+create table item (id integer primary key, qty integer not null check (qty >= 1));
+insert into item values (1, 1), (2, 5);
+
+-- =============================================================================
+-- 1. A check constraint on the source column. `spare = 0` does not contradict it.
+-- =============================================================================
+
+select * from (select id, qty - 1 as spare from item) where spare = 0;
+→ [{"id":1,"spare":0}]
+
+select * from (select id, qty + -1 as spare from item) where spare = 0;
+→ [{"id":1,"spare":0}]
+
+select * from (select id, 1 - qty as short from item) where short = -4;
+→ [{"id":2,"short":-4}]
+
+select * from (select id, -qty as neg from item) where neg < 0 order by id;
+→ [{"id":1,"neg":-1},{"id":2,"neg":-5}]
+
+-- The source column returned as well.
+select * from (select id, qty, qty - 1 as spare from item) where spare = 0;
+→ [{"id":1,"qty":1,"spare":0}]
+
+-- A filter that nothing matches, on the source column and on the computed one.
+select * from (select id, qty as q from item) where q = 0;
+→ []
+
+select * from (select id, qty - 1 as spare from item) where spare = -1;
+→ []
+
+-- =============================================================================
+-- 2. A constant from a filter, and an equality between columns
+-- =============================================================================
+
+select * from (select qty + 1 as s from item where qty = 5) where s = 6;
+→ [{"s":6}]
+
+select * from (select qty - 1 as s from item where qty = 5) where s = 4;
+→ [{"s":4}]
+
+select * from (select 7 - qty as s from item where qty = 5) where s = 2;
+→ [{"s":2}]
+
+select * from (select -qty as s from item where qty = 5) where s = -5;
+→ [{"s":-5}]
+
+create table pair (id integer primary key, a integer not null, b integer not null);
+insert into pair values (1, 3, 3), (2, 1, 2);
+
+select * from (select a + 1 as a1, b from pair where a = b) where a1 = 4;
+→ [{"a1":4,"b":3}]
+
+-- =============================================================================
+-- 3. A check that holds under a condition. The condition names a value of `st` or `n`,
+-- and the body says that `a` and `b` are equal; neither holds for a computed column.
+-- =============================================================================
+
+create table cond (
+	id integer primary key, st text not null, n integer not null, a integer not null, b integer not null,
+	check (st <> 'x' or a = b),
+	check (n <> 5 or a = b)
+);
+insert into cond values (1, 'x', 5, 3, 3), (2, 'y', 4, 1, 2);
+
+-- The inner filter meets the condition, the outer one uses the equality; each limit keeps
+-- the filter outside it from moving below the computed column.
+select * from (
+	select * from (select st, a + 1 as a1, b from cond limit 10) where st = 'x' limit 10
+) where a1 = 4;
+→ [{"st":"x","a1":4,"b":3}]
+
+select * from (
+	select * from (select n + 1 as n1, a, b from cond limit 10) where n1 = 5 limit 10
+) where a = 1;
+→ [{"n1":5,"a":1,"b":2}]
+
+-- =============================================================================
+-- 4. Joins. `-id` runs in the opposite order of `id`.
+-- =============================================================================
+
+create table up (id integer primary key, pos integer not null);
+insert into up values (1, 10), (2, 20), (3, 30);
+create table down (k integer primary key);
+insert into down values (-3), (-2), (-1), (2), (3), (11), (21), (31);
+
+select count(*) as n from (select -id as nid from up) u join down d on u.nid = d.k;
+→ [{"n":3}]
+
+select * from (select -id as nid from up) u join down d on u.nid = d.k order by nid;
+→ [{"nid":-3,"k":-3},{"nid":-2,"k":-2},{"nid":-1,"k":-1}]
+
+select * from (select 4 - id as r from up) u join down d on u.r = d.k order by r;
+→ [{"r":2,"k":2},{"r":3,"k":3}]
+
+select count(*) as n from (select pos + 1 as p1 from up order by pos) u join down d on u.p1 = d.k;
+→ [{"n":3}]
+
+select * from (select id, pos + 1 as p1 from up order by pos) u join down d on u.p1 = d.k order by p1 desc;
+→ [{"id":3,"p1":31,"k":31},{"id":2,"p1":21,"k":21},{"id":1,"p1":11,"k":11}]
+
+-- A sort on the computed column is not skipped because the source column is sorted.
+select * from (select -id as nid from up order by id) order by nid;
+→ [{"nid":-3},{"nid":-2},{"nid":-1}]
+
+-- =============================================================================
+-- 5. Views, common table expressions, writes
+-- =============================================================================
+
+create view item_v as select id, qty - 1 as spare from item;
+
+select * from item_v where spare = 0;
+→ [{"id":1,"spare":0}]
+
+with w as (select id, qty - 1 as spare from item) select * from w where spare = 0;
+→ [{"id":1,"spare":0}]
+
+create table picked (id integer primary key);
+insert into picked select id from item_v where spare = 0;
+select * from picked;
+→ [{"id":1}]
+
+delete from picked where id in (select id from (select id, 1 - qty as short from item) where short = 0);
+select count(*) as n from picked;
+→ [{"n":0}]
+
+-- =============================================================================
+-- 6. returning
+-- =============================================================================
+
+with w as (insert into item values (3, 1) returning id, qty - 1 as spare) select * from w where spare = 0;
+→ [{"id":3,"spare":0}]
+
+with w as (delete from item where id = 3 returning id, -qty as neg) select * from w where neg = -1;
+→ [{"id":3,"neg":-1}]
+
+-- =============================================================================
+-- 7. Materialized views: rows, key and upkeep
+-- =============================================================================
+
+create materialized view spare_mv as select * from (select id, qty - 1 as spare from item) where spare = 0;
+create materialized view by_qty_mv as select id, qty - 1 as spare from item order by qty;
+
+select * from spare_mv;
+→ [{"id":1,"spare":0}]
+
+select * from by_qty_mv where spare = 0;
+→ [{"id":1,"spare":0}]
+
+-- The order of `qty` is not the order of `spare`, so it does not lead the stored key ...
+select name, pk from table_info('by_qty_mv');
+→ [{"name":"id","pk":1},{"name":"spare","pk":0}]
+
+create table by_qty_mt (id integer, spare integer, primary key (spare, id)) maintained as
+	select id, qty - 1 as spare from item order by qty;
+-- error: body derives a 1-column primary key but the table declares 2
+
+-- ... while the order of the computed column itself does.
+create table by_spare_mt (id integer, spare integer, primary key (spare, id)) maintained as
+	select id, qty - 1 as spare from item order by spare;
+select * from by_spare_mt where spare = 0;
+→ [{"id":1,"spare":0}]
+
+insert into item values (4, 1);
+update item set qty = 1 where id = 2;
+update item set qty = 9 where id = 1;
+
+select * from spare_mv order by id;
+→ [{"id":2,"spare":0},{"id":4,"spare":0}]
+
+select * from by_qty_mv order by id;
+→ [{"id":1,"spare":8},{"id":2,"spare":0},{"id":4,"spare":0}]
+
+delete from item where id = 4;
+select * from spare_mv;
+→ [{"id":2,"spare":0}]
+
+select * from by_spare_mt order by id;
+→ [{"id":1,"spare":8},{"id":2,"spare":0}]

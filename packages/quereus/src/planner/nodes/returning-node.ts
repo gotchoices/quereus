@@ -198,7 +198,7 @@ export class ReturningNode extends PlanNode implements RelationalPlanNode {
   computePhysical(childrenPhysical: PhysicalProperties[]): Partial<PhysicalProperties> {
     const sourcePhysical = childrenPhysical[0];
     const outputColCount = this.projections.length;
-    const { map, injectivePairs } = deriveProjectionColumnMap(
+    const { map, bareMap, injectivePairs } = deriveProjectionColumnMap(
       this.executor.getAttributes(),
       this.projections.map((p, outIndex) => ({ expr: p.node, outIndex })),
     );
@@ -232,7 +232,9 @@ export class ReturningNode extends PlanNode implements RelationalPlanNode {
       projectedKeys.push(...variants);
     }
 
-    let fds = projectFds(sourcePhysical?.fds ?? [], map);
+    // Keys and FDs go through `map`, facts about a value or an order through `bareMap`,
+    // as in ProjectNode (see ProjectionMappingResult).
+    let fds = projectFds(sourcePhysical?.fds ?? [], map, bareMap);
     for (const key of projectedKeys) {
       const keyFd = superkeyToFd(key, outputColCount);
       if (keyFd) fds = addFd(fds, keyFd, { keyHints: projectedKeys });
@@ -252,20 +254,20 @@ export class ReturningNode extends PlanNode implements RelationalPlanNode {
     for (const cls of sourcePhysical?.equivClasses ?? []) {
       const mapped: number[] = [];
       for (const c of cls) {
-        const out = map.get(c);
+        const out = bareMap.get(c);
         if (out !== undefined && !mapped.includes(out)) mapped.push(out);
       }
       if (mapped.length >= 2) projectedEquiv.push(mapped.sort((a, b) => a - b));
     }
-    const projectedBindings = projectConstantBindings(sourcePhysical?.constantBindings ?? [], map);
-    const projectedDomains = projectDomainConstraints(sourcePhysical?.domainConstraints ?? [], map);
-    const projectedInds = projectInds(sourcePhysical?.inds ?? [], map);
+    const projectedBindings = projectConstantBindings(sourcePhysical?.constantBindings ?? [], bareMap);
+    const projectedDomains = projectDomainConstraints(sourcePhysical?.domainConstraints ?? [], bareMap);
+    const projectedInds = projectInds(sourcePhysical?.inds ?? [], bareMap);
 
     return {
       // PHYSICAL executor count, not `this.estimatedRows` (which reads the logical
       // executor getter and blanks once the write's source became an access node).
       estimatedRows: physicalSourceRows(sourcePhysical, this.executor),
-      ordering: projectOrdering(sourcePhysical?.ordering, map),
+      ordering: projectOrdering(sourcePhysical?.ordering, bareMap),
       fds: fds.length > 0 ? fds : undefined,
       equivClasses: projectedEquiv.length > 0 ? projectedEquiv : undefined,
       constantBindings: projectedBindings.length > 0 ? projectedBindings : undefined,
