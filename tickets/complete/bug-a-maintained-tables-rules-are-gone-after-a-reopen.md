@@ -28,13 +28,13 @@ The first ticket called these rules unrecoverable, because a missing rule "looks
 
 ## What changed
 
-- **First open of a store without the `mv_rules_loaded` catalog entry:** before anything is imported, `restoreLostRules` adds to each table entry the constraints whose names only its view entry has, and the entry is saved. The repair that already existed then refills the table and checks every rule.
-- **A constraint that no longer fits is left out.** That is when the table has lost a column it names, or its parent table is not there. It is reported once in `RehydrationResult.errors`; the `ddl` of that error is the `alter table … add constraint` that declares it again.
+- **First open of a store without the `mv_rules_loaded` catalog entry:** before anything is imported, `restoreLostRules` adds to each table entry the constraints that only its view entry has, and the entry is saved. The repair that already existed then refills the table and checks every rule.
+- **A constraint that no longer fits is left out.** That is when the table has lost a column it names, or its parent table or the parent column it references is not there. It is reported once in `RehydrationResult.errors`; the `ddl` of that error is the `alter table … add constraint` that declares it again.
 - **Rows that break a restored rule** are handled as the first ticket decided: the error is reported, and the table stays readable but unmaintained until its source is corrected.
 
 ## Tests
 
-- Added: `are put back where an earlier version removed them from the table entry, except those that no longer fit`. It writes the two entries as 6.4.0 left them, then checks over two opens that CHECK, UNIQUE and foreign key are enforced, that both kinds of misfit are reported at the first open only, and that the reported `ddl` declares the rule.
+- Added: `are put back where an earlier version removed them from the table entry, except those that no longer fit`. It writes the two entries as 6.4.0 left them, then checks over two opens that CHECK, UNIQUE and foreign key are enforced, that all three kinds of misfit are reported at the first open only, and that the reported `ddl` declares the rule.
 
 Probes that were not kept:
 
@@ -46,9 +46,9 @@ Probes that were not kept:
 
 On the final source: `yarn test` for every workspace (engine 11,637 passing with 23 pending, store 2,194), engine lint, store typecheck and `yarn docs:check` pass. Not run: `yarn test:store`, `bench:gate` and the strict modes.
 
-## Where to look, and known gaps
+## Known gaps
 
-- **Constraints are matched by name only.** 6.4.0 changed a constraint for a parent rename in the table entry alone, so comparing text would report rules that are not lost. The cost: a constraint added without a name after the loss can have the automatic name of a lost one (`_check_0`), which then stays lost silently. `NOTE:` at `lostConstraints`.
+- **Constraints are matched by name only**, except nameless ones (see the findings). 6.4.0 changed a constraint for a parent rename in the table entry alone, so comparing text would report rules that are not lost. The cost: a constraint added without a name after the loss can have the automatic name of a lost one (`_check_0`), which then stays lost silently. `NOTE:` at `lostConstraints`.
 - **A CHECK's columns come from `collectColumnRefNames`**, which ignores scope. A CHECK with a subquery that names another table's column, called the same as one the maintained table lost, is reported instead of restored.
 - **A foreign key whose parent was renamed is reported, not redirected.** The new name is not recorded anywhere.
 - **Not put back:** indexes (6.4.0 never had them in the view entry), column defaults, column tags and the primary key's conflict action.
@@ -57,3 +57,21 @@ On the final source: `yarn test` for every workspace (engine 11,637 passing with
 - `.release-notes.pending.md` is git-ignored. Its entry that called these rules unrecoverable was corrected there.
 - The sync order in this ticket (rehydrate before attaching sync) is covered by `bug-sync-materialized-views-replicate-as-plain-tables` (backlog). A table with a UNIQUE rule is now refilled in place and no longer dropped, so that case does not arise for it.
 - `store-module-schema-sync.ts` is 1,287 lines (`wc -l`). The new logic is in its own file.
+
+## Review findings
+
+**Checked:** the implement diff; the crash order (entries are saved before any import, the `mv_rules_loaded` entry is written last); how the rewritten entry text reads back (quoted names, tags, collations, generated columns, partial and descending indexes, module arguments: read by eye, no loss seen); foreign keys to the table itself, to a parent without a column list, and deferred ones; what earlier releases saved, from their tagged sources; both docs and the release notes.
+
+**Found and fixed here (minor):**
+
+- **A foreign key whose parent had lost the referenced column was restored anyway.** Every later open then failed with "Referenced column … not found", and the table was no longer maintained, although 6.4.0 opened it. It is now left out and reported once, like the other misfits. Reproduced before the fix, checked after it.
+- **Constraints without a name were skipped silently.** Releases before 5.6.0 saved unnamed CHECK and UNIQUE constraints without an automatic name, so in a view entry from then they stayed lost with no error. They are now put back when the table entry has no unnamed or automatically named constraint of the same kind. Reproduced with hand-written entries, not with a database made by such a release.
+- Both cases were added to the existing test; no new test. `docs/mv-backing-host.md` and `.release-notes.pending.md` (git-ignored) name the parent-column case.
+
+**Major findings, new tickets:** none. Both defects were in the new file and small enough to fix here.
+
+**Tripwires:** none added. The existing `NOTE:` at `lostConstraints` (a lost constraint whose automatic name was used again) also covers nameless constraints: one added without a name after the loss hides lost nameless ones of its kind.
+
+**Left as they are:** the known gaps above. Each is documented or reported to the host, apart from that `NOTE:`. `store-module-schema-sync.ts` is long, but this ticket adds only a few lines to it.
+
+**Validation after the fixes:** the test suite of every workspace (engine 11,637 passing with 23 pending, store 2,194), `yarn test:scripts`, engine lint, store typecheck and `yarn docs:check` pass. Not run: `yarn test:store`, `bench:gate`, the strict modes, and the implementer's probes with a real 6.4.0 database.

@@ -973,7 +973,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		const repaired = recordsRulesLoaded(loaded);
 		const repairAll = !trustStoredRows || !repaired;
 		if (repaired) return { entries: loaded, trustStoredRows, repairAll, unrestored: [] };
-		const { entries, changed, unrestored } = restoreLostRules(loaded, (schemaName, name) => db.schemaManager.getTable(schemaName, name) !== undefined);
+		const { entries, changed, unrestored } = restoreLostRules(loaded, (schemaName, name) => {
+			const table = db.schemaManager.getTable(schemaName, name);
+			return table && new Set(table.columns.map(column => column.name.toLowerCase()));
+		});
 		// Before anything is imported: the first event of a maintained table replaces its view entry,
 		// which until then is the only place that has these constraints.
 		for (const { key, ddl } of changed) await this.replaceCatalogEntryIfChanged(key, () => ddl);

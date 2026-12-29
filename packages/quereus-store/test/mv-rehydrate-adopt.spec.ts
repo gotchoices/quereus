@@ -1765,14 +1765,16 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			await first.mod.closeAll();
 			// What version 6.4.0 left when it refilled the table at a reopen, and `ck` was then added again:
 			// only the view entry still has the other rules, and it was not told of a dropped column of
-			// `src` or a renamed parent.
+			// `src`, a renamed parent or a dropped column of a parent. The nameless CHECK is how versions
+			// before 5.6.0 saved one.
 			const catalog = await provider.getCatalogStore();
 			const columns = 'id integer not null primary key, v integer not null, p integer not null';
 			const save = (key: Uint8Array, ddl: string): Promise<void> => catalog.put(key, new TextEncoder().encode(ddl));
 			await save(buildCatalogKey('main', 'mt'), `create table main.mt (${columns}, constraint ck check (v > 0)) using store`);
 			await save(buildMaterializedViewCatalogKey('main', 'mt'), `create table main.mt (${columns}, w integer not null,
 				constraint ck check (v > 0), constraint cw check (w > 0), constraint uq unique (v),
-				constraint fk foreign key (p) references parent (id), constraint renamed foreign key (v) references old_parent (id))
+				constraint fk foreign key (p) references parent (id), constraint renamed foreign key (v) references old_parent (id),
+				constraint code foreign key (v) references parent (code), check (v < 1000))
 				using store maintained as select * from src`);
 			await catalog.delete(buildMetaCatalogKey(MV_RULES_LOADED_META_NAME));
 
@@ -1781,11 +1783,13 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 				expect(result.errors.map(({ error }) => error.message.replace(/^.*'main.mt', /, '')), attempt).to.deep.equal(attempt === 'next open' ? [] : [
 					"and it cannot be put back: the table no longer has column 'w'",
 					"and it cannot be put back: there is no table 'main.old_parent'",
+					"and it cannot be put back: table 'main.parent' has no column 'code'",
 				]);
 				if (attempt === 'repairing open') {
 					expect(result.errors[0].ddl).to.match(/^alter table main\.mt add constraint cw check .*\(w > 0\)$/);
 				}
 				await expectRefused(db, '(50, -5, 1)', /CHECK constraint failed: ck/);
+				await expectRefused(db, '(50, 1000, 1)', /CHECK constraint failed: _check_\d/);
 				await expectRefused(db, '(50, 1, 1)', /UNIQUE constraint failed: uq/);
 				await expectRefused(db, '(50, 50, 7)', /FOREIGN KEY constraint failed: fk/);
 				await mod.closeAll();
