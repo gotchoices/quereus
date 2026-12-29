@@ -9,6 +9,8 @@
  * conditionally-filled `lexeme`) and clauses that are *exactly equivalent* to a
  * documented parser default (see below); each such omission is mirrored by an
  * entry in `test/emit-roundtrip-comparator.ts` so the drop stays intentional.
+ * One grouping is not kept: a right-nested chain of one operator out of
+ * `CHAINING_OPERATORS` is written flat and comes back nested to the left.
  *
  * Identifier quoting is conditional (`quoteIdentifier`): a name is quoted only
  * when it is a reserved word or not a bare-valid identifier, otherwise it is
@@ -367,7 +369,7 @@ function expressionPrecedence(expr: AST.Expression): number {
 		case 'in':
 		case 'between': return PRECEDENCE.comparison;
 		case 'collate': return PRECEDENCE.collate;
-		case 'literal': return isNegativeNumber(expr) ? PRECEDENCE.sign : PRECEDENCE.primary;
+		case 'literal': return printsWithMinus(expr) ? PRECEDENCE.sign : PRECEDENCE.primary;
 		default: return PRECEDENCE.primary;
 	}
 }
@@ -378,9 +380,12 @@ function unaryOperatorPrecedence(operator: string): number {
 	return POSTFIX_IS_OPERATORS.has(upperOp) ? PRECEDENCE.postfixIs : PRECEDENCE.sign;
 }
 
-/** Only code builds such a literal; the parser reads `-5` as a sign applied to `5`. */
-function isNegativeNumber(expr: AST.LiteralExpr): boolean {
-	return (typeof expr.value === 'number' || typeof expr.value === 'bigint') && expr.value < 0;
+/**
+ * Only code builds such a literal; the parser reads `-5` as a sign applied to `5`. The text
+ * decides, not the value: a folded `-0.0` prints its sign although it is not below zero.
+ */
+function printsWithMinus(expr: AST.LiteralExpr): boolean {
+	return (typeof expr.value === 'number' || typeof expr.value === 'bigint') && expressionToString(expr).startsWith('-');
 }
 
 /** Renders an operand, in parentheses when it binds looser than `minimum`, the loosest level its place accepts. */
@@ -442,7 +447,7 @@ function unaryOperandToString(expr: AST.Expression, minimum: number): string {
 }
 
 function startsWithSign(expr: AST.Expression): boolean {
-	return expr.type === 'unary' ? isPlusOrMinus(expr.operator) : expr.type === 'literal' && isNegativeNumber(expr);
+	return expr.type === 'unary' ? isPlusOrMinus(expr.operator) : expr.type === 'literal' && printsWithMinus(expr);
 }
 
 function isPlusOrMinus(operator: string): boolean {

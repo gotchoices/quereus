@@ -5,6 +5,7 @@ architecture: docs/sql-select.md
 files:
   - packages/quereus/src/parser/parser.ts   # `factor` (1756), `unary` (1769), `concatenation` (1781), `collateExpression` (1792)
   - packages/quereus/test/parser.spec.ts, packages/quereus/test/emit-precedence.spec.ts
+  - packages/quereus/src/emit/ast-stringify.ts   # `PRECEDENCE`: the levels `sign` and `concat`, and its comment
   - packages/quereus/src/schema/derivation-stamp.ts
   - docs/sql-select.md   # § 4.2
 repro: read in the source at v6.4.0. Nothing was run.
@@ -46,6 +47,8 @@ Swap the two levels in the parser:
 - `unary()` falls through to `collateExpression()`.
 
 The emitter follows from `bug-saved-sql-loses-parentheses-that-change-its-meaning`, which writes `(-x) || y` with its parentheses. That ticket goes first. An engine without this change then also reads the new text correctly.
+
+The emitter has a table of binding levels, `PRECEDENCE` in `emit/ast-stringify.ts`, whose comment asks for the same order as the parser. Here the two should differ on purpose: **leave `sign` below `concat` in the table.** Swapping them makes the emitter write `(-x) || y` as `-x || y`, which an older version reads as `-(x || y)`. Without the swap the text is right for both parser orders, because a sign on an operand of `||` and a `||` under a sign both keep their parentheses. Say this in the table's comment, or the next reader will "correct" it.
 
 `docs/sql-select.md` § 4.2 states the order.
 

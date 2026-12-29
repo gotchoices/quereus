@@ -100,12 +100,8 @@ describe('Emit: operator precedence round-trip', () => {
 			expect(result).to.include('(');
 		});
 
-		it('should preserve a + (b || c)', () => {
-			// || is higher prec than +, so this override needs parens
-			// Actually wait — in the parser || is HIGHER prec than +.
-			// So a + (b || c) — the parens are not needed since || already binds tighter.
-			// But a + b || c parses as a + (b || c). So no explicit parens needed.
-			roundTrip('a + b || c');
+		it('should drop the unneeded parens in a + (b || c)', () => {
+			expect(roundTrip('a + (b || c)')).to.equal('a + b || c');
 		});
 	});
 
@@ -211,6 +207,8 @@ describe('Emit: operator precedence round-trip', () => {
 			expect(expressionToString({ type: 'unary', operator: '-', expr: minusFive })).to.equal('- -5');
 			expect(expressionToString({ type: 'binary', operator: '||', left: minusFive, right: minusFive })).to.equal('(-5) || (-5)');
 			expect(expressionToString({ type: 'collate', expr: minusFive, collation: 'nocase' })).to.equal('(-5) collate nocase');
+			const minusZero: Expression = { type: 'literal', value: -0, lexeme: '-0.0' };
+			expect(expressionToString({ type: 'unary', operator: '-', expr: minusZero })).to.equal('- -0.0');
 		});
 	});
 });
