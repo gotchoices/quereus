@@ -353,6 +353,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 						validateUnique: table => this.validateUniqueOverStoredRows(db, table),
 					});
 					result.materializedViews.push(...imported.materializedViews);
+					result.indexes.push(...imported.indexes);
 					progressed = true;
 				} catch (e) {
 					failed.push({ entry, error: e });
@@ -531,9 +532,15 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 
 	/**
 	 * `ImportCatalogOptions.validateUnique`: judge the stored and pending rows of a table just
-	 * refilled in place by the constraints and columns of `judged`.
+	 * refilled in place by the constraints and columns of `judged`. A table of another module is not
+	 * judged here. One this import created was empty before the refill, so its host has judged
+	 * every row as it was written.
+	 *
+	 * NOTE: if another module ever loads stored tables of its own before this import, duplicates
+	 * already stored in one of them are not found here; that module would have to look for them.
 	 */
 	private async validateUniqueOverStoredRows(db: Database, judged: TableSchema): Promise<void> {
+		if (!this.ownsTableCatalogEntry(judged)) return;
 		const table = this.getOrReconnectTable(db, judged.schemaName, judged.name);
 		if (!table) {
 			throw new QuereusError(`Internal error: refilled table '${judged.schemaName}.${judged.name}' is not in the store`, StatusCode.INTERNAL);
@@ -605,7 +612,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *   first-storage-access save never runs for one).
 	 * - `table_modified` — every catalog-only tag swap (and the redundant follow-up a
 	 *   structural ALTER fires). Keeps a connected `StoreTable`'s cached schema consistent
-	 *   (SET TAGS does not call `updateSchema`) then read-compare-writes the table bundle.
+	 *   (SET TAGS does not call `updateSchema`) then read-compare-writes the table bundle,
+	 *   and for a maintained table its MV entry as well.
 	 * - `view_added` / `view_modified` / `view_removed` — plain `CREATE`/`ALTER … SET TAGS`/
 	 *   `DROP VIEW` (the engine fires these from the runtime emitters).
 	 * - `materialized_view_added` / `_modified` / `_refreshed` / `_removed` — MV lifecycle.
@@ -616,10 +624,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * Unlike the table path there is **no** catalog-absent self-filter for view/MV
 	 * add/remove: one `StoreModule` instance serves one `Database`, so that database's
 	 * views/MVs belong in its catalog unconditionally. A MEMORY-hosted maintained table
-	 * fires `table_added`/`table_removed`/`table_modified` like any table; those stay
-	 * ignored (`table_added` fails the ownership filter, `table_removed` falls through,
-	 * its `table_modified` is catalog-absent → skipped), so only the MV entry persists for
-	 * it. A STORE-hosted maintained table additionally persists its own table bundle
+	 * fires `table_added`/`table_removed`/`table_modified` like any table, but gets no table
+	 * bundle (`table_added` fails the ownership filter, `table_removed` falls through, and
+	 * `table_modified` finds no bundle to update), so only the MV entry persists for it, with
+	 * its rules and indexes. A STORE-hosted maintained table additionally persists its own table bundle
 	 * through the ordinary store-table machinery (which phase-1 rehydrate connects for the
 	 * adopt fast path).
 	 *
@@ -706,8 +714,15 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 				const connected = this.tables.get(tableKey);
 				if (connected) connected.updateSchema(event.newObject);
 				const key = buildCatalogKey(event.schemaName, event.objectName);
-				const newObject = event.newObject;
+				const { oldObject, newObject } = event;
 				this.enqueuePersist(() => this.persistCatalogIfChanged(key, newObject));
+				// The synthetic event that only invalidates plans carries one object twice.
+				if (isMaintainedTable(newObject) && oldObject !== newObject) {
+					// An attach that changes the table reports that before it reports itself, so the
+					// definition saved here can be one whose rows are not committed.
+					if (!sharesDerivation(oldObject, newObject)) this.recordUncommittedAttach(newObject);
+					this.enqueuePersist(() => this.updateMaterializedViewDDL(newObject));
+				}
 				return;
 			}
 			case 'view_added': {

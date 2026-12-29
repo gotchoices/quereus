@@ -33,20 +33,38 @@ intended; rehydrate classifies and routes them.
 (`generateViewDDL` / `generateMaterializedViewDDL`, which read live tags) and
 compare-write (skip identical); `view_removed`/`materialized_view_removed` delete
 the entry. Unlike the table path there is no catalog-absent self-filter: one
-`StoreModule` serves one `Database`, so its views/MVs belong in its catalog. A **store-hosted** maintained table additionally persists its
-ordinary (unprefixed) table bundle through the table channel — its rows and shape
-reconnect as a plain table in rehydrate phase 1, for phase 3's MV entry to adopt
-or refill. A **memory-hosted** maintained table's `table_*` events stay ignored
-(memory tables are never persisted as bundles), so exactly one catalog entry —
-the MV form — persists, and it always refills on reopen. All writes ride the same
-serialized `persistQueue` drained by `closeAll`/`whenCatalogPersisted`.
+`StoreModule` serves one `Database`, so its views/MVs belong in its catalog. A
+`table_modified` for a maintained table (a constraint or index added or dropped, a tag
+change) compare-writes its MV entry too, if it has one. It has none while the view is
+still being created, and a create that fails must not leave one behind. All writes ride the
+same serialized `persistQueue` drained by `closeAll`/`whenCatalogPersisted`.
 
-**Which entry is the authority.** The two entries of a store-hosted maintained table can
-disagree about its constraints: `alter table mt add constraint` rewrites only the table bundle,
-and the MV entry never holds an index. So rehydrate takes constraints, indexes and column
-defaults from the table bundle, and from the MV entry only the query, the module arguments and
-the tags (a tag change on a materialized view rewrites that entry alone). The MV entry's own
-constraint text is not read back.
+**What the MV entry contains.** The `create table … maintained as` statement, with the table's
+declared constraints, module arguments and tags. Whether anything follows it depends on whether
+the store owns the table's own entry (`ownsTableCatalogEntry`):
+
+- A **store-hosted** maintained table also persists its ordinary (unprefixed) table bundle
+  through the table channel. Its rows and shape reconnect as a plain table in rehydrate phase 1,
+  for phase 3's MV entry to adopt or refill. The bundle holds the indexes; the MV entry does not.
+- A maintained table **hosted by another module**, memory included, has no table bundle here, so
+  the MV entry is the only record of it. One `create index` line per index the user created
+  follows the statement, then an `alter index … set tags` line per tagged implicit index, as in
+  a table bundle. The implicit index behind a UNIQUE constraint gets no `create index` line,
+  because it comes back with the constraint. A memory-hosted table is always refilled on reopen.
+
+Every reader of an MV entry therefore has to accept several statements.
+
+**Which entry is the authority.** For a store-hosted maintained table, rehydrate takes
+constraints, indexes and column defaults from the table bundle, and from the MV entry only the
+query, the module arguments and the tags. The MV entry's own constraint text is not read back:
+the two are written separately, and versions before 6.5 did not update it on
+`alter table mt add constraint`.
+
+For a table that is not loaded when its MV entry is imported, that entry is the authority for the
+constraints and indexes as well, and the import
+[builds the table from it](mv-backing-host.md#building-a-table-that-is-not-loaded). An entry
+written by a version before 6.5 has no index lines and may lack constraints added after the table
+was created. What it declares is restored; that something is missing cannot be detected.
 
 **Subscription is established at `Database.registerModule`**, through the optional
 `VirtualTableModule.onRegister` hook (the isolation wrapper forwards it). The store
@@ -162,7 +180,8 @@ fires); (3) **materialized views** per entry (engine re-materialize via the shar
 `materializeView` core: rebuild contents from current source data, re-register
 row-time maintenance, re-run the eligibility gate — or adopt the phase-1 table
 without a refill, or, when that table declares rules or indexes,
-[refill it in place](mv-backing-host.md#refilling-a-stored-table)). Between phases 2 and 3 each
+[refill it in place](mv-backing-host.md#refilling-a-stored-table); a table phase 1 did not
+load gets its rules and indexes from the entry). Between phases 2 and 3 each
 live `StoreTable` gets its registered schema, indexes included, so that a refill in place
 maintains them; the first rehydrate of a store that earlier versions opened also
 repairs its maintained tables there. Phase 3 threads `{ trustBackings, adoptedBackings,
@@ -187,4 +206,5 @@ unresolvable cycle — makes no progress in a round and is recorded in the
 `RehydrationResult.errors` array (which also gains additive `views` /
 `materializedViews` name arrays). An MV over a non-persisted (memory) source is
 therefore an inherent limitation: its source is absent on reopen, so it lands in
-`errors` and is not registered.
+`errors` and is not registered. So does a memory-hosted maintained table with a foreign key
+or CHECK that needs a non-persisted table: it is reported rather than loaded without the rule.

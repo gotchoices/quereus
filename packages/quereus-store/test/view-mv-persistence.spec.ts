@@ -283,6 +283,50 @@ describe('StoreModule view / materialized-view persistence', () => {
 		await mod2.closeAll();
 	});
 
+	it('a maintained table kept in memory has its rules and indexes back after every reopen', async () => {
+		const breaking: Record<string, string> = {
+			ck: 'insert into src values (9, 0, 90)',
+			ck2: 'insert into src values (9, 1000, 90)',
+			uq: 'insert into src values (9, 10, 90)',
+			mt_w: 'insert into src values (9, 90, 1)',
+		};
+		async function expectRulesEnforced(db: Database, session: string): Promise<void> {
+			for (const [rule, sql] of Object.entries(breaking)) {
+				let raised: unknown;
+				try {
+					await db.exec(sql);
+				} catch (e) {
+					raised = e;
+				}
+				expect(String(raised), `${rule}, ${session}`).to.match(/constraint/i);
+			}
+			expect(await rows(db, 'select id from mt'), session).to.deep.equal([{ id: 1 }]);
+		}
+
+		const { db, mod } = open();
+		await db.exec(`
+			create table src (id integer primary key, v integer, w integer) using store;
+			create table mt (id integer primary key, v integer, w integer, constraint ck check (v > 0), constraint uq unique (v))
+				using memory maintained as select id, v, w from src;
+			insert into src values (1, 10, 1);
+			create unique index mt_w on mt (w);
+			alter table mt add constraint ck2 check (v < 1000);
+		`);
+		await expectRulesEnforced(db, 'before the close');
+		await mod.closeAll();
+
+		for (const session of ['first reopen', 'second reopen']) {
+			const { db: reopened, mod: reopenedMod, result } = await reopen();
+			expect(result.errors, session).to.have.lengthOf(0);
+			await expectRulesEnforced(reopened, session);
+			if (session === 'first reopen') {
+				await reopened.exec('alter table mt add constraint ck3 check (w < 1000)');
+				breaking.ck3 = 'insert into src values (9, 90, 1000)';
+			}
+			await reopenedMod.closeAll();
+		}
+	});
+
 	it('MV tags persist across reopen', async () => {
 		const { db, mod } = open();
 		await db.exec(`create table base (id integer primary key, v integer) using store`);

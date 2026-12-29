@@ -1627,9 +1627,9 @@ export class MemoryTableManager {
 	 *
 	 * Between structural changes the registered record is the authority (docs/module-authoring-schema-changes.md
 	 * § The registered record is the authority). The engine registers an `alterTable` answer
-	 * verbatim apart from constraint-verification state, so without this every tag, every
-	 * foreign-key target a rename rewrote, every `ANALYZE` measurement and every derivation
-	 * attached since the last structural change is overwritten by the stale copy. Driven by
+	 * verbatim apart from constraint-verification state and the derivation, so without this every
+	 * tag, every foreign-key target a rename rewrote and every `ANALYZE` measurement since the
+	 * last structural change is overwritten by the stale copy. Driven by
 	 * {@link import('../module.js').MemoryTableModule}'s catalog subscription.
 	 *
 	 * **A pure pointer swap.** No `MemoryIndex`, no BTree, no row moves — see

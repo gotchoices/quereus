@@ -641,7 +641,7 @@ as silently vanished rows.
 reach a module at all: a tag edit on the table, a column, a named constraint or an index; a foreign
 key's target rewritten because the table or column it references was renamed; `ANALYZE`
 measurements; a derivation attached or detached. Because the engine registers an `alterTable`
-answer verbatim, and every arm here builds its answer by spreading `manager.tableSchema`, a manager
+answer verbatim apart from verification state and the derivation, and every arm here builds its answer by spreading `manager.tableSchema`, a manager
 whose copy predates such a write puts the pre-write state back on the next structural ALTER — which
 for a rewritten foreign-key target means every write to the referring table then fails, valid or
 not. So `MemoryTableModule` subscribes once per `Database` (`ensureCatalogSubscription`, called from

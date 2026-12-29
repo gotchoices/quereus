@@ -19,7 +19,7 @@ import { buildColumnSourceResolver } from './column-source-resolver.js';
 import type { ResolveColumnInSource } from './rename/shared.js';
 import { collectGeneratedColumnRefs } from './generated-column-refs.js';
 import type { ViewSchema } from './view.js';
-import { normalizeBackingModule } from './view.js';
+import { normalizeBackingModule, normalizeBackingModuleName } from './view.js';
 import { isMaintainedTable, type MaintainedTableSchema, type TableDerivation } from './derivation.js';
 import { isHiddenImplicitIndex, isImplicitCoveringIndex, findExposedImplicitConstraintIndex, assertNoDuplicateUniqueConstraints, assertNoDuplicateConstraintNames } from './catalog.js';
 import { assertContentStoreForReferenceColumns } from './content-reference-gate.js';
@@ -45,7 +45,7 @@ import type { ScalarPlanNode } from '../planner/nodes/plan-node.js';
 import { hasNativeEventSupport } from '../util/event-support.js';
 import type { VTableSchemaChangeEvent } from '../vtab/events.js';
 import { quoteIdentifier, createViewToString, astToString } from '../emit/ast-stringify.js';
-import { materializeView, adoptMaterializedView, deriveBackingShape, backingShapeMatches, assertDeclaredColumnArity, type MaterializeViewDefinition, type BackingShape } from '../runtime/emit/materialized-view-helpers.js';
+import { materializeView, adoptMaterializedView, buildBackingTableSchema, deriveBackingShape, backingShapeMatches, assertDeclaredColumnArity, requireBackingModule, type MaterializeViewDefinition, type BackingShape } from '../runtime/emit/materialized-view-helpers.js';
 import { refillLoadedTable } from '../runtime/emit/materialized-view.js';
 
 const log = createLogger('schema:manager');
@@ -160,7 +160,8 @@ export interface ImportCatalogOptions {
 	 * declares one is refilled in place, before its rows commit; a throw fails the entry and
 	 * takes the rows back. The refill itself judges only the rows it writes, so without this
 	 * option a duplicate that was already stored, and that the body still yields, is kept under
-	 * a constraint queries take as proven.
+	 * a constraint queries take as proven. Also called for a table the import has just created,
+	 * which may belong to another module than the host's.
 	 *
 	 * `table` is the record to judge by, not always the registered one: when the body's shape
 	 * has changed it carries the column types and collations the table is about to get. Raise
@@ -192,10 +193,29 @@ interface MaintainedTableImportSpec {
 	moduleName?: string;
 	moduleArgs?: Record<string, SqlValue>;
 	tags?: Record<string, SqlValue>;
+	/** The table form's statement when it declares a CHECK, UNIQUE or foreign key. */
+	declaration?: AST.CreateTableStmt;
+	/** The statements after it that define the table's indexes and tag them. */
+	indexStatements: readonly IndexImportStmt[];
+}
+
+/** A statement of a catalog entry that defines or tags an index of the entry's table. */
+type IndexImportStmt = AST.CreateIndexStmt | AST.AlterIndexStmt;
+
+/** An object {@link SchemaManager.importCatalog} imported. */
+interface ImportedObject {
+	type: 'table' | 'index' | 'view' | 'materializedView';
+	name: string;
+}
+
+/** Whether `stmt` declares a CHECK, UNIQUE or foreign key, on the table or on a column. */
+function declaresRule(stmt: AST.CreateTableStmt): boolean {
+	return [...(stmt.constraints ?? []), ...stmt.columns.flatMap(column => column.constraints ?? [])]
+		.some(({ type }) => type === 'check' || type === 'unique' || type === 'foreignKey');
 }
 
 /** Build the import spec from the `create materialized view` sugar form. */
-function maintainedImportFromMvStmt(stmt: AST.CreateMaterializedViewStmt): MaintainedTableImportSpec {
+function maintainedImportFromMvStmt(stmt: AST.CreateMaterializedViewStmt, indexStatements: readonly IndexImportStmt[]): MaintainedTableImportSpec {
 	return {
 		schemaName: stmt.view.schema,
 		name: stmt.view.name,
@@ -204,6 +224,7 @@ function maintainedImportFromMvStmt(stmt: AST.CreateMaterializedViewStmt): Maint
 		moduleName: stmt.moduleName,
 		moduleArgs: stmt.moduleArgs,
 		tags: stmt.tags,
+		indexStatements,
 	};
 }
 
@@ -216,7 +237,7 @@ function maintainedImportFromMvStmt(stmt: AST.CreateMaterializedViewStmt): Maint
  * follow its source on reopen). `generateMaintainedTableDDL` emits the clause iff
  * the derivation carries a rename, so this restores `derivation.columns` faithfully.
  */
-function maintainedImportFromTableStmt(stmt: AST.CreateTableStmt): MaintainedTableImportSpec {
+function maintainedImportFromTableStmt(stmt: AST.CreateTableStmt, indexStatements: readonly IndexImportStmt[]): MaintainedTableImportSpec {
 	const maintained = stmt.maintained!;
 	return {
 		schemaName: stmt.table.schema,
@@ -226,6 +247,8 @@ function maintainedImportFromTableStmt(stmt: AST.CreateTableStmt): MaintainedTab
 		moduleName: stmt.moduleName,
 		moduleArgs: stmt.moduleArgs,
 		tags: stmt.tags,
+		declaration: declaresRule(stmt) ? stmt : undefined,
+		indexStatements,
 	};
 }
 
@@ -3582,13 +3605,16 @@ export class SchemaManager {
 	 * unsupported statement type throws — `rehydrateCatalog` relies on this
 	 * fail-loud contract to record import errors rather than silently dropping
 	 * objects.
+	 *
+	 * The index statements after a maintained table are imported with it, because its indexes
+	 * have to exist before its rows do ({@link buildImportedTable}).
 	 */
-	private async importDDL(ddl: string, options?: ImportCatalogOptions): Promise<Array<{ type: 'table' | 'index' | 'view' | 'materializedView'; name: string }>> {
+	private async importDDL(ddl: string, options?: ImportCatalogOptions): Promise<ImportedObject[]> {
 		const parser = new Parser();
 		const statements = parser.parseAll(ddl);
 
-		const results: Array<{ type: 'table' | 'index' | 'view' | 'materializedView'; name: string }> = [];
-		for (const stmt of statements) {
+		const results: ImportedObject[] = [];
+		for (let stmt = statements.shift(); stmt; stmt = statements.shift()) {
 			if (stmt.type === 'createTable') {
 				const createTable = stmt as AST.CreateTableStmt;
 				// Unified model: a maintained table persists/exports as the canonical
@@ -3598,7 +3624,8 @@ export class SchemaManager {
 				// `importTable` connect path would try (and fail) to reconnect an ephemeral
 				// backing that was never persisted.
 				if (createTable.maintained) {
-					results.push(await this.importMaterializedView(maintainedImportFromTableStmt(createTable), options));
+					const indexStatements = this.takeIndexStatements(statements, createTable.table);
+					results.push(...await this.importMaterializedView(maintainedImportFromTableStmt(createTable, indexStatements), options));
 				} else {
 					results.push(await this.importTable(createTable));
 				}
@@ -3612,7 +3639,9 @@ export class SchemaManager {
 				// data, row-time maintenance re-registered) — silent like the other arms.
 				// Under `options.trustBackings` a pre-existing durable backing that
 				// passes every adopt gate is adopted without the refill.
-				results.push(await this.importMaterializedView(maintainedImportFromMvStmt(stmt as AST.CreateMaterializedViewStmt), options));
+				const createView = stmt as AST.CreateMaterializedViewStmt;
+				const indexStatements = this.takeIndexStatements(statements, createView.view);
+				results.push(...await this.importMaterializedView(maintainedImportFromMvStmt(createView, indexStatements), options));
 			} else if (stmt.type === 'alterIndex') {
 				// Tag re-application on an already-imported object — no result entry.
 				this.applyImportedIndexTags(stmt as AST.AlterIndexStmt);
@@ -3621,6 +3650,17 @@ export class SchemaManager {
 			}
 		}
 		return results;
+	}
+
+	/** Remove from the front of `statements`, and return, those that define or tag indexes of `table`. */
+	private takeIndexStatements(statements: AST.Statement[], table: AST.IdentifierExpr): IndexImportStmt[] {
+		const qualified = ({ schema, name }: AST.IdentifierExpr): string =>
+			`${schema ?? this.getCurrentSchemaName()}.${name}`.toLowerCase();
+		// An `alter index` does not name its table; the entry it stands in says which one is meant.
+		const belongs = (stmt: AST.Statement): boolean => stmt.type === 'alterIndex'
+			|| (stmt.type === 'createIndex' && qualified((stmt as AST.CreateIndexStmt).table) === qualified(table));
+		const end = statements.findIndex(stmt => !belongs(stmt));
+		return statements.splice(0, end < 0 ? statements.length : end) as IndexImportStmt[];
 	}
 
 	/**
@@ -3640,18 +3680,15 @@ export class SchemaManager {
 	 */
 	private applyImportedIndexTags(stmt: AST.AlterIndexStmt): void {
 		const targetSchemaName = stmt.name.schema ?? this.getCurrentSchemaName();
-		const action = stmt.action;
-		let compute: TagCompute;
-		if (action.type === 'dropTags') {
-			compute = current => this.mutateTagRecord(current, { op: 'drop', keys: action.keys });
-		} else if (action.mode === 'merge') {
-			compute = current => this.mutateTagRecord(current, { op: 'merge', tags: action.tags });
-		} else {
-			compute = () => this.freezeTags(action.tags);
-		}
-		const { newSchema } = this.resolveIndexTagSwap(targetSchemaName, stmt.name.name, compute);
+		const { newSchema } = this.resolveIndexTagSwap(targetSchemaName, stmt.name.name, this.importedTagCompute(stmt.action));
 		this.getSchemaOrFail(targetSchemaName).addTable(newSchema);
 		log(`Applied imported index tags for %s in schema %s`, stmt.name.name, targetSchemaName);
+	}
+
+	private importedTagCompute(action: AST.AlterIndexStmt['action']): TagCompute {
+		if (action.type === 'dropTags') return current => this.mutateTagRecord(current, { op: 'drop', keys: action.keys });
+		if (action.mode === 'merge') return current => this.mutateTagRecord(current, { op: 'merge', tags: action.tags });
+		return () => this.freezeTags(action.tags);
 	}
 
 	/**
@@ -3722,12 +3759,23 @@ export class SchemaManager {
 	 * ({@link refillLoadedTable}) when dropping the table would lose or break
 	 * something ({@link mustRefillInPlace}), else by dropping it and running
 	 * {@link materializeView}, which also reaches shapes no `alter table` can.
+	 *
+	 * **Rules and indexes.** A loaded table brings its own, and what the entry declares is not
+	 * read: the module's entry for the table is the authority. A table that is not loaded, such
+	 * as one kept in memory, has only this entry, and gets them from it
+	 * ({@link buildImportedTable}).
 	 */
-	private async importMaterializedView(spec: MaintainedTableImportSpec, options?: ImportCatalogOptions): Promise<{ type: 'materializedView'; name: string }> {
+	private async importMaterializedView(spec: MaintainedTableImportSpec, options?: ImportCatalogOptions): Promise<ImportedObject[]> {
 		// Canonical stored schemaName (see canonicalSchemaName) — the schema itself
 		// is created below, after the DML-body gate.
 		const targetSchemaName = this.canonicalSchemaName(spec.schemaName || this.getCurrentSchemaName());
 		const viewName = spec.name;
+		const imported: ImportedObject[] = [
+			{ type: 'materializedView', name: `${targetSchemaName}.${viewName}` },
+			...spec.indexStatements.flatMap((stmt): ImportedObject[] => stmt.type === 'createIndex'
+				? [{ type: 'index', name: `${targetSchemaName}.${viewName}.${stmt.index.name}` }]
+				: []),
+		];
 
 		// A DML body (insert/update/delete … returning) parses but is un-creatable —
 		// `planViewBody` rejects it at build time. Reject it here too, BEFORE
@@ -3821,23 +3869,111 @@ export class SchemaManager {
 				);
 			}
 			if (options?.trustBackings && await this.tryAdoptPreExistingBacking(def, preExisting, backing.moduleName, options, shape)) {
+				await this.importIndexesOfLoadedTable(preExisting, spec.indexStatements);
 				log(`Adopted materialized view %s.%s (durable backing trusted; refill skipped)`, targetSchemaName, viewName);
-				return { type: 'materializedView', name: `${targetSchemaName}.${viewName}` };
+				return imported;
 			}
 		}
 
 		await options?.beforeRefill?.(`${targetSchemaName}.${viewName}`.toLowerCase());
 		if (preExisting && this.mustRefillInPlace(preExisting)) {
 			await this.refillInPlace(def, preExisting, shape, options);
+			await this.importIndexesOfLoadedTable(preExisting, spec.indexStatements);
 		} else {
 			if (preExisting) await this.dropTable(targetSchemaName, viewName, /*ifExists*/ true);
-			const refilled = await materializeView(this.db, def, shape);
-			// The fill is committed at once, but it may have read rows the open transaction wrote.
-			this.db._markStaleIfUndone(refilled, /*rowsCommitted*/ true);
+			await this.buildImportedTable(def, shape, preExisting ? undefined : spec.declaration, spec.indexStatements, options);
 		}
 		log(`Imported materialized view %s.%s`, targetSchemaName, viewName);
 
-		return { type: 'materializedView', name: `${targetSchemaName}.${viewName}` };
+		return imported;
+	}
+
+	/**
+	 * Create and fill the table of a view entry when no table is loaded for it.
+	 *
+	 * With a `declaration` or `indexStatements`, the table is created empty, given its indexes, and
+	 * then filled as {@link refillInPlace} does, which checks every rule. The indexes come first
+	 * because each one announces the table: were it maintained by then, a host that saves its
+	 * definition on that event would replace the entry being read with one that lacks the indexes
+	 * still to come. A declared table is created in the shape the entry describes, and the refill
+	 * changes it to the shape the body has now, or refuses as a refresh does.
+	 *
+	 * A failure leaves no table behind: there are no earlier rows to keep.
+	 */
+	private async buildImportedTable(
+		def: MaterializeViewDefinition,
+		shape: BackingShape,
+		declaration: AST.CreateTableStmt | undefined,
+		indexStatements: readonly IndexImportStmt[],
+		options?: ImportCatalogOptions,
+	): Promise<void> {
+		if (!declaration && indexStatements.length === 0) {
+			const filled = await materializeView(this.db, def, shape);
+			// The fill is committed at once, but it may have read rows the open transaction wrote.
+			this.db._markStaleIfUndone(filled, /*rowsCommitted*/ true);
+			return;
+		}
+
+		await this.createBackingTable(declaration
+			? this.buildDeclaredBackingSchema(declaration)
+			: buildBackingTableSchema(this.db, def.schemaName, def.viewName, shape, def.backingModuleName, def.backingModuleArgs, def.tags));
+		try {
+			for (const stmt of indexStatements) await this.createImportedIndex(stmt);
+			await this.refillInPlace(def, this.getTable(def.schemaName, def.viewName)!, shape, options);
+		} catch (e) {
+			await this.dropUnfinishedImport(def.schemaName, def.viewName);
+			throw e;
+		}
+	}
+
+	/** The table a maintained table's persisted statement declares, in the module it names. */
+	private buildDeclaredBackingSchema(stmt: AST.CreateTableStmt): TableSchema {
+		const moduleName = normalizeBackingModuleName(stmt.moduleName);
+		// 'BINARY' for the reason given in `importTable`.
+		return this.buildTableSchemaFromAST(stmt, moduleName, stmt.moduleArgs ?? {}, requireBackingModule(this.db, moduleName), 'BINARY');
+	}
+
+	/**
+	 * Run an index statement of an entry on the table just created for it. Unlike
+	 * {@link importIndex} and {@link applyImportedIndexTags}, which record what storage already
+	 * holds, this has the module build the index and learn its tags.
+	 */
+	private async createImportedIndex(stmt: IndexImportStmt): Promise<void> {
+		if (stmt.type === 'createIndex') {
+			await this.createIndex(stmt);
+		} else {
+			this.updateIndexTags(stmt.name.name, this.importedTagCompute(stmt.action), stmt.name.schema);
+		}
+	}
+
+	/** Record the indexes in `statements` that `loaded`, whose storage already existed, did not bring itself. */
+	private async importIndexesOfLoadedTable(loaded: TableSchema, statements: readonly IndexImportStmt[]): Promise<void> {
+		const known = new Set((loaded.indexes ?? []).map(index => index.name.toLowerCase()));
+		for (const stmt of statements) {
+			if (stmt.type === 'alterIndex') this.applyImportedIndexTags(stmt);
+			else if (!known.has(stmt.index.name.toLowerCase())) await this.importIndex(stmt);
+		}
+	}
+
+	/**
+	 * Drop the table a failed import created. Rows of other tables that reference it do not prevent
+	 * that: the table held nothing for them to reference before the import either. A failure here is
+	 * only logged, so that the caller reports the one that matters.
+	 */
+	private async dropUnfinishedImport(schemaName: string, tableName: string): Promise<void> {
+		try {
+			// For the execution mutex, which `_setInternalDrop` requires.
+			await this.db._runInImplicitTransaction(async () => {
+				const prior = this.db._setInternalDrop(true);
+				try {
+					await this.dropTable(schemaName, tableName, /*ifExists*/ true);
+				} finally {
+					this.db._setInternalDrop(prior);
+				}
+			});
+		} catch (e) {
+			errorLog('Failed to drop %s.%s after its import failed: %s', schemaName, tableName, e instanceof Error ? e.message : String(e));
+		}
 	}
 
 	/**

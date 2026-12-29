@@ -323,12 +323,28 @@ export function computeBackingPrimaryKey(shape: BackingShape): ReadonlyArray<{ i
 }
 
 /**
+ * The registration of the module `resolvedModuleName`, which must be able to host a backing table.
+ * The create builder has checked that already; the catalog-import path gets here without it.
+ */
+export function requireBackingModule(db: Database, resolvedModuleName: string): { module: AnyVirtualTableModule; auxData?: unknown } {
+	const moduleInfo = db.schemaManager.getModule(resolvedModuleName);
+	if (!moduleInfo || !moduleInfo.module) {
+		throw new QuereusError(`no virtual table module named '${resolvedModuleName}'`, StatusCode.ERROR);
+	}
+	if (!moduleInfo.module.getBackingHost) {
+		throw new QuereusError(
+			`module '${resolvedModuleName}' cannot host a materialized-view backing table (it does not implement the backing-host capability)`,
+			StatusCode.UNSUPPORTED,
+		);
+	}
+	return moduleInfo;
+}
+
+/**
  * Constructs the backing-table {@link TableSchema} for a materialized view from a
  * derived {@link BackingShape}, hosted in `moduleName` — resolved through the one
  * {@link normalizeBackingModuleName} decision (absent ⇒ `'memory'`), the same one
  * the strict DDL-transaction gate in `materialized-view.ts` consults.
- * The capability check here is defense-in-depth — the create builder already
- * gates, but the catalog-import path reaches this without it.
  */
 export function buildBackingTableSchema(
 	db: Database,
@@ -341,16 +357,7 @@ export function buildBackingTableSchema(
 	tags?: Readonly<Record<string, SqlValue>>,
 ): TableSchema {
 	const resolvedModuleName = normalizeBackingModuleName(moduleName);
-	const moduleInfo = db.schemaManager.getModule(resolvedModuleName);
-	if (!moduleInfo || !moduleInfo.module) {
-		throw new QuereusError(`no virtual table module named '${resolvedModuleName}'`, StatusCode.ERROR);
-	}
-	if (!moduleInfo.module.getBackingHost) {
-		throw new QuereusError(
-			`module '${resolvedModuleName}' cannot host a materialized-view backing table (it does not implement the backing-host capability)`,
-			StatusCode.UNSUPPORTED,
-		);
-	}
+	const moduleInfo = requireBackingModule(db, resolvedModuleName);
 
 	const backingPk = computeBackingPrimaryKey(shape);
 	const pkDefinition: PrimaryKeyColumnDefinition[] = backingPk.map(pk => ({

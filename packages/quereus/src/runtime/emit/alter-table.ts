@@ -80,7 +80,9 @@ export function withEngineGeneratedColumnGraph(db: Database, returned: TableSche
 
 /**
  * A module's `alterTable` answer for `change` with the constraint verification state of the
- * record registered for `tableSchema` carried onto it ({@link carryConstraintVerification}).
+ * record registered for `tableSchema` carried onto it ({@link carryConstraintVerification}), and
+ * its derivation: no change a module is asked for attaches or detaches one, and catalog import
+ * attaches one without announcing it, so a module's own copy may lack it.
  * Every arm registers an `alterTable` answer through this, or through the carry itself where
  * it threads several answers before registering. The registered record is read after the module
  * returned, so a state the module set from inside its `alterTable` counts.
@@ -93,7 +95,8 @@ export function carryOntoAlterResult(
 	unscanned?: UnscannedByChange,
 ): TableSchema {
 	const live = db.schemaManager.getTable(tableSchema.schemaName, tableSchema.name) ?? tableSchema;
-	return carryConstraintVerification(live, returned, change, unscanned);
+	const carried = carryConstraintVerification(live, returned, change, unscanned);
+	return carried.derivation === live.derivation ? carried : { ...carried, derivation: live.derivation };
 }
 
 /**

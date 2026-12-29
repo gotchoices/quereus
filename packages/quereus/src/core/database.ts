@@ -3137,10 +3137,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/** @internal Internal-drop flag — see {@link _setInternalDrop}. */
 	private _internalDrop = false;
 
-	/** @internal Marks that the DDL re-entering the executor is engine scaffolding: the object
-	 *  it drops comes back under the same name, with the same rows, before the statement ends.
-	 *  Its one caller is the ALTER PRIMARY KEY shadow rebuild (`rebuildViaShadowTable`), around
-	 *  its own `DROP TABLE` of the original. While set, the drop path's reference guards stand
+	/** @internal Marks a drop as engine scaffolding: no working reference to the object is lost.
+	 *  The ALTER PRIMARY KEY shadow rebuild (`rebuildViaShadowTable`) sets it around its own
+	 *  `DROP TABLE` of the original, which comes back under the same name, with the same rows,
+	 *  before the statement ends. Catalog import (`SchemaManager.dropUnfinishedImport`) sets it to
+	 *  drop a table it created and could not fill. While set, the drop path's reference guards stand
 	 *  down (see {@link _areDropReferenceGuardsWaived}); nothing else changes, unlike
 	 *  {@link _setSchemaUnwinding}. Set only with the statement mutex held, so no other
 	 *  statement observes it. Returns the prior value so the caller restores it in a `finally`.

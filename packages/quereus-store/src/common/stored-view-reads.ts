@@ -24,10 +24,11 @@ function unqualified(name: string): string {
 
 /** Parse a persisted view or materialized view; `undefined` if `ddl` is not one. */
 function parseStoredBody(ddl: string): StoredBody | undefined {
-	const stmt = new Parser().parse(ddl);
+	// Any statements after the first define the table's indexes.
+	const [stmt] = new Parser().parseAll(ddl);
 	const written = (schema: string | undefined, name: string): string =>
 		(schema ? `${schema}.${name}` : name).toLowerCase();
-	switch (stmt.type) {
+	switch (stmt?.type) {
 		case 'createTable':
 			return stmt.maintained && {
 				name: stmt.table.name.toLowerCase(),

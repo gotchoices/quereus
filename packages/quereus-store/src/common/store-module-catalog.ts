@@ -18,6 +18,7 @@ import {
 	generateTableDDL,
 	generateViewDDL,
 	isHiddenImplicitIndex,
+	isImplicitCoveringIndex,
 	isMaintainedTable,
 } from '@quereus/quereus';
 import {
@@ -86,16 +87,23 @@ function viewCatalogEntry(view: ViewSchema): CatalogEntry {
 }
 
 /**
- * The catalog entry a materialized view would be persisted as, or `undefined` when
- * `table` carries no derivation (not an MV — nothing lands under the MV prefix).
- * Counterpart of {@link viewCatalogEntry}; same write/veto sharing.
+ * The statements that define `table`'s indexes: a `create index` for each one the user created,
+ * then an `alter index … set tags` for each exposed implicit index with tags of its own.
+ *
+ * An implicit index, the structure behind a declared UNIQUE constraint, never gets a
+ * `create index`, because it comes back with the constraint. The memory module lists it among the
+ * table's indexes; the store leaves it out, and {@link exposedImplicitIndexes} supplies it.
  */
-function maintainedViewCatalogEntry(table: TableSchema): CatalogEntry | undefined {
-	if (!isMaintainedTable(table)) return undefined;
-	return {
-		key: buildMaterializedViewCatalogKey(table.schemaName, table.name),
-		ddl: generateMaintainedTableDDL(table),
-	};
+function indexStatements(table: TableSchema): string[] {
+	const created: string[] = [];
+	const implicit: { name: string; tags?: TableSchema['tags'] }[] = exposedImplicitIndexes(table);
+	for (const index of table.indexes ?? []) {
+		if (!isImplicitCoveringIndex(table, index.name)) created.push(generateIndexDDL(index, table));
+		else if (!isHiddenImplicitIndex(table, index.name)) implicit.push(index);
+	}
+	const tagged = implicit.flatMap(({ name, tags }) =>
+		tags && Object.keys(tags).length > 0 ? [generateIndexTagsDDL(table.schemaName, name, tags)] : []);
+	return [...created, ...tagged];
 }
 
 export abstract class StoreModuleCatalog extends StoreModuleBase {
@@ -115,12 +123,8 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * statement in document order, so the table registers before its indexes.
 	 *
 	 * Both the table DDL and the index DDL are emitted without a `db` arg, keeping
-	 * the persistence-safe fully-qualified form. Hidden implicit covering indexes
-	 * (the auto-built BTree backing a declared UNIQUE constraint) are excluded —
-	 * they are a backing detail that round-trips via the table's UNIQUE constraint,
-	 * not as a standalone CREATE INDEX. For store tables `buildTableSchemaFromAST`
-	 * synthesizes none of those, so in practice every index is included; the guard
-	 * is defensive. A `CREATE UNIQUE INDEX`'s derived UNIQUE constraint is already
+	 * the persistence-safe fully-qualified form ({@link indexStatements} has the rules
+	 * for indexes). A `CREATE UNIQUE INDEX`'s derived UNIQUE constraint is already
 	 * excluded from the table DDL by the generator, so it round-trips solely via
 	 * its own `CREATE UNIQUE INDEX` line — no doubling.
 	 *
@@ -137,21 +141,25 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * the compare-write in `persistCatalogIfChanged` relies on.
 	 */
 	private buildCatalogEntry(tableSchema: TableSchema): string {
-		// `tableSchema` is always the engine-facing schema (no `_uc_*`; the store keeps the
-		// materialized enforcement copy internal), so hidden implicit indexes reach here
-		// only through the `uniqueConstraints`-driven `isHiddenImplicitIndex` /
-		// `exposedImplicitIndexes` paths — never as a materialized `CREATE INDEX`.
-		const parts: string[] = [generateTableDDL(tableSchema)];
-		for (const idx of tableSchema.indexes ?? []) {
-			if (isHiddenImplicitIndex(tableSchema, idx.name)) continue;
-			parts.push(generateIndexDDL(idx, tableSchema));
-		}
-		for (const desc of exposedImplicitIndexes(tableSchema)) {
-			if (desc.tags && Object.keys(desc.tags).length > 0) {
-				parts.push(generateIndexTagsDDL(tableSchema.schemaName, desc.name, desc.tags));
-			}
-		}
-		return parts.join('\n');
+		return [generateTableDDL(tableSchema), ...indexStatements(tableSchema)].join('\n');
+	}
+
+	/**
+	 * The catalog entry a materialized view would be persisted as, or `undefined` when
+	 * `table` carries no derivation (not an MV — nothing lands under the MV prefix).
+	 * Counterpart of {@link viewCatalogEntry}; same write/veto sharing.
+	 *
+	 * For a table this module does not store, one hosted in memory for instance, it is the only
+	 * entry there is, so it carries the indexes too. The entry of a stored table leaves them to
+	 * that table's own ({@link tableCatalogEntry}).
+	 */
+	private maintainedViewCatalogEntry(table: TableSchema): CatalogEntry | undefined {
+		if (!isMaintainedTable(table)) return undefined;
+		const indexes = this.ownsTableCatalogEntry(table) ? [] : indexStatements(table);
+		return {
+			key: buildMaterializedViewCatalogKey(table.schemaName, table.name),
+			ddl: [generateMaintainedTableDDL(table), ...indexes].join('\n'),
+		};
 	}
 
 	/**
@@ -251,11 +259,21 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * {@link persistObjectCatalogEntryIfChanged}.
 	 */
 	async saveMaterializedViewDDL(mv: MaintainedTableSchema): Promise<void> {
-		const entry = maintainedViewCatalogEntry(mv);
+		const entry = this.maintainedViewCatalogEntry(mv);
 		// Callers only reach here with a maintained table; the guard keeps the shared
 		// helper's `undefined` arm honest rather than asserting non-null.
 		if (!entry) return;
 		await this.persistObjectCatalogEntryIfChanged(entry.key, entry.ddl);
+	}
+
+	/**
+	 * Bring a materialized view's catalog entry up to date with a change of its table, if it has
+	 * one. It has none while the view is still being created, and gets one when the view is
+	 * announced; a create that fails must not leave one behind.
+	 */
+	protected async updateMaterializedViewDDL(mv: MaintainedTableSchema): Promise<void> {
+		const entry = this.maintainedViewCatalogEntry(mv);
+		if (entry) await this.replaceCatalogEntryIfChanged(entry.key, () => entry.ddl);
 	}
 
 	/** Remove a materialized view's catalog entry (on DROP MATERIALIZED VIEW). */
@@ -314,7 +332,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	): CatalogEntry | undefined {
 		switch (kind) {
 			case 'view': return viewCatalogEntry(object as ViewSchema);
-			case 'materializedView': return maintainedViewCatalogEntry(object as TableSchema);
+			case 'materializedView': return this.maintainedViewCatalogEntry(object as TableSchema);
 			case 'table': {
 				const table = object as TableSchema;
 				return this.ownsTableCatalogEntry(table) ? this.tableCatalogEntry(table) : undefined;
@@ -330,8 +348,9 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 *
 	 * Also the self-filter for the `table_added` catalog write in
 	 * `StoreModuleSchemaSync.dispatchSchemaChange`, which is likewise handed every table the
-	 * engine registers regardless of who owns it, and for `recordUncommittedAttach` there, which
-	 * is handed every maintained table.
+	 * engine registers regardless of who owns it, for `recordUncommittedAttach` there, which
+	 * is handed every maintained table, and for whether a materialized view's entry has to carry
+	 * its table's indexes ({@link maintainedViewCatalogEntry}).
 	 *
 	 * Ownership is tested exactly as `StoreModule.resolveOwnedTable` tests it: a table this
 	 * session already touched (it is in `tables`), or one whose `vtabModule` is this module
@@ -408,9 +427,6 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 *   propagated rewrite of a dependent store table).
 	 */
 	protected async persistCatalogIfChanged(key: Uint8Array, newObject: TableSchema): Promise<void> {
-		const existingDDL = await this.readCatalogDDL(key);
-		if (existingDDL === undefined) return; // not store-backed in this catalog — skip
-
 		// Regenerate the full bundle (table DDL + index DDL + exposed-implicit-index
 		// tag DDL): a SET TAGS on an index fires `table_modified` on the OWNING table
 		// with the updated index in `tableSchema.indexes` — or, for an exposed
@@ -418,9 +434,15 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		// UNIQUE constraint — so the changed DDL re-persists here with no
 		// index-specific plumbing. An identical bundle is what makes a structural
 		// ALTER (and the createIndex follow-up event) a no-op — no double-write.
-		const newDDL = this.buildCatalogEntry(newObject);
-		if (existingDDL === newDDL) return; // identical — no redundant write
+		await this.replaceCatalogEntryIfChanged(key, () => this.buildCatalogEntry(newObject));
+	}
 
+	/** Write what `generateDDL` returns over the entry at `key`, unless there is none or it is the same. */
+	private async replaceCatalogEntryIfChanged(key: Uint8Array, generateDDL: () => string): Promise<void> {
+		const existingDDL = await this.readCatalogDDL(key);
+		if (existingDDL === undefined) return;
+		const newDDL = generateDDL();
+		if (existingDDL === newDDL) return;
 		const catalogStore = await this.provider.getCatalogStore();
 		await catalogStore.put(key, this.encodeCatalogDDL(newDDL));
 	}
