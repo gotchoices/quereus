@@ -782,7 +782,7 @@ table's DDL, so they survive close → reopen):
 
 ## Schema Migration
 
-Uses lazy migration: rows missing new columns return NULL or the declared default on read. No eager rewriting of existing data.
+`ALTER TABLE … ADD COLUMN` and `DROP COLUMN` rewrite every stored row when they run. A row is stored as an array of values without column names, so it must have one value per declared column: a row with fewer is damage, and both statements refuse it (see [Dropping a column](store-catalog-persistence.md#dropping-a-column)).
 
 ## Collation Support
 

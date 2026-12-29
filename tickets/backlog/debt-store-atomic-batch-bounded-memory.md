@@ -17,6 +17,8 @@ every changed row into one write batch before a single `batch.write()`:
   (its pass-1 doubled peak is separately addressed by
   `store-rekey-peak-reduction`; the pass-2 write batch remains).
 
+A fourth case holds more than the rows: on a provider with `beginAtomicBatch`, `DROP COLUMN` (`StoreModuleAlter.writeDroppedColumn` in `store-module-alter.ts`) puts every row, the old and new entries of each index it narrows, and the catalog entry in one atomic batch, because writing them separately could leave values in the wrong columns.
+
 These run **after** `StoreModule.ddlCommitPendingOps` — the enclosing transaction
 is already flushed and there is **no rollback envelope**. The single
 `batch.write()` is the only thing making each rewrite all-or-nothing. A partial

@@ -105,9 +105,10 @@ export interface WriteBatch {
  *
  * NOTE: there is also no dispose — a batch that is built and then abandoned without
  * `write()` leaks whatever the backend holds until GC. Reachable today if queueing throws
- * MISUSE, i.e. a programming error, and when `drop column` refuses a damaged table
- * (`StoreModuleAlter.writeDroppedColumn`), which clears the batch first. If an abandoned-batch path ever becomes
- * ordinary, give this interface a `close()` and make both behaviors conformance-tested.
+ * MISUSE, i.e. a programming error, and when `drop column` fails before its write, on a
+ * damaged table for instance (`StoreModuleAlter.writeDroppedColumn`), which clears the batch
+ * first. If an abandoned-batch path ever becomes ordinary, give this interface a `close()`
+ * and make both behaviors conformance-tested.
  */
 export interface AtomicBatch {
 	/** Queue a put against the given store. */

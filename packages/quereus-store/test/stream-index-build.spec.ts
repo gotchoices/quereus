@@ -1,7 +1,7 @@
 /**
  * Bounded-memory index builds (store-stream-index-builds).
  *
- * `StoreModule.buildIndexEntries` no longer accumulates the WHOLE index in one
+ * `IndexStoreWriter` does not accumulate the WHOLE index in one
  * write batch — it flushes and starts a fresh batch once the accumulated
  * serialized key bytes cross a `max_batch_bytes` budget (module arg; default 8
  * MiB). These specs prove:
