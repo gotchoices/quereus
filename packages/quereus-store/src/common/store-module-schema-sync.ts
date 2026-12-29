@@ -368,7 +368,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		}
 		// The rows of an MV that failed to import are kept as a plain table that nothing
 		// maintains, so a later session that can import it must refill it, not adopt it.
-		for (const entry of pending) this.staleMvRecord.add(entry.name);
+		for (const entry of pending) {
+			this.staleMvRecord.add(entry.name);
+			this.markRulesUnverified(db, entry.name);
+		}
 
 		this.reconcileLiveTables(db, recordError);
 		for (const table of [...this.tables.values()]) {
@@ -496,6 +499,26 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			}
 		}
 		return failed;
+	}
+
+	/**
+	 * Mark every CHECK and foreign key of the table kept for a view that did not import as unverified
+	 * for this session. Its rows may break them, and a query plan takes a verified one as proven: a
+	 * search for the rows the import error is about would find none.
+	 *
+	 * NOTE: UNIQUE has no unverified state, so `select distinct` over such a table can repeat a
+	 * value; if the engine gains one, set it here too.
+	 */
+	private markRulesUnverified(db: Database, name: string): void {
+		const connected = this.tables.get(name)?.getSchema();
+		const table = connected && db.schemaManager.getTable(connected.schemaName, connected.name);
+		if (!table) return;
+		const unverified = (rules: readonly { name?: string }[] = []): Record<string, boolean> =>
+			Object.fromEntries(rules.flatMap(rule => rule.name === undefined ? [] : [[rule.name, false]]));
+		db.schemaManager.setConstraintVerification(table.schemaName, table.name, {
+			checks: unverified(table.checkConstraints),
+			foreignKeys: unverified(table.foreignKeys),
+		});
 	}
 
 	/** Rebuild every index store of `table`, the hidden `_uc_*` ones included, from its stored rows. */

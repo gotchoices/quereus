@@ -1620,6 +1620,20 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			await db.exec('delete from src where id = 3');
 			expect(await idsThroughIndex(db, 'p = 2')).to.deep.equal([]);
 		});
+
+		it('do not hide the rows that break them from a query, when the import fails over those rows', async () => {
+			const first = open();
+			await createRuledTable(first.db);
+			await first.mod.closeAll();
+			for (const name of ['main.src', 'main.mt']) await plantSentinel(name, [3, -5, 7]);
+			await (await provider.getCatalogStore()).delete(buildMetaCatalogKey(MV_RULES_LOADED_META_NAME));
+
+			const { db, result } = await reopen();
+			expect(result.errors.map(({ error }) => error.message)).to.have.lengthOf(1);
+			expect(result.errors[0].error.message).to.match(/CHECK constraint failed: ck/);
+			expect(await rows(db, 'select id from mt where not (v > 0)')).to.deep.equal([{ id: 3 }]);
+			expect(await rows(db, 'select id from mt where not exists (select 1 from parent where parent.id = mt.p)')).to.deep.equal([{ id: 3 }]);
+		});
 	});
 
 	describe('atomic-commit domain (gate 5 dropped for same-module backings)', () => {

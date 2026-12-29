@@ -15,6 +15,8 @@ difficulty: hard
 
 Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-pass-fixes`, 2026-12-25).
 
+> **Check first what is left (added 2026-12-29).** `bug-reopen-drops-declared-rules-of-maintained-tables` has since fixed the example below for tables hosted in the store: they keep their rules, indexes, column defaults and column tags at a reopen, and a table with rules is refilled in place, never dropped. `bug-reopen-drops-rules-of-maintained-tables-kept-in-memory` covers tables hosted in memory, and the rewrite of the maintained entry on `table_modified`. The direction below was written before both and differs from what was built: an adopted table's rules are trusted, a UNIQUE rule does not force a refill, and a table whose rows break a rule is kept as a plain table with an error and its CHECKs and foreign keys unverified. If nothing remains once the memory ticket lands, close this one as a duplicate.
+
 # What happens
 
 ```sql
