@@ -24,7 +24,7 @@ import type { TableSchema } from '../schema/table.js';
 import type { BackingRowChange } from '../vtab/backing-host.js';
 import type { BackingConnectionCache, ResidualKeyBatch } from './database-materialized-views.js';
 import type { Database } from './database.js';
-import type { ExternalRowChange, IngestExternalChangesOptions, IngestExternalChangesResult } from './database-internal.js';
+import type { ExternalRowChange, IngestExternalChangesOptions, IngestExternalChangesResult, IngestExternalRowWriteOptions } from './database-internal.js';
 import type { AssertionViolation } from './database-assertions.js';
 import {
 	executeForeignKeyActionsAndLens,
@@ -129,7 +129,7 @@ export async function ingestExternalRowChangeBatch(
 ): Promise<IngestExternalChangesResult> {
 	// Empty batch: a true no-op — no transaction begin, no savepoint, no mutex.
 	if (changes.length === 0) return { assertionViolations: [] };
-	return withExecMutex(db, () => ingestHoldingMutex(db, changes, options));
+	return db._holdingMutex(() => ingestHoldingMutex(db, changes, options));
 }
 
 /**
@@ -138,34 +138,26 @@ export async function ingestExternalRowChangeBatch(
  * `write` reads and what it writes, nor between the write and the pipeline that reports
  * it. `write` runs before any transaction is begun, exactly as a write made before
  * {@link ingestExternalRowChangeBatch} would; it must not re-enter the engine's mutex.
+ * With `outsideTransaction` the hold starts only once no transaction is open.
  */
 export async function ingestExternalRowWriteBatch(
 	db: Database,
 	write: () => Promise<readonly ExternalRowChange[]>,
-	options?: IngestExternalChangesOptions,
+	options?: IngestExternalRowWriteOptions,
 ): Promise<IngestExternalChangesResult> {
-	return withExecMutex(db, async () => {
+	return db._holdingMutex(async () => {
 		const changes = await write();
 		if (changes.length === 0) return { assertionViolations: [] };
 		return ingestHoldingMutex(db, changes, options);
-	});
+	}, options?.outsideTransaction);
 }
 
 /**
- * Serialize against concurrent statements for the whole batch: FK-action cascades
- * re-enter the DML pipeline via _execWithinTransaction (the already-holding-the-mutex
- * variant), and the batch's savepoint scope must not interleave with another statement's.
+ * The ingestion pipeline proper, for a non-empty batch. The caller holds the exec mutex for
+ * the whole batch: FK-action cascades re-enter the DML pipeline via _execWithinTransaction
+ * (the already-holding-the-mutex variant), and the batch's savepoint scope must not
+ * interleave with another statement's.
  */
-async function withExecMutex<T>(db: Database, work: () => Promise<T>): Promise<T> {
-	const releaseMutex = await db._acquireExecMutex();
-	try {
-		return await work();
-	} finally {
-		await releaseMutex();
-	}
-}
-
-/** The ingestion pipeline proper, for a non-empty batch; the caller holds the exec mutex. */
 async function ingestHoldingMutex(
 	db: Database,
 	changes: readonly ExternalRowChange[],

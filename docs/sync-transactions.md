@@ -214,7 +214,8 @@ say so. Four pieces make that hold:
    whose values changed, by the comparison capture uses; an insert or a delete marks the row
    as replaced. A relocating key change arrives as a delete plus an insert.
 3. **The data write skips marked cells, atomically.** The store adapter runs its row writes
-   inside the ingestion seam's exec-mutex hold (`Database.ingestExternalRowWrite`) and drops
+   inside the ingestion seam's exec-mutex hold (`Database.ingestExternalRowWrite`), with no
+   local transaction open ([below](#a-batch-waits-for-an-open-transaction)), and drops
    every incoming value the tracker marks (`ApplyToStoreOptions.supersededLocally`) before it
    builds a row's write. No local statement can commit while the mutex is held, and every
    commit that landed earlier is already in the tracker.
@@ -238,6 +239,40 @@ and its cleanup removes the row's cell records. A local **insert or delete** of 
 everything the batch carries for that row. The held-change drain (`drainHeldChanges`) uses
 the same tracker, since held changes' clocks were merged when they first arrived; snapshot
 applies do not. The cases this leaves open are recorded at the tracker.
+
+### A batch waits for an open transaction
+
+The engine holds its exec mutex for one statement, not for a transaction, so an apply could
+take it between two statements of a local transaction. The store adapter does not write
+there. Each of its steps (replicated DDL, the row writes, a snapshot's row writes, the view
+refresh that ends a snapshot) waits until no transaction is open and then runs outside any.
+A row written in between would be wrong however the transaction ended:
+
+- **commit**: the store module commits whole rows, as the transaction built them before the
+  batch came. The old value of the incoming cell goes back into the row, while its record says
+  the edit is stored, and nothing sends that edit again.
+- **rollback**: the incoming cell was merged onto the row as the transaction saw it, so an
+  uncommitted value stays in storage.
+
+What the transaction commits meanwhile is a local write made during the apply, and the marks
+described above settle it. With `a` changed by the transaction and `b` by the batch, the row
+ends with both.
+
+For the host:
+
+- An open transaction holds back every incoming change until it ends, and applies queued
+  behind the waiting one with it. Do not keep one open while the user is idle.
+- Code that has a transaction open must not await `applyChanges`, a snapshot apply or
+  `drainHeldChanges` before ending it. Each would wait for the other.
+- A wait that finds a transaction open after 10 seconds logs one warning.
+- Closing the database rejects the waiting apply. Nothing was recorded for it, so the batch is
+  applied on the next sync.
+- A host with its own `applyToStore` gets the same behavior from
+  `Database.runOutsideTransaction` and the `outsideTransaction` option
+  ([usage.md § Running Outside a Transaction](usage.md#running-outside-a-transaction)).
+
+The adapter waits instead of refusing the batch, because a sync client does not send a
+refused batch again until it reconnects.
 
 ### Read side: one ChangeSet per transaction
 

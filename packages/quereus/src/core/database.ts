@@ -1,7 +1,7 @@
 import { createLogger } from '../common/logger.js';
 import { ensureAsyncGeneratorCleanupSupported } from '../util/async-generator-support.js';
 import { MisuseError, QuereusError, FailConflictError, RollbackConflictError, TransactionActiveError, throwIfAborted } from '../common/errors.js';
-import { StatusCode, type MaybePromise, type SqlParameters, type SqlValue, type Row, type OutputValue, type StatementOptions, type ExecOptions } from '../common/types.js';
+import { StatusCode, type MaybePromise, type SqlParameters, type SqlValue, type Row, type OutputValue, type StatementOptions, type ExecOptions, type OutsideTransactionOptions } from '../common/types.js';
 import type { ScalarType } from '../common/datatype.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import { Statement } from './statement.js';
@@ -71,7 +71,7 @@ import {
 import { TransactionManager, type TransactionManagerContext } from './database-transaction.js';
 import { InternalStatementCache } from './internal-statement-cache.js';
 import { ingestExternalRowChangeBatch, ingestExternalRowWriteBatch } from './database-external-changes.js';
-import type { ExternalRowChange, IngestExternalChangesOptions, IngestExternalChangesResult } from './database-internal.js';
+import type { ExternalRowChange, IngestExternalChangesOptions, IngestExternalChangesResult, IngestExternalRowWriteOptions } from './database-internal.js';
 import { AssertionEvaluator, type AssertionEvaluatorContext, type AssertionViolation } from './database-assertions.js';
 import { WatcherManager, type WatcherManagerContext } from './database-watchers.js';
 import { AutoAnalyzeManager, type AutoAnalyzeManagerContext } from './database-auto-analyze.js';
@@ -801,6 +801,26 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	}
 
 	/**
+	 * {@link _acquireExecMutex} at a moment when no transaction is open. Waits without the
+	 * mutex, since the transaction needs it to end.
+	 *
+	 * NOTE: a caller already queued for the mutex when the transaction ends goes first, and if
+	 * that is a `begin` the wait starts over. Callers that always keep one queued would keep
+	 * this waiting; if that shows up, hand the mutex to the waiter when the transaction ends.
+	 */
+	private async acquireExecMutexOutsideTransaction(): Promise<() => Promise<void>> {
+		for (;;) {
+			const releaseMutex = await this._acquireExecMutex();
+			// Every statement ends its implicit transaction before it releases the mutex, so
+			// one found open here spans statements and ends only when its owner ends it.
+			if (!this.transactionManager.isInTransaction()) return releaseMutex;
+			const ended = this.transactionManager.whenTransactionEnds();
+			await releaseMutex();
+			await ended;
+		}
+	}
+
+	/**
 	 * Waits for the execution mutex and returns its release, with no closed check: the
 	 * part of {@link _acquireExecMutex} that {@link close} uses for its own teardown.
 	 */
@@ -896,10 +916,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * onto this path — see backlog/debt-concurrent-reads-schema-gate.
 	 */
 	_isConcurrentReadEligible(block: BlockNode): boolean {
-		if (!this.isOpen || this._schemaMigration) return false;
-		if (!this.transactionManager.getAutocommit() && !this.transactionManager.isImplicitTransaction()) {
-			return false;
-		}
+		if (!this.isOpen || this._schemaMigration || this._isExplicitTransaction()) return false;
 		if (block.statements.length === 0) return false;
 		return block.statements.every(stmt =>
 			isRelationalNode(stmt) && this.isCommittedReadSafeSubtree(stmt));
@@ -964,8 +981,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * Returns once the schema changes it made are saved.
 	 * @internal
 	 */
-	private async _withMutex<T>(executor: () => Promise<T>): Promise<T> {
-		return await this.holdingMutex(async () => {
+	private async _withMutex<T>(executor: () => Promise<T>, outsideTransaction = false): Promise<T> {
+		return await this._holdingMutex(async () => {
 			let failed = true;
 			try {
 				const result = await executor();
@@ -974,11 +991,17 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			} finally {
 				if (this.schemaChangedSinceSave) await this.finishSavingSchemaChanges(failed);
 			}
-		});
+		}, outsideTransaction);
 	}
 
-	private async holdingMutex<T>(work: () => Promise<T>): Promise<T> {
-		const releaseMutex = await this._acquireExecMutex();
+	/**
+	 * @internal Runs `work` in one hold of the execution mutex, which with `outsideTransaction`
+	 * starts only once no transaction is open.
+	 */
+	async _holdingMutex<T>(work: () => Promise<T>, outsideTransaction = false): Promise<T> {
+		const releaseMutex = outsideTransaction
+			? await this.acquireExecMutexOutsideTransaction()
+			: await this._acquireExecMutex();
 		try {
 			return await work();
 		} finally {
@@ -1151,7 +1174,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * not wait for schema changes to be saved; the next statement or {@link close} does.
 	 */
 	async _runInImplicitTransaction<T>(work: () => Promise<T>): Promise<T> {
-		return await this.holdingMutex(() => this.inImplicitTransaction(work));
+		return await this._holdingMutex(() => this.inImplicitTransaction(work));
 	}
 
 	/**
@@ -1162,6 +1185,16 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 */
 	_isImplicitTransaction(): boolean {
 		return this.transactionManager.isImplicitTransaction();
+	}
+
+	/**
+	 * Whether a transaction that spans statements is open, which is what a call with
+	 * `outsideTransaction` waits for. On the consumable type surface, like
+	 * {@link _isImplicitTransaction}, and unlike `getAutocommit()` also answers once the
+	 * database is closed, so a timer may ask.
+	 */
+	_isExplicitTransaction(): boolean {
+		return this.transactionManager.getTransactionSource() === 'explicit';
 	}
 
 	/**
@@ -1348,11 +1381,16 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * `rollback` (`MisuseError`); savepoint statements nest inside the batch's
 	 * transaction and stay allowed.
 	 *
+	 * `options.outsideTransaction` makes the call wait for a transaction that is open to
+	 * end, instead of running inside it (see {@link runOutsideTransaction}). It applies to
+	 * the start of the batch only: a `begin` in the SQL opens a transaction as usual.
+	 *
 	 * @param sql The SQL string(s) to execute.
 	 * @param params Optional parameters to bind.
 	 * @param options Optional execution options (e.g. an `AbortSignal` for
 	 *   cooperative cancellation — checked before each statement and at row
-	 *   boundaries during execution; `transaction` for an atomic batch).
+	 *   boundaries during execution; `transaction` for an atomic batch;
+	 *   `outsideTransaction` to wait for an open transaction to end).
 	 * @returns A Promise resolving when execution completes.
 	 * @throws QuereusError on failure (an `AbortError` if the signal fired, a
 	 *   `TransactionActiveError` if `transaction` is set and a transaction is
@@ -1373,11 +1411,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			// Refused before the mutex is taken, so a rejected batch leaves the
 			// database indistinguishable from never having been called.
 			assertNoTransactionControl(batch);
-			await this._withMutex(() => this._execBatchAsTransaction(batch, params, signal));
+			await this._withMutex(() => this._execBatchAsTransaction(batch, params, signal), options.outsideTransaction);
 			return;
 		}
 
-		await this._withMutex(() => this._execBatchAutocommit(batch, params, signal));
+		await this._withMutex(() => this._execBatchAutocommit(batch, params, signal), options?.outsideTransaction);
 	}
 
 	/**
@@ -1777,6 +1815,27 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	}
 
 	/**
+	 * Runs `work` while no transaction is open and no statement can run. A transaction that is
+	 * open now commits or rolls back first; then the execution mutex is held until `work`
+	 * settles.
+	 *
+	 * For a host that writes a module's committed storage itself. Made between two statements
+	 * of a transaction, such a write is lost when the transaction commits rows it built before
+	 * the write. To report the written rows as well, use {@link ingestExternalRowWrite} with
+	 * its `outsideTransaction` option.
+	 *
+	 * This does not open a transaction. `work` must not call the engine (`exec`, `eval`, an
+	 * ingestion call): the call would wait for the mutex that `work` holds. And code that has
+	 * a transaction open must not await this before ending it: each would wait for the other.
+	 *
+	 * @throws MisuseError `Database is closed`, also when the database closes during the wait.
+	 */
+	async runOutsideTransaction<T>(work: () => Promise<T>): Promise<T> {
+		this.checkOpen();
+		return await this._holdingMutex(work, true);
+	}
+
+	/**
 	 * Closes the database connection and releases resources, once the work running on it
 	 * has stopped. A running statement stops at its next row (an interrupted implicit
 	 * transaction rolls back) and an open row iterator then rejects with `Database is
@@ -1803,6 +1862,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		log("Closing database...");
 		this.isOpen = false;
 		this.closeController.abort(new MisuseError('Database is closed'));
+		this.transactionManager.stopWaitingForEnd();
 		// Arrays are copied first because unwinding removes an iteration from its set. A
 		// serialized iteration is not awaited: the mutex wait below covers its unwinding,
 		// and its own promise also waits for the watch handlers of its hold, one of which
@@ -3574,10 +3634,17 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * (docs/module-capabilities.md § Constraint verification state). Resolving with no changes ingests
 	 * nothing. Every other part of the contract is {@link ingestExternalRowChanges}'s;
 	 * see `docs/mv-ingestion.md`.
+	 *
+	 * With `outsideTransaction`, waits until no transaction is open before it runs `write`.
+	 * A `write` to committed storage needs that: made inside another caller's transaction,
+	 * it is lost when that transaction commits rows it built before the write, and derived
+	 * effects follow that transaction's rollback while the written rows stay. Off by default,
+	 * because a caller may only want the mutex for a moment, and one whose own transaction is
+	 * open would wait for itself.
 	 */
 	public async ingestExternalRowWrite(
 		write: () => Promise<readonly ExternalRowChange[]>,
-		options?: IngestExternalChangesOptions,
+		options?: IngestExternalRowWriteOptions,
 	): Promise<IngestExternalChangesResult> {
 		this.checkOpen();
 		return ingestExternalRowWriteBatch(this, write, options);
@@ -3738,41 +3805,51 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * view` inside an explicit transaction does not apply here. A caller that opens
 	 * its own `begin` around the sweep runs every refresh inside it, so its commit or
 	 * rollback decides them all (a reshaping refresh's rows aside, which commit early).
+	 * With `outsideTransaction` the sweep instead waits until no transaction is open, and
+	 * lists the views then, since the transaction can have created or dropped one.
 	 *
 	 * Serialized via the exec mutex like any statement — do NOT call from within
 	 * statement execution or a vtab callback (deadlock; same constraint as
 	 * `refresh materialized view` itself). Returns the refreshed MV identifiers
-	 * (for coarse watch notification); `[]` (no mutex, no transaction) when there
-	 * are no maintained tables. A view left out of the result was skipped, because
-	 * {@link markMaterializedViewBehind} marked one of its sources again during the
-	 * sweep; it stays behind and keeps reading through its body. See `docs/mv-ingestion.md` § Converging all
-	 * materialized views.
+	 * (for coarse watch notification); `[]` when there are no maintained tables (without
+	 * `outsideTransaction`, taking no mutex and starting no transaction). A view left
+	 * out of the result was skipped, because {@link markMaterializedViewBehind} marked
+	 * one of its sources again during the sweep; it stays behind and keeps reading
+	 * through its body. See `docs/mv-ingestion.md` § Converging all materialized views.
 	 */
-	public async refreshAllMaterializedViews(): Promise<Array<{ schemaName: string; name: string }>> {
+	public async refreshAllMaterializedViews(options?: OutsideTransactionOptions): Promise<Array<{ schemaName: string; name: string }>> {
 		this.checkOpen();
+		if (options?.outsideTransaction) {
+			return await this._withMutex(
+				() => this.refreshInOrder(this.materializedViewManager.materializedViewRefreshOrder()), true);
+		}
 		// Build the order BEFORE the mutex: it only reads catalog/plan state, and an
 		// empty catalog must take no mutex and start no transaction.
 		const order = this.materializedViewManager.materializedViewRefreshOrder();
 		if (order.length === 0) return [];
+		return await this._withMutex(() => this.refreshInOrder(order));
+	}
 
+	/**
+	 * The sweep of {@link refreshAllMaterializedViews}; the caller holds the execution mutex.
+	 * Per-MV implicit-transaction scope mirrors `exec`'s per-statement boundary: each refresh
+	 * commits independently, so a mid-sweep failure leaves the already-refreshed MVs converged
+	 * rather than rolling them back.
+	 */
+	private async refreshInOrder(order: readonly MaintainedTableSchema[]): Promise<Array<{ schemaName: string; name: string }>> {
 		const refreshed: Array<{ schemaName: string; name: string }> = [];
-		await this._withMutex(async () => {
-			// Per-MV implicit-transaction scope mirrors `exec`'s per-statement boundary:
-			// each refresh commits independently, so a mid-sweep failure leaves the
-			// already-refreshed MVs converged rather than rolling them back.
-			for (const mv of order) {
-				await this.inImplicitTransaction(async () => {
-					const behindSource = this._behindSourceOf(mv);
-					if (behindSource) {
-						log('Convergence sweep skipped %s.%s: its source %s.%s was marked behind again during the sweep',
-							mv.schemaName, mv.name, behindSource.schemaName, behindSource.name);
-					} else {
-						const live = await refreshMaintainedTable(this, mv);
-						refreshed.push({ schemaName: live.schemaName, name: live.name });
-					}
-				});
-			}
-		});
+		for (const mv of order) {
+			await this.inImplicitTransaction(async () => {
+				const behindSource = this._behindSourceOf(mv);
+				if (behindSource) {
+					log('Convergence sweep skipped %s.%s: its source %s.%s was marked behind again during the sweep',
+						mv.schemaName, mv.name, behindSource.schemaName, behindSource.name);
+				} else {
+					const live = await refreshMaintainedTable(this, mv);
+					refreshed.push({ schemaName: live.schemaName, name: live.name });
+				}
+			});
+		}
 		return refreshed;
 	}
 

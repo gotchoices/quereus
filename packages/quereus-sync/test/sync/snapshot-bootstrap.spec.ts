@@ -29,7 +29,7 @@ import { SyncEventEmitterImpl, type SyncState } from '../../src/sync/events.js';
 import { DEFAULT_SYNC_CONFIG, SNAPSHOT_WIRE_FORMAT_VERSION } from '../../src/sync/protocol.js';
 import { generateSiteId } from '../../src/clock/site.js';
 import { HLCManager, type HLC } from '../../src/clock/hlc.js';
-import { createInMemoryProvider, collect, toStream } from './_peer-harness.js';
+import { createInMemoryProvider, collect, settle, toStream } from './_peer-harness.js';
 
 /** A whole-table `full` watch — fires on any change with empty hits. */
 function fullWatch(table: string): ChangeScope {
@@ -79,9 +79,9 @@ function installSpies(db: Database): Spies {
 	};
 
 	const origRefresh = db.refreshAllMaterializedViews.bind(db);
-	db.refreshAllMaterializedViews = () => {
+	db.refreshAllMaterializedViews = (options) => {
 		spies.refreshCalls++;
-		return origRefresh();
+		return origRefresh(options);
 	};
 
 	const origNotify = db.notifyExternalChange.bind(db);
@@ -201,6 +201,27 @@ describe('snapshot bootstrap defers MV maintenance', () => {
 		expect(spies.seamCalls, 'seam skipped on the single bootstrap apply').to.equal(0);
 		expect(spies.refreshCalls, 'converged exactly once at finalize').to.equal(1);
 		expect(await collect(db, 'select v from mv order by v')).to.deep.equal([{ v: 'val0' }, { v: 'val1' }]);
+	});
+
+	it('a flush waits for an open transaction, so it neither loses its write nor keeps a rolled-back value', async () => {
+		await db.exec('create table t (id integer primary key, a integer, b integer) using store');
+		await db.exec('insert into t values (1, 0, 0), (2, 0, 0)');
+		const flush = (id: number): Promise<unknown> =>
+			applyToStore([upd('t', [id], { b: 9 })], [], { remote: true, bootstrap: true });
+
+		await db.exec('begin; update t set a = 1 where id = 1');
+		const committed = flush(1);
+		await settle();
+		await db.exec('commit');
+		await committed;
+		await db.exec('begin; update t set a = 1 where id = 2');
+		const rolledBack = flush(2);
+		await settle();
+		await db.exec('rollback');
+		await rolledBack;
+
+		const rows = await collect(db, 'select id, a, b from t order by id');
+		expect(rows.map(row => [row.id, row.a, row.b].map(Number))).to.deep.equal([[1, 1, 9], [2, 0, 9]]);
 	});
 
 	it('a base-table watcher receives one coarse invalidation, not per-row capture', async () => {

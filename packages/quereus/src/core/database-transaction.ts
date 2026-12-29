@@ -119,6 +119,10 @@ export class TransactionManager {
 	private transactionSource: TransactionSource | null = null;
 	/** Number of transactions begun so far, the open one included. */
 	private transactionsBegun = 0;
+	/** Resolves the promises {@link whenTransactionEnds} has handed out. */
+	private endWaiters: Array<() => void> = [];
+	/** Set by {@link stopWaitingForEnd}. */
+	private waitsStopped = false;
 
 	/**
 	 * Per-transaction change tracking: base table → PK JSON → CapturedRow
@@ -199,6 +203,31 @@ export class TransactionManager {
 	 */
 	openTransactionId(): number | undefined {
 		return this.inTransaction ? this.transactionsBegun : undefined;
+	}
+
+	/**
+	 * Resolves when the open transaction has committed or rolled back, failed commit included,
+	 * or when the database closes. Resolves at once when none is open.
+	 *
+	 * It resolves inside the execution-mutex hold that ends the transaction, and another
+	 * transaction can begin before the caller gets the mutex, so the caller must look again
+	 * once it has it.
+	 */
+	whenTransactionEnds(): Promise<void> {
+		if (!this.inTransaction || this.waitsStopped) return Promise.resolve();
+		return new Promise(resolve => { this.endWaiters.push(resolve); });
+	}
+
+	/** The database is closing, so the open transaction may never end: resolve every wait, later ones included. */
+	stopWaitingForEnd(): void {
+		this.waitsStopped = true;
+		this.releaseEndWaiters();
+	}
+
+	private releaseEndWaiters(): void {
+		const waiters = this.endWaiters;
+		this.endWaiters = [];
+		for (const resolve of waiters) resolve();
 	}
 
 	/** Get the source of the current transaction, or null if not in a transaction */
@@ -441,6 +470,7 @@ export class TransactionManager {
 		this.backingConnections.clear();
 		this.clearChangeLog();
 		this.undoLayers = [[]];
+		this.releaseEndWaiters();
 	}
 
 	/**

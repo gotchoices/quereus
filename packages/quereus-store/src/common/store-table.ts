@@ -739,10 +739,12 @@ export class StoreTable extends StoreTableConstraints {
 	 * SAME data key (key identity is collation-aware) but IS a real update that
 	 * replaces the stored bytes and reports `update`.
 	 *
-	 * Last-writer-wins against any concurrently pending local transaction on this
-	 * table: the external write commits to storage at once, and that transaction's
-	 * pending batch may overwrite these keys when it commits. This is the same
-	 * posture the prior raw-KV sync adapter took — not a regression, now stated.
+	 * Call it while no local transaction is open (`Database.ingestExternalRowWrite`
+	 * with `outsideTransaction`, or `Database.runOutsideTransaction`). This write
+	 * lands in storage at once, so a transaction open across it overwrites these
+	 * keys with its own whole rows when it commits; and a row the caller merged from
+	 * {@link readRowByPk} carries that transaction's uncommitted values, which stay
+	 * here if it rolls back. Nothing checks this.
 	 */
 	async applyExternalRowChanges(ops: readonly ExternalRowOp[]): Promise<BackingRowChange[]> {
 		const changes: BackingRowChange[] = [];

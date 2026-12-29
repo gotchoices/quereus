@@ -6,13 +6,13 @@
 
 import { expect } from 'chai';
 import { Database, type SqlValue } from '@quereus/quereus';
-import { InMemoryKVStore, StoreEventEmitter, StoreModule } from '@quereus/store';
+import { createIsolatedStoreModule, InMemoryKVStore, StoreEventEmitter, StoreModule } from '@quereus/store';
 import { createStoreAdapter } from '../../src/sync/store-adapter.js';
 import { SyncManagerImpl } from '../../src/sync/sync-manager-impl.js';
 import { SyncEventEmitterImpl } from '../../src/sync/events.js';
 import { compareHLC, createHLC, type HLC } from '../../src/clock/hlc.js';
 import { generateSiteId, siteIdEquals } from '../../src/clock/site.js';
-import { DEFAULT_SYNC_CONFIG, type ApplyToStoreCallback, type ChangeSet, type ColumnChange } from '../../src/sync/protocol.js';
+import { DEFAULT_SYNC_CONFIG, type ApplyToStoreCallback, type ChangeSet, type ColumnChange, type SchemaMigration } from '../../src/sync/protocol.js';
 import { collect, createInMemoryProvider, settle } from './_peer-harness.js';
 
 /** Each runs once, around the next call into the real store adapter, then clears itself. */
@@ -27,13 +27,17 @@ interface Receiver {
 	readonly hook: StoreHook;
 }
 
-async function makeReceiver(): Promise<Receiver> {
+/** `isolated` puts the store module behind the isolation layer, as an app that wants isolated reads does. */
+async function makeReceiver(isolated = false): Promise<Receiver> {
 	const hook: StoreHook = {};
 	const { provider } = createInMemoryProvider();
 	const events = new StoreEventEmitter();
 	const db = new Database();
-	const storeModule = new StoreModule(provider, events);
-	db.registerModule('store', storeModule);
+	const module = isolated
+		? createIsolatedStoreModule({ provider, eventEmitter: events })
+		: new StoreModule(provider, events);
+	db.registerModule('store', module);
+	const storeModule = module instanceof StoreModule ? module : module.underlying as StoreModule;
 	const real = createStoreAdapter({ db, storeModule, events });
 	const applyToStore: ApplyToStoreCallback = async (data, schema, options) => {
 		const before = hook.before;
@@ -200,6 +204,63 @@ describe('applies on one replica', () => {
 		const qtyRecord = await manager.columnVersions.getColumnVersion('main', 'orders', [1], 'qty');
 		expect(Number(qtyRecord?.value)).to.equal(3);
 		expect(await manager.repairChangeLog()).to.equal(0);
+	});
+});
+
+// See docs/sync-transactions.md § A batch waits for an open transaction.
+describe('a batch that arrives while a local transaction is open', () => {
+	for (const { store, isolated } of [{ store: 'the plain store', isolated: false }, { store: 'the isolated store', isolated: true }]) {
+		for (const { end, note } of [{ end: 'commit', note: 'mine' }, { end: 'rollback', note: 'one' }]) {
+			it(`${end} on ${store} leaves the incoming cell and only what was committed, in the row and the records`, async () => {
+				const { db, manager } = await makeReceiver(isolated);
+				try {
+					await manager.applyChanges([insertSet]);
+					await db.exec('begin');
+					await db.exec(`update orders set note = 'mine' where id = 1`);
+					const applying = manager.applyChanges([qtySet(now - 10_000n, 9)]);
+					await settle();
+					await db.exec(end);
+					await applying;
+					await settle();
+
+					const [stored] = await collect(db, 'select note, qty from orders where id = 1');
+					expect({ note: stored.note, qty: Number(stored.qty) }, 'the row').to.deep.equal({ note, qty: 9 });
+					const recordOf = async (column: string): Promise<SqlValue | undefined> =>
+						(await manager.columnVersions.getColumnVersion('main', 'orders', [1], column))?.value;
+					expect(await recordOf('note'), 'the note record').to.equal(note);
+					expect(Number(await recordOf('qty')), 'the qty record').to.equal(9);
+				} finally {
+					await db.close();
+				}
+			});
+		}
+	}
+
+	it('replicated DDL waits, and is decided on the schema the transaction leaves', async () => {
+		const { db, manager } = await makeReceiver();
+		try {
+			const hlc = createHLC(now - 10_000n, 0, writer);
+			const migration: SchemaMigration = {
+				type: 'alter_column', schema: 'main', table: 'orders', hlc, schemaVersion: 2,
+				ddl: 'alter table orders add column memo text null',
+			};
+			const memoColumns = (): number =>
+				db.schemaManager.getTable('main', 'orders')!.columns.filter(column => column.name === 'memo').length;
+
+			await db.exec('begin');
+			await db.exec(`insert into orders values (2, 'undone', 1)`);
+			const applying = manager.applyChanges([{ siteId: writer, transactionId: 'tx-ddl', hlc, changes: [], schemaMigrations: [migration] }]);
+			await settle();
+			expect(memoColumns(), 'the DDL ran inside the open transaction').to.equal(0);
+			// The same change made here first: the replicated one must now find it applied.
+			await db.exec('alter table orders add column memo text null');
+			await db.exec('commit');
+			await applying;
+
+			expect(memoColumns()).to.equal(1);
+		} finally {
+			await db.close();
+		}
 	});
 });
 

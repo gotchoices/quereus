@@ -793,6 +793,9 @@ export interface ApplyToStoreResult {
  * The implementation should:
  * 1. Execute the changes against the actual data store
  * 2. Emit events with `remote: true` when `options.remote` is true
+ * 3. Write while no local transaction is open, waiting for one that is, if a commit in
+ *    that store writes whole rows (docs/sync-transactions.md § A batch waits for an open
+ *    transaction)
  *
  * This allows the store plugin to handle the actual data manipulation
  * while the sync module handles CRDT metadata.

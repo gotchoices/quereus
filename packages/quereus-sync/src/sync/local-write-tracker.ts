@@ -23,14 +23,11 @@
  * Marks only ever accumulate, so whatever the data write skipped, the filing (which reads
  * the tracker later) skips too.
  *
- * NOTE: with the store module used WITHOUT the isolation layer, an explicit local transaction
- * that updates a row before the data write and commits after it writes its full stale row image
- * back through the store's transaction coordinator, clobbering the batch's untracked cells of
- * that row while filing records the incoming values. (Behind the isolation layer the commit
- * writes only the columns the transaction changed, which are the cells marked here.) The store
- * adapter already requires hosts not to drive an apply inside their own open transaction; this
- * is the concurrent form of that. If it ever matters, mark every cell of a row written by a
- * transaction that was open across the data write.
+ * The marks are enough because no local transaction is open across the data write: the store
+ * adapter waits for one to end first, so its commit is in the tracker by then
+ * (docs/sync-transactions.md § A batch waits for an open transaction). A host with its own
+ * `applyToStore` owes the same wait: a transaction that commits whole rows it read before the
+ * data write would put the old value back in cells it never changed, which nothing here marks.
  *
  * NOTE: capture records EVERY column on the first edit of a row sync has no records for,
  * but only the CHANGED cells are marked here. For an unchanged column the data write and

@@ -10,7 +10,7 @@
 
 import type { VirtualTableConnection } from '../vtab/connection.js';
 import type { BackingRowChange } from '../vtab/backing-host.js';
-import type { Row, SqlValue } from '../common/types.js';
+import type { OutsideTransactionOptions, Row, SqlValue } from '../common/types.js';
 import type { UniqueConstraintSchema } from '../schema/table.js';
 import type { MaintainedTableSchema } from '../schema/derivation.js';
 import type { AssertionViolation } from './database-assertions.js';
@@ -59,6 +59,13 @@ export interface IngestExternalChangesOptions {
 	 *     or with capture off. */
 	assertionFailureMode?: 'throw' | 'report';
 }
+
+/**
+ * Facets for {@link DatabaseInternal.ingestExternalRowWrite}, plus whether the call waits for
+ * an open transaction. Not offered to {@link DatabaseInternal.ingestExternalRowChanges}: its
+ * caller has already written, so waiting could no longer keep the write out of a transaction.
+ */
+export interface IngestExternalRowWriteOptions extends IngestExternalChangesOptions, OutsideTransactionOptions {}
 
 /** Result of {@link DatabaseInternal.ingestExternalRowChanges}. */
 export interface IngestExternalChangesResult {
@@ -277,7 +284,7 @@ export interface DatabaseInternal {
 	 */
 	ingestExternalRowWrite(
 		write: () => Promise<readonly ExternalRowChange[]>,
-		options?: IngestExternalChangesOptions,
+		options?: IngestExternalRowWriteOptions,
 	): Promise<IngestExternalChangesResult>;
 
 	/**

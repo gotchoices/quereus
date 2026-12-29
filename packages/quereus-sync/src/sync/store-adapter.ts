@@ -48,11 +48,19 @@
  *      dropped before its row's op is built. Row-validating DDL (step 1) runs
  *      after this call, since `db.exec` takes the same mutex.
  *
+ * Every step that writes waits until no transaction is open on `db`, then runs
+ * outside any transaction (`outsideTransaction` / `Database.runOutsideTransaction`).
+ * A row written to committed storage between two statements of a local transaction
+ * would be lost when that transaction commits the whole rows it built earlier, and
+ * would keep the transaction's uncommitted values if it rolled back. Waiting, not
+ * refusing: a sync client does not send a refused batch again until it reconnects.
+ * See docs/sync-transactions.md § A batch waits for an open transaction.
+ *
  * Snapshot bootstrap (per-call, not sticky): a known-complete wholesale load
  * defers MV maintenance and watch capture for the whole transfer and converges
  * once at the end.
  *   - `bootstrap` flush: steps 1–4 run unchanged (storage rows applied, remote
- *     module events emitted, outside any mutex hold) but step 5 — the seam
+ *     module events emitted, in a mutex hold of their own) but step 5 — the seam
  *     call — is SKIPPED. MV
  *     maintenance + capture are deferred to the finalize and FK actions are off
  *     for a wholesale load, so the only seam facet skipping the call drops
@@ -112,11 +120,10 @@
  *
  * Constraints (see docs/mv-ingestion.md § External row-change
  * ingestion): the callback is host-driven — never invoke it from within
- * statement execution or vtab callbacks (exec-mutex deadlock), and hosts
- * should not drive it while holding an open explicit transaction on `db`
- * (the seam would join that transaction, so a later rollback diverges
- * MV/capture state from the already-committed storage rows; recoverable via
- * MV refresh).
+ * statement execution or vtab callbacks (exec-mutex deadlock), and never await
+ * it in code that has a transaction open on `db`: the apply waits for that
+ * transaction to end, so neither would finish. A wait of 10 seconds is logged
+ * ({@link reportingTransactionWait}).
  */
 
 import type { BackingRowChange, ColumnSchema, Database, ExternalRowChange, LogicalType, Row, SqlValue, TableSchema } from '@quereus/quereus';
@@ -132,6 +139,7 @@ import type {
 } from './protocol.js';
 import { toError } from './sync-context.js';
 import { parseMigrationDDL } from './migration-ddl.js';
+import { reportingTransactionWait } from './transaction-wait.js';
 
 /**
  * Options for creating a SyncStoreAdapter.
@@ -225,12 +233,12 @@ export function createStoreAdapter(options: SyncStoreAdapterOptions): ApplyToSto
     const changesByTable = groupChangesByTable(dataChanges);
     const writeRows = (): Promise<ExternalRowChange[]> =>
       writeTableRows(db, storeModule, events, changesByTable, applyOptions, result);
-    if (applyOptions.bootstrap) {
-      // A bootstrap flush skips the seam (maintenance is deferred to the
-      // `bootstrapFinalize` convergence) and carries no `supersededLocally`, so its
-      // write needs no mutex hold either.
-      await writeRows();
-    } else if (changesByTable.size > 0) {
+    const hasRows = changesByTable.size > 0;
+    if (hasRows && applyOptions.bootstrap) {
+      // A bootstrap flush skips the seam: maintenance is deferred to the
+      // `bootstrapFinalize` convergence.
+      await reportingTransactionWait(db, db.runOutsideTransaction(writeRows));
+    } else if (hasRows) {
       // ONE seam call per invocation, with every table's storage write run inside its
       // exec-mutex hold: no local statement can commit between a row's pre-read, the
       // `supersededLocally` answers, and the write, nor between the write and the
@@ -242,10 +250,11 @@ export function createStoreAdapter(options: SyncStoreAdapterOptions): ApplyToSto
       // for the consumer to surface to the host (see admission.ts). A genuine
       // per-change storage failure (collected in `result.errors`) still aborts the
       // apply — that path is orthogonal.
-      const seamResult = await db.ingestExternalRowWrite(writeRows, {
+      const seamResult = await reportingTransactionWait(db, db.ingestExternalRowWrite(writeRows, {
         applyForeignKeyActions,
         assertionFailureMode: 'report',
-      });
+        outsideTransaction: true,
+      }));
       if (seamResult.assertionViolations.length > 0) {
         result.assertionViolations = seamResult.assertionViolations;
       }
@@ -370,7 +379,7 @@ async function finalizeBootstrap(
   db: Database,
   options: ApplyToStoreOptions,
 ): Promise<ApplyToStoreResult> {
-  const refreshed = await db.refreshAllMaterializedViews();
+  const refreshed = await reportingTransactionWait(db, db.refreshAllMaterializedViews({ outsideTransaction: true }));
 
   // Coarse base-table invalidation per bootstrapped table (note the
   // table-then-schema argument order of `notifyExternalChange`)...
@@ -1209,7 +1218,11 @@ async function applySchemaChange(
     return false;
   }
 
-  if (decideSchemaChange(db, change, state) === 'already-applied') {
+  // Decided with no transaction open: one that is could still take back the table or
+  // column the decision rests on.
+  const action = await reportingTransactionWait(
+    db, db.runOutsideTransaction(async () => decideSchemaChange(db, change, state)));
+  if (action === 'already-applied') {
     console.debug(
       `[Sync] Remote ${change.type} for ${change.schema}.${change.table} already applied locally — converging without re-executing DDL`
     );
@@ -1227,12 +1240,17 @@ async function applySchemaChange(
   // under the NEW name (`change.table`), but scoping the old one too costs
   // nothing and protects against a module that announces under the pre-rename
   // name.
+  //
+  // NOTE: the decision above and this exec are two holds of the execution mutex. A local
+  // transaction that begins between them and changes the same object is waited for with the
+  // scope open, so its own DDL is marked remote and never recorded, and the decision is out
+  // of date. If that ever happens in practice, decide and execute in one hold.
   const scopeNames = change.type === 'rename_table' && change.fromTable !== undefined
     ? [change.table, change.fromTable]
     : [change.table];
   for (const name of scopeNames) events.beginRemoteSchemaScope(change.schema, name);
   try {
-    await db.exec(change.ddl);
+    await reportingTransactionWait(db, db.exec(change.ddl, undefined, { outsideTransaction: true }));
   } finally {
     for (const name of scopeNames) events.endRemoteSchemaScope(change.schema, name);
   }

@@ -99,15 +99,29 @@ export interface StatementOptions {
 	readConcurrency?: 'serialized' | 'committed';
 }
 
+/** Accepted by the `Database` calls that can wait for an open transaction to end before they start. */
+export interface OutsideTransactionOptions {
+	/**
+	 * Start only once no transaction is open: one that is open now commits or rolls back
+	 * first (default false, which joins it). For work that must be neither part of another
+	 * caller's transaction nor undone by it.
+	 *
+	 * Awaited by the code that has the transaction open, the call never resolves: each waits
+	 * for the other. It rejects with `Database is closed` if the database closes first.
+	 */
+	outsideTransaction?: boolean;
+}
+
 /** Options accepted by {@link Database.exec}. Extends {@link StatementOptions}; `readConcurrency` is ignored here as it always has been. */
-export interface ExecOptions extends StatementOptions {
+export interface ExecOptions extends StatementOptions, OutsideTransactionOptions {
 	/**
 	 * Run the entire batch as one explicit transaction, begun and committed
 	 * under a single hold of the execution mutex. On any failure the
 	 * transaction is rolled back BEFORE the mutex is released and the original
 	 * error is rethrown, so no other caller's statement ever runs inside it.
 	 * Refuses with a `TransactionActiveError` if any transaction is already
-	 * open when the batch acquires the mutex.
+	 * open when the batch acquires the mutex, unless `outsideTransaction` makes
+	 * it wait for that one to end.
 	 */
 	transaction?: boolean;
 }

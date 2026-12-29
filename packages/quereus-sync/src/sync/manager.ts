@@ -86,6 +86,10 @@ export interface SyncManager {
    * facts' HLCs, not from their position in the array. Callers assembling a batch
    * from several senders, or passing one through an approval hook, need not sort it.
    *
+   * **Waits for an open local transaction** on the database before it writes, so code that
+   * has one open must not await this before ending it (docs/sync-transactions.md § A batch
+   * waits for an open transaction).
+   *
    * @param changes - Change sets received from a peer, in any order
    * @returns Statistics about what was applied
    */

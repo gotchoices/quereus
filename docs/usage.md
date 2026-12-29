@@ -316,7 +316,7 @@ On any failure — a statement error, a constraint that only fails at commit, or
 Two rules follow from running under one mutex hold:
 
 - The batch's SQL may not contain `begin`, `commit`, or a bare `rollback` — those are refused with a `MisuseError` before anything runs, because a `commit` mid-batch would end the transaction, leave the remaining statements in autocommit, and make the closing commit a silent no-op. `savepoint`, `release`, and `rollback to <savepoint>` nest inside the batch's transaction and stay allowed.
-- If any transaction is already open when the batch acquires the mutex — another caller's, or one this caller began itself — the batch refuses with a `TransactionActiveError` (`StatusCode.BUSY`) and touches nothing. It cannot tell whose transaction it is, so it must never commit or roll back one it does not own.
+- If any transaction is already open when the batch acquires the mutex — another caller's, or one this caller began itself — the batch refuses with a `TransactionActiveError` (`StatusCode.BUSY`) and touches nothing. It cannot tell whose transaction it is, so it must never commit or roll back one it does not own. Add [`outsideTransaction: true`](#running-outside-a-transaction) to wait for that transaction to end instead.
 
 **Why hand-rolling it is not equivalent.** `await db.exec('begin')` … `await db.exec('commit')` across separate `exec` calls takes the execution mutex once *per call*. On a `Database` that more than one caller shares, another caller's statement can be granted the mutex between them — it then runs inside your transaction, and its writes are discarded when you roll back. Worse, if a statement in the middle throws, your `begin` is left open when the mutex is released, and the next queued caller runs inside a transaction it knows nothing about. One `exec` with `{ transaction: true }` closes that window; a single caller on a `Database` nobody else touches is unaffected either way.
 
@@ -373,6 +373,28 @@ await stmt.run(["User 6"]); // Same transaction
 await stmt.finalize();
 await db.exec("commit"); // Commits both inserts
 ```
+
+#### Running Outside a Transaction
+
+A statement issued while a transaction is open runs inside it, whoever opened it, and is undone if it rolls back. Some work must not be part of another caller's transaction: a write to a module's storage made without SQL, or a schema change received from another device. `db.runOutsideTransaction(work)` waits for the open transaction to commit or roll back, then runs `work` while no statement can run:
+
+```typescript
+await db.runOutsideTransaction(async () => {
+  await writeRowsToStorage(rows); // your own storage write, not SQL
+});
+```
+
+`work` runs without a transaction and must not call the engine (`exec`, `eval`, a prepared statement): the call would wait for `work` to finish. To run SQL this way, pass `outsideTransaction` instead:
+
+```typescript
+await db.exec("alter table users add column nick text null", undefined, { outsideTransaction: true });
+```
+
+`db.refreshAllMaterializedViews` takes the same option, and so does `db.ingestExternalRowWrite`, for a write whose changed rows the engine should hear about ([External row-change ingestion](mv-ingestion.md)).
+
+- **Do not await such a call while you have a transaction open yourself.** It waits for your transaction and your code waits for it, so neither finishes.
+- The wait lasts as long as the transaction does. A `begin` that was already queued goes first, and the call then waits for that transaction too. An abort `signal` is checked once the wait is over.
+- If the database closes during the wait, the call rejects with `Database is closed`.
 
 ## Event System
 
@@ -440,10 +462,10 @@ db.getOption('foreign_keys');                    // returns OptionValue
 
 ## Database API Reference
 
-### `db.exec(sql: string, params?: SqlParameters, options?: StatementOptions): Promise<void>`
+### `db.exec(sql: string, params?: SqlParameters, options?: ExecOptions): Promise<void>`
 Executes one or more SQL statements separated by semicolons. Primarily intended for DDL, transaction control, or DML without results. Supports optional parameters and an optional `{ signal }` for cooperative cancellation (see [Cancelling an In-Flight Query](#cancelling-an-in-flight-query-abortsignal)).
 
-**Implicit Transaction Behavior:** When in autocommit mode (not within an explicit `BEGIN...COMMIT`), each statement in the batch runs in its own implicit transaction: it commits on success and rolls back on error, and a later statement's failure does not undo earlier ones. Conflict actions change this: `ROLLBACK` also ends an explicit transaction, and `insert or fail` commits the rows before its violation (see [Conflict Resolution](sql-dml.md#conflict-resolution-or-clause)). Pass `{ transaction: true }` for an all-or-nothing batch.
+**Implicit Transaction Behavior:** When in autocommit mode (not within an explicit `BEGIN...COMMIT`), each statement in the batch runs in its own implicit transaction: it commits on success and rolls back on error, and a later statement's failure does not undo earlier ones. Conflict actions change this: `ROLLBACK` also ends an explicit transaction, and `insert or fail` commits the rows before its violation (see [Conflict Resolution](sql-dml.md#conflict-resolution-or-clause)). Pass `{ transaction: true }` for an all-or-nothing batch, and `{ outsideTransaction: true }` to wait for a transaction that is open instead of joining it (see [Running Outside a Transaction](#running-outside-a-transaction)).
 
 ### `db.prepare(sql: string): Statement`
 Prepares an SQL statement for execution, returning a `Statement` object. This is the entry point for using the `Statement` API (`run`, `get`, `all`, `bind`, etc.).
@@ -462,6 +484,9 @@ The statement holds the execution mutex until its implicit transaction has finis
 
 ### `db.beginTransaction()`, `db.commit()`, `db.rollback()`
 Standard transaction control methods. Each queues behind any statement already running and takes its decision when its turn comes: `beginTransaction()` throws `TransactionActiveError` only if a transaction is genuinely open at that point (it does **not** refuse merely because another caller's autocommit write is in flight, which also reads as "in a transaction" while it lasts), and `commit()` / `rollback()` throw `No transaction active` when nothing is open by then, rather than silently doing nothing. To make a group of statements indivisible, prefer [`db.exec(..., { transaction: true })`](#atomic-batches) over `beginTransaction()` + `exec` + `commit` on a `Database` other callers share.
+
+### `db.runOutsideTransaction<T>(work: () => Promise<T>): Promise<T>`
+Waits until no transaction is open, then runs `work` while no statement can run. See [Running Outside a Transaction](#running-outside-a-transaction).
 
 ### `db.getTable(schemaName: string | undefined, tableName: string): Table | undefined`
 Returns a public handle to a table for inspection and per-table event subscription, or `undefined` if the table does not exist or its owning module is not registered. The handle exposes `schemaName`, `tableName`, `schema`, `moduleName`, `getEventEmitter()`, and `getContentStore()` (the table's [content store](module-content-store.md), when its module keeps content outside the rows). See the [Event System / Per-Table Subscription](usage-events.md#per-table-subscription-via-dbgettable) section for details and lifecycle caveats.
@@ -583,7 +608,7 @@ Closes the database connection and finalizes all open statements.
 
 - **A running statement** stops at its next row and rejects with `Database is closed`; its implicit transaction rolls back. Work that finishes before reaching a row completes normally, commit included: a commit already under way finishes before `close()` disconnects the connections.
 - **An open row iterator** (`db.eval`, `stmt.iterateRows`, `stmt.all`, committed reads included) is stopped even if nothing pulls it again, so an abandoned iterator does not hold `close()` up. Its statement rolls back, and its next `next()` or `return()` rejects with `Database is closed`, so a loop that breaks out after the close reports that its statement did not commit.
-- **Work queued behind it** (`exec`, `db.get`, a prepared statement, `beginTransaction`) is refused with `Database is closed`.
+- **Work queued behind it** (`exec`, `db.get`, a prepared statement, `beginTransaction`) is refused with `Database is closed`, and so is a call waiting for a transaction to end.
 - **`apply schema`**: its next step is refused, which normally makes the apply reject and report the schema as not restored (see [Yielding during an apply](schema-declarative.md#yielding-during-an-apply) for the exceptions).
 
 `close()` also waits until the registered modules have saved every schema change, and rejects if one could not be saved. The database is closed all the same.
