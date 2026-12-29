@@ -16,7 +16,7 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 
 **Where to look:** packages/quereus/src/planner/analysis/constraint-extractor.ts l.1260: turning a comparison around leaves `like` as it is, with the comment "Not flippable", so the column and the pattern change places. It should give no constraint. This names the area; the cause was not traced here.
 
-**Beside it:** `fix/bug-like-and-glob-wildcards-stop-at-a-line-break`, `fix/bug-like-and-glob-with-many-wildcards-take-exponential-time`.
+**Beside it:** `fix/bug-a-question-mark-in-a-like-pattern-is-not-literal`, `fix/bug-like-and-glob-with-many-wildcards-take-exponential-time`.
 
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 

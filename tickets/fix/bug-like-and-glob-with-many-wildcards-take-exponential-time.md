@@ -25,7 +25,7 @@ Each further wildcard multiplies the time by about n/k. A JavaScript regular exp
 
 # Expected
 
-The time is at most proportional to the length of the text times the length of the pattern, for any pattern. Every answer is the one `bug-like-and-glob-wildcards-stop-at-a-line-break` expects: a wildcard matches any character, a line break included, and in a `like` pattern a question mark is an ordinary character. Every other answer stays as it is today. If this ticket lands first, it carries both corrections and their tests, raises `BUILTIN_SEMANTICS_EDITION` (`packages/quereus/src/schema/derivation-stamp.ts` line 32), and closes the other one.
+The time is at most proportional to the length of the text times the length of the pattern, for any pattern. Every answer is the one `bug-a-question-mark-in-a-like-pattern-is-not-literal` expects: a wildcard matches any character, a line break included, and in a `like` pattern a question mark is an ordinary character. Every other answer stays as it is today. If this ticket lands first, it carries both corrections and their tests, raises `BUILTIN_SEMANTICS_EDITION` (`packages/quereus/src/schema/derivation-stamp.ts` line 32), and closes the other one.
 
 # Direction
 

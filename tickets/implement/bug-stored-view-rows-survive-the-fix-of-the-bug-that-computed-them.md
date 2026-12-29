@@ -57,7 +57,7 @@ After an upgrade to a release that changes any query result, a maintained table 
 
 Put the comparison in a small function that takes the two file texts, so that a test can call it without git.
 
-**5. How other tickets refer to this.** A ticket that changes results has `prereq: bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them` and the sentence "Raises `BUILTIN_SEMANTICS_EDITION` if no change since the last release did, and adds its name to the history line." Its review checks that line. Give the sentence to the open tickets that need it: `bug-like-and-glob-wildcards-stop-at-a-line-break` and `bug-grouping-over-a-lateral-function-merges-different-groups`.
+**5. How other tickets refer to this.** A ticket that changes results has `prereq: bug-stored-view-rows-survive-the-fix-of-the-bug-that-computed-them` and the sentence "Raises `BUILTIN_SEMANTICS_EDITION` if no change since the last release did, and adds its name to the history line." Its review checks that line. Give the sentence to the open tickets that need it: `bug-a-question-mark-in-a-like-pattern-is-not-literal` and `bug-grouping-over-a-lateral-function-merges-different-groups`.
 
 # Considered and rejected
 

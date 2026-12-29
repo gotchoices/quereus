@@ -13,7 +13,7 @@ repro: read in the source at v6.4.0 (6.3.0 is the same); the engine was not run.
 
 Filed from the SiteCAD board (SiteCAD ticket `quereus-a-text-search-never-matches-a-value-of-more-than-one-line`, 2026-12-23).
 
-**This is the remaining part of a ticket that was extended while it was being worked.** The original report, that `%`, `_`, `*` and `?` stop at a line break, went on under the same slug to `implement/` and then `complete/`: both expressions are compiled with `'su'`, and the case tables and `docs/functions.md` cover it. That work did not include the question mark or the edition below. If the two copies of the slug have to be told apart, rename this one (for example `bug-a-question-mark-in-a-like-pattern-is-not-literal`) and update the tickets that name it; do not delete it as a stale copy.
+**This is the remaining part of `bug-like-and-glob-wildcards-stop-at-a-line-break`, which was extended while it was being worked.** The original report, that `%`, `_`, `*` and `?` stop at a line break, went on under that slug to `implement/` and then `complete/`: both expressions are compiled with `'su'`, and the case tables and `docs/functions.md` cover it. That work did not include the question mark or the edition below. This ticket was renamed to tell the two apart.
 
 # Why
 
