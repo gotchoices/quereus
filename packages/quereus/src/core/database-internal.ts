@@ -162,7 +162,7 @@ export interface DatabaseInternal {
 	 * the generic rename path (which does not evict) call it themselves, and so does
 	 * a module that destroys an internal table no `drop table` names (the isolation
 	 * layer's staging tables). A removed connection gets no further calls, even from a
-	 * commit or savepoint broadcast already under way.
+	 * begin, commit, rollback or savepoint broadcast already under way.
 	 *
 	 * @param schemaName The schema of the table
 	 * @param tableName The unqualified table name

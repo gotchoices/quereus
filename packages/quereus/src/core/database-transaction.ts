@@ -35,8 +35,8 @@ export type TransactionSource = 'explicit' | 'implicit';
 export interface TransactionManagerContext {
 	/** Get all active virtual table connections */
 	getAllConnections(): VirtualTableConnection[];
-	/** Whether `connection` is still registered. A loop that awaits calls on a list of
-	 *  connections asks before each one: an earlier call may have removed it. */
+	/** Whether `connection` is still registered. A loop that calls a list of connections
+	 *  asks before each one: an earlier call may have removed it. */
 	isConnectionRegistered(connection: VirtualTableConnection): boolean;
 	/** Get the database event emitter */
 	getEventEmitter(): DatabaseEventEmitter;
@@ -296,12 +296,14 @@ export class TransactionManager {
 	/**
 	 * Brings a registered connection into the active transaction: `begin()`, then
 	 * the active savepoint depths. Does nothing when no transaction is active, when
-	 * the active one is closing (the connection then joins at the next begin), or
-	 * when the connection is already open. A rejected `begin()` propagates and
-	 * leaves the connection idle.
+	 * the active one is closing (the connection then joins at the next begin), when
+	 * the connection is already open, or when it has left the registry, since nothing
+	 * would later end what `begin()` started. A rejected `begin()` propagates and leaves
+	 * the connection idle.
 	 */
 	async joinConnection(connection: VirtualTableConnection): Promise<void> {
 		if (!this.inTransaction || this.openConnections.has(connection)) return;
+		if (!this.ctx.isConnectionRegistered(connection)) return;
 		if (this.closingTransaction) {
 			debugLog(`Connection ${connection.connectionId} registered while its transaction is closing; it joins at the next begin.`);
 			return;
@@ -414,13 +416,13 @@ export class TransactionManager {
 	/**
 	 * Rolls back every open participant. Each call is isolated, so one that throws,
 	 * synchronously included, cannot keep the others from being reached. Failures
-	 * are logged, never rethrown. The calls all start in one synchronous pass, so no
-	 * connection can be removed while waiting its turn, as one can in
-	 * {@link commitOpenConnections}.
+	 * are logged, never rethrown. A connection that an earlier call removed from the
+	 * registry is skipped, as in {@link commitOpenConnections}.
 	 */
 	private async rollbackOpenConnections(): Promise<void> {
 		await Promise.all(this.openParticipants().map(async connection => {
 			this.openConnections.delete(connection);
+			if (!this.ctx.isConnectionRegistered(connection)) return;
 			try {
 				await connection.rollback();
 			} catch (error) {
