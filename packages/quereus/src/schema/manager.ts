@@ -3906,7 +3906,7 @@ export class SchemaManager {
 		options?: ImportCatalogOptions,
 	): Promise<void> {
 		if (!(declaration && declaresRule(declaration)) && indexStatements.length === 0) {
-			const filled = await materializeView(this.db, def, shape);
+			const filled = await materializeView(this.db, def, { preDerivedShape: shape, attachesBody: false });
 			// The fill is committed at once, but it may have read rows the open transaction wrote.
 			this.db._markStaleIfUndone(filled, /*rowsCommitted*/ true);
 			return;

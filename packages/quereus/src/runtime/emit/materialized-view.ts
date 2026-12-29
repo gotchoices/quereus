@@ -110,6 +110,8 @@ export function emitCreateMaterializedView(plan: CreateMaterializedViewNode, _ct
 			// maintained table under the MV's own name in the declared host module →
 			// attach derivation + register row-time maintenance, rolling back on any
 			// throw) is shared with the catalog-import path — see materializeView.
+			// An unwind recreates a view the schema already had, so the size limit does not
+			// judge it (docs/schema-undo-plan.md § Guards during an unwind).
 			const mv = await materializeView(db, {
 				schemaName: plan.schemaName,
 				viewName: plan.viewName,
@@ -120,7 +122,7 @@ export function emitCreateMaterializedView(plan: CreateMaterializedViewNode, _ct
 				tags: plan.tags,
 				backingModuleName: plan.backingModuleName,
 				backingModuleArgs: plan.backingModuleArgs,
-			});
+			}, { attachesBody: !db._isSchemaUnwinding() });
 
 			sm.getChangeNotifier().notifyChange({
 				type: 'materialized_view_added',

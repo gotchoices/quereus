@@ -1,5 +1,8 @@
 import { expect } from 'chai';
+import { format } from 'node:util';
+import debug from 'debug';
 import { Database } from '../src/index.js';
+import { enableLogging } from '../src/common/logger.js';
 import { createTableValuedFunction } from '../src/func/registration.js';
 import { INTEGER_TYPE } from '../src/types/builtin-types.js';
 import type { Row, SqlValue } from '../src/common/types.js';
@@ -561,5 +564,118 @@ describe('Materialized view full-rebuild size reject + threshold option', () => 
 		expect(() => db.setOption('materialized_view_rebuild_row_threshold', 'abc')).to.throw(/Invalid number/);
 		// The rejected set rolled back — the last good value stands.
 		expect(db.getOption('materialized_view_rebuild_row_threshold')).to.equal(50000);
+	});
+});
+
+/**
+ * The size limit judges the statement that gives a table its body, never a view that exists: one
+ * whose source outgrows the limit stays maintained, and warns once (docs/mv-maintenance.md
+ * § Maintenance strategy). `select distinct` is maintained only by a full rebuild.
+ */
+describe('Materialized view kept by full rebuild whose source outgrows the size limit', () => {
+	let db: Database;
+	beforeEach(async () => {
+		db = new Database();
+		await db.exec('pragma materialized_view_rebuild_row_threshold = 3;');
+		await db.exec('create table src (id integer primary key, v integer);');
+		await db.exec('insert into src values (1, 1), (2, 2);');
+		await analyze('src');
+		await db.exec('create materialized view mv as select distinct v from src;');
+	});
+	afterEach(async () => { await db.close(); });
+
+	/** Refresh the statistics the limit reads; the view is registered again on the way. */
+	async function analyze(table: string): Promise<void> {
+		for await (const _row of db.eval(`analyze ${table};`)) { /* drain */ }
+	}
+
+	async function values(view = 'mv'): Promise<number[]> {
+		const rows: number[] = [];
+		for await (const row of db.eval(`select v from ${view} order by v`)) rows.push(Number(row.v));
+		return rows;
+	}
+
+	async function outgrowLimit(): Promise<void> {
+		await db.exec('insert into src values (3, 3), (4, 4), (5, 5);');
+		await analyze('src');
+	}
+
+	/** The size warnings logged while `act` runs. */
+	async function sizeWarnings(act: () => Promise<void>): Promise<string[]> {
+		const lines: string[] = [];
+		const priorLog = debug.log;
+		const priorNamespaces = debug.disable();
+		enableLogging('quereus:core:materialized-views:warn', (...args) => { lines.push(format(...args)); });
+		try {
+			await act();
+		} finally {
+			debug.log = priorLog;
+			debug.enable(priorNamespaces);
+		}
+		return lines.filter(line => line.includes('materialized_view_rebuild_row_threshold'));
+	}
+
+	it('stays maintained through new statistics, a refresh and renames', async () => {
+		await outgrowLimit();
+		await db.exec('insert into src values (6, 6);');
+		expect(await values(), 'after new statistics').to.deep.equal([1, 2, 3, 4, 5, 6]);
+
+		await db.exec('refresh materialized view mv;');
+		await db.exec('insert into src values (7, 7);');
+		expect(await values(), 'after a refresh').to.deep.equal([1, 2, 3, 4, 5, 6, 7]);
+
+		await db.exec('alter table src rename to src2;');
+		await db.exec('insert into src2 values (8, 8);');
+		expect(await values(), 'after a rename of the source').to.deep.equal([1, 2, 3, 4, 5, 6, 7, 8]);
+
+		await db.exec('alter table mv rename to mv2;');
+		await db.exec('insert into src2 values (9, 9);');
+		expect(await values('mv2'), 'after a rename of the view').to.deep.equal([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+	});
+
+	it('is revived by one refresh when it had already stopped', async () => {
+		await outgrowLimit();
+		db.markMaterializedViewStale(db.schemaManager.getMaintainedTable('main', 'mv')!);
+		await db.exec('insert into src values (6, 6);');
+		expect(await values(), 'a stale view serves its last rows').to.deep.equal([1, 2, 3, 4, 5]);
+
+		await db.exec('refresh materialized view mv;');
+		await db.exec('insert into src values (7, 7);');
+		expect(await values()).to.deep.equal([1, 2, 3, 4, 5, 6, 7]);
+	});
+
+	it('warns once each time it passes the limit', async () => {
+		const crossing = await sizeWarnings(outgrowLimit);
+		expect(crossing).to.have.lengthOf(1);
+		expect(crossing[0]).to.contain('main.mv').and.to.contain('main.src').and.to.contain('~5 rows');
+
+		const staying = await sizeWarnings(async () => {
+			await db.exec('insert into src values (6, 6);');
+			await analyze('src');
+			await db.exec('refresh materialized view mv;');
+			await db.exec('alter table src rename to src2;');
+		});
+		expect(staying, 'already past the limit').to.deep.equal([]);
+
+		const again = await sizeWarnings(async () => {
+			await db.exec('delete from src2 where id > 2;');
+			await analyze('src2');
+			await db.exec('insert into src2 values (3, 3), (4, 4);');
+			await analyze('src2');
+		});
+		expect(again, 'back under the limit, then past it').to.have.lengthOf(1);
+	});
+
+	it('is kept as it was when `set maintained` is refused for the size', async () => {
+		await outgrowLimit();
+		let message = '';
+		try {
+			await db.exec('alter table mv set maintained as select distinct v from src where v > 1;');
+		} catch (e) {
+			message = (e as Error).message;
+		}
+		expect(message).to.contain('materialized_view_rebuild_row_threshold');
+		await db.exec('insert into src values (6, 6);');
+		expect(await values(), 'the body before the refused statement').to.deep.equal([1, 2, 3, 4, 5, 6]);
 	});
 });

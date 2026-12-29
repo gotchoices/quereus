@@ -547,9 +547,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			type: 'number',
 			defaultValue: MAINTENANCE_REBUILD_ROW_THRESHOLD,
 			description: 'Largest source-row count for which a materialized view whose only sound maintenance ' +
-				'strategy is a full body rebuild is accepted at create. A full-rebuild MV over a larger source ' +
-				'is rejected (every write would re-scan the whole source). Set to 0 to disable the size reject ' +
-				'(accept any size). The check uses the largest participating source for a multi-source body.',
+				'strategy is a full body rebuild is accepted at create or SET MAINTAINED. A full-rebuild MV over a ' +
+				'larger source is rejected (every write would re-scan the whole source). A view that exists when its ' +
+				'source passes the limit stays maintained, and a warning is logged. Set to 0 to disable the check ' +
+				'(accept any size). It uses the largest participating source for a multi-source body.',
 			onChange: (event) => {
 				// Validate at set time so a bad value fails loudly; the options framework
 				// rolls the value back when onChange throws.
@@ -3178,13 +3179,13 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 *  to what it named before the apply. ADD CONSTRAINT also stops judging the constraint
 	 *  against the rows and its parent table, and tells the module through the `restoring`
 	 *  field of `SchemaChangeInfo`, because the constraint is one the table already had.
-	 *  For the same reason CREATE VIEW does not plan the recreated view's body, and SET
+	 *  For the same reason CREATE VIEW does not plan the recreated view's body, SET
 	 *  MAINTAINED does not scan the re-attached table's declared CHECKs and foreign keys over
-	 *  its rows or apply the full-rebuild size limit. `unwindJournal` compares the catalog
-	 *  with its pre-apply rendering afterwards. Set only around the journal's statements,
-	 *  with the statement mutex held, so no other statement observes it. Returns the prior
-	 *  value so the caller restores it in a `finally`. Docs: `docs/schema-undo-plan.md`
-	 *  § Restoring a failed apply. */
+	 *  its rows, and neither it nor CREATE MATERIALIZED VIEW applies the full-rebuild size limit.
+	 *  `unwindJournal` compares the catalog with its pre-apply rendering afterwards. Set only
+	 *  around the journal's statements, with the statement mutex held, so no other statement
+	 *  observes it. Returns the prior value so the caller restores it in a `finally`. Docs:
+	 *  `docs/schema-undo-plan.md` § Restoring a failed apply. */
 	public _setSchemaUnwinding(value: boolean): boolean {
 		const prior = this._schemaUnwinding;
 		this._schemaUnwinding = value;

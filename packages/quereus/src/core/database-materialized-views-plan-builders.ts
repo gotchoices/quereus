@@ -184,6 +184,9 @@ const ANALYSIS_DISABLED_RULES = { disabledRules: ['join-predicate-pushdown'] } a
  *    there is no source to index the plan under and no write that could dirty it;
  *  - a **full-rebuild-only body over a source past the size threshold**
  *    ({@link isFullRebuildPathological}, the `materialized_view_rebuild_row_threshold` option).
+ *    The one rejection that depends on `attachesBody`: the others hold for every registration,
+ *    this one only for the statement that gives the table its body. A source outgrows the
+ *    threshold by ordinary writes, and refusing a view that exists would stop maintaining it.
  *
  * The single source may itself be another MV's backing table (an MV-over-MV body):
  * `building/select.ts` rewrites a reference to `mv1` into a `TableReference` against
@@ -196,7 +199,7 @@ const ANALYSIS_DISABLED_RULES = { disabledRules: ['join-predicate-pushdown'] } a
  * cost gate, and full-rebuild is selected exactly when no bounded-delta arm is sound (an
  * empty sound set resolves to the floor) — so an existing eligible shape is unaffected.
  */
-export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: MaintainedTableSchema): MaintenancePlan {
+export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: MaintainedTableSchema, attachesBody = false): MaintenancePlan {
 	const db = ctx as unknown as Database;
 	// Analyze the MV's own body to compile maintenance; suppress the read-side
 	// rewrite so the body stays over its SOURCE table, not re-pointed at this
@@ -256,7 +259,7 @@ export function buildMaintenancePlan(ctx: MaterializedViewManagerContext, mv: Ma
 	if (boundedDelta && boundedDelta.kind !== 'inverse-projection' && boundedDelta.kind !== 'full-rebuild') {
 		boundedDelta.fullRebuildScheduler ??= compileWholeBodyScheduler(ctx, analyzed);
 	}
-	return boundedDelta ?? buildFullRebuildPlan(ctx, mv, analyzed);
+	return boundedDelta ?? buildFullRebuildPlan(ctx, mv, analyzed, attachesBody);
 }
 
 /**
@@ -1587,7 +1590,7 @@ function mapBackingKeyToPairs(
  * See {@link FullRebuildPlan} and `docs/mv-maintenance.md` § Full-rebuild floor /
  * § Primary key inference.
  *
- * Create-time rejections (none shape-based — the floor accepts general bodies):
+ * Rejections (none shape-based — the floor accepts general bodies):
  * - **bag** body with no provable unique key (`keysOf` over the optimized body root is
  *   empty) — there is no row identity to materialize on. `keysOf` already gates its
  *   all-columns fallback on `isSet`, so a non-empty result is a real key (a true column
@@ -1600,9 +1603,16 @@ function mapBackingKeyToPairs(
  * - **size**: full-rebuild is the only sound strategy *and* the **largest** participating
  *   source exceeds the `materialized_view_rebuild_row_threshold` option
  *   ({@link isFullRebuildPathological}) — every DML write would re-scan that source.
- *   `0` disables the size reject (accept any size).
+ *   `0` disables the size reject (accept any size). Only when `attachesBody` (see
+ *   {@link buildMaintenancePlan}); otherwise the plan records it as
+ *   {@link FullRebuildPlan.oversized}.
  */
-export function buildFullRebuildPlan(ctx: MaterializedViewManagerContext, mv: MaintainedTableSchema, analyzed: BlockNode): FullRebuildPlan {
+export function buildFullRebuildPlan(
+	ctx: MaterializedViewManagerContext,
+	mv: MaintainedTableSchema,
+	analyzed: BlockNode,
+	attachesBody = false,
+): FullRebuildPlan {
 	const db = ctx as unknown as Database;
 
 	// Optimize the whole body ONCE — read-side MV rewrite suppressed so it reads its
@@ -1662,7 +1672,7 @@ export function buildFullRebuildPlan(ctx: MaterializedViewManagerContext, mv: Ma
 	// pathological (e.g. a tiny driving table joined to a huge lookup gates on the lookup).
 	// Re-resolve each source's CURRENT schema (the analyzed plan node may carry a pre-`analyze`
 	// snapshot whose `statistics` predates the latest counts) so the size gate reflects the
-	// live source size at create time.
+	// live source size.
 	const statsProvider = ctx.optimizer.getStats();
 	let largestSchema = tableRefs[0].tableSchema;
 	let largestRows = -1;
@@ -1673,16 +1683,15 @@ export function buildFullRebuildPlan(ctx: MaterializedViewManagerContext, mv: Ma
 	}
 	const sourceStats = estimateMaintenanceStats(ctx, largestSchema, backing.columns.length, /*hasPredicate*/ false);
 
-	// Size reject: full-rebuild is the only sound strategy here, so a source past the
-	// configurable threshold makes every write pathological. `0` disables the reject. An
-	// unwind skips it: it re-registers a derivation the table already had, whose source may
-	// have grown, or the threshold dropped, since (docs/schema-undo-plan.md § Guards during
-	// an unwind).
+	// Full-rebuild is the only sound strategy here, so a source past the configurable
+	// threshold makes every write pathological. `0` disables the check.
 	const rebuildThreshold = db.options.getNumberOption('materialized_view_rebuild_row_threshold');
-	if (!db._isSchemaUnwinding() && isFullRebuildPathological(sourceStats, rebuildThreshold)) {
-		const largestBase = `${largestSchema.schemaName}.${largestSchema.name}`.toLowerCase();
+	const oversized = isFullRebuildPathological(sourceStats, rebuildThreshold)
+		? { source: `${largestSchema.schemaName}.${largestSchema.name}`.toLowerCase(), threshold: rebuildThreshold }
+		: undefined;
+	if (oversized && attachesBody) {
 		throw cannotMaterialize(mv.name,
-			`its only sound maintenance strategy is a full body rebuild, but its largest source '${largestBase}' has `
+			`its only sound maintenance strategy is a full body rebuild, but its largest source '${oversized.source}' has `
 				+ `~${sourceStats.tableRows} rows, over the materialized_view_rebuild_row_threshold (${rebuildThreshold}) — `
 				+ `every write would re-scan it. Raise or disable the threshold `
 				+ `(\`pragma materialized_view_rebuild_row_threshold = 0\`)`);
@@ -1709,6 +1718,7 @@ export function buildFullRebuildPlan(ctx: MaterializedViewManagerContext, mv: Ma
 		sourceStats,
 		bodyScheduler,
 		sourceBases,
+		oversized,
 	};
 }
 

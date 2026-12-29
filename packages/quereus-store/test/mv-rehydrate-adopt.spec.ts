@@ -349,6 +349,40 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			.to.deep.equal([{ id: 1, v: 10 }]);
 	});
 
+	// `select distinct` is maintained only by a full rebuild, which a create over a source past the
+	// limit is refused for. A stored view exists already.
+	it('a view whose source is past the full-rebuild size limit reopens maintained, adopted or refilled', async () => {
+		const reopenPastLimit = async (): Promise<{ db: Database; result: RehydrationResult }> => {
+			const { db, mod } = open();
+			await db.exec('pragma materialized_view_rebuild_row_threshold = 1');
+			return { db, result: await mod.rehydrateCatalog(db) };
+		};
+		const { db, mod } = open();
+		await db.exec('create table src (id integer primary key, v integer) using store');
+		await db.exec('insert into src values (1, 10), (2, 20)');
+		await db.exec('create materialized view mv using store as select distinct v from src');
+		await mod.closeAll();
+		await plantSentinel('main.mv', [99]);
+
+		const adopted = await reopenPastLimit();
+		expect(adopted.result.errors).to.have.lengthOf(0);
+		expect(await rows(adopted.db, 'select v from mv order by v'), 'adopted: the sentinel is served')
+			.to.deep.equal([{ v: 10 }, { v: 20 }, { v: 99 }]);
+		await adopted.db.exec('insert into src values (3, 30)');
+		expect(await rows(adopted.db, 'select v from mv order by v'), 'maintained after the adopt')
+			.to.deep.equal([{ v: 10 }, { v: 20 }, { v: 30 }]);
+
+		// The adopting session was not closed, so nothing vouches for the rows now.
+		await plantSentinel('main.mv', [99]);
+		const refilled = await reopenPastLimit();
+		expect(refilled.result.errors).to.have.lengthOf(0);
+		expect(await rows(refilled.db, 'select v from mv order by v'), 'refilled from the body')
+			.to.deep.equal([{ v: 10 }, { v: 20 }, { v: 30 }]);
+		await refilled.db.exec('insert into src values (4, 40)');
+		expect(await rows(refilled.db, 'select v from mv order by v'), 'maintained after the refill')
+			.to.deep.equal([{ v: 10 }, { v: 20 }, { v: 30 }, { v: 40 }]);
+	});
+
 	it('a source shape change between sessions fails the shape gate: refill matches the new shape', async () => {
 		const { db, mod } = open();
 		await db.exec('create table src (id integer primary key, v integer) using store');

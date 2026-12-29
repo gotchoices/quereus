@@ -262,7 +262,9 @@ covering structure answers it.
 > 10 000; reachable via `pragma materialized_view_rebuild_row_threshold = N`). The threshold is
 > threaded into `isFullRebuildPathological(stats, threshold)` (`planner/cost/index.ts`); a value of
 > `0` **disables** the reject (accept any size). The diagnostic names the offending source, its
-> estimated row count, the threshold, and how to raise/disable it.
+> estimated row count, the threshold, and how to raise/disable it. Only a statement that attaches
+> the body is refused; a view that exists stays maintained past the threshold, with a warning
+> ([Maintenance strategy](mv-maintenance.md#maintenance-strategy)).
 >
 > The arm is exercised in `maintenance-equivalence.spec.ts` § full-rebuild floor (isolation +
 > deferral) and end-to-end through `buildMaintenancePlan`'s routing in

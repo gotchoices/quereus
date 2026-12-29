@@ -103,6 +103,12 @@ export interface TableDerivation {
 	 */
 	readonly behind: BehindMark;
 	/**
+	 * Whether the installed maintenance plan rebuilds the whole body from a source over
+	 * `materialized_view_rebuild_row_threshold`, so the warning about it is logged once per
+	 * crossing. Runtime state, never serialized.
+	 */
+	rebuildOversized?: boolean;
+	/**
 	 * Cached source-union change-scope, computed at registration
 	 * (`MaterializedViewManager.registerMaterializedView`). A `select` from this
 	 * table substitutes this scope so a `Database.watch` fires on a *source*

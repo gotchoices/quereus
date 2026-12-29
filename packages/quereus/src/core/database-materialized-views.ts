@@ -107,6 +107,7 @@ import {
 export type { BackingConnectionCache, ResidualKeyBatch } from './database-materialized-views-plans.js';
 
 const log = createLogger('core:materialized-views');
+const warnLog = log.extend('warn');
 
 /**
  * Whether a lens redeploy changed what a reader of the view inlines: its get-body
@@ -140,6 +141,15 @@ export interface RegisterMaterializedViewOptions {
 	 * re-derivation is complete; if that fails instead, the marks are as they were.
 	 */
 	readonly backingRecomputed?: boolean;
+
+	/**
+	 * The running statement gives the table this body: a create, or `set maintained as`. Only
+	 * then is a body that needs a full rebuild of a source over
+	 * `materialized_view_rebuild_row_threshold` refused. Omit (the default) for a view that
+	 * exists — a recompile, a refresh, a rename, a catalog import, putting a derivation back: a
+	 * refusal there would leave it silently unmaintained, so it is maintained and a warning logged.
+	 */
+	readonly attachesBody?: boolean;
 }
 
 export class MaterializedViewManager {
@@ -425,7 +435,7 @@ export class MaterializedViewManager {
 		// Revisit if a third `stale = false` site appears, or if the read-side gate is ever
 		// asked to stand alone.
 		this.releaseRowTime(key);
-		const plan = buildMaintenancePlan(this.ctx, mv); // throws on ineligible shape
+		const plan = buildMaintenancePlan(this.ctx, mv, options?.attachesBody); // throws on ineligible shape
 		// Compile the declared-CHECK/FK derived-row validator (undefined when the
 		// table declares nothing — the zero-overhead gate). Built here, inside the
 		// registration the create/attach paths roll back on throw, so a constraint
@@ -448,7 +458,27 @@ export class MaterializedViewManager {
 		// replacing one of its own functions), so the wasted plan build costs nothing that
 		// shows up; if a workload ever re-registers drifted views in bulk, split the gate out
 		// of `buildMaintenancePlan` and run it alone on the drift path.
-		return this.applyBodyFunctionDrift(mv, priorFunctions, bodyFunctions, backingRecomputed);
+		const drifted = this.applyBodyFunctionDrift(mv, priorFunctions, bodyFunctions, backingRecomputed);
+		if (this.rowTime.has(key)) this.warnWhenOutgrown(mv, plan);
+		return drifted;
+	}
+
+	/**
+	 * Warns when the plan just installed rebuilds the whole body from a source over the size limit
+	 * and the plan before it did not. The derivation carries the answer between registrations, so
+	 * new statistics or a rename do not repeat the warning.
+	 */
+	private warnWhenOutgrown(mv: MaintainedTableSchema, plan: MaintenancePlan): void {
+		const oversized = plan.kind === 'full-rebuild' ? plan.oversized : undefined;
+		if (oversized && !mv.derivation.rebuildOversized) {
+			warnLog(
+				`materialized view '%s.%s': every statement that writes one of its sources runs its whole body, and its `
+					+ `largest source '%s' now has ~%s rows, over the materialized_view_rebuild_row_threshold (%s). The view `
+					+ `stays maintained; if writes are slow, use a plain view or a body that can be maintained incrementally`,
+				mv.schemaName, mv.name, oversized.source, plan.sourceStats.tableRows, oversized.threshold,
+			);
+		}
+		mv.derivation.rebuildOversized = oversized !== undefined;
 	}
 
 	/**

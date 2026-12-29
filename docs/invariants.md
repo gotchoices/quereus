@@ -751,14 +751,15 @@ is a defense-in-depth backstop for the structurally impossible cycle, not a load
 - guard: `packages/quereus/test/materialized-view-diagnostics.spec.ts` — `names the MV + reason and steers to view / create-table, not the backing table or a refresh policy`
 - doc: [Materialized-View Maintenance § Maintenance strategy](mv-maintenance.md#maintenance-strategy)
 
-Maintenance coverage is total. A body matching no bounded-delta arm falls through to the
-always-correct full-rebuild floor; no relational operator — join, outer join, set
-operation, recursive CTE, `DISTINCT`, window, `LIMIT` — is grounds for rejection. Exactly
-five create-time rejections exist, all non-shape: a non-deterministic body (absent `pragma
-nondeterministic_schema`); a bag with no provable unique key and no coarsened lineage key;
-a body with no relational output; a body reading no source table; and a full-rebuild-only
-body whose largest source exceeds `materialized_view_rebuild_row_threshold`. Adding an
-unconditional sixth is a breaking change. MV-008 adds host-conditional gates, inert by default.
+A body matching no bounded-delta arm falls through to the always-correct full-rebuild
+floor; no relational operator (join, set operation, recursive CTE, `DISTINCT`, window,
+`LIMIT`) is grounds for rejection. Exactly five create-time rejections exist, all
+non-shape: a non-deterministic body (absent `pragma nondeterministic_schema`); a bag with no
+provable unique key and no coarsened lineage key; a body with no relational output; a body
+reading no source table; and a full-rebuild-only body whose largest source exceeds
+`materialized_view_rebuild_row_threshold`. A view that exists stays maintained past that size.
+Adding an unconditional sixth is a breaking change. MV-008 adds host-conditional gates, inert
+by default.
 
 ### MV-007 — The strategy gate can be slow, never wrong
 

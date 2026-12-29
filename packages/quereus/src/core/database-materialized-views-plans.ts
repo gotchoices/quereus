@@ -304,6 +304,10 @@ export interface FullRebuildPlan extends MaintenancePlanCommon {
 	 *  one would leave the MV stale on that source's writes. `sourceBase` (the
 	 *  {@link MaintenancePlanCommon} field) holds the first of these for parity. */
 	sourceBases: string[];
+	/** Set when the largest source (`schema.table`, lowercased) had more rows
+	 *  (`sourceStats.tableRows`) than `materialized_view_rebuild_row_threshold` as the plan was
+	 *  built, for a view that already existed: it is maintained all the same, and warned about. */
+	oversized?: { readonly source: string; readonly threshold: number };
 }
 
 /**

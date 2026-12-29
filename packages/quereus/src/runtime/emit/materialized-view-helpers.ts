@@ -692,8 +692,15 @@ export function warnKeyCoarsening(schemaName: string, viewName: string, info: Co
  *
  * `preDerivedShape` short-circuits the shape derivation for a caller that
  * already planned the body (the import path derives it once for its gates).
+ * `attachesBody` is the registration option of that name
+ * (`RegisterMaterializedViewOptions`): true for a create, false for an import, whose
+ * view already existed.
  */
-export async function materializeView(db: Database, def: MaterializeViewDefinition, preDerivedShape?: BackingShape): Promise<MaintainedTableSchema> {
+export async function materializeView(
+	db: Database,
+	def: MaterializeViewDefinition,
+	{ preDerivedShape, attachesBody }: { preDerivedShape?: BackingShape; attachesBody: boolean },
+): Promise<MaintainedTableSchema> {
 	const sm = db.schemaManager;
 
 	const shape = preDerivedShape ?? deriveBackingShape(db, def.schemaName, def.bodySql, def.columns,
@@ -744,7 +751,7 @@ export async function materializeView(db: Database, def: MaterializeViewDefiniti
 		// no extra teardown. Harmless on the catalog-import path (an entry read back from
 		// the catalog re-generates persistable DDL by construction).
 		assertCatalogObjectPersistable(db, 'materializedView', maintained);
-		db.registerMaterializedView(maintained);
+		db.registerMaterializedView(maintained, { attachesBody });
 	} catch (e) {
 		unlinkCoveredUniqueConstraints(db, maintained);
 		try {
@@ -837,7 +844,8 @@ export function attachStaleDerivation(db: Database, def: MaterializeViewDefiniti
  * The registration tail both adopt paths share — catalog import ({@link adoptMaterializedView})
  * and a create over a vouched backing ({@link adoptMaintainedDerivation}): attach `def`'s
  * derivation to the registered table, link the UNIQUE constraints it covers, and register
- * row-time maintenance, which runs the create-time gates (determinism, replicable, eligibility).
+ * row-time maintenance, which runs the create-time gates (determinism, replicable, eligibility)
+ * but not the size limit: the stored rows show that the view existed before this session.
  * When a gate throws, the table reverts to a plain table and the error propagates.
  */
 function registerAdoptedDerivation(db: Database, def: MaterializeViewDefinition, shape: BackingShape): MaintainedTableSchema {
@@ -1563,6 +1571,9 @@ export async function attachMaintainedDerivation(
 	// invariant on `BackingHost.requiresReplicableDerivations`.
 	const gateHostAbsent = tryResolveBackingHost(db, table) === undefined;
 
+	// An unwind re-attaches the derivation the table already had, whose source may have grown, or
+	// the size limit dropped, since (docs/schema-undo-plan.md § Guards during an unwind).
+	const registration = { backingRecomputed: true, attachesBody: !db._isSchemaUnwinding() };
 	const maintained = sm.attachDerivation(schemaName, name, buildTableDerivation(def, shape, behind));
 	try {
 		// The create-time gates (determinism, keyed-or-coarsened body, relational
@@ -1572,7 +1583,7 @@ export async function attachMaintainedDerivation(
 		// the full-rebuild floor where the final record fits a bounded-delta arm;
 		// the post-reshape re-registration below rebuilds the binding plan, and
 		// nothing exercises the interim plan inside this DDL statement.
-		db.registerMaterializedView(maintained, { backingRecomputed: true });
+		db.registerMaterializedView(maintained, registration);
 	} catch (e) {
 		restorePrior();
 		throw e;
@@ -1716,7 +1727,7 @@ export async function attachMaintainedDerivation(
 			// Final binding: the early registration gated against the pre-reshape
 			// record; re-register (idempotent) so the row-time plan binds the
 			// RESHAPED backing's columns and physical PK.
-			db.registerMaterializedView(live, { backingRecomputed: true });
+			db.registerMaterializedView(live, registration);
 		}
 	} catch (e) {
 		await db._rollbackAndReleaseSavepointBroadcast(savepoint);
@@ -2576,9 +2587,9 @@ function expandGeneratedDependencyClosure(cols: Set<number>, deps: ReadonlyMap<n
  *     propagates to the outer try/catch ⇒ stale (could not prove disjoint).
  *  5. `registerMaterializedView` re-runs arm selection / eligibility / cost
  *     gating (`buildMaintenancePlan`) against the new catalog and throws on the
- *     create-time gates (non-determinism, bag/no-key floor, full-rebuild
- *     pathology against fresh ANALYZE stats — defensible: the alternative is
- *     unbounded per-write rebuild cost).
+ *     create-time gates (non-determinism, bag/no-key floor). Not on the full-rebuild
+ *     size limit: a source that outgrew it only makes writes slow, which a stale view
+ *     would hide behind wrong rows, so the view stays live and a warning is logged.
  *  6. Body-function drift gate, inside that same registration: a body function
  *     now resolving to a different registration than the one that produced the
  *     backing's rows makes the recompiled plan disagree with the stored rows, so

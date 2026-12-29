@@ -309,7 +309,8 @@ export type MaintenanceStrategy = 'inverse-projection' | 'residual-recompute' | 
  * the synchronous (row-time, in-transaction) policy: every DML statement on the source
  * would trigger a full scan of it. A body whose only sound strategy is `'full-rebuild'`
  * over a source larger than this is rejected at view-create time rather than degraded
- * per write (see {@link isFullRebuildPathological}). This is the default for the
+ * per write (see {@link isFullRebuildPathological}); a view that exists when its source
+ * grows past it stays maintained, with a warning. This is the default for the
  * configurable `materialized_view_rebuild_row_threshold` option; `0` disables the reject
  * (accept any size).
  */
@@ -478,8 +479,8 @@ export function selectMaintenanceStrategy(
 /**
  * True when a per-write `'full-rebuild'` is pathological under the synchronous policy:
  * the source is large and the body costs more than a full scan of it, so every DML
- * write would scan the whole source. The gate uses this to reject-at-create when
- * `'full-rebuild'` is a body's only sound strategy.
+ * write would scan the whole source. The gate uses this to reject-at-create, and to warn
+ * about a view that exists, when `'full-rebuild'` is a body's only sound strategy.
  *
  * `threshold` is the configurable row ceiling (the `materialized_view_rebuild_row_threshold`
  * option; default {@link MAINTENANCE_REBUILD_ROW_THRESHOLD}). A `threshold` of `0` (or any
