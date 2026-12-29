@@ -327,6 +327,24 @@ describe('StoreModule view / materialized-view persistence', () => {
 		}
 	});
 
+	it('a view in memory whose source lost an indexed column loads without that index', async () => {
+		const { db, mod } = open();
+		await db.exec(`
+			create table src (id integer primary key, v integer, w integer) using store;
+			insert into src values (1, 10, 1);
+			create materialized view mt as select * from src;
+			create index mt_v on mt (v);
+			create index mt_w on mt (w);
+			alter table src drop column w;
+		`);
+		await mod.closeAll();
+
+		const { db: db2, result } = await reopen();
+		expect(result.errors).to.have.lengthOf(0);
+		expect(await rows(db2, 'select * from mt')).to.deep.equal([{ id: 1, v: 10 }]);
+		expect(db2.schemaManager.getTable('main', 'mt')?.indexes?.map(index => index.name)).to.deep.equal(['mt_v']);
+	});
+
 	it('MV tags persist across reopen', async () => {
 		const { db, mod } = open();
 		await db.exec(`create table base (id integer primary key, v integer) using store`);

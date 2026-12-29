@@ -3102,6 +3102,11 @@ function inexpressibleReshapeError(schemaName: string, name: string, reason: str
 	);
 }
 
+/** Whether {@link reshapeBacking} can give `current` the columns and key of `shape` in place. */
+export function canReshapeBacking(current: TableSchema, shape: BackingShape): boolean {
+	return classifyBackingReshape(current, shape).expressible;
+}
+
 /** A completed in-place reshape: the reshaped record and the reconcile's realized diff. */
 export interface ReshapedBacking {
 	live: MaintainedTableSchema;

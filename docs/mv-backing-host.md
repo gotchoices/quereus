@@ -150,7 +150,7 @@ A view whose own table bundle did not load, or whose table names a collation thi
 A maintained table hosted in memory is not loaded by phase 1, so its view entry is the only record of its rules and indexes. If the entry declares a CHECK, UNIQUE or foreign key, or holds an index, `SchemaManager.buildImportedTable` creates the table empty, has the module build each index, and then fills it as a refill in place does, which checks every rule. An entry with neither goes through `materializeView`.
 
 - **The indexes come before the rows and before the derivation.** Each one announces the table. If the table were already maintained, the store would save its definition at that moment, over the entry being read and without the indexes still to come.
-- **A declared table starts in the shape the entry describes.** If the source has since gained a column and the query is `select *`, the refill changes the table as a refresh does, or refuses as a refresh does.
+- **The table starts in the shape the entry describes.** If the query is `select *` and the source's columns have changed since, the refill changes the table as a refresh does: a new last column is added, and a column that is gone is dropped with its indexes. A change that a refresh refuses, such as a new column in the middle, fails a table with rules. A table with only indexes is then created in the query's current shape instead.
 - **A failure drops the table.** It has no older rows to keep, and leaving it without a rule would accept rows that break the rule. The error goes to `RehydrationResult.errors`, the entry stays as it was, and the next open tries again.
 
 #### The one-time repair

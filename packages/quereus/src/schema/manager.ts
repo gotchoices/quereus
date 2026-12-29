@@ -45,7 +45,7 @@ import type { ScalarPlanNode } from '../planner/nodes/plan-node.js';
 import { hasNativeEventSupport } from '../util/event-support.js';
 import type { VTableSchemaChangeEvent } from '../vtab/events.js';
 import { quoteIdentifier, createViewToString, astToString } from '../emit/ast-stringify.js';
-import { materializeView, adoptMaterializedView, buildBackingTableSchema, deriveBackingShape, backingShapeMatches, assertDeclaredColumnArity, requireBackingModule, type MaterializeViewDefinition, type BackingShape } from '../runtime/emit/materialized-view-helpers.js';
+import { materializeView, adoptMaterializedView, buildBackingTableSchema, deriveBackingShape, backingShapeMatches, assertDeclaredColumnArity, canReshapeBacking, requireBackingModule, type MaterializeViewDefinition, type BackingShape } from '../runtime/emit/materialized-view-helpers.js';
 import { refillLoadedTable } from '../runtime/emit/materialized-view.js';
 
 const log = createLogger('schema:manager');
@@ -193,7 +193,7 @@ interface MaintainedTableImportSpec {
 	moduleName?: string;
 	moduleArgs?: Record<string, SqlValue>;
 	tags?: Record<string, SqlValue>;
-	/** The table form's statement when it declares a CHECK, UNIQUE or foreign key. */
+	/** The statement itself, when it is the table form: it carries the table's columns and constraints. */
 	declaration?: AST.CreateTableStmt;
 	/** The statements after it that define the table's indexes and tag them. */
 	indexStatements: readonly IndexImportStmt[];
@@ -247,7 +247,7 @@ function maintainedImportFromTableStmt(stmt: AST.CreateTableStmt, indexStatement
 		moduleName: stmt.moduleName,
 		moduleArgs: stmt.moduleArgs,
 		tags: stmt.tags,
-		declaration: declaresRule(stmt) ? stmt : undefined,
+		declaration: stmt,
 		indexStatements,
 	};
 }
@@ -3891,12 +3891,11 @@ export class SchemaManager {
 	/**
 	 * Create and fill the table of a view entry when no table is loaded for it.
 	 *
-	 * With a `declaration` or `indexStatements`, the table is created empty, given its indexes, and
-	 * then filled as {@link refillInPlace} does, which checks every rule. The indexes come first
-	 * because each one announces the table: were it maintained by then, a host that saves its
-	 * definition on that event would replace the entry being read with one that lacks the indexes
-	 * still to come. A declared table is created in the shape the entry describes, and the refill
-	 * changes it to the shape the body has now, or refuses as a refresh does.
+	 * When the entry declares a rule or holds an index, the table is created empty, given its
+	 * indexes, and then filled as {@link refillInPlace} does, which checks every rule. The indexes
+	 * come first because each one announces the table: were it maintained by then, a host that saves
+	 * its definition on that event would replace the entry being read with one that lacks the
+	 * indexes still to come.
 	 *
 	 * A failure leaves no table behind: there are no earlier rows to keep.
 	 */
@@ -3907,16 +3906,14 @@ export class SchemaManager {
 		indexStatements: readonly IndexImportStmt[],
 		options?: ImportCatalogOptions,
 	): Promise<void> {
-		if (!declaration && indexStatements.length === 0) {
+		if (!(declaration && declaresRule(declaration)) && indexStatements.length === 0) {
 			const filled = await materializeView(this.db, def, shape);
 			// The fill is committed at once, but it may have read rows the open transaction wrote.
 			this.db._markStaleIfUndone(filled, /*rowsCommitted*/ true);
 			return;
 		}
 
-		await this.createBackingTable(declaration
-			? this.buildDeclaredBackingSchema(declaration)
-			: buildBackingTableSchema(this.db, def.schemaName, def.viewName, shape, def.backingModuleName, def.backingModuleArgs, def.tags));
+		await this.createBackingTable(this.importedTableSchema(def, shape, declaration));
 		try {
 			for (const stmt of indexStatements) await this.createImportedIndex(stmt);
 			await this.refillInPlace(def, this.getTable(def.schemaName, def.viewName)!, shape, options);
@@ -3924,6 +3921,20 @@ export class SchemaManager {
 			await this.dropUnfinishedImport(def.schemaName, def.viewName);
 			throw e;
 		}
+	}
+
+	/**
+	 * The shape {@link buildImportedTable} creates the table in: the one the entry describes, which
+	 * its indexes were defined on. The refill then changes it to the shape the body has now, as a
+	 * refresh does, dropping an index whose column is gone. Where a refresh would refuse the change,
+	 * a table with rules is refused too, but one with only indexes is created in the body's shape.
+	 */
+	private importedTableSchema(def: MaterializeViewDefinition, shape: BackingShape, declaration: AST.CreateTableStmt | undefined): TableSchema {
+		if (declaration) {
+			const declared = this.buildDeclaredBackingSchema(declaration);
+			if (declaresRule(declaration) || canReshapeBacking(declared, shape)) return declared;
+		}
+		return buildBackingTableSchema(this.db, def.schemaName, def.viewName, shape, def.backingModuleName, def.backingModuleArgs, def.tags);
 	}
 
 	/** The table a maintained table's persisted statement declares, in the module it names. */

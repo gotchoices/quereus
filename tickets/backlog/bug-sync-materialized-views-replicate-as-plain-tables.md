@@ -60,3 +60,7 @@ ordinary but is permanently stale:
 - If they do not: the create event for a maintained table should not be recorded
   as a replicable migration at all, and `docs/sync-schema.md` § What replicates should
   say so.
+
+## Also at every reopen (added 2026-12-29, read in the code, not run)
+
+Reopening a store recreates each maintained table that is hosted in memory, and the engine announces that as a table `create`. Since `bug-reopen-drops-rules-of-maintained-tables-kept-in-memory` it also announces a `create` for each of the table's indexes, which the sync manager maps to `add_index`. A host that attaches sync before it calls `rehydrateCatalog` may therefore record these again at every open. Whichever answer is chosen above has to cover the index events too.
