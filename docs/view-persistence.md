@@ -37,7 +37,31 @@ the entry. Unlike the table path there is no catalog-absent self-filter: one
 `table_modified` for a maintained table (a constraint or index added or dropped, a tag
 change) compare-writes its MV entry too, if it has one. It has none while the view is
 still being created, and a create that fails must not leave one behind. All writes ride the
-same serialized `persistQueue` drained by `closeAll`/`whenCatalogPersisted`.
+same serialized `persistQueue`.
+
+**When the statement returns, its change is saved.** Listeners are synchronous, so the event
+only queues the write. At the end of every statement that announced a schema change, the engine
+calls the optional hook `VirtualTableModule.whenSchemaPersisted()` on each registered module:
+after the statement's implicit transaction has finished, and before the execution mutex is
+released. The store answers by waiting for `persistQueue`; the isolation wrapper forwards the
+call. An app may therefore exit, or close only the `Database` or only the provider, right after
+a schema change. A statement that changed no schema does not call the hook.
+
+- **If a write fails**, the statement rejects with *A schema change is in effect for this session
+  but was not saved*. The change is not undone, because its transaction has already committed.
+  A statement that failed for a reason of its own reports that one, and the failed write is only
+  logged. Each failure is reported once.
+- **A call that changes the schema without a statement**, such as `setTableTags` or
+  `markMaterializedViewBehind`, does not wait. The next statement does, and may then report that
+  call's failure as its own. So does `Database.close()`, which finishes closing before it rejects.
+- **`exec` with several statements, and `apply schema`,** wait once, at the end of the call. A
+  crash in the middle can leave the earlier changes partly saved.
+- **Inside an explicit transaction** catalog writes are still not part of the transaction: they
+  are saved at the end of their own statement, and `rollback` does not take them back.
+
+`StoreModule.closeAll()` remains the way to close a store. On a provider without an atomic commit
+it alone writes the clean-shutdown record, without which the next open recomputes every
+materialized view ([mv-backing-host.md](mv-backing-host.md#cross-module-atomicity)).
 
 **What the MV entry contains.** The `create table … maintained as` statement, with the table's
 declared constraints, module arguments and tags. Whether anything follows it depends on whether
@@ -73,15 +97,10 @@ where it falls in statement order — including as the very first statement of a
 database that was never rehydrated. `rehydrateCatalog` still subscribes as well
 (idempotent), since it is reachable with a `Database` the module was never registered on.
 
-**Persistence is advisory — except for one pre-flight veto.** These writes are
-fire-and-forget in both layers: `SchemaChangeNotifier.notifyChange` wraps every
-listener in `try`/`catch` and only logs, and the store chains the actual save onto
-`persistQueue` behind its own `.catch`. That is deliberate — an unrelated listener's
-failure must not abort user DDL — but it means **no** write-time failure can reach the
-statement that caused it: a definition the store cannot encode would create
-"successfully", answer queries for the session, and be silently absent after reopen.
-
-The single exception closes that hole: the optional module hook
+**A definition that can never be saved is refused before it takes effect.** A failed write is
+reported too late to prevent the change: a definition the store cannot encode would be created,
+answer queries for the session, and be absent after reopen, although its statement reported an
+error. So there is a pre-flight veto: the optional module hook
 `VirtualTableModule.assertCatalogObjectPersistable(db, kind, object)`, driven by
 `assertCatalogObjectPersistable` in `src/schema/catalog-persistability.ts` over every
 registered module. It is **synchronous, pure (no IO), and consulted before the object
@@ -103,8 +122,8 @@ it also rewrites every dependent **table** (an FK's `referencedTable` / referenc
 list, a CHECK expression, a partial-index predicate, a column's `DEFAULT` / generated
 expression) and fires `table_modified`; and
 renaming a materialized view additionally moves its own catalog entry
-(`materialized_view_removed` old → `materialized_view_added` new). Those re-persists are
-fire-and-forget like the rest, so both arms run `assertRenameDependentsPersistable`
+(`materialized_view_removed` old → `materialized_view_added` new). Those re-persists
+follow the change like the rest, so both arms run `assertRenameDependentsPersistable`
 (same file) BEFORE their first side effect — `module.renameTable` for the table arm,
 `module.alterTable` for the column arm:
 
@@ -147,7 +166,7 @@ Not owned ⇒ no entry ⇒ no check, which is what keeps a memory-backed depende
 refused in a database that also has store tables. Ownership is a slightly coarser test than
 the write path's: a store-owned table whose catalog entry has not been written yet is refused
 here where the write path would have skipped it — the safe side, since that table's own later
-save would throw the same complaint with nowhere left to report it.
+save would raise the same complaint when the rename can no longer be refused.
 
 Ordering note: for a **store-backed** table with a dependent view or dependent store table
 the pre-flight fires ahead of the store's physical store-name guard, so the reported message
@@ -165,8 +184,7 @@ that this file's table-rename scan vets a dependent's prospective record: the pr
 against the pre-`module.create` schema, before `module.create` is called, so a definition a
 store module could not durably persist (a lone surrogate in a quoted column name, a `DEFAULT`
 string literal, a `CHECK` constant) is refused at `CREATE TABLE` and never registered — rather
-than surfacing on the first INSERT/SELECT that happens to touch the table, or — worse, for a
-table nobody ever touches again — never surfacing at all.
+than existing for the session after a statement that reported an error.
 
 **Rehydrate phasing.** `rehydrateCatalog` first takes the names of the materialized views the
 last session left out of date, unless an earlier schema event already had the store take them

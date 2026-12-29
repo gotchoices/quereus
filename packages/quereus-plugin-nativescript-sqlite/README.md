@@ -172,7 +172,7 @@ const orderStore = await provider.getStore('main', 'orders');
 const catalogStore = await provider.getCatalogStore();
 
 await provider.closeStore('main', 'users');
-await provider.closeAll();  // Also closes the SQLite database
+await provider.closeAll();  // Also closes the SQLite database; with a store module, call its closeAll() instead
 ```
 
 ## Configuration

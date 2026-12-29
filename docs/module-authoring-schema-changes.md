@@ -2,7 +2,7 @@
 
 > **Stability: Stable** — see [Stability Tiers](stability.md#tiers).
 
-The `alterTable` contract: every arm of the `SchemaChangeInfo` union, what the engine guarantees before it calls, what a module owes each arm, the `ddl` emit-iff-set rule, and the engine-side rebuild fallback when a module raises `UNSUPPORTED`. Also the separate optional [`alterTags`](#altertags-metadata-tag-edits) hook for metadata-tag edits. A satellite of [Virtual Table Module Authoring Guide](module-authoring.md).
+The `alterTable` contract: every arm of the `SchemaChangeInfo` union, what the engine guarantees before it calls, what a module owes each arm, the `ddl` emit-iff-set rule, and the engine-side rebuild fallback when a module raises `UNSUPPORTED`. Also two separate optional hooks: [`alterTags`](#altertags-metadata-tag-edits) for metadata-tag edits, and [`whenSchemaPersisted`](#whenschemapersisted-saving-a-schema-change-before-the-statement-returns) for a module that saves its catalog when the engine announces a change. A satellite of [Virtual Table Module Authoring Guide](module-authoring.md).
 
 When `ALTER TABLE` performs a data-affecting change, the engine calls
 
@@ -166,3 +166,21 @@ The hook falls under your `ddlTransactionality` declaration: on a non-transactio
 **Announcing.** Tag statements on a module without the hook report nothing, but a call to the hook announces, because tags a module opted into may change storage behavior that a replicating peer must replay. A module with its own emitter emits iff `change.ddl` is set, using the exported `tagChangeEventShape(change)`: `alter`/`column` with `columnName` for a column target, `alter`/`table` otherwise. The engine announces the same shape for a module with no emitter.
 
 `IsolationModule` assigns `alterTags` only when its underlying has it. The forward touches no overlay, since a tag edit moves no row. The programmatic `SchemaManager.set*Tags` / `merge*Tags` / `drop*Tags` are synchronous and bypass the hook.
+
+## `whenSchemaPersisted`: saving a schema change before the statement returns
+
+```typescript
+VirtualTableModule.whenSchemaPersisted?(): Promise<void>
+```
+
+Many schema changes, views and tags among them, reach a module only as `SchemaChangeNotifier` events. A listener is synchronous, so a module that saves its catalog from one can only start the write. Implement this hook to have the statement wait for it. Return a promise that resolves once every change announced so far is durable, and rejects if saving one failed.
+
+**When the engine calls.** On every registered module, at the end of each statement that announced a schema change: after its implicit transaction has finished, and before the execution mutex is released. `exec` with several statements, and `apply schema`, call once at the end. `Database.close()` always calls. A statement that announced no change never does.
+
+**What you owe.**
+
+- **Never run a statement on the database from the work the promise waits for.** The caller holds the execution mutex, so that deadlocks.
+- **Report a failure once, and say that the change is in effect.** The engine rejects the statement with your error but undoes nothing, because the transaction has committed. The next call is about later changes.
+- **A wrapper module must forward the hook**, or the statement returns before the wrapped module has saved.
+
+A definition you could never save should be refused before it takes effect, with `assertCatalogObjectPersistable`. See [view-persistence.md](view-persistence.md) for how the store uses both.

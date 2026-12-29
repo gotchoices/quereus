@@ -1,25 +1,40 @@
 import type { Database } from '../core/database.js';
 import type * as AST from '../parser/ast.js';
+import { createLogger } from '../common/logger.js';
 import { spineCloneAst } from '../util/ast-spine-clone.js';
 import type { CatalogObjectKind } from '../vtab/module.js';
 import { isMaintainedTable } from './derivation.js';
 import type { TableSchema } from './table.js';
 import type { ViewSchema } from './view.js';
 
+const errorLog = createLogger('schema:catalog-persistability').extend('error');
+
+/**
+ * Resolves once every registered module has saved the schema changes announced so far
+ * ({@link VirtualTableModule.whenSchemaPersisted}). Waits for all of them, then rejects with
+ * the first failure and logs the others.
+ */
+export async function whenSchemaPersisted(db: Database): Promise<void> {
+	// One module may be registered under several names.
+	const modules = new Set(Array.from(db.schemaManager.allModules(), ({ module }) => module));
+	const outcomes = await Promise.allSettled(Array.from(modules, async module => module.whenSchemaPersisted?.()));
+	const failures = outcomes.filter(outcome => outcome.status === 'rejected').map(outcome => outcome.reason as unknown);
+	for (const failure of failures.slice(1)) errorLog('Another module could not save a schema change: %O', failure);
+	if (failures.length > 0) throw failures[0];
+}
+
 /**
  * Pre-flight gate run before a view / materialized view is registered in the
  * catalog: asks every registered virtual-table module whether it could durably
  * persist `object`, and lets the first refusal propagate out of the statement.
  *
- * This exists because view/MV catalog persistence is otherwise **advisory**. It
- * runs through `SchemaChangeNotifier`, which wraps each listener in try/catch and
- * only logs, and a store module then chains the write onto an async queue with its
- * own `.catch`. So a definition the store cannot encode (today: an unpaired
- * surrogate in the name, in a column name, or in a string literal in the body)
- * would create successfully, be queryable for the session, and then be silently
- * absent after reopen. Neither swallow layer can be tightened without making an
- * unrelated listener failure abort user DDL — hence a synchronous veto at
- * statement-execution time, on a path whose throw propagates.
+ * This exists because view/MV catalog persistence happens after the fact. It runs
+ * through `SchemaChangeNotifier`, and a store module then chains the write onto an
+ * async queue. {@link whenSchemaPersisted} reports a failed write to the statement, but
+ * by then the change is committed and stays in effect for the session. A definition the
+ * store cannot encode (today: an unpaired surrogate in the name, in a column name, or in
+ * a string literal in the body) would fail that way every time, so it is refused here,
+ * while the statement can still be a clean no-op.
  *
  * Call it BEFORE the registering mutation (or inside a caller's existing rollback
  * arm) so a rejection leaves the statement a clean no-op. Modules that would not
@@ -68,10 +83,10 @@ export type TableRewrite = (table: TableSchema) => TableSchema;
  * dependent unwritable fails the statement instead of succeeding and losing (or silently
  * diverging from) it.
  *
- * The rename propagation is unfailable by construction — it rides
- * `SchemaChangeNotifier` (try/catch per listener, log only) and then a store module's
- * async persist queue (`.catch`-log) — so, exactly as for CREATE VIEW, a synchronous
- * veto ahead of the first side effect is the only place a refusal can reach the user.
+ * The rename propagation cannot be refused midway — it rides `SchemaChangeNotifier` and
+ * then a store module's async persist queue, whose failures are reported only once the
+ * rename is in effect — so, exactly as for CREATE VIEW, a synchronous veto ahead of the
+ * first side effect is the only place that can still leave the statement a no-op.
  *
  * Both rewrites mutate ASTs in place, so both arms probe a {@link spineCloneAst} copy: a
  * veto thrown after mutating the LIVE AST would leave a body (or a CHECK expression)

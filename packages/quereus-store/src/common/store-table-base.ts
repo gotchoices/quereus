@@ -555,12 +555,11 @@ export abstract class StoreTableBase extends VirtualTable {
 			// an already-persisted table it reads and skips rather than re-putting identical
 			// bytes.
 			//
-			// It is retained (rather than dropped as redundant) because it is the only place a
-			// table whose persisted DDL text is UNENCODABLE — a lone surrogate in a quoted
-			// column name, a DEFAULT string literal, a CHECK constant — can raise on the
-			// statement: the `table_added` write rides the persist queue, which logs and
-			// swallows. The entry is absent there (that write threw), so the compare-write
-			// attempts it and the encoding guard throws into the DML that opened the storage.
+			// It is retained (rather than dropped as redundant) for a table whose `table_added`
+			// write failed: the `create table` reported that, but the table exists, and rows
+			// written to it would be lost at reopen without an entry. The entry is absent, so the
+			// compare-write attempts it again, and if that fails too, the statement that opened
+			// the storage fails before it writes a row.
 			if (!this.ddlSaved && this.tableSchema) {
 				await this.storeModule.persistTableCatalogEntryIfChanged(this.tableSchema);
 				this.ddlSaved = true;

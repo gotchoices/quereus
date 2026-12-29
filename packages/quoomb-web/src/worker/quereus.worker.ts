@@ -1057,6 +1057,18 @@ class QuereusWorker implements QuereusWorkerAPI {
       }
       this.db = null;
     }
+
+    // After the database, so that the store can record a clean shutdown for the next open.
+    if (this.storeModule) {
+      try {
+        await this.storeModule.closeAll();
+      } catch (error) {
+        console.warn('Error closing storage:', error);
+      }
+      this.storeModule = null;
+      this.indexedDBProvider = null;
+      this.storeModuleInitPromise = null;
+    }
   }
 
   private defaultExpressionToSql(expr: Expression | null): string | undefined {

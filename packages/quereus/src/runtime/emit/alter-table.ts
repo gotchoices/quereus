@@ -286,10 +286,10 @@ async function runRenameTable(
 	const targetFor = tableRenameTargetsFor(objectResolvers, tableSchema.schemaName, oldName, newName);
 
 	// Pre-flight, BEFORE the first side effect (`module.renameTable`): every catalog
-	// entry this rename would rewrite must still be persistable. Both the rename
-	// propagation and the store's catalog write are unfailable (notifier try/catch,
-	// then an async persist queue), so without this the statement reports success and
-	// the dependent silently diverges from — or vanishes from — the durable catalog.
+	// entry this rename would rewrite must still be persistable. The store writes the
+	// rewritten entries on an async queue after the propagation, so without this the
+	// statement reports the failure only with the rename in effect, and the dependent
+	// diverges from — or vanishes from — the durable catalog.
 	if (isMaintainedTable(tableSchema)) {
 		// The renamed table is itself a materialized view: its own catalog entry moves
 		// (`materialized_view_removed` old → `materialized_view_added` new), so vet the

@@ -586,6 +586,10 @@ Closes the database connection and finalizes all open statements.
 - **Work queued behind it** (`exec`, `db.get`, a prepared statement, `beginTransaction`) is refused with `Database is closed`.
 - **`apply schema`**: its next step is refused, which normally makes the apply reject and report the schema as not restored (see [Yielding during an apply](schema-declarative.md#yielding-during-an-apply) for the exceptions).
 
+`close()` also waits until the registered modules have saved every schema change, and rejects if one could not be saved. The database is closed all the same.
+
+It does not close a module's storage. For a persistent store, call the store module's `closeAll()` after it.
+
 Code that runs inside a statement — a module hook, a user-defined function — must start the close without awaiting it: `void db.close()`. The statement then fails at its next check and the teardown follows once it has unwound. `await db.close()` from there waits for the statement that is waiting for it, and never resolves. A [watch handler](change-scope.md#handler-ordering) may await it: a statement releases the execution mutex before it waits for its handlers.
 
 ## Statement API Reference

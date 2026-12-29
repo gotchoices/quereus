@@ -342,9 +342,9 @@ export abstract class StoreModuleRename extends StoreModuleAlter {
 	 *
 	 * The old-entry delete rides `persistQueue` behind the dependents' already-enqueued
 	 * writes (FIFO), so it can only run after them, and the drain below awaits the whole
-	 * chain. Errors are swallowed+logged (the `StoreModuleBase.enqueuePersist` contract): a failed
-	 * delete leaves the old entry present — a visible, droppable orphan, strictly safer
-	 * than a dependent stranded against a vanished table.
+	 * chain. A failure does not stop the rename; the statement reports it at its end (the
+	 * `StoreModuleBase.enqueuePersist` contract). A failed delete leaves the old entry present — a
+	 * visible, droppable orphan, strictly safer than a dependent stranded against a vanished table.
 	 *
 	 * NOTE: full cross-table atomicity — bundling this old-entry delete together with every
 	 * dependent rewrite into one `provider.beginAtomicBatch` commit — would eliminate even

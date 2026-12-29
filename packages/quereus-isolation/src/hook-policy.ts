@@ -95,6 +95,7 @@ export const WRAPPER_HOOK_POLICY: Readonly<Record<OptionalModuleMember, WrapperH
 	notifyLensDeployment: 'mirrors',
 	onRegister: 'mirrors',
 	assertCatalogObjectPersistable: 'mirrors',
+	whenSchemaPersisted: 'mirrors',
 
 	/**
 	 * Read by presence to allow an `alter primary key` rebuild (`assertModuleCanRebuild`),

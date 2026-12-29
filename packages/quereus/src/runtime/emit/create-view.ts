@@ -53,9 +53,10 @@ export function emitCreateView(plan: CreateViewNode, _ctx: EmissionContext): Ins
 			}
 
 			// Refuse up front if a registered module could not durably persist this
-			// definition — the persistence itself is fire-and-forget (see
-			// assertCatalogObjectPersistable), so this is the only place the failure can
-			// reach the statement. Nothing has been mutated yet, so a throw is a clean no-op.
+			// definition — the persistence itself follows the `view_added` event below, and
+			// its failure is reported only with the view in effect (see
+			// assertCatalogObjectPersistable). Nothing has been mutated yet, so a throw here
+			// is a clean no-op.
 			assertCatalogObjectPersistable(rctx.db, 'view', viewSchema);
 
 			schema.addView(viewSchema);

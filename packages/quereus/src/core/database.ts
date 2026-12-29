@@ -83,6 +83,7 @@ import type { ChangeScope, Subscription, WatchHandler } from '../planner/analysi
 import { findPlanWrite } from '../planner/analysis/plan-writes.js';
 import { tryGetEventEmitter } from '../vtab/events.js';
 import { Table } from './table-handle.js';
+import { whenSchemaPersisted } from '../schema/catalog-persistability.js';
 
 const log = createLogger('core:database');
 const errorLog = log.extend('error');
@@ -199,6 +200,9 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * detect it must defer rather than deadlock on the held mutex.
 	 */
 	private execMutexDepth = 0;
+	/** Set by every schema-change event; the statement that finds it set waits until the modules
+	 *  have saved the change (see {@link whenSchemaChangesSaved}). */
+	private schemaChangedSinceSave = false;
 	/**
 	 * Promises of the asynchronous watch handlers fired during the current mutex hold;
 	 * null when no hold is active. One list per hold, because a list shared across holds
@@ -285,6 +289,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 
 		// Register built-in functions
 		this.registerBuiltinFunctions();
+
+		this.schemaManager.getChangeNotifier().addListener(() => { this.schemaChangedSinceSave = true; });
 
 		this.schemaManager.registerModule('memory', new MemoryTableModule());
 
@@ -953,16 +959,50 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	}
 
 	/**
-	 * Executes a function with the execution mutex held.
-	 * The mutex serializes all database access to prevent concurrent interference.
+	 * Runs a statement with the execution mutex held, which serializes all database access.
+	 * Returns once the schema changes it made are saved.
 	 * @internal
 	 */
 	private async _withMutex<T>(executor: () => Promise<T>): Promise<T> {
+		return await this.holdingMutex(async () => {
+			let failed = true;
+			try {
+				const result = await executor();
+				failed = false;
+				return result;
+			} finally {
+				if (this.schemaChangedSinceSave) await this.finishSavingSchemaChanges(failed);
+			}
+		});
+	}
+
+	private async holdingMutex<T>(work: () => Promise<T>): Promise<T> {
 		const releaseMutex = await this._acquireExecMutex();
 		try {
-			return await executor();
+			return await work();
 		} finally {
 			await releaseMutex();
+		}
+	}
+
+	/** Resolves once every module has saved the schema changes announced so far; rejects if one could not. */
+	private async whenSchemaChangesSaved(): Promise<void> {
+		// Cleared first: a change announced during the wait is not covered by it.
+		this.schemaChangedSinceSave = false;
+		await whenSchemaPersisted(this);
+	}
+
+	/**
+	 * The end of a statement that changed the schema, after its implicit transaction and before
+	 * the mutex is released. A failure to save fails the statement, unless it has already
+	 * `failed` with an error of its own.
+	 */
+	private async finishSavingSchemaChanges(failed: boolean): Promise<void> {
+		try {
+			await this.whenSchemaChangesSaved();
+		} catch (e) {
+			if (!failed) throw e;
+			errorLog('A schema change was not saved, after a statement that failed: %O', e);
 		}
 	}
 
@@ -982,18 +1022,26 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		this.checkOpen();
 		throwIfAborted(signal);
 		const releaseMutex = await this._acquireExecMutex();
+		let failed = false;
 		try {
 			// Registered and checked in one synchronous step: a close() that ran after the
 			// acquire's own check missed this iteration, so it must stop here instead.
 			this.serializedIterations.add(iteration);
 			this.checkOpen();
 			yield* this._iterateFinalizing(body);
+		} catch (e) {
+			failed = true;
+			throw e;
 		} finally {
 			this.serializedIterations.delete(iteration);
 			// NOTE: this release follows awaits in `finally` blocks, so it relies on
 			// spec-conformant return() handling; hosts that drop it are refused by
 			// ensureAsyncGeneratorCleanupSupported() before any statement runs.
-			await releaseMutex();
+			try {
+				if (this.schemaChangedSinceSave) await this.finishSavingSchemaChanges(failed);
+			} finally {
+				await releaseMutex();
+			}
 		}
 	}
 
@@ -1095,9 +1143,12 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/**
 	 * @internal {@link inImplicitTransaction} for engine work that no statement started. Takes
 	 * the execution mutex, so calling it from inside a statement deadlocks.
+	 *
+	 * It rejects only if `work` did not commit, and callers undo their own part then. So it does
+	 * not wait for schema changes to be saved; the next statement or {@link close} does.
 	 */
 	async _runInImplicitTransaction<T>(work: () => Promise<T>): Promise<T> {
-		return await this._withMutex(() => this.inImplicitTransaction(work));
+		return await this.holdingMutex(() => this.inImplicitTransaction(work));
 	}
 
 	/**
@@ -1733,7 +1784,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * Code that runs inside a statement (a module hook, a user-defined function) must call
 	 * `void db.close()`: awaiting it there would wait for itself. A watch handler may await
 	 * it, since a statement releases the mutex before it waits for its handlers.
-	 * @returns A promise resolving on completion.
+	 * @returns A promise resolving on completion. It rejects if a schema change could not be
+	 *   saved; the database is closed all the same.
 	 */
 	close(): Promise<void> {
 		this.closing ??= this.closeAfterRunningWork();
@@ -1766,6 +1818,15 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	}
 
 	private async tearDown(): Promise<void> {
+		try {
+			// Whatever the flag says: a commit or a rehydrate can queue a write without an event.
+			await this.whenSchemaChangesSaved();
+		} finally {
+			await this.releaseResources();
+		}
+	}
+
+	private async releaseResources(): Promise<void> {
 		// Disconnect all active connections first
 		await this.disconnectAllConnections();
 

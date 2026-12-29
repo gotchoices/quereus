@@ -211,7 +211,7 @@ const userStore = await provider.getStore('main', 'users');
 const catalogStore = await provider.getCatalogStore();
 
 await provider.closeStore('main', 'users');
-await provider.closeAll();
+await provider.closeAll(); // with a store module, call its closeAll() instead
 ```
 
 ## Configuration

@@ -64,12 +64,15 @@ already current.
 
 `StoreTableBase.initializeStore` still compare-writes the entry the first time a table's
 storage is opened, now purely as a **backstop**: for an already-persisted table it reads
-and skips. It is retained because the `table_added` write rides the async persist queue,
-which logs and swallows — so the backstop is the only site where a table whose DDL text
-cannot be encoded at all (a lone surrogate in a quoted column name, a `DEFAULT` string
-literal, a `CHECK` constant) raises on a statement rather than vanishing quietly. Before
-this arrangement the write was *only* lazy, so a table nobody ever read or wrote was never
-persisted at all and disappeared on reopen.
+and skips. It is retained for a table whose `table_added` write failed. The `create table`
+reported that failure, but the table exists for the session, and rows written to it would be
+lost at reopen without an entry. The backstop tries the write again, and if it fails too, the
+statement that opened the storage fails before it writes a row.
+
+**When the statement returns, the entry is saved.** The writes a schema-change event starts are
+queued, and the engine waits for the queue at the end of the statement
+([view-persistence.md](view-persistence.md#view-and-materialized-view-persistence)). A write that
+fails is reported by the statement, which says that the change is in effect but was not saved.
 
 **Why bundle rather than a per-index key:** every existing re-persist path carries
 the indexes for free —

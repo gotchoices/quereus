@@ -903,10 +903,9 @@ a lone surrogate in a quoted column name or a `default`/`check` string literal i
 when the table's own name is clean.
 
 For a **view, materialized view, or plain table** that guard alone is not enough, because the
-catalog write is fire-and-forget (see [view-persistence.md](view-persistence.md)): the
-throw lands inside the persist queue, where it can only be logged, so the definition would
-create "successfully" and be gone after reopen — and for a table nobody ever reads or writes
-again, nothing would ever surface the loss at all. `StoreModule.assertCatalogObjectPersistable`
+catalog write follows the change (see [view-persistence.md](view-persistence.md)): the
+throw lands inside the persist queue, and the statement reports it with the definition already
+in effect, to be gone after reopen. `StoreModule.assertCatalogObjectPersistable`
 closes that on the CREATE TABLE / CREATE VIEW / CREATE MATERIALIZED VIEW / `ALTER … SET TAGS`
 paths — it runs the same key + DDL derivation the write path runs, synchronously, before the
 object is registered, so a refusal is a clean no-op. `CREATE TABLE` calls it with the
@@ -923,7 +922,7 @@ is offered here — and a renamed materialized view's own new catalog key and DD
 vetted too. Dependent **tables** ride the same scan under the `'table'` kind: a rename is also
 propagated into other tables' FK targets, referenced-column lists, CHECK expressions,
 partial-index predicates and column `DEFAULT` / generated expressions, and those re-persists
-are fire-and-forget too, so every table whose
+follow the change too, so every table whose
 record the rewrite would change is offered here as well. Because that scan reaches tables this
 module may not own, the hook self-filters on ownership (`ownsTableCatalogEntry`, mirroring
 `StoreModule.resolveOwnedTable`) instead of the write path's catalog-entry-absent test, which

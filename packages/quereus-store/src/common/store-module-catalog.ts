@@ -291,9 +291,9 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * {@link maintainedViewCatalogEntry} / {@link tableCatalogEntry} build the key
 	 * (rejecting an unencodable identifier) and {@link assertPersistableDdlText} checks the
 	 * generated DDL text — so the veto and the write cannot disagree about what is
-	 * persistable. It is the only synchronous path a rejection can travel: the actual save
-	 * is chained onto `persistQueue` behind a `SchemaChangeNotifier` listener, and both
-	 * layers swallow.
+	 * persistable. It is the only path on which a rejection leaves the statement a no-op: the
+	 * actual save is chained onto `persistQueue` behind a `SchemaChangeNotifier` listener, and
+	 * its failure is reported once the change is in effect (`StoreModuleBase.whenSchemaPersisted`).
 	 *
 	 * The `'table'` kind arrives from `SchemaManager.createTable` (the table about to be
 	 * created, before `module.create`) and from the RENAME pre-flight scan, which offers
@@ -364,7 +364,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * absent → skip. It stays STRICTER than the `table_modified` write path
 	 * ({@link persistCatalogIfChanged}), which skips an absent entry; refusing there is the
 	 * safe side, since that table's own catalog write would throw on the diverged text
-	 * anyway, on the swallowing persist queue with nothing left to tell the user.
+	 * anyway, on the persist queue, which can report it but no longer refuse the change.
 	 */
 	protected ownsTableCatalogEntry(table: TableSchema): boolean {
 		const tableKey = `${table.schemaName}.${table.name}`.toLowerCase();

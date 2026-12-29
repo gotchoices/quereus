@@ -97,7 +97,12 @@ await db.exec(`
 	create table users (id integer primary key, name text)
 	using store
 `);
+
+await db.close();
+await storeModule.closeAll(); // closes the provider too
 ```
+
+Close with `storeModule.closeAll()` rather than `provider.closeAll()`. Every schema change is saved by the time its statement returns, so neither ending loses one. The module's `closeAll()` also saves row counts still waiting to be written and leaves a clean-shutdown record. On a storage provider without an atomic commit, the next open recomputes every materialized view unless it finds that record; this provider commits atomically and does not need it for that.
 
 ## API
 
@@ -146,7 +151,7 @@ const userStore = await provider.getStore('main', 'users');  // sublevel main.us
 const catalogStore = await provider.getCatalogStore();       // sublevel __catalog__
 
 await provider.closeStore('main', 'users'); // drops the sublevel handle
-await provider.closeAll();                   // closes the shared root
+await provider.closeAll();                   // closes the shared root; with a store module, call its closeAll() instead
 ```
 
 ## Configuration

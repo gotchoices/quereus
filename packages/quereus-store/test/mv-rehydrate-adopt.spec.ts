@@ -1806,20 +1806,28 @@ describe('materialized-view adopt-without-refill at rehydrate', () => {
 			});
 		}
 
-		it('a list write that fails is made again at the next schema event', async () => {
+		it('a list write that fails fails its statement, and is made again at the next schema event', async () => {
 			await seedSession();
-			const { db, mod } = await reopen();
-			await mod.whenCatalogPersisted();
+			const { db } = await reopen();
 			const catalog = await provider.getCatalogStore();
-			const put = catalog.put;
-			catalog.put = async () => { throw new Error('disk full'); };
-			db.markMaterializedViewBehind('main', 'mv');
-			await mod.whenCatalogPersisted();
+			const put = catalog.put.bind(catalog);
+			const listKey = buildMetaCatalogKey(STALE_MVS_META_NAME).join();
+			catalog.put = async (key, value, options) => {
+				if (key.join() === listKey) throw new Error('disk full');
+				await put(key, value, options);
+			};
+			let raised: unknown;
+			try {
+				await LAGGING.stale(db);
+			} catch (e) {
+				raised = e;
+			}
+			// An app that exits here would serve the view's old rows from now on.
+			expect(String(raised)).to.match(/in effect for this session but was not saved: disk full/);
 			catalog.put = put;
 			expect(await durableStaleValue()).to.equal('[]');
 
 			await db.exec('create table memt (a integer primary key)');
-			await mod.whenCatalogPersisted();
 			expect(await durableStaleValue()).to.equal('["main.mv"]');
 		});
 

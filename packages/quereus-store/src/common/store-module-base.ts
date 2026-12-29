@@ -187,11 +187,14 @@ export abstract class StoreModuleBase {
 
 	/**
 	 * Serialized chain of pending catalog writes triggered by engine schema-change
-	 * events (catalog-only tag swaps). `notifyChange` invokes listeners synchronously
-	 * and does not await them, so the actual read-compare-write runs here, in order,
-	 * and is drained by `closeAll` (and `whenCatalogPersisted`) before the provider closes.
+	 * events. `notifyChange` invokes listeners synchronously and does not await them, so
+	 * the actual read-compare-write runs here, in order. The engine waits for it at the end
+	 * of the statement ({@link whenSchemaPersisted}), and `closeAll` before the provider closes.
 	 */
 	protected persistQueue: Promise<unknown> = Promise.resolve();
+
+	/** The first failed {@link enqueuePersist} task that {@link whenSchemaPersisted} has not reported yet. */
+	private persistFailure?: QuereusError;
 
 	/**
 	 * The JSON-serialized stale-MV set last enqueued onto {@link persistQueue} (the
@@ -382,10 +385,11 @@ export abstract class StoreModuleBase {
 
 	/**
 	 * Append a catalog-persistence task to the serialized `persistQueue`, so successive
-	 * mutations (e.g. SET TAGS (a=1) then SET TAGS ()) apply in order and are drained by
-	 * `closeAll`/`whenCatalogPersisted` before the provider closes. Errors are
-	 * swallowed+logged to mirror `notifyChange`'s own try/catch contract — a listener
-	 * rejection must never escape.
+	 * mutations (e.g. SET TAGS (a=1) then SET TAGS ()) apply in order. A failure is logged and
+	 * the queue goes on; {@link whenSchemaPersisted} then reports it to the statement.
+	 *
+	 * `work` must never run a statement on the database, or anything else that takes its
+	 * execution mutex: the statement that queued it holds the mutex until the queue is empty.
 	 */
 	protected enqueuePersist(work: () => Promise<void>): void {
 		this.persistQueue = this.persistQueue
@@ -393,13 +397,19 @@ export abstract class StoreModuleBase {
 			.catch((err: unknown) => {
 				const message = err instanceof Error ? err.message : String(err);
 				console.warn(`[StoreModule] Failed to persist catalog DDL after schema change: ${message}`);
+				this.persistFailure ??= new QuereusError(
+					`A schema change is in effect for this session but was not saved: ${message}`,
+					StatusCode.IOERR,
+					err instanceof Error ? err : undefined,
+				);
 			});
 	}
 
 	/**
 	 * Run `work` in its turn on the `persistQueue` and hand its outcome to the caller. A
 	 * failure rejects here and nowhere else: the queue goes on. For catalog work a caller
-	 * depends on; {@link enqueuePersist} is for work nobody waits for.
+	 * depends on; {@link enqueuePersist} is for work an event starts. The rule there about
+	 * statements holds here too.
 	 */
 	protected runOnPersistQueue<T>(work: () => Promise<T>): Promise<T> {
 		const run = this.persistQueue.then(work);
@@ -408,14 +418,28 @@ export abstract class StoreModuleBase {
 	}
 
 	/**
-	 * Resolve once all catalog writes queued by async schema-change listeners
-	 * (catalog-only tag swaps) have settled. A durability barrier: `closeAll` awaits
-	 * it internally; callers/tests that need the persisted catalog current without a
-	 * full close can await it directly. Never rejects — queued errors are logged in
-	 * the chain.
+	 * Resolve once all catalog writes queued by schema-change listeners have settled, failed
+	 * ones included. Never rejects, and leaves a failure for {@link whenSchemaPersisted} to
+	 * report. For work inside the module that has to follow the queued writes, and for a caller
+	 * that changed the schema without a statement.
 	 */
 	async whenCatalogPersisted(): Promise<void> {
 		await this.persistQueue;
+	}
+
+	/**
+	 * `VirtualTableModule.whenSchemaPersisted`: resolves once the queued catalog writes are done,
+	 * and rejects with the first that failed since the last call.
+	 *
+	 * NOTE: accepted tradeoff — with two databases on one module, this waits for the writes of both
+	 * and can report to one a failure the other caused. The failure is real and has to reach
+	 * someone; revisit if sharing a module between databases becomes a supported setup.
+	 */
+	async whenSchemaPersisted(): Promise<void> {
+		await this.persistQueue;
+		const failure = this.persistFailure;
+		this.persistFailure = undefined;
+		if (failure) throw failure;
 	}
 
 	/**

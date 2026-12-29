@@ -404,6 +404,11 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 			this.assertCatalogObjectPersistable = (db, kind, object) =>
 				underlyingAssertPersistable.call(this.underlying, db, kind, object);
 		}
+
+		const underlyingWhenPersisted = this.underlying.whenSchemaPersisted;
+		if (underlyingWhenPersisted) {
+			this.whenSchemaPersisted = () => underlyingWhenPersisted.call(this.underlying);
+		}
 	}
 
 	/**
@@ -971,6 +976,14 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * mirroring only lets it skip more often.
 	 */
 	assertCatalogObjectPersistable?: (db: Database, kind: CatalogObjectKind, object: ViewSchema | TableSchema) => void;
+
+	/**
+	 * Forwards the wait for saved schema changes to the underlying module, which is the one that
+	 * writes the catalog. The engine asks only registered modules, so without this forward a
+	 * statement on an isolated store would return before its change is saved. The overlay holds
+	 * rows, never schema, so it adds nothing to wait for.
+	 */
+	whenSchemaPersisted?: () => Promise<void>;
 
 	/**
 	 * Delegates access plan selection to the underlying module.

@@ -4,6 +4,7 @@ import { Database, asyncIterableToArray } from '@quereus/quereus';
 import {
 	StoreModule,
 	InMemoryKVStore,
+	createIsolatedStoreModule,
 	buildViewCatalogKey,
 	buildMaterializedViewCatalogKey,
 	type KVStore,
@@ -504,6 +505,22 @@ describe('StoreModule view / materialized-view persistence', () => {
 		expect(putCount, 'exactly one view put + one MV put').to.equal(2);
 		expect(await catalog.get(buildViewCatalogKey('main', 'v')), 'view entry present').to.not.be.undefined;
 		expect(await catalog.get(buildMaterializedViewCatalogKey('main', 'mv')), 'MV entry present').to.not.be.undefined;
+	});
+
+	it('create view returns once the view is saved, so a session that is never closed keeps it', async () => {
+		const catalog = await provider.getCatalogStore();
+		const put = catalog.put.bind(catalog);
+		catalog.put = async (key, value, options) => {
+			await new Promise(resolve => setTimeout(resolve, 20));
+			await put(key, value, options);
+		};
+		const db = new Database();
+		db.registerModule('store', createIsolatedStoreModule({ provider }));
+		await db.exec('create view v as select 1 as one');
+
+		const { db: db2, result } = await reopen();
+		expect(result.views).to.deep.equal(['main.v']);
+		expect(await rows(db2, 'select one from v')).to.deep.equal([{ one: 1 }]);
 	});
 
 	it('a second consecutive reopen yields identical catalog bytes (idempotent re-materialize)', async () => {

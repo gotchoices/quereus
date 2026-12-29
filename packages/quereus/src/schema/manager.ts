@@ -1512,8 +1512,8 @@ export class SchemaManager {
 		}
 		const updated: ViewSchema = { ...view, tags: compute(view.tags) };
 		// A tag key/value is persisted verbatim into the view's DDL text, so it can
-		// carry something a module cannot durably encode. Veto before the swap — the
-		// re-persist that follows the event is fire-and-forget and could not report it.
+		// carry something a module cannot durably encode. Veto before the swap — a failure
+		// of the re-persist that follows the event is reported with the new tags in effect.
 		assertCatalogObjectPersistable(this.db, 'view', updated);
 		schema.addView(updated);
 		this.changeNotifier.notifyChange({
@@ -3395,9 +3395,8 @@ export class SchemaManager {
 		// definition — the same veto CREATE VIEW / CREATE MATERIALIZED VIEW / the RENAME
 		// dependent scan already run (see assertCatalogObjectPersistable). Without it, a
 		// definition the storage backend cannot encode (e.g. an unpaired surrogate in a
-		// column name or a DEFAULT/CHECK string literal) creates successfully and then is
-		// silently dropped by the swallowing SchemaChangeNotifier / persist-queue layers —
-		// worse, if the table is never touched again, nothing ever surfaces the loss.
+		// column name or a DEFAULT/CHECK string literal) is created first and then reported
+		// as not saved: the statement fails, yet the table is there until the next reopen.
 		// Before `module.create`, same as the duplicate-UNIQUE guard above, so a refusal
 		// leaves no storage behind. `baseTableSchema` (pre-`module.create`) rather than the
 		// post-create `completeTableSchema` is safe here: the veto reads only the rendered

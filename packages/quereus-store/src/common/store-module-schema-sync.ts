@@ -632,7 +632,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * adopt fast path).
 	 *
 	 * Synchronous by contract (`notifyChange` does not await listeners); every async write
-	 * rides `persistQueue`, drained by `closeAll`/`whenCatalogPersisted`.
+	 * rides `persistQueue`, which the engine waits for before the statement returns
+	 * (`StoreModuleBase.whenSchemaPersisted`).
 	 *
 	 * After dispatching the event's own catalog persistence, the listener updates the
 	 * record of stale MVs and compare-writes it (see {@link persistStaleMvSetIfChanged}).
@@ -681,12 +682,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *   identical catalog bytes. (Plain table import during rehydration is silent — no
 	 *   `table_added` fires at all.)
 	 *
-	 * A failure on this path is logged and swallowed by `enqueuePersist`, not raised on the
-	 * statement — identical to how `create view` / `create materialized view` already
-	 * persist. That is why `StoreTableBase.initializeStore` keeps its first-storage-access
-	 * catalog write as a compare-write BACKSTOP: it is the only site where a table whose
-	 * DDL text cannot be encoded at all (a lone surrogate in a quoted column name, a
-	 * DEFAULT string literal, a CHECK constant) still raises on a statement.
+	 * A failure on this path is raised at the end of the statement
+	 * (`StoreModuleBase.whenSchemaPersisted`), with the table already created.
+	 * `StoreTableBase.initializeStore` keeps its first-storage-access catalog write as a
+	 * compare-write BACKSTOP, which saves such a table after all once it is used.
 	 */
 	private dispatchSchemaChange(event: EngineSchemaChangeEvent): void {
 		switch (event.type) {

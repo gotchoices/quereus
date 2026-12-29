@@ -880,12 +880,11 @@ export interface VirtualTableModule<
 	 * existing rollback arm), so a rejection leaves the statement a clean no-op.
 	 *
 	 * Why a veto instead of an error on the persist itself: catalog persistence for
-	 * views and materialized views is **advisory / fire-and-forget** — it rides the
-	 * `SchemaChangeNotifier`, whose listeners are wrapped in try/catch, and a store
-	 * module chains the actual write onto an async queue. Neither layer can surface a
-	 * failure to the statement, so an unpersistable definition would otherwise appear
-	 * to succeed and then vanish on reopen. This hook is the ONE synchronous point where
-	 * a module can refuse. See `docs/view-persistence.md`.
+	 * views and materialized views rides the `SchemaChangeNotifier`, and a store module
+	 * chains the actual write onto an async queue. {@link whenSchemaPersisted} reports a
+	 * failed write to the statement, but only once the change is committed and in effect.
+	 * This hook is the one point where a module can refuse a definition it could never
+	 * write, with nothing to undo. See `docs/view-persistence.md`.
 	 *
 	 * Every registered module gets the veto, and one that would not persist `object` must
 	 * no-op: views and materialized views are not owned by any one module the way a table
@@ -923,6 +922,25 @@ export interface VirtualTableModule<
 		kind: CatalogObjectKind,
 		object: ViewSchema | TableSchema,
 	): void;
+
+	/**
+	 * Optional: resolve once every schema change announced so far is durable, and reject if
+	 * saving one failed. For a module that saves its catalog in response to
+	 * `SchemaChangeNotifier` events, which are synchronous and cannot be awaited.
+	 *
+	 * The engine calls it on every registered module at the end of a statement that announced a
+	 * schema change, after the statement's implicit transaction has finished, and from
+	 * `Database.close()`. A rejection fails the statement, or the close, once everything else
+	 * about it is done. The change stays in effect for the session, because its transaction has
+	 * committed, so the error should say so. Report each failure once: the next call is about
+	 * later changes.
+	 *
+	 * The execution mutex is held during the call. The work it waits for must therefore never run
+	 * a statement on the database, or wait for one: that deadlocks.
+	 *
+	 * Omit ⇒ the statement does not wait. See `docs/view-persistence.md`.
+	 */
+	whenSchemaPersisted?(): Promise<void>;
 }
 
 /**

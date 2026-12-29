@@ -18,6 +18,7 @@ export class REPL {
   private rl: readline.Interface;
   private dotCommands: DotCommands;
   private options: REPLOptions;
+  private closing = false;
 
   constructor(options: REPLOptions = {}) {
     this.options = { color: true, autoload: true, ...options };
@@ -41,7 +42,7 @@ export class REPL {
   private setupSignalHandlers(): void {
     this.rl.on('SIGINT', () => {
       console.log('\nReceived SIGINT. Use .exit to quit.');
-      this.rl.prompt();
+      this.prompt();
     });
   }
 
@@ -73,13 +74,13 @@ export class REPL {
       console.log(`Warning: Error loading plugins: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
 
-    this.rl.prompt();
+    this.prompt();
 
     this.rl.on('line', async (line: string) => {
       const trimmed = line.trim();
 
       if (!trimmed) {
-        this.rl.prompt();
+        this.prompt();
         return;
       }
 
@@ -100,7 +101,7 @@ export class REPL {
         } catch (error) {
           this.printEnhancedError(error);
         }
-        this.rl.prompt();
+        this.prompt();
         return;
       }
 
@@ -121,14 +122,27 @@ export class REPL {
         this.printEnhancedError(error);
       }
 
-      this.rl.prompt();
+      this.prompt();
     });
 
-    this.rl.on('close', () => {
-      console.log('\nGoodbye! 👋');
-      this.db.close();
-      process.exit(0);
-    });
+    this.rl.on('close', () => { void this.shutDown(); });
+  }
+
+  private async shutDown(): Promise<void> {
+    this.closing = true;
+    console.log('\nGoodbye! 👋');
+    try {
+      await this.db.close();
+    } catch (error) {
+      this.printEnhancedError(error);
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+
+  /** Asks for the next line, unless the input has ended: a closed readline refuses to prompt. */
+  private prompt(): void {
+    if (!this.closing) this.rl.prompt();
   }
 
   private completer(line: string): [string[], string] {
