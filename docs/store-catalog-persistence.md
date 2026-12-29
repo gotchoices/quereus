@@ -272,6 +272,9 @@ analysis, and UNIQUE enforcement compare under. The schema entry points:
   collation — collation governs key bytes only for text. The rewrite carries into the
   primary-key definition's member collation, which the engine's event comparators and the
   isolation overlay's key windows read (see [Schema § TableSchema](schema.md#tableschema)).
+  `apply schema` asks the same hook (`StoreModule.normalizeCreateSchema`) before it compares
+  a declared table with the live one, so it does not read K as a change (see
+  [schema-declarative.md § Omitted collations](schema-declarative.md#omitted-collations)).
 - **Load path (`connect` / rehydrate).** The load path does **not** reconcile — the
   persisted DDL is the source of truth. The per-column key collation round-trips through
   the column's `COLLATE` clause (`generateTableDDL` elides the default `BINARY`, emits

@@ -319,8 +319,9 @@ export interface VirtualTableModule<
 	 * rewrite has exactly one owner and the engine's probe and the real create can
 	 * never diverge. The engine calls it on a PROBE schema (columns + PK + vtabArgs,
 	 * no module state), outside any create, to compare a persisted table against the
-	 * shape a fresh create would produce — see `normalizeBackingShape` in
-	 * `runtime/emit/materialized-view-helpers.ts` and docs/module-authoring.md.
+	 * shape a fresh create would produce, for a materialized view's backing and for a table
+	 * under `apply schema` — see `normalizeColumnsForCreate` in
+	 * `schema/create-normalization.ts` and docs/module-authoring.md.
 	 */
 	normalizeCreateSchema?(tableSchema: TableSchema): TableSchema;
 

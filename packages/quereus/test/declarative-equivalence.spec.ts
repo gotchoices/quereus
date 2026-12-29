@@ -5001,7 +5001,7 @@ describe('declarative-equivalence: default_collation', () => {
 
 	it('an inherited-collation index is idempotent under nocase — no index churn', async () => {
 		// Guards the differ's index-path threading (declaredIndexCanonicalBody →
-		// declaredColumnCollation): an index column with no explicit COLLATE inherits
+		// resolveDeclaredCollations): an index column with no explicit COLLATE inherits
 		// the table column's NOCASE (default-resolved) collation. The actual catalog
 		// index is built from that same NOCASE table column, so a re-diff must NOT
 		// drop+recreate the index.

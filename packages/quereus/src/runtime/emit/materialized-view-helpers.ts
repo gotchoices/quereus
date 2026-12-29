@@ -22,6 +22,7 @@ import {
 } from '../../schema/constraint-builder.js';
 import type { CoarsenedKeyInfo } from '../../schema/view.js';
 import { computeBodyHash, normalizeBackingModuleName } from '../../schema/view.js';
+import { normalizeColumnsForCreate } from '../../schema/create-normalization.js';
 import { isBehindSources, isMaintainedTable, splitQualifiedSourceName, type BehindMark, type MaintainedTableSchema, type TableDerivation } from '../../schema/derivation.js';
 import { assertCatalogObjectPersistable } from '../../schema/catalog-persistability.js';
 import type { Schema } from '../../schema/schema.js';
@@ -395,7 +396,7 @@ export function buildBackingTableSchema(
 
 /**
  * Applies the backing module's own create-time schema normalization
- * ({@link VirtualTableModule.normalizeCreateSchema}) to a derived {@link BackingShape},
+ * ({@link normalizeColumnsForCreate}) to a derived {@link BackingShape},
  * so a shape derived from the body is expressed in the SAME terms as a table the module
  * actually created.
  *
@@ -446,56 +447,17 @@ function normalizeBackingShape(
 	moduleArgs?: Readonly<Record<string, SqlValue>>,
 	against?: TableSchema,
 ): BackingShape {
-	const resolvedModuleName = normalizeBackingModuleName(moduleName);
-	const module = db.schemaManager.getModule(resolvedModuleName)?.module;
-	if (!module?.normalizeCreateSchema) return shape;
-
-	// Copy the columns into the probe: the contract says the hook is pure, but a
-	// sloppy implementation mutating a column in place would otherwise corrupt the
-	// caller's shape. The probe uses the PHYSICAL primary key
-	// ({@link computeBackingPrimaryKey} — ordering-seeded), not `shape.primaryKey`,
-	// because that is the key the module will actually be handed at create; a text
-	// ORDERING column is reconciled there too and would keep diverging otherwise.
-	const probeColumns: ColumnSchema[] = shape.columns.map(c => ({ ...c }));
-	const probe: TableSchema = {
-		name: `<materialized-view backing shape probe>`,
+	// The PHYSICAL primary key ({@link computeBackingPrimaryKey} — ordering-seeded), not
+	// `shape.primaryKey`, because that is the key the module will actually be handed at create;
+	// a text ORDERING column is reconciled there too and would keep diverging otherwise.
+	const normalized = normalizeColumnsForCreate(db, {
 		schemaName,
-		columns: probeColumns,
-		columnIndexMap: buildColumnIndexMap(probeColumns),
-		primaryKeyDefinition: computeBackingPrimaryKey(shape).map(pk => ({
-			index: pk.index,
-			desc: pk.desc,
-			collation: probeColumns[pk.index]?.collation,
-		})),
-		checkConstraints: [],
-		vtabModule: module,
-		vtabModuleName: resolvedModuleName,
-		vtabArgs: moduleArgs ? { ...moduleArgs } : {},
-		isView: false,
-	};
-
-	const normalized = module.normalizeCreateSchema(probe);
-	if (normalized.columns === probe.columns) return shape;   // hook declined to rewrite
-
-	// A reshape is a contract violation, not a shape difference: the hook may only
-	// adjust per-column attributes it owns physically. Fail loud rather than let a
-	// misbehaving module silently redefine the backing's column list.
-	if (normalized.columns.length !== shape.columns.length) {
-		throw new QuereusError(
-			`module '${resolvedModuleName}' normalizeCreateSchema changed the column count `
-				+ `(${shape.columns.length} → ${normalized.columns.length}); it may only adjust per-column attributes`,
-			StatusCode.INTERNAL,
-		);
-	}
-	for (let i = 0; i < shape.columns.length; i++) {
-		if (normalized.columns[i].name !== shape.columns[i].name) {
-			throw new QuereusError(
-				`module '${resolvedModuleName}' normalizeCreateSchema renamed or reordered column ${i} `
-					+ `('${shape.columns[i].name}' → '${normalized.columns[i].name}'); it may only adjust per-column attributes`,
-				StatusCode.INTERNAL,
-			);
-		}
-	}
+		moduleName,
+		moduleArgs,
+		columns: shape.columns,
+		primaryKey: computeBackingPrimaryKey(shape),
+	});
+	if (normalized === shape.columns) return shape;   // nothing the module would rewrite
 
 	// Two-valued compatibility (see the docblock): where the RAW shape column already
 	// agrees with the table this shape is about to be compared against, that reading is
@@ -511,7 +473,7 @@ function normalizeBackingShape(
 	// different column, this asks the wrong column and the alignment-based
 	// {@link classifyBackingReshape} would see a collation the module did not produce. Give
 	// callers a way to say "align by name" if a reshape is ever seen misclassified this way.
-	const columns = normalized.columns.map((col, i) => {
+	const columns = normalized.map((col, i) => {
 		const raw = shape.columns[i];
 		if (col === raw) return raw;
 		const live = against?.columns[i];

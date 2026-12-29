@@ -4,14 +4,15 @@ import { asRun } from '../types.js';
 import { createLogger } from '../../common/logger.js';
 import { StatusCode, type Row, type SqlValue } from '../../common/types.js';
 import { QuereusError } from '../../common/errors.js';
-import { collectSchemaCatalog } from '../../schema/catalog.js';
+import { collectSchemaCatalog, type SchemaCatalog } from '../../schema/catalog.js';
 import { renderCatalogForComparison, renderCatalogForRestoreCheck } from '../../schema/catalog-rendering.js';
-import { computeSchemaDiff, generateMigrationDDL, generateMigrationPlan, objectsRecreatedByDiff, objectsReleasedByDiff, type DestroyedData, type MigrationStep, type SchemaDiff } from '../../schema/schema-differ.js';
+import { computeSchemaDiff, generateMigrationDDL, generateMigrationPlan, objectsRecreatedByDiff, objectsReleasedByDiff, type DestroyedData, type MigrationStep, type RenamePolicy, type SchemaDiff } from '../../schema/schema-differ.js';
 import { describeDependentTable, findChecksReachingObjects, findTableExpressionDependent, type CheckReachingObjects } from '../../schema/expression-dependents.js';
 import { isBehindSources, storedRowsMayDiffer } from '../../schema/derivation.js';
 import { objectRefKey } from '../../schema/rename-rewriter.js';
 import { describeReachPath } from '../../schema/object-dependency-closure.js';
 import { computeShortSchemaHash } from '../../schema/schema-hasher.js';
+import { normalizeColumnsForCreate, type ColumnNormalizer } from '../../schema/create-normalization.js';
 import { deployLogicalSchema } from '../../schema/lens-compiler.js';
 import type * as AST from '../../parser/ast.js';
 import type { PlanNode } from '../../planner/nodes/plan-node.js';
@@ -217,6 +218,22 @@ export function emitDeclareLens(plan: PlanNode, _ctx: EmissionContext): Instruct
 	};
 }
 
+/**
+ * {@link computeSchemaDiff} for a live database. `default_collation` and the owning module's
+ * own create-time rewrite are what the CREATE path fills an omitted COLLATE from, so the
+ * differ gets both; without them a repeated apply would not be empty.
+ */
+function diffAgainstLive(
+	db: Database,
+	declaredSchema: AST.DeclareSchemaStmt,
+	actualCatalog: SchemaCatalog,
+	renamePolicy: RenamePolicy,
+	defaultCollation: string,
+): SchemaDiff {
+	const normalizeColumns: ColumnNormalizer = table => normalizeColumnsForCreate(db, table);
+	return computeSchemaDiff(declaredSchema, actualCatalog, renamePolicy, defaultCollation, normalizeColumns);
+}
+
 export function emitDiffSchema(plan: PlanNode, _ctx: EmissionContext): Instruction {
 	const diffStmt = (plan as unknown as { statementAst: AST.DiffSchemaStmt }).statementAst;
 
@@ -233,10 +250,7 @@ export function emitDiffSchema(plan: PlanNode, _ctx: EmissionContext): Instructi
 		// Collect actual catalog
 		const actualCatalog = collectSchemaCatalog(rctx.db, schemaName);
 
-		// Compute diff. Thread the live default_collation so an omitted-COLLATE
-		// declared column resolves to the same effective collation the CREATE path
-		// would produce (parity + idempotency under a non-BINARY default).
-		const diff = computeSchemaDiff(declaredSchema, actualCatalog, 'allow', rctx.db.options.getStringOption('default_collation'));
+		const diff = diffAgainstLive(rctx.db, declaredSchema, actualCatalog, 'allow', rctx.db.options.getStringOption('default_collation'));
 
 		// Generate migration DDL statements
 		const migrationStatements = generateMigrationDDL(diff, schemaName);
@@ -349,9 +363,10 @@ export function emitApplySchema(plan: PlanNode, _ctx: EmissionContext): Instruct
 		// Applied-state fast path. If both sides render to exactly what they rendered
 		// to at the end of the last successful, verified-no-op apply — and the
 		// effective default_collation is unchanged — the diff would again be empty,
-		// so skip it. `computeSchemaDiff` reads nothing but its four arguments; the
-		// remaining one, `renamePolicy`, is inert when there are no differences (no
-		// name-change pairs for a policy to police), and `allow_destructive` /
+		// so skip it. `computeSchemaDiff` reads nothing but its five arguments. Of the
+		// remaining two, `renamePolicy` is inert when there are no differences (no
+		// name-change pairs for a policy to police), and what a module answers
+		// `normalizeColumns` is a pure function of the other arguments. `allow_destructive` /
 		// `destructive_apply_policy` only gate a plan that destroys data, and an
 		// unchanged schema's plan is empty. So the skip is behaviour-preserving.
 		// See docs/schema-declarative.md § Applied-state snapshot.
@@ -371,11 +386,8 @@ export function emitApplySchema(plan: PlanNode, _ctx: EmissionContext): Instruct
 		if (unchanged) {
 			log('APPLY SCHEMA %s: catalog and declaration unchanged since last no-op apply; skipping diff', schemaName);
 		} else {
-			// Compute diff (default rename_policy = 'allow' when unspecified). Thread the
-			// live default_collation so an omitted-COLLATE declared column resolves to the
-			// same effective collation the CREATE path produces — keeping a fresh apply at
-			// parity with direct DDL and a re-apply idempotent under a non-BINARY default.
-			const diff = computeSchemaDiff(declaredSchema, actualCatalog, applyStmt.options?.renamePolicy ?? 'allow', defaultCollation);
+			// Default rename_policy = 'allow' when unspecified.
+			const diff = diffAgainstLive(rctx.db, declaredSchema, actualCatalog, applyStmt.options?.renamePolicy ?? 'allow', defaultCollation);
 
 			// Build the migration plan. Same ordering (and same DDL text) `diff schema`
 			// previews; the create steps additionally carry the statement they were

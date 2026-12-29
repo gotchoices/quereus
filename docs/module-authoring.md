@@ -755,12 +755,16 @@ supplies its table-level key collation `K` to a text primary-key column that dec
 no `COLLATE` clause, so `create table t (a text primary key) using store` registers `a`
 as `COLLATE NOCASE`, not the engine's BINARY default.
 
-That rewrite is invisible to the engine, which mattered in one place: a materialized
-view's backing. The engine re-derives the backing's shape from the body on reopen and on
-refresh and compares it to the live table. Derivation produces the *pre*-rewrite shape
-while the live table carries the *post*-rewrite one, so the comparison reported a
-difference that did not exist — a text-keyed backing failed the adopt gate and re-ran its
-whole body on **every** reopen.
+That rewrite is invisible to the engine, which matters wherever it compares a live table
+with a shape it worked out itself. The live table carries the *post*-rewrite shape and the
+engine's is *pre*-rewrite, so the comparison reports a difference that does not exist:
+
+- **A materialized view's backing.** The engine re-derives its shape from the body on reopen
+  and on refresh. A text-keyed backing failed the adopt gate and re-ran its whole body on
+  **every** reopen.
+- **A declared table.** `apply schema` compares the declared columns with the live ones. The
+  second apply of an unchanged declaration re-keyed a text-keyed table from `NOCASE` to
+  `BINARY`.
 
 The optional hook lets the engine ask the module the question directly, without creating
 anything:
@@ -783,7 +787,9 @@ Rules for an implementor:
   input.
 - **Stay pure and shape-preserving.** The engine calls it on a *probe* schema (columns,
   column-index map, physical primary key, `vtabArgs` — no module state, no table
-  behind it) outside any create, and may call it more than once. Changing the column
+  behind it) outside any create, and may call it more than once. A probe column carries its
+  name, type, nullability, collation and `collationExplicit`; it has no default, generated
+  body or tags, so do not decide by those. Changing the column
   count, or a column's name or position, is a contract violation and raises `INTERNAL`
   rather than being read as a shape difference.
 - **Omit it** if your module creates schemas verbatim — the engine then treats
@@ -794,7 +800,11 @@ Rules for an implementor:
   underlying module implements it. A wrapper that delegates `create` but hides the hook
   reintroduces the asymmetry the hook exists to close.
 
-Engine side: `deriveBackingShape` applies it (`normalizeBackingShape` in
+Engine side: `normalizeColumnsForCreate` (`schema/create-normalization.ts`) builds the
+probe, calls the hook and checks the answer. The schema differ asks it once per declared
+table and uses the collations only
+([schema-declarative.md § Omitted collations](schema-declarative.md#omitted-collations)).
+`deriveBackingShape` applies it (`normalizeBackingShape` in
 `runtime/emit/materialized-view-helpers.ts`) before any comparison against a live table,
 so `backingShapeMatches`, `describeBackingShapeMismatch`, the refresh reshape classifier
 and the rename-propagation assertion all see post-normalization shapes. One subtlety: an

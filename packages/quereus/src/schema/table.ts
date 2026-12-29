@@ -608,7 +608,8 @@ export function validateCollationForType(
  * default) via `reconcilePkCollations` (`quereus-store/store-module-schema-rewrite.ts`). So the
  * same DDL `create table t (x text primary key)` yields BINARY under the memory
  * module and NOCASE under the store. This is a deliberate backward-compatibility
- * choice, not a bug — see `docs/schema.md` §"Per-column PK key collation".
+ * choice, not a bug — see `docs/store-catalog-persistence.md` §"Per-column PK key collation".
+ * The differ asks the module for that override (`resolveDeclaredCollations`).
  */
 export function resolveDefaultCollation(logicalType: LogicalType, defaultCollation: string): string {
 	const normalized = normalizeCollationName(defaultCollation);

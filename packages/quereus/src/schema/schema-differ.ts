@@ -17,6 +17,8 @@ import { normalizeCollationName } from '../util/comparison.js';
 import { inferType } from '../types/registry.js';
 import { resolveDefaultCollation, disambiguateAutoConstraintName, mintTableCheckConstraintName } from './table.js';
 import { extractColumnLevelCheckConstraints, mintForeignKeyConstraintName, mintUniqueConstraintName } from './constraint-builder.js';
+import type { ColumnSchema } from './column.js';
+import type { ColumnNormalizer } from './create-normalization.js';
 
 const log = createLogger('schema:differ');
 const warnLog = log.extend('warn');
@@ -570,6 +572,13 @@ export function computeSchemaDiff(
 	 * the live `default_collation` session option.
 	 */
 	defaultCollation: string = 'BINARY',
+	/**
+	 * What the module holding a table would make of its declared columns at create, for an
+	 * omitted COLLATE the module fills itself (see {@link resolveDeclaredCollations}). The
+	 * emitters bind `normalizeColumnsForCreate` to the live database. Omitted ⇒ every module
+	 * is taken to create columns as declared.
+	 */
+	normalizeColumns: ColumnNormalizer = table => table.columns,
 ): SchemaDiff {
 	const diff: SchemaDiff = {
 		tablesToCreate: [],
@@ -794,12 +803,18 @@ export function computeSchemaDiff(
 	// those can merely prefer to follow its parent (see `recordCrossTableReads`). A
 	// table the plan drops and recreates — one moving to another module
 	// (`moduleMoves`) — has none.
+	// And it settles every declared table's collations (`declaredCollationsByTable`), so the
+	// column comparison and the index comparison read one answer.
+	const declaredCollationsByTable = new Map<string, DeclaredCollations>();
 	const columnRenamesByTable = new Map<string, ColumnRenameOp[]>();
 	const existingColumnsByTable = new Map<string, ReadonlySet<string>>();
 	const moduleMoves = new Map<string, ModuleMove>();
 	for (const [name, declaredTable] of declaredTables) {
 		const matchedActual = tableRenames.pairs.get(name);
-		if (!matchedActual) continue;
+		if (!matchedActual) {
+			declaredCollationsByTable.set(name, collationsAsDeclared(declaredTable, defaultCollation));
+			continue;
+		}
 		const declaredModule = declaredTableModule(declaredTable.tableStmt, declaredMaterializedViews.has(name), targetSchemaName, defaultVtabModule, defaultVtabArgs);
 		const move = tableModuleMove(declaredModule, declaredTable.tableStmt.maintained !== undefined, matchedActual);
 		if (move) moduleMoves.set(name, move);
@@ -808,6 +823,7 @@ export function computeSchemaDiff(
 			columnRenamesByTable.set(name, renames.map(r => ({ oldName: r.oldName, newName: r.newName })));
 		}
 		if (pairs.size > 0 && !move) existingColumnsByTable.set(name, new Set(pairs.keys()));
+		declaredCollationsByTable.set(name, resolveDeclaredCollations(declaredTable, matchedActual, pairs, targetSchemaName, defaultCollation, normalizeColumns));
 	}
 
 	// Declared-side column-existence resolver for the scope-aware seeded column
@@ -891,7 +907,7 @@ export function computeSchemaDiff(
 			// schema name, and the cross-table column-rename map so the constraint body
 			// comparison can reconcile a renamed local column / FK-parent-table /
 			// FK-referenced-parent-column against the actual (pre-rename) catalog body.
-			const alterDiff = computeTableAlterDiff(declaredTable, matchedActual, policy, tableRenames.renames, targetSchemaName, columnRenamesByTable, existingColumnsByTable, resolveDeclaredColumn, defaultCollation);
+			const alterDiff = computeTableAlterDiff(declaredTable, matchedActual, policy, tableRenames.renames, targetSchemaName, columnRenamesByTable, existingColumnsByTable, resolveDeclaredColumn, defaultCollation, declaredCollationsByTable.get(name)!);
 			// If this was a rename, set the alter target to the new name (post-rename)
 			if (matchedActual.name.toLowerCase() !== name) {
 				alterDiff.tableName = tableStmt.table.name;
@@ -1025,7 +1041,7 @@ export function computeSchemaDiff(
 		// Body comparison (canonical: name / tags excluded; per-column collation
 		// included via both-sides pre-resolution). Schema qualification does not affect
 		// the body render, so compare the raw declared stmt. The declared side resolves
-		// each column's effective collation against the matched declared table (so an
+		// each column's effective collation against its table's declared collations (so an
 		// inherited/BINARY collation that is unchanged does not churn, while a real
 		// collation change recreates), then inverse-applies the index table's in-diff
 		// column renames so a same-named index over a column renamed in this same diff
@@ -1042,9 +1058,8 @@ export function computeSchemaDiff(
 		// a genuine body change on a rename-matched index resolves to a correct
 		// drop+recreate that supersedes the no-op rename op.
 		const declaredTableKey = declaredIndex.indexStmt.table.name.toLowerCase();
-		const declaredTableForIndex = declaredTables.get(declaredTableKey);
 		const indexColRenames = columnRenamesByTable.get(declaredTableKey) ?? [];
-		const declaredBody = declaredIndexCanonicalBody(declaredIndex.indexStmt, declaredTableForIndex, indexColRenames, tableRenames.renames, targetSchemaName, defaultCollation);
+		const declaredBody = declaredIndexCanonicalBody(declaredIndex.indexStmt, declaredCollationsByTable.get(declaredTableKey), indexColRenames, tableRenames.renames, targetSchemaName);
 		// A module move drops the index's table and recreates it, so an
 		// unchanged index needs the same drop+recreate a body change gets — the
 		// `DROP INDEX IF EXISTS` is then a no-op behind the `DROP TABLE`.
@@ -1595,7 +1610,7 @@ function applyIndexDefaults(
  * indexed-column forms: the plain `col.collation` and the parser's collate-folded
  * form (`col COLLATE x`, whose collation lives on `col.expr.collation`). Returns
  * undefined when the column carries no explicit COLLATE — it then inherits the
- * table column's collation (see {@link declaredColumnCollation}).
+ * table column's collation (see {@link resolveDeclaredCollations}).
  */
 function explicitIndexColumnCollation(col: AST.IndexedColumn): string | undefined {
 	if (col.collation) return col.collation;
@@ -1604,24 +1619,11 @@ function explicitIndexColumnCollation(col: AST.IndexedColumn): string | undefine
 }
 
 /**
- * Reads a declared table column's effective collation from its `collate` column
- * constraint, normalized (uppercase), defaulting to `'BINARY'`. Mirrors the
- * engine's resolution of a table column's collation ({@link extractDeclaredCollation}).
- * Returns `'BINARY'` when no declared table is supplied (an index on a non-declared
- * table — not a coherent name-match) or the column is not found in it.
- */
-function declaredColumnCollation(declaredTable: AST.DeclaredTable | undefined, columnName: string, defaultCollation: string): string {
-	if (!declaredTable) return 'BINARY';
-	const lower = columnName.toLowerCase();
-	const col = declaredTable.tableStmt.columns.find(c => c.name.toLowerCase() === lower);
-	return col ? extractDeclaredCollation(col, defaultCollation) : 'BINARY';
-}
-
-/**
  * Renders the canonical body of a DECLARED index, pre-resolving each column's
  * effective collation the same way the engine does at create/import time
  * (`buildIndexSchema` / `importIndex`): explicit index COLLATE, else the declared
- * table column's collation, else BINARY — normalized. The resolved value is placed
+ * table column's collation (`tableCollations`, see {@link resolveDeclaredCollations}),
+ * else BINARY — normalized. The resolved value is placed
  * on a normalized plain-form {@link AST.IndexedColumn} (`{ name, collation,
  * direction }`) so {@link createIndexBodyToCanonicalString} reads it off
  * `col.collation`, matching the actual side's lift (`indexToCanonicalDDL`). Because
@@ -1631,8 +1633,8 @@ function declaredColumnCollation(declaredTable: AST.DeclaredTable | undefined, c
  *
  * A genuine expression-index column (no resolvable bare name) is passed through
  * untouched — there is no column collation to resolve and the renderer falls back to
- * `expressionToString`. `declaredTable` is the matched declared table (looked up by
- * the index's table reference); undefined falls back to explicit-or-BINARY.
+ * `expressionToString`. `tableCollations` is undefined for an index on a table the
+ * declaration does not have, and then falls back to explicit-or-BINARY.
  *
  * **Column-rename reconciliation.** `colRenames` are the in-diff column renames of
  * the index's table (keyed by the declared/new table name in `computeSchemaDiff`'s
@@ -1654,7 +1656,7 @@ function declaredColumnCollation(declaredTable: AST.DeclaredTable | undefined, c
  * rewriter and future backends.
  *
  * **Ordering is load-bearing**: the effective collation is resolved from the *new*
- * (declared) column name FIRST — the declared table's `ColumnDef` is keyed by the new
+ * (declared) column name FIRST — `tableCollations` is keyed by the new
  * name — and only THEN is the emitted name inverse-renamed to its old form. Reversing
  * this would look up the declared column's collation under the old name and miss it.
  *
@@ -1680,21 +1682,17 @@ function declaredColumnCollation(declaredTable: AST.DeclaredTable | undefined, c
  */
 function declaredIndexCanonicalBody(
 	indexStmt: AST.CreateIndexStmt,
-	declaredTable: AST.DeclaredTable | undefined,
+	tableCollations: DeclaredCollations | undefined,
 	colRenames: ReadonlyArray<ColumnRenameOp>,
 	tableRenames: ReadonlyArray<RenameOp>,
 	schemaName: string,
-	defaultCollation: string,
 ): string {
 	const columns: AST.IndexedColumn[] = indexStmt.columns.map(col => {
 		const bareName = indexedColumnBareName(col);
 		if (!bareName) return col;
 		// Collation resolves on the DECLARED (new) name — see the ordering note above.
-		// An inherited (no explicit index COLLATE) column resolves the table column's
-		// collation under the session default, matching the actual catalog index built
-		// from a default-resolved table column — so a non-BINARY default doesn't churn.
 		const effective = normalizeCollationName(
-			explicitIndexColumnCollation(col) || declaredColumnCollation(declaredTable, bareName, defaultCollation) || 'BINARY',
+			explicitIndexColumnCollation(col) || tableCollations?.get(bareName.toLowerCase()) || 'BINARY',
 		);
 		// THEN inverse-rename the emitted name to its old (actual-catalog) form.
 		const oldName = colRenames.find(r => r.newName.toLowerCase() === bareName.toLowerCase())?.oldName ?? bareName;
@@ -2535,8 +2533,10 @@ function computeTableAlterDiff(
 	existingColumnsByTable: ReadonlyMap<string, ReadonlySet<string>>,
 	/** Declared-side column-existence resolver for the scope-aware CHECK reconcile (see `computeSchemaDiff`). */
 	resolveDeclaredColumn: ResolveColumnInSource,
-	/** Session `default_collation` for resolving an omitted COLLATE on the declared side. */
+	/** Session `default_collation`, which an added column with no COLLATE gets. */
 	defaultCollation: string,
+	/** This table's {@link resolveDeclaredCollations}. */
+	declaredCollations: DeclaredCollations,
 ): TableAlterDiff {
 	const diff: TableAlterDiff = {
 		// Default to actual's name; caller may override to declared name when this is a rename target.
@@ -2597,7 +2597,7 @@ function computeTableAlterDiff(
 	for (const col of declaredTable.tableStmt.columns) {
 		const matched = colRenames.pairs.get(col.name.toLowerCase());
 		if (!matched) continue;
-		const change = computeColumnAttributeChange(col, matched, defaultCollation);
+		const change = computeColumnAttributeChange(col, matched, declaredCollations.get(col.name.toLowerCase())!);
 		if (change) {
 			diff.columnsToAlter.push(change);
 		}
@@ -3356,6 +3356,85 @@ function extractDeclaredCollation(col: AST.ColumnDef, defaultCollation: string):
 	return resolveDefaultCollation(inferType(col.dataType), defaultCollation);
 }
 
+/** A table's declared columns, by lowercased declared name, each with the collation the diff holds it to. */
+type DeclaredCollations = ReadonlyMap<string, string>;
+
+/** {@link DeclaredCollations} of a table with no live counterpart to hold them to. */
+function collationsAsDeclared(declaredTable: AST.DeclaredTable, defaultCollation: string): DeclaredCollations {
+	return new Map(declaredTable.tableStmt.columns.map(c => [c.name.toLowerCase(), extractDeclaredCollation(c, defaultCollation)]));
+}
+
+/**
+ * The collation the diff holds each declared column of a matched table to.
+ *
+ * A column with a COLLATE has said it. One without can stand in the live table under either
+ * of two defaults: the session's, which `alter table … add column` gives, or the one the
+ * module fills in at create (`VirtualTableModule.normalizeCreateSchema` — the store keys an
+ * undecorated text key column NOCASE). The catalog does not record which columns were
+ * declared, so both are taken as unchanged. A live column holding neither is moved to the
+ * module's, as a fresh create would give.
+ *
+ * NOTE: accepted tradeoff — earlier versions compared against the session's default alone, so
+ * a second apply re-keyed the store's NOCASE keys under BINARY, and such a key stays BINARY.
+ * Switching it back would re-key the table again, and fail over keys that differ only in letter
+ * case, in every program that applies its schema at start. Declaring the collation switches it.
+ * Revisit if the catalog ever records whether a collation was declared.
+ *
+ * A `materialized view` item declares no columns; its body owns them, so they stand as they are live.
+ */
+function resolveDeclaredCollations(
+	declaredTable: AST.DeclaredTable,
+	actualTable: CatalogTable,
+	/** Lowercased declared column name → the live column it names, under its old name if renamed. */
+	livePairs: ReadonlyMap<string, CatalogTable['columns'][number]>,
+	schemaName: string,
+	defaultCollation: string,
+	normalizeColumns: ColumnNormalizer,
+): DeclaredCollations {
+	const { columns, maintained } = declaredTable.tableStmt;
+	if (maintained && columns.length === 0) {
+		return new Map(actualTable.columns.map(c => [c.name.toLowerCase(), c.collation]));
+	}
+
+	const declared = columns.map(col => declaredColumnToSchema(col, defaultCollation));
+	const created = normalizeColumns({
+		schemaName,
+		moduleName: actualTable.module?.name,
+		moduleArgs: actualTable.module?.args,
+		columns: declared,
+		primaryKey: declaredKeyMembers(declaredTable),
+	});
+	return new Map(declared.map((col, i) => {
+		const key = col.name.toLowerCase();
+		const live = livePairs.get(key);
+		const settled = col.collationExplicit || !live || normalizeCollationName(live.collation) === col.collation;
+		return [key, settled ? col.collation : normalizeCollationName(created[i].collation)];
+	}));
+}
+
+/** The part of a declared column a {@link ColumnNormalizer} is told about: no default, no generated body, no tags. */
+function declaredColumnToSchema(col: AST.ColumnDef, defaultCollation: string): ColumnSchema {
+	return {
+		name: col.name,
+		logicalType: inferType(col.dataType),
+		notNull: extractDeclaredNotNull(col) ?? true,
+		primaryKey: false,
+		pkOrder: 0,
+		defaultValue: null,
+		collation: extractDeclaredCollation(col, defaultCollation),
+		collationExplicit: col.constraints?.some(c => c.type === 'collate'),
+		generated: false,
+	};
+}
+
+/** {@link extractDeclaredPK} by column position. A member naming no declared column is left for the create or alter to report. */
+function declaredKeyMembers(declaredTable: AST.DeclaredTable): Array<{ index: number; desc: boolean }> {
+	const names = declaredTable.tableStmt.columns.map(c => c.name.toLowerCase());
+	return extractDeclaredPK(declaredTable)
+		.map(pk => ({ index: names.indexOf(pk.name.toLowerCase()), desc: pk.direction === 'desc' }))
+		.filter(pk => pk.index >= 0);
+}
+
 /**
  * Returns `col` unchanged when it already declares an explicit COLLATE, or when the
  * session `default_collation` resolves to BINARY for its type; otherwise returns a
@@ -3442,7 +3521,7 @@ function desiredTagSet(declared: Readonly<Record<string, SqlValue>> | undefined)
 function computeColumnAttributeChange(
 	declared: AST.ColumnDef,
 	actual: CatalogTable['columns'][number],
-	defaultCollation: string,
+	declaredCollation: string,
 ): ColumnAttributeChange | undefined {
 	const change: ColumnAttributeChange = { columnName: declared.name };
 	let any = false;
@@ -3495,10 +3574,7 @@ function computeColumnAttributeChange(
 		change.dropStaleDefaultFirst = true;
 	}
 
-	// Collation — declared COLLATE (default BINARY) vs actual, case-insensitive.
-	// Absent and BINARY are equal, so a column that never mentions COLLATE never
-	// churns a diff against an actual BINARY column.
-	const declaredCollation = extractDeclaredCollation(declared, defaultCollation);
+	// Collation — already settled against this same live column, see `resolveDeclaredCollations`.
 	if (declaredCollation !== (actual.collation || 'BINARY').toUpperCase()) {
 		change.collation = declaredCollation;
 		any = true;
