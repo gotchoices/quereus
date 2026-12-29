@@ -788,8 +788,9 @@ Rules for an implementor:
 - **Stay pure and shape-preserving.** The engine calls it on a *probe* schema (columns,
   column-index map, physical primary key, `vtabArgs` — no module state, no table
   behind it) outside any create, and may call it more than once. A probe column carries its
-  name, type, nullability, collation and `collationExplicit`; it has no default, generated
-  body or tags, so do not decide by those. Changing the column
+  name, type, nullability (`not null` when a declaration leaves it out), collation and
+  `collationExplicit`; it has no default, generated body or tags, so do not decide by those.
+  Changing the column
   count, or a column's name or position, is a contract violation and raises `INTERNAL`
   rather than being read as a shape difference.
 - **Omit it** if your module creates schemas verbatim — the engine then treats

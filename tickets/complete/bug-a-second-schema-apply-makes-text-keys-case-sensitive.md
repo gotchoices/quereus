@@ -37,11 +37,11 @@ The store gives a text key column that declares no `collate` its table's key col
 
 The module asked is the one the live table is in, with that table's arguments.
 
-# Decisions to check
+# Decisions
 
 - A key an earlier version already switched to `BINARY` is left alone, as the ticket asked. This is an accepted-tradeoff `NOTE:` on `resolveDeclaredCollations`, with its revisit condition.
 - The applied-state fast path does not record the module's answer. It relies on the hook being a pure function of the schema it is given, which the hook's contract already requires. The docs and the comment at the fast path say so.
-- The differ hands the hook a reduced column: name, type, nullability, collation and whether that was declared. It has no default, generated body or tags, and nullability reads as NOT NULL when undeclared, whatever `default_column_nullability` says. The store reads none of these. `docs/module-authoring.md` lists what a probe column carries, but does not mention the nullability detail.
+- The differ hands the hook a reduced column: name, type, nullability, collation and whether that was declared. It has no default, generated body or tags, and nullability reads as NOT NULL when undeclared, whatever `default_column_nullability` says. The store reads none of these. `docs/module-authoring.md` lists what a probe column carries.
 - A column that leaves the key goes from `NOCASE` to `BINARY`, as a fresh create would give. This follows from the "holds neither" rule and is also what happened before. It has no test.
 
 # Tests
@@ -68,8 +68,38 @@ Not tested: the reopen on the isolated store, and removing `collate rtrim` when 
 
 All passing: the `quereus` suite in memory mode, `logic.spec.ts` and `numeric-canonical.spec.ts` in store mode (the only specs that read that flag), and the tests of every other package. Also `lint` for `quereus`, `typecheck` for `quereus` and `quereus-store`, and `docs:check`. The suites were run in parallel shards; `performance-sentinels.spec.ts` was run by itself. Not run: the full `yarn build`, `bench:gate`, and the `*-strict` test variants.
 
-`docs/module-authoring.md` is 232 words from the docs check's 12,000-word cap.
-
 # Noticed beside it
 
 An index that the declaration moves to another table is not moved. It is already filed, as the fourth row of `bug-a-changed-declared-schema-is-applied-only-in-part`.
+
+## Review findings
+
+Read first: the implement diff, then the differ, both emitters, the catalog projection, the store's hook and the isolation layer's forwarding of it.
+
+**Checked by running.** A throwaway spec, since deleted, applied 25 or so declarations in sequence on the bare and the isolated store, most of them also under a `default_collation` of `nocase` and `rtrim`. After every apply that succeeded, the next plan was empty. It covered:
+
+- a column leaving, joining or replacing the key, with an index on it, and one such change with rows;
+- table and column renames, alone and together with a removed `collate`;
+- a table moved between the store and memory;
+- a plain table attached to a body, and maintained tables with declared columns;
+- a materialized view whose body changes a column's collation, with an index on it;
+- quoted names, `any` and `datetime` keys, an empty key, and `unique` over key columns.
+
+This also confirms two things the handoff listed as untested: a column that leaves the key goes to `BINARY`, and removing `collate rtrim` over colliding keys is refused with the rows kept. The reopen on the isolated store was not run.
+
+**Correctness of the change:** no defect found. The three decisions above are sound. The fast path stays valid because a change in any input to the module's answer shows in the declaration, the catalog or `default_collation`.
+
+**Major, filed:** `bug-a-maintained-table-with-an-undecorated-text-key-is-refused-by-the-store` (backlog). `create table … maintained as` on the store fails for a text key without a `collate`, although `docs/materialized-views.md` says the module's collation applies. It is older than this ticket and in another code path, but it is the same mistake, and `normalizeColumnsForCreate` is the function a fix would use. Reproduced.
+
+**Minor, fixed here:**
+
+- `docs/module-authoring.md` now says that a probe column reads as `not null` when a declaration leaves nullability out.
+- `schema-differ.ts` is at 4,762 lines. The count is updated in `debt-oversized-source-files`, which already owns that file.
+
+**Tests:** none added and none cut. Each existing one covers a behaviour of its own, and the two cases confirmed above follow rules that are already tested.
+
+**Tripwires:** none. The one conditional concern, keys already switched to `BINARY`, already has its accepted-tradeoff `NOTE:`.
+
+**Source hygiene, types, error handling, cleanup:** nothing to change. The probe code moved out of the materialized-view helpers without being duplicated, and the hook's contract violations still raise.
+
+**Validation:** passing are the `quereus` suite in memory mode (11,533), `quereus-store` (2,181) and `quereus-isolation` (491), plus `lint` for `quereus`, `typecheck` for `quereus` and `quereus-store`, and `docs:check`. The store-mode logic run was not repeated, because this pass changed no source.
