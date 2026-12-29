@@ -248,7 +248,7 @@ async function adoptTable(
  * a row this one does not have. The client retries through its reconnect.
  */
 function assertNoExplicitTransaction(db: Database): void {
-	if (!db.getAutocommit() && !db._isImplicitTransaction()) {
+	if (db._isExplicitTransaction()) {
 		throw new Error('Cannot adopt unrecorded rows while a transaction is open: its uncommitted rows look unrecorded');
 	}
 }

@@ -9,6 +9,7 @@ files:
   - packages/quereus/src/common/types.ts   # `OutsideTransactionOptions`
   - packages/quereus-sync/src/sync/store-adapter.ts   # the five waiting calls
   - packages/quereus-sync/src/sync/transaction-wait.ts   # the 10-second warning (new)
+  - packages/quereus-sync/src/sync/unrecorded-rows.ts, packages/quereus/src/runtime/emit/ddl-transaction-policy.ts, packages/quereus/src/runtime/emit/alter-table.ts   # use `_isExplicitTransaction` (review)
   - packages/quereus-sync/src/sync/local-write-tracker.ts, packages/quereus-sync/src/sync/protocol.ts, packages/quereus-sync/src/sync/manager.ts, packages/quereus-store/src/common/store-table.ts   # comments only
   - packages/quereus/test/outside-transaction.spec.ts   # new
   - packages/quereus-sync/test/sync/concurrent-apply.spec.ts, packages/quereus-sync/test/sync/snapshot-bootstrap.spec.ts
@@ -57,7 +58,7 @@ Row `(1, 0, 0)` on both devices. On A: `begin; update … set a = 1`. B's `b = 9
 - **DDL: decision and execution are two holds of the mutex.** A transaction that begins between them and changes the same object has its own DDL marked remote and not recorded. As the ticket asked, this is a `NOTE:` at the site in `applySchemaChange`.
 - **A `begin` always queued ahead** would keep a batch waiting. `NOTE:` at `acquireExecMutexOutsideTransaction`.
 - **An abort signal** given to `exec` with the option is checked only after the wait, as it already is for the mutex. `docs/usage.md` says so.
-- **Not looked at further:** before it writes, an apply sorts its changes by the current catalog (`change-applicator.ts`), and that can include uncommitted DDL of an open transaction. From reading only: a batch for a table that an open transaction has dropped would be treated as a batch for an unknown table, even if the transaction then rolls back. I did not run it and filed nothing.
+- **A transaction that drops or renames a table during the wait** makes the waiting batch fail; see the review findings.
 
 # The ticket's open questions
 
@@ -73,3 +74,23 @@ Row `(1, 0, 0)` on both devices. On A: `begin; update … set a = 1`. B's `b = 9
 All passing: every package's tests (the engine's run in parts, with `performance-sentinels` on its own), the two engine specs that read the store-mode flag (`logic` and `numeric-canonical`) in store mode, lint, `docs:check`, the library build and the three app builds, every package's typecheck, and `bench:gate`.
 
 Not run: the four `*-strict` legs of the engine tests.
+
+## Review findings
+
+**Checked.** The whole implement diff, then: that every end of a transaction reaches `resetToAutocommit`; the wait loop against queued callers, `close()` and implicit transactions; whether anything that runs inside a statement, a commit or the commit chain waits for the apply queue (nothing does, so a waiting apply cannot block the transaction it waits for); whether a commit made during the wait reaches the local-write tracker; every caller of the external-write calls; and the docs the change touches or should have touched.
+
+**Settled: the case the implementer had not run.** I ran temporary tests on the plain and the isolated store: drop table, rename table, drop column, rename column and delete, each before and during the wait, each ended by commit and by rollback, plus create table and add column with a rollback. Schema changes survive a rollback in both compositions (their modules do not claim transactional DDL). So the catalog an apply reads never holds DDL that a rollback takes back, and the suspected loss does not happen. Row deletes behave correctly in all combinations.
+
+**Fixed in this pass (minor).**
+
+- The comment in `applySchemaChange` said an open transaction "could still take back" a table or column. It cannot, as above; it can still add, drop or rename one. Corrected.
+- "Is an explicit transaction open" was written three times. `isExplicitTransactionOpen` in `ddl-transaction-policy.ts` is gone, and its callers and `unrecorded-rows.ts` now use the new `Database._isExplicitTransaction`.
+- `docs/sync-transactions.md` did not say what happens when the transaction drops or renames a table that the waiting batch writes to: the apply fails with "Table not found for external write". Sent again, the batch takes the unknown-table route (observed for the drop). Before this ticket the window for this was one apply; now it is the length of the transaction. Nothing is lost, so this is documented and not filed.
+
+**Filed.** Nothing new. The implementer's `bug-a-row-outlives-a-snapshot-when-an-open-transaction-had-deleted-it` is a separate defect at a separate site and stands as written.
+
+**Tripwires.** None added. The implementer's two `NOTE:` comments are in the right places: the starvation case at `acquireExecMutexOutsideTransaction`, and the two mutex holds in `applySchemaChange`.
+
+**Tests.** None added or cut. Each new test covers one behaviour through real modules. The 10-second warning stays untested: it only logs, and a test would need a fake clock.
+
+**Validation.** Passing after the edits: library build, `docs:check`, lint, typecheck, every package's tests, and the engine suite in store mode. Not run: the app builds, `bench:gate` and the four `*-strict` legs.

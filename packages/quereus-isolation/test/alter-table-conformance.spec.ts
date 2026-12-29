@@ -735,7 +735,7 @@ describe('ALTER over staged overlay rows (isolation layer)', () => {
 	// module call cannot see the swallow, which lives in the engine, not the wrapper.
 	//
 	// The discriminating assertion is the status CODE, not the surviving rows: the engine also
-	// refuses the rebuild outright while an explicit transaction is open (`isExplicitTransactionOpen`
+	// refuses the rebuild outright while an explicit transaction is open (`Database._isExplicitTransaction`
 	// in runtime/emit/alter-table.ts), so a regression to UNSUPPORTED surfaces as that generic
 	// ERROR rather than as data loss. The row/PK assertions below still pin the rest of the
 	// contract: nothing changed, and the transaction remains usable.

@@ -1179,9 +1179,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 
 	/**
 	 * Checks if we're currently in an implicit transaction. Kept on the consumable type
-	 * surface, like {@link _isExecuting}: `getAutocommit()` alone also reads false while
-	 * another caller's autocommit statement runs, so a host in another package needs this
-	 * to tell an explicit transaction apart.
+	 * surface, like {@link _isExecuting}.
 	 */
 	_isImplicitTransaction(): boolean {
 		return this.transactionManager.isImplicitTransaction();
@@ -1189,9 +1187,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 
 	/**
 	 * Whether a transaction that spans statements is open, which is what a call with
-	 * `outsideTransaction` waits for. On the consumable type surface, like
-	 * {@link _isImplicitTransaction}, and unlike `getAutocommit()` also answers once the
-	 * database is closed, so a timer may ask.
+	 * `outsideTransaction` waits for. `getAutocommit()` cannot tell: it also reads false
+	 * inside the implicit transaction of a single autocommit statement, DDL included. On the
+	 * consumable type surface, like {@link _isImplicitTransaction}, and unlike
+	 * `getAutocommit()` also answers once the database is closed, so a timer may ask.
 	 */
 	_isExplicitTransaction(): boolean {
 		return this.transactionManager.getTransactionSource() === 'explicit';

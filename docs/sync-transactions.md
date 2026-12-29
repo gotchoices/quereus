@@ -265,6 +265,9 @@ For the host:
 - Code that has a transaction open must not await `applyChanges`, a snapshot apply or
   `drainHeldChanges` before ending it. Each would wait for the other.
 - A wait that finds a transaction open after 10 seconds logs one warning.
+- If the transaction drops or renames a table that the waiting batch writes to, the apply
+  fails. The batch arrives again on the next sync, where the table counts as an
+  [unknown table](sync-unknown-tables.md).
 - Closing the database rejects the waiting apply. Nothing was recorded for it, so the batch is
   applied on the next sync.
 - A host with its own `applyToStore` gets the same behavior from

@@ -1218,8 +1218,8 @@ async function applySchemaChange(
     return false;
   }
 
-  // Decided with no transaction open: one that is could still take back the table or
-  // column the decision rests on.
+  // Decided with no transaction open: one that is could still add, drop or rename the table
+  // or column the decision rests on.
   const action = await reportingTransactionWait(
     db, db.runOutsideTransaction(async () => decideSchemaChange(db, change, state)));
   if (action === 'already-applied') {

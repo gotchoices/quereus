@@ -18,22 +18,6 @@ export function resolveDdlTransactionality(
 }
 
 /**
- * Whether an EXPLICIT (`BEGIN`-opened) transaction is currently open.
- *
- * This must NOT be confused with "any transaction is open". A DDL statement in
- * autocommit mode lazily starts an *implicit* transaction (via
- * `_ensureTransaction()`), and nested DDL a statement issues during that implicit
- * transaction (e.g. the ALTER-rebuild path's `_execWithinTransaction`) sees
- * `getAutocommit() === false` even though no `BEGIN` was ever issued. Keying off
- * autocommit alone would wrongly gate that autocommit-mode DDL. Combining the two
- * signals — not autocommit AND not an implicit transaction — is exactly "an
- * explicit BEGIN is open", the only case the strict gate targets.
- */
-export function isExplicitTransactionOpen(db: Database): boolean {
-	return !db.getAutocommit() && !db._isImplicitTransaction();
-}
-
-/**
  * The refusal for a primary-key rebuild in an `apply schema` that does anything besides it.
  * Raised from two places: before any step when the table's module has no `alterTable` hook, and
  * at the rebuild itself when a hook declined. See docs/schema-undo-plan.md § A primary-key rebuild.
@@ -91,7 +75,7 @@ export function assertDdlTransactionPolicy(
 	statementLabel: string,
 ): void {
 	if (!isDdlPolicyStrict(db)) return;
-	if (!isExplicitTransactionOpen(db)) return;
+	if (!db._isExplicitTransaction()) return;
 
 	const tier = resolveDdlTransactionality(module);
 	if (tier === 'transactional') return;

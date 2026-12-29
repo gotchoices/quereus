@@ -26,7 +26,7 @@ import { generateTableDDL, generateIndexDDL } from '../../schema/ddl-generator.j
 import type { Schema } from '../../schema/schema.js';
 import type { Database } from '../../core/database.js';
 import { isTruthy } from '../../util/comparison.js';
-import { assertDdlTransactionPolicy, isExplicitTransactionOpen, rebuildNotOnlyEffectError } from './ddl-transaction-policy.js';
+import { assertDdlTransactionPolicy, rebuildNotOnlyEffectError } from './ddl-transaction-policy.js';
 import { buildColumnSourceResolver } from '../../schema/column-source-resolver.js';
 import { describeCheck } from '../../schema/expression-dependents.js';
 import { assertNoColumnExpressionNamesColumn, assertNoCheckConstraintNamesColumn, assertNoAssertionNamesColumn, assertNoForeignKeyReferencesColumn } from './drop-column-guards.js';
@@ -2143,7 +2143,7 @@ async function runAlterPrimaryKey(
 	// Only a declining hook gets here (the before-any-step check knows the live name) and no
 	// rows are at risk; if that shape ever matters, carry the pre-apply name on the flag.
 	if (rctx.db._isPrimaryKeyRebuildRefused()) throw rebuildNotOnlyEffectError(tableSchema);
-	if (isExplicitTransactionOpen(rctx.db)) {
+	if (rctx.db._isExplicitTransaction()) {
 		throw new QuereusError(
 			`ALTER PRIMARY KEY on table '${tableSchema.name}' is not allowed inside an explicit transaction: `
 				+ `module '${tableSchema.vtabModuleName ?? '<unknown>'}' cannot re-key in place, so the statement `
