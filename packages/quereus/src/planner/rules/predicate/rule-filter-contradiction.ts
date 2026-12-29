@@ -68,6 +68,7 @@ export function ruleFilterContradiction(node: PlanNode, ctx: OptContext): PlanNo
 		(attrId) => attrIdToIndex.get(attrId),
 		collationOf,
 		ctx.db.getCollationResolver(),
+		(col) => sourceAttrs[col]?.type.logicalType,
 	);
 
 	// `'unknown'` ("cannot prove unsatisfiable") and `'sat'` both leave the Filter alone.

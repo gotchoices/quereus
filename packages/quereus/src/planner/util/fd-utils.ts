@@ -8,11 +8,11 @@ import { createLogger } from '../../common/logger.js';
 import type { ConstantBinding, ConstantValue, DomainConstraint, FunctionalDependency, GuardClause, GuardPredicate, InclusionDependency, IndTarget, PhysicalProperties, ScalarPlanNode } from '../nodes/plan-node.js';
 import type { RelationType } from '../../common/datatype.js';
 import { ColumnReferenceNode, ParameterReferenceNode } from '../nodes/reference.js';
-import { BetweenNode, BinaryOpNode, CastNode, CollateNode, LiteralNode, UnaryOpNode } from '../nodes/scalar.js';
+import { BetweenNode, BinaryOpNode, CastNode, CollateNode, UnaryOpNode } from '../nodes/scalar.js';
 import { InNode } from '../nodes/subquery.js';
 import type { SqlValue } from '../../common/types.js';
 import { compareSqlValues, normalizeCollationName, semanticOrderingsAgree } from '../../util/comparison.js';
-import { flipComparison, literalValue } from '../analysis/predicate-shape.js';
+import { flipComparison } from '../analysis/predicate-shape.js';
 import { effectiveBetweenBoundCollation, effectiveComparisonCollation, effectiveInCollation, isValueDiscriminatingEquality, operandCollation } from '../analysis/comparison-collation.js';
 import { literalSqlValueOf, nonNullAttributeOf } from '../analysis/null-rejection.js';
 
@@ -1663,18 +1663,16 @@ function candidateColumns(
  * correlated expressions remain rejected — they can vary per-row.
  *
  * `CastNode` and `CollateNode` are peeled through: they don't change row-wise
- * behaviour (constant-after-cast is still constant). For a literal under a
- * cast the inner `SqlValue` is reported as-is — downstream consumers needing
- * the post-cast value must apply the cast themselves.
+ * behaviour (constant-after-cast is still constant). A literal is reported as
+ * the value its casts give ({@link literalSqlValueOf}); a parameter is reported
+ * without them — downstream consumers needing the post-cast value of a
+ * parameter must apply the cast themselves.
  */
 function constantValueOf(n: ScalarPlanNode): ConstantValue | undefined {
+	const literal = literalSqlValueOf(n);
+	if (literal !== undefined) return { kind: 'literal', value: literal };
 	while (n instanceof CastNode || n instanceof CollateNode) {
 		n = n.operand;
-	}
-	if (n instanceof LiteralNode) {
-		const v = literalValue(n.expression);
-		if (v === undefined) return undefined;
-		return { kind: 'literal', value: v };
 	}
 	if (n instanceof ParameterReferenceNode) {
 		return { kind: 'parameter', paramRef: n.nameOrIndex };

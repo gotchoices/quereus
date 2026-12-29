@@ -410,6 +410,20 @@ describe('Predicate contradiction folding (end-to-end)', () => {
 		expect(rows).to.have.lengthOf(3);
 	});
 
+	const TIMESTAMP_LIMITS: Array<[string, string]> = [
+		['CHECK', "create table t (id integer primary key, ts timestamp, check (ts >= '2020-01-01'))"],
+		['assertion', "create table t (id integer primary key, ts timestamp); create assertion recent check (not exists (select 1 from t where ts < '2020-01-01'))"],
+	];
+	for (const [source, ddl] of TIMESTAMP_LIMITS) {
+		it(`a timestamp limit written as text in a ${source} folds only a real contradiction`, async () => {
+			await db.exec(ddl);
+			const satisfiable = await planRows(db, "select id from t where ts < '2025-01-01'");
+			expect(hasOp(satisfiable, 'EMPTYRELATION'), `plan ops=${satisfiable.map(r => r.op).join(',')}`).to.equal(false);
+			const contradiction = await planRows(db, "select id from t where ts < '2019-01-01'");
+			expect(hasOp(contradiction, 'EMPTYRELATION'), `plan ops=${contradiction.map(r => r.op).join(',')}`).to.equal(true);
+		});
+	}
+
 	it("WHERE x = 'a' AND x = 'A' on a NOCASE column returns the row (built-in collation)", async () => {
 		await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE)');
 		await db.exec("INSERT INTO t VALUES (1, 'a')");

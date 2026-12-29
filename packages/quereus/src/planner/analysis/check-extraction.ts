@@ -20,6 +20,10 @@ import type { SqlValue } from '../../common/types.js';
 import { columnIndexFromExpr, literalValue, collectColumnNames, flattenDisjunction, flipComparison, walkAstNodes } from './predicate-shape.js';
 import { isValueDiscriminatingAstComparison, type DeclaredColumnInfo } from './comparison-collation.js';
 import { semanticOrderingsAgree } from '../../util/comparison.js';
+import { inferLogicalTypeFromValue } from '../../common/type-inference.js';
+import { crossTypeCoercion } from '../../types/comparison-coercion.js';
+import { comparandConverter } from '../../types/cast-semantics.js';
+import type { LogicalType } from '../../types/logical-type.js';
 
 export interface CheckExtraction {
 	readonly fds: ReadonlyArray<FunctionalDependency>;
@@ -343,8 +347,8 @@ function recognize(
 		if (bt.not) return;
 		const colIdx = columnIndexFromExpr(bt.expr, columnIndexMap);
 		if (colIdx === undefined) return;
-		const lo = literalValue(bt.lower);
-		const hi = literalValue(bt.upper);
+		const lo = comparedLiteral(bt.lower, colIdx, columns);
+		const hi = comparedLiteral(bt.upper, colIdx, columns);
 		if (lo === undefined || hi === undefined) return;
 		// Per-bound gate, mirroring emitBetween's per-bound collation resolution.
 		if (!isValueDiscriminatingAstComparison(bt.expr, bt.lower, columnIndexMap, columns)
@@ -366,7 +370,7 @@ function recognize(
 		if (colIdx === undefined) return;
 		const values: SqlValue[] = [];
 		for (const v of inExpr.values) {
-			const lit = literalValue(v);
+			const lit = comparedLiteral(v, colIdx, columns);
 			if (lit === undefined) return;
 			// Per-value gate (conservative: emitIn resolves the condition operand's
 			// collation, but textuality of each listed value participates in the
@@ -378,6 +382,52 @@ function recognize(
 		domainConstraints.push({ kind: 'enum', column: colIdx, values });
 		return;
 	}
+}
+
+/**
+ * The value that a comparison of a `columnType` column with the literal `value` compares the
+ * stored value with: `value` after the conversion enforcement and queries apply to it.
+ * `undefined` when the comparison says nothing about the stored value itself:
+ *
+ *  - the column is the side that converts (`text_col <= 5` compares the number its text names);
+ *  - `value` is NULL or converts to NULL (`n >= ''`). The comparison is then unknown for every
+ *    row, and a CHECK admits unknown.
+ *
+ * An IN list converts as a group (`comparisonGroupCoercions`). Asking about each of its values
+ * alone gives the same value or `undefined`, never another value.
+ */
+export function comparedValue(value: SqlValue, columnType: LogicalType): SqlValue | undefined {
+	const coercion = crossTypeCoercion(columnType, inferLogicalTypeFromValue(value));
+	if (coercion?.side === 'left') return undefined;
+	const compared = coercion ? comparandConverter(coercion.target)(value) : value;
+	return compared === null ? undefined : compared;
+}
+
+/** {@link comparedValue} of a literal AST operand against column `column`; `undefined` also for a non-literal. */
+function comparedLiteral(
+	expr: AST.Expression,
+	column: number,
+	columns: ReadonlyArray<DeclaredColumnInfo>,
+): SqlValue | undefined {
+	const literal = literalValue(expr);
+	const columnType = columns[column]?.logicalType;
+	if (literal === undefined || columnType === undefined) return undefined;
+	return comparedValue(literal, columnType);
+}
+
+/**
+ * Whether comparing columns `a` and `b` converts one of them. If so, `check (a = b)` accepts
+ * two different stored values (5 and `'05'`), so the pair holds no common value and neither
+ * column determines the other. An unknown type counts as converting.
+ */
+function columnPairConverts(
+	a: number,
+	b: number,
+	columns: ReadonlyArray<DeclaredColumnInfo>,
+): boolean {
+	const left = columns[a]?.logicalType;
+	const right = columns[b]?.logicalType;
+	return left === undefined || right === undefined || crossTypeCoercion(left, right) !== null;
 }
 
 /**
@@ -423,6 +473,7 @@ function handleEquality(
 	// values, never row counts, so it can never witness row-uniqueness.
 	if (lIdx !== undefined && rIdx !== undefined) {
 		if (lIdx === rIdx) return;
+		if (columnPairConverts(lIdx, rIdx, columns)) return;
 		// Cross-column fact — gated on semantic ordering (OPT-051).
 		if (!columnPairSemanticsAgree(lIdx, rIdx, columns)) return;
 		fds.push({ determinants: [lIdx], dependents: [rIdx], kind: 'determination' });
@@ -432,7 +483,7 @@ function handleEquality(
 	}
 
 	if (lIdx !== undefined) {
-		const lit = literalValue(right);
+		const lit = comparedLiteral(right, lIdx, columns);
 		if (lit !== undefined) {
 			// Constant pin — deliberately UNGATED: it claims only that the column
 			// compares equal to the literal under its own comparison (OPT-051).
@@ -452,7 +503,7 @@ function handleEquality(
 	}
 
 	if (rIdx !== undefined) {
-		const lit = literalValue(left);
+		const lit = comparedLiteral(left, rIdx, columns);
 		if (lit !== undefined) {
 			fds.push({ determinants: [], dependents: [rIdx], kind: 'determination' });
 			constantBindings.push({ attrs: [rIdx], value: { kind: 'literal', value: lit } });
@@ -487,11 +538,11 @@ function handleInequality(
 	let op: string;
 
 	if (lIdx !== undefined) {
-		lit = literalValue(b.right);
+		lit = comparedLiteral(b.right, lIdx, columns);
 		colIdx = lIdx;
 		op = b.operator;
 	} else if (rIdx !== undefined) {
-		lit = literalValue(b.left);
+		lit = comparedLiteral(b.left, rIdx, columns);
 		colIdx = rIdx;
 		op = flipComparison(b.operator);
 	} else {
@@ -539,7 +590,7 @@ function handleImplication(
 
 	const guardClauses: GuardClause[] = [];
 	for (let i = 0; i < disjuncts.length - 1; i++) {
-		const clause = recognizeNegatedGuard(disjuncts[i], columnIndexMap);
+		const clause = recognizeNegatedGuard(disjuncts[i], columnIndexMap, columns);
 		if (!clause) return;
 		guardClauses.push(clause);
 	}
@@ -566,12 +617,15 @@ function handleImplication(
  *   col >= literal       ⇒ range {col, max: lit, maxInc: false, minInc: false} (i.e. col <  lit)
  *
  * `lit op col` shapes are flipped via `flipComparison` so the column ends up
- * on the left before the negation table above is applied. NULL literal
- * bounds are rejected (NULL is not a meaningful comparison anchor).
+ * on the left before the negation table above is applied. The literal is the
+ * value enforcement compares ({@link comparedValue}); where there is none (a
+ * NULL literal included) the disjunct is not recognized. Nor is a `col1 <> col2`
+ * pair that converts, since a guard clause says that the two values are equal.
  */
 function recognizeNegatedGuard(
 	expr: AST.Expression,
 	columnIndexMap: ReadonlyMap<string, number>,
+	columns: ReadonlyArray<DeclaredColumnInfo>,
 ): GuardClause | undefined {
 	if (expr.type === 'unary') {
 		const u = expr as AST.UnaryExpr;
@@ -594,16 +648,16 @@ function recognizeNegatedGuard(
 		const lIdx = columnIndexFromExpr(b.left, columnIndexMap);
 		const rIdx = columnIndexFromExpr(b.right, columnIndexMap);
 		if (lIdx !== undefined && rIdx !== undefined) {
-			if (lIdx === rIdx) return undefined;
+			if (lIdx === rIdx || columnPairConverts(lIdx, rIdx, columns)) return undefined;
 			return { kind: 'eq-column', left: lIdx, right: rIdx };
 		}
 		if (lIdx !== undefined) {
-			const lit = literalValue(b.right);
+			const lit = comparedLiteral(b.right, lIdx, columns);
 			if (lit === undefined) return undefined;
 			return { kind: 'eq-literal', column: lIdx, value: lit };
 		}
 		if (rIdx !== undefined) {
-			const lit = literalValue(b.left);
+			const lit = comparedLiteral(b.left, rIdx, columns);
 			if (lit === undefined) return undefined;
 			return { kind: 'eq-literal', column: rIdx, value: lit };
 		}
@@ -617,17 +671,17 @@ function recognizeNegatedGuard(
 		let lit: SqlValue | undefined;
 		let normOp: string;
 		if (lIdx !== undefined) {
-			lit = literalValue(b.right);
+			lit = comparedLiteral(b.right, lIdx, columns);
 			colIdx = lIdx;
 			normOp = op;
 		} else if (rIdx !== undefined) {
-			lit = literalValue(b.left);
+			lit = comparedLiteral(b.left, rIdx, columns);
 			colIdx = rIdx;
 			normOp = flipComparison(op);
 		} else {
 			return undefined;
 		}
-		if (lit === undefined || lit === null || colIdx === undefined) return undefined;
+		if (lit === undefined || colIdx === undefined) return undefined;
 		switch (normOp) {
 			case '<':
 				return { kind: 'range', column: colIdx, min: lit, minInclusive: true, maxInclusive: false };
@@ -678,6 +732,7 @@ function recognizeGuardedBody(
 	// only, never row counts.
 	if (lIdx !== undefined && rIdx !== undefined) {
 		if (lIdx === rIdx) return;
+		if (columnPairConverts(lIdx, rIdx, columns)) return;
 		// Cross-column fact — gated on semantic ordering (OPT-051). Load-bearing
 		// for the `valueEquality` tag below: `FilterNode.computePhysical` lifts a
 		// tagged mirror pair into an equivalence class once the guard discharges,
@@ -694,7 +749,7 @@ function recognizeGuardedBody(
 	}
 
 	if (lIdx !== undefined) {
-		const lit = literalValue(b.right);
+		const lit = comparedLiteral(b.right, lIdx, columns);
 		if (lit !== undefined) {
 			// Guarded constant pin — ungated, same reason as its unconditional twin.
 			fds.push({ determinants: [], dependents: [lIdx], guard, kind: 'determination' });
@@ -712,7 +767,7 @@ function recognizeGuardedBody(
 	}
 
 	if (rIdx !== undefined) {
-		const lit = literalValue(b.left);
+		const lit = comparedLiteral(b.left, rIdx, columns);
 		if (lit !== undefined) {
 			fds.push({ determinants: [], dependents: [rIdx], guard, kind: 'determination' });
 			return;

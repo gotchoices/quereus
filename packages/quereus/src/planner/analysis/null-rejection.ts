@@ -19,22 +19,23 @@ import type { SqlValue } from '../../common/types.js';
 import type { ScalarPlanNode } from '../nodes/plan-node.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
 import { BinaryOpNode, CastNode, CollateNode, LiteralNode, UnaryOpNode } from '../nodes/scalar.js';
+import { castConverter } from '../../types/cast-semantics.js';
 import { literalValue } from './predicate-shape.js';
 import { splitConjuncts } from './predicate-conjuncts.js';
 
 /**
- * The plan-time literal a node holds once `CAST` and `COLLATE` wrappers are peeled,
- * or `undefined` when it is not a literal. SQL `NULL` is returned as `null`.
+ * The plan-time value of a literal under any number of `CAST` and `COLLATE` wrappers, or
+ * `undefined` when `n` is not one. Each cast is applied as `emitCast` applies it, so this is
+ * the value the runtime compares whether or not constant folding has run. SQL `NULL` is
+ * returned as `null`.
  */
 export function literalSqlValueOf(n: ScalarPlanNode): SqlValue | undefined {
-	let cur: ScalarPlanNode = n;
-	while (cur instanceof CastNode || cur instanceof CollateNode) {
-		cur = cur.operand;
+	if (n instanceof CollateNode) return literalSqlValueOf(n.operand);
+	if (n instanceof CastNode) {
+		const operand = literalSqlValueOf(n.operand);
+		return operand === undefined ? undefined : castConverter(n.getType().logicalType, n.synthetic)(operand);
 	}
-	if (cur instanceof LiteralNode) {
-		return literalValue(cur.expression);
-	}
-	return undefined;
+	return n instanceof LiteralNode ? literalValue(n.expression) : undefined;
 }
 
 /**

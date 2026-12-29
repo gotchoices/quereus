@@ -1,0 +1,148 @@
+-- 15.1.6-check-literal-conversion.sqllogic
+--
+-- THE RULE (docs/optimizer-fd.md § Check-derived contributions): the optimizer takes limits,
+-- value lists and equalities out of CHECKs and assertions, and uses them to replace a filter
+-- that can never match with an empty result. Each value it takes is the one enforcement
+-- compares, converted to the column's type. Where the column is the side that converts, or
+-- the comparison can be unknown, it takes nothing.
+--
+-- Every query below filters on something its stored rows satisfy, so a wrong fact shows as a
+-- missing row. 15.1.5 pins the conversion itself.
+
+-- ============================================================
+-- 1. A timestamp limit written as text
+-- ============================================================
+
+create table events (id integer primary key, ts timestamp, check (ts >= '2020-01-01'));
+insert into events values (1, '2024-06-01'), (2, '2025-06-01');
+
+insert into events values (3, '2019-06-01');
+-- error: CHECK constraint failed
+
+select id from events where ts < '2025-01-01';
+→ [{"id":1}]
+select id from events where ts = '2024-06-01';
+→ [{"id":1}]
+select id from events where ts between '2024-01-01' and '2024-12-31';
+→ [{"id":1}]
+
+-- A filter the CHECK really excludes matches nothing.
+select id from events where ts < '2019-01-01';
+→ []
+
+delete from events where ts < '2025-01-01';
+select id from events;
+→ [{"id":2}]
+
+-- Text the type rejects compares as text, which sorts above every timestamp.
+create table junk_limit (id integer primary key, ts timestamp, check (ts < 'junk'));
+insert into junk_limit values (1, '2024-06-01');
+select id from junk_limit where ts > '2020-01-01';
+→ [{"id":1}]
+
+-- ============================================================
+-- 2. A datetime limit written with Z, and the row at exactly that instant
+-- ============================================================
+
+create table meetings (id integer primary key, at datetime, check (at >= '2024-01-01T00:00:00Z'));
+insert into meetings values (1, '2024-01-01T00:00:00Z');
+select id from meetings where at <= '2024-01-01T00:00:00Z';
+→ [{"id":1}]
+
+-- ============================================================
+-- 3. A quoted number on a numeric column
+-- ============================================================
+
+create table quoted_range (id integer primary key, n integer, check (n >= '1.5'));
+insert into quoted_range values (1, 2);
+insert into quoted_range values (2, 1);
+-- error: CHECK constraint failed
+select id from quoted_range where n < 3;
+→ [{"id":1}]
+
+create table quoted_list (id integer primary key, n integer, check (n in ('1', '2')));
+insert into quoted_list values (1, 2);
+select id from quoted_list where n = 2;
+→ [{"id":1}]
+
+create table quoted_equal (id integer primary key, r real, check (r = '0.5'));
+insert into quoted_equal values (1, 0.5);
+select id from quoted_equal where r = 0.5;
+→ [{"id":1}]
+
+-- ============================================================
+-- 4. The column is the side that converts: '05' is stored, 5 is compared
+-- ============================================================
+
+create table text_limit (id integer primary key, t text, check (t <= 5));
+insert into text_limit values (1, '05');
+select id from text_limit where t = '05';
+→ [{"id":1}]
+
+create table pairs (id integer primary key, i integer, t text, check (i = t));
+insert into pairs values (1, 5, '05');
+select id from pairs where i = 5;
+→ [{"id":1}]
+select id from pairs where t = '05';
+→ [{"id":1}]
+
+-- ============================================================
+-- 5. A comparison that is unknown, which a CHECK admits
+-- ============================================================
+
+create table blank_limit (id integer primary key, n integer, check (n >= ''));
+insert into blank_limit values (1, 5);
+select id from blank_limit where n = 5;
+→ [{"id":1}]
+
+create table null_member (id integer primary key, n integer, check (n in (1, null)));
+insert into null_member values (1, 7);
+select id from null_member where n = 7;
+→ [{"id":1}]
+
+-- ============================================================
+-- 6. JSON and durations compare by meaning, also when the filter names another column
+-- ============================================================
+
+create table docs (id integer primary key, j json, check (j between '[1]' and '[10]'));
+insert into docs values (1, '[5]');
+select id from docs where j = '[ 5 ]';
+→ [{"id":1}]
+select id from docs where id + 0 = 1;
+→ [{"id":1}]
+
+create table shifts (id integer primary key, d timespan, check (d between 'PT30M' and 'PT100M'));
+insert into shifts values (1, 'PT1H');
+select id from shifts where id + 0 = 1;
+→ [{"id":1}]
+
+-- ============================================================
+-- 7. A delete through a view over a set operation keeps the branch its limit admits
+-- ============================================================
+
+create table log_a (id integer primary key, ts timestamp, check (ts <= '2030-01-01'));
+create table log_b (id integer primary key, ts timestamp);
+insert into log_a values (1, '2024-06-01'), (2, '2024-07-01');
+insert into log_b values (1, '2024-06-01');
+create view logs as
+  select id, ts, 'a' as src from log_a where ts = '2024-06-01'
+  union all
+  select id, ts, 'b' as src from log_b;
+
+delete from logs where id = 1;
+select id from log_a;
+→ [{"id":2}]
+select id from log_b;
+→ []
+
+-- ============================================================
+-- 8. An assertion states the same kind of limit
+-- ============================================================
+
+create table guarded (id integer primary key, ts timestamp);
+create assertion guarded_recent check (not exists (select 1 from guarded where ts < '2020-01-01'));
+insert into guarded values (1, '2024-06-01');
+select id from guarded where ts < '2025-01-01';
+→ [{"id":1}]
+select id from guarded where ts < '2019-01-01';
+→ []

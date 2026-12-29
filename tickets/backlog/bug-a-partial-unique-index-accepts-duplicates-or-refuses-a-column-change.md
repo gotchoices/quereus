@@ -38,6 +38,18 @@ insert into n values (2, 7, 'Deleted');
 -- expected: accepted, as with 'deleted'
 ```
 
+**The same `where` does not convert a quoted value to the column's type** (run on the tree of 2026-12-29)
+
+```sql
+create table e (id integer primary key, k integer, ts timestamp);
+create unique index e_k on e (k) where ts >= '2020-01-01';
+insert into e values (1, 1, '2024-06-01');
+insert into e values (2, 1, '2024-07-01');
+-- today: accepted. A timestamp is stored as a number, which sorts below any text, so the
+--   index covers no row at all
+-- expected: UNIQUE error
+```
+
 **A column change that is refused**
 
 ```sql
@@ -53,6 +65,7 @@ alter table t alter column email set collate nocase;
 **Where to look** (lines of v6.4.0):
 
 - `compilePredicate` compares every value with the plain comparison, in packages/quereus/src/vtab/memory/utils/predicate.ts l.168. The persistent store and the isolation layer use it too (packages/quereus-store/src/common/store-table-constraints.ts l.194, packages/quereus-isolation/src/isolated-table.ts l.1810). An index that exists already has to be built again after the fix, with a check for duplicates. In `@quereus/store` nothing does that yet: a raised `BUILTIN_SEMANTICS_EDITION` makes it compute views again, not the indexes of ordinary tables (docs/mv-backing-host.md, § The edition in the store's two entries).
+- `compilePredicate` also compares each literal as it is written. A query and a CHECK first convert it (`crossTypeCoercion`, `comparandConverter`; `comparedValue` in packages/quereus/src/planner/analysis/check-extraction.ts wraps the two). `recognizeConjunctiveClauses` in packages/quereus/src/planner/analysis/partial-unique-extraction.ts tells the planner which rows the index covers, and it keeps the literals as written to match. Change the two together or not at all: if only one converts, the planner takes rows as unique that the index never compared.
 - `indexEnforcesUnique` matches an index to a unique rule by its columns alone, in packages/quereus/src/schema/unique-enforcement.ts l.60, called from packages/quereus/src/vtab/memory/layer/manager.ts l.3695.
 
 **Beside it:** `backlog/bug-comparisons-ignore-a-collation-type-or-empty-limit`.

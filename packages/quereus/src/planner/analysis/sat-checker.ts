@@ -98,6 +98,11 @@ const MAX_VALUES_PER_COL = 64;
  * Without one, only the built-in names resolve and any other name forces
  * `'unknown'` — assuming BINARY for a collation we cannot see would let a
  * satisfiable predicate be proved `'unsat'`, and the caller would delete rows.
+ *
+ * `getLogicalType(col)` gives the type of a column that only `domains` / `bindings`
+ * mention. Pass it wherever those can hold a duration or a JSON document: without it
+ * such a column's facts compare as text, where 'PT30M' > 'PT100M' and
+ * `check (d between 'PT30M' and 'PT100M')` alone reads as a contradiction.
  */
 export function checkSatisfiability(
 	conjuncts: ReadonlyArray<ScalarPlanNode>,
@@ -106,6 +111,7 @@ export function checkSatisfiability(
 	attrIndex: (attrId: number) => number | undefined,
 	getCollation?: (col: number) => string | undefined,
 	collationResolver?: CollationResolver,
+	getLogicalType?: (col: number) => LogicalType | undefined,
 ): SatResult {
 	if (conjuncts.length > MAX_CONJUNCTS) return 'unknown';
 
@@ -115,11 +121,8 @@ export function checkSatisfiability(
 	// Columns declared with a semantic-ordering logical type (TIMESPAN, JSON) must be
 	// reasoned about under the type's compare, not text order — otherwise a satisfiable
 	// range like `d BETWEEN 'PT30M' AND 'PT100M'` reads as empty ('PT30M' > 'PT100M'
-	// textually) and mints a false `unsat` that deletes rows. Types are discovered from
-	// the conjuncts' column references; a semantic-ordering column reachable only via
-	// domains/bindings (no reference in any conjunct) keeps the collation compare, which
-	// is the pre-existing conservative behavior for facts the checker cannot see.
-	const semanticTypes = collectSemanticColumnTypes(conjuncts, attrIndex);
+	// textually) and mints a false `unsat` that deletes rows.
+	const semanticTypes = collectSemanticColumnTypes(conjuncts, domains, bindings, attrIndex, getLogicalType);
 	const typedComparators = new Map<number, (a: SqlValue, b: SqlValue) => number>();
 	for (const [col, type] of semanticTypes) {
 		typedComparators.set(col, createTypedComparator(type, collations.get(col) ?? BINARY_COLLATION));
@@ -270,15 +273,22 @@ function tryResolve(resolver: CollationResolver, name: string): CollationFunctio
 }
 
 /**
- * Map each conjunct-referenced column to its declared logical type when that type
- * carries semantic ordering (see {@link hasSemanticOrdering}); other columns are
- * omitted and compare under storage-class + collation.
+ * Map each mentioned column to its declared logical type when that type carries
+ * semantic ordering (see {@link hasSemanticOrdering}); other columns are omitted and
+ * compare under storage-class + collation.
  */
 function collectSemanticColumnTypes(
 	conjuncts: ReadonlyArray<ScalarPlanNode>,
+	domains: ReadonlyArray<DomainConstraint>,
+	bindings: ReadonlyArray<ConstantBinding>,
 	attrIndex: (attrId: number) => number | undefined,
+	getLogicalType: ((col: number) => LogicalType | undefined) | undefined,
 ): Map<number, LogicalType> {
 	const out = new Map<number, LogicalType>();
+	for (const col of [...domains.map(d => d.column), ...bindings.flatMap(b => b.attrs)]) {
+		const logical = getLogicalType?.(col);
+		if (hasSemanticOrdering(logical)) out.set(col, logical);
+	}
 	forEachColumnReference(conjuncts, attrIndex, (col, ref) => {
 		const logical = ref.getType().logicalType;
 		if (hasSemanticOrdering(logical)) out.set(col, logical);

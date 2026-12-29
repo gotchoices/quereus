@@ -139,6 +139,8 @@ table ck (d timespan, s text, check (d = s))` mints nothing for the pair, and a 
 `('PT1H', 'PT60M')` — which the CHECK legitimately accepts, since `=` compares the two by
 elapsed time — still comes back from `select … where d = 'PT1H'`. A **constant pin** from a
 CHECK (`check (d = 'PT60M')`) is ungated for the same reason the filter-side pin is (below).
+A pair whose comparison converts one side mints nothing either: `check (int_col = text_col)`
+accepts the row `(5, '05')`, so neither column's value gives the other's.
 
 **Filter-level equality facts** follow it, with one deliberate asymmetry.
 `extractEqualityFds` (`planner/util/fd-utils.ts`) mints value-level claims from `where`
@@ -317,6 +319,9 @@ Consequences worth knowing:
   `t between '2021-01-01' and '2022-01-01'` includes a row at exactly midnight on 2022-01-01.
 - A literal folds to the stored form at plan time, so `=`, ranges, BETWEEN and IN lists
   still plan as index seeks. A parameter keeps the cast in its seek key.
+- A limit, value list or equality that the optimizer takes from a CHECK or an assertion is
+  recorded in the converted form, so `check (ts >= '2020-01-01')` and a query's filter on `ts`
+  compare as numbers ([optimizer-fd.md](optimizer-fd.md#check-derived-contributions)).
 - A text operand that differs per row, such as a text column, parses per row. A parameter or
   literal that repeats one string is remembered at the comparison site and parses once.
 - `dt_col = text_col` does not plan as a hash join, because the cast moves the pair out of

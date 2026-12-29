@@ -663,9 +663,9 @@ describe('extractCheckConstraints (implication form)', () => {
 		}
 	});
 
-	it('check (a <> 1 or b <> 2 or x = y) — two-clause guard, both must hold', () => {
+	it("check (a <> 'p' or b <> 'q' or x = y) — two-clause guard, both must hold", () => {
 		const expr = or(
-			or(bin('!=', colExpr('a'), lit(1)), bin('!=', colExpr('b'), lit(2))),
+			or(bin('!=', colExpr('a'), lit('p')), bin('!=', colExpr('b'), lit('q'))),
 			bin('=', colExpr('x'), colExpr('y')),
 		);
 		const result = extractCheckConstraints([check(expr)], checkColMap, allDeterministic, checkColMeta);

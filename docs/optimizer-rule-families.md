@@ -283,6 +283,8 @@ The `sawUnknown` flag is **per column**, not global: a LIKE pattern on `b` does 
 
 **Collation.** Literal comparisons use the compared column's declared collation, resolved through the owning `Database` (`db.getCollationResolver()`), so `x = 'a' and x = 'A'` is `unsat` on a BINARY column and satisfiable on a `NOCASE` one — including a `NOCASE` the embedder redefined via `db.registerCollation`. Every mentioned column's collation is resolved **once**, before the conjunct loop. If a name cannot be resolved — no resolver was supplied, or the name is not registered (column DDL does not yet validate collation names on non-TEXT types) — the entire check returns `unknown` and the Filter stands. Assuming BINARY there would let a satisfiable predicate be proved `unsat`, silently dropping rows. The same resolver reaches the set-operation write path's per-leg oracle (`planner/mutation/set-op.ts`), where a false `unsat` would skip a leg the incoming row belongs in.
 
+**Durations and JSON.** A column whose type orders by meaning compares under that type, for predicate literals and for the source's own facts. The caller supplies the types (`getLogicalType`), because a CHECK can state a fact about a column the predicate does not mention: compared as text, `check (d between 'PT30M' and 'PT100M')` on a TIMESPAN would contradict itself and empty every filter on the table.
+
 Prereqs in the propagation chain (already landed):
 - `optimizer-check-derived-fds-and-domains` — populates `PhysicalProperties.domainConstraints` from declared CHECK.
 - `optimizer-empty-relation-node` — supplies the schema-polymorphic empty target so the rewrite preserves attribute IDs.

@@ -1,6 +1,7 @@
 import type { Database } from '../core/database.js';
 import type { SchemaManager } from './manager.js';
 import type { TableSchema, UniqueConstraintSchema, DeclaredKeyMatch } from './table.js';
+import type { ColumnSchema } from './column.js';
 import { resolvePkDefaultConflict, findDeclaredKey, findGoverningBasisKeys } from './table.js';
 import type { LensSlot, LogicalConstraint } from './lens.js';
 import type { ViewSchema } from './view.js';
@@ -11,21 +12,25 @@ import { addFd, superkeyToFd } from '../planner/util/fd-utils.js';
 import { proveEffectiveKeyUnique } from '../planner/analysis/coverage-prover.js';
 import { resolveBaseSite, type ResolvedBaseSite } from '../planner/analysis/update-lineage.js';
 import { viewComplement } from '../planner/analysis/view-complement.js';
-import { getTrustedCheckExtraction, containsNonDeterministicCall, type CheckExtraction } from '../planner/analysis/check-extraction.js';
+import { comparedValue, getTrustedCheckExtraction, containsNonDeterministicCall, type CheckExtraction } from '../planner/analysis/check-extraction.js';
 import { createRuntimeExpressionEvaluator } from '../planner/analysis/const-evaluator.js';
 import { classifyViewBody } from '../planner/mutation/propagate.js';
 import { substituteNewRefs, transformExpr } from '../planner/mutation/scope-transform.js';
 import { ProjectNode } from '../planner/nodes/project-node.js';
 import { PlanNodeType } from '../planner/nodes/plan-node-type.js';
 import { astToString, expressionToString } from '../emit/ast-stringify.js';
-import { PhysicalType } from '../types/logical-type.js';
+import { PhysicalType, type LogicalType } from '../types/logical-type.js';
+import { lenientCast } from '../types/cast-semantics.js';
+import { validateAndParse } from '../types/validation.js';
+import { inferLogicalTypeFromValue } from '../common/type-inference.js';
 import { isUnverifiedNotNull } from '../common/datatype.js';
 import { getReservedTagByTemplate, LENS_WRITABLE_INTENT_TAG } from './reserved-tags.js';
 import type { AcknowledgedAdvisory } from './lens-ack.js';
 import { createLogger } from '../common/logger.js';
 import { ConflictResolution } from '../common/constants.js';
 import { permissiveDeterminismProbe } from './declaration-calls.js';
-import { compareSqlValues } from '../util/comparison.js';
+import { createSemanticValueComparator, isObjectClassValue } from '../util/comparison.js';
+import { valueToText } from '../util/value-text.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import type { SqlValue } from '../common/types.js';
 import { columnNeverNullOnRead } from '../vtab/capabilities.js';
@@ -1332,9 +1337,10 @@ function emitAuthoredInverseDiagnostics(
 
 /**
  * PutGet by composition: per logical-domain value `v`, lower `v` through every
- * authored put (substituting the `new.<col>` refs with the literal), then re-read
- * it through the forward `get` with each referenced base column bound to its put
- * image — requiring `forward(inverse(v)) ≡ v` under SQL value equality.
+ * authored put (substituting the `new.<col>` refs with `v`, typed as the logical
+ * column), then re-read it through the forward `get` with each referenced base
+ * column bound to what it would store of its put image — requiring
+ * `forward(inverse(v)) ≡ v` under SQL value equality.
  *
  * Preconditions (any miss ⇒ `indeterminate`, the degrade-to-safe signal):
  * a forward expression resolved off the projection; a single basis source (the
@@ -1356,11 +1362,12 @@ function provePutGetByEnumeration(
 	// Trusted accessor: an unverified CHECK yields no enumerable domain (a logical
 	// table's CHECKs carry no state, so every one counts here today — but the
 	// accessor keeps every prover read of CHECK facts behind the same test).
-	const domain = li !== undefined ? enumerableDomain(getTrustedCheckExtraction(ctx.table, ctx.db.schemaManager), li) : undefined;
-	if (!domain) return { kind: 'indeterminate' };
+	const domain = li !== undefined ? enumerableDomain(getTrustedCheckExtraction(ctx.table, ctx.db.schemaManager), li, ctx.table.columns[li].logicalType) : undefined;
+	if (li === undefined || !domain) return { kind: 'indeterminate' };
 
 	const oi = ctx.outputIndex.get(column.toLowerCase());
-	if (forward === undefined || ctx.basisSource === undefined || oi === undefined) return { kind: 'indeterminate', domain };
+	const basis = ctx.basisSource;
+	if (forward === undefined || basis === undefined || oi === undefined) return { kind: 'indeterminate', domain };
 	for (const refIdx of authored.newRefIndex.values()) {
 		if (refIdx !== oi) return { kind: 'indeterminate', domain };
 	}
@@ -1372,16 +1379,20 @@ function provePutGetByEnumeration(
 		return { kind: 'indeterminate', domain }; // the forward reads a base column the inverse does not determine
 	}
 
-	// `forward(inverse(v))` plus the inverse's basis image, or undefined when any
+	const logicalType = ctx.table.columns[li].logicalType;
+	// `forward(inverse(v))` plus the basis row the inverse stores, or undefined when any
 	// step is not const-evaluable.
 	const composition = (v: SqlValue): { got: SqlValue; base: ReadonlyMap<string, SqlValue> } | undefined => {
+		const written = typedLiteral(v, logicalType);
+		if (written === undefined) return undefined;
 		const base = new Map<string, SqlValue>();
 		for (const p of authored.puts) {
-			const bv = evalDeployConstant(ctx.db, substituteNewRefs(p.expr, () => ({ type: 'literal', value: v })));
-			if (bv === undefined) return undefined;
-			base.set(p.baseColumn.toLowerCase(), bv);
+			const image = evalDeployConstant(ctx.db, substituteNewRefs(p.expr, () => written));
+			const stored = image === undefined ? undefined : storedValue(image, basisColumn(basis, p.baseColumn));
+			if (stored === undefined) return undefined;
+			base.set(p.baseColumn.toLowerCase(), stored);
 		}
-		const got = evalDeployConstant(ctx.db, substituteBaseRefs(forward, base));
+		const got = evalForward(ctx.db, forward, basis, base, logicalType);
 		return got === undefined ? undefined : { got, base };
 	};
 
@@ -1390,11 +1401,11 @@ function provePutGetByEnumeration(
 	for (const v of domain) {
 		const r = composition(v);
 		if (r === undefined) { indeterminate = true; continue; }
-		if (!sqlValueEquals(r.got, v)) return { kind: 'violation', value: v, got: r.got, domain };
+		if (!sqlValueEquals(r.got, v, logicalType)) return { kind: 'violation', value: v, got: r.got, domain };
 		putImages.push(r.base);
 	}
 	if (indeterminate) return { kind: 'indeterminate', domain };
-	return { kind: 'proved', injective: proveForwardInjective(ctx, authored, forward, domain, putImages), domain };
+	return { kind: 'proved', injective: proveForwardInjective(ctx, authored, forward, domain, putImages, logicalType), domain };
 }
 
 /**
@@ -1422,6 +1433,7 @@ function proveForwardInjective(
 	forward: AST.Expression,
 	logicalDomain: readonly SqlValue[],
 	putImages: ReadonlyArray<ReadonlyMap<string, SqlValue>>,
+	logicalType: LogicalType,
 ): boolean {
 	const basis = ctx.basisSource;
 	if (!basis || authored.puts.length !== 1) return false;
@@ -1434,7 +1446,7 @@ function proveForwardInjective(
 	// violate it, so its enum domain cannot witness the bijection — the
 	// extraction omits it and the injectivity proof conservatively fails
 	// (matching the gate on `TableReferenceNode.computePhysical`).
-	const basisDomain = enumerableDomain(getTrustedCheckExtraction(basis, ctx.db.schemaManager), bi);
+	const basisDomain = enumerableDomain(getTrustedCheckExtraction(basis, ctx.db.schemaManager), bi, basis.columns[bi].logicalType);
 	if (!basisDomain) return false;
 
 	for (const image of putImages) {
@@ -1446,10 +1458,10 @@ function proveForwardInjective(
 
 	const seen: SqlValue[] = [];
 	for (const b of basisDomain) {
-		const got = evalDeployConstant(ctx.db, substituteBaseRefs(forward, new Map([[put.baseColumn.toLowerCase(), b]])));
+		const got = evalForward(ctx.db, forward, basis, new Map([[put.baseColumn.toLowerCase(), b]]), logicalType);
 		if (got === undefined || got === null) return false;
-		if (!logicalDomain.some(v => sqlValueEquals(v, got))) return false; // image escapes the PutGet-proved domain
-		if (seen.some(s => sqlValueEquals(s, got))) return false;           // two basis values collapse — not injective
+		if (!logicalDomain.some(v => sqlValueEquals(v, got, logicalType))) return false; // image escapes the PutGet-proved domain
+		if (seen.some(s => sqlValueEquals(s, got, logicalType))) return false;           // two basis values collapse — not injective
 		seen.push(got);
 	}
 	return true;
@@ -1464,30 +1476,31 @@ function proveForwardInjective(
  * `in` list never admits one). Undefined when no enum constraint exists, the
  * filtered domain is empty, or it exceeds {@link ENUM_DOMAIN_CAP}.
  */
-function enumerableDomain(extraction: CheckExtraction, columnIndex: number): SqlValue[] | undefined {
+function enumerableDomain(extraction: CheckExtraction, columnIndex: number, type: LogicalType): SqlValue[] | undefined {
 	let values: SqlValue[] | undefined;
 	for (const dc of extraction.domainConstraints) {
 		if (dc.column !== columnIndex || dc.kind !== 'enum') continue;
 		const list = dc.values.filter(v => v !== null);
-		values = values === undefined ? list : values.filter(v => list.some(w => sqlValueEquals(v, w)));
+		values = values === undefined ? list : values.filter(v => list.some(w => sqlValueEquals(v, w, type)));
 	}
 	if (values === undefined) return undefined;
 	for (const dc of extraction.domainConstraints) {
 		if (dc.column !== columnIndex || dc.kind !== 'range') continue;
-		values = values.filter(v => withinRange(v, dc));
+		values = values.filter(v => withinRange(v, dc, type));
 	}
 	if (values.length === 0 || values.length > ENUM_DOMAIN_CAP) return undefined;
 	return values;
 }
 
-/** Whether `v` satisfies a recognized range domain constraint. */
-function withinRange(v: SqlValue, r: Extract<DomainConstraint, { kind: 'range' }>): boolean {
+/** Whether `v` satisfies a recognized range domain constraint of a column of type `type`. */
+function withinRange(v: SqlValue, r: Extract<DomainConstraint, { kind: 'range' }>, type: LogicalType): boolean {
+	const compare = createSemanticValueComparator(type);
 	if (r.min !== undefined) {
-		const c = compareSqlValues(v, r.min);
+		const c = compare(v, r.min);
 		if (r.minInclusive ? c < 0 : c <= 0) return false;
 	}
 	if (r.max !== undefined) {
-		const c = compareSqlValues(v, r.max);
+		const c = compare(v, r.max);
 		if (r.maxInclusive ? c > 0 : c >= 0) return false;
 	}
 	return true;
@@ -1504,12 +1517,56 @@ function constEvaluable(db: Database, expr: AST.Expression): boolean {
 	return !containsNonDeterministicCall(expr, permissiveDeterminismProbe(db.schemaManager));
 }
 
-/** Replace each (qualifier-agnostic) base-column reference with its literal image. */
-function substituteBaseRefs(expr: AST.Expression, baseImage: ReadonlyMap<string, SqlValue>): AST.Expression {
-	return transformExpr(expr, col => {
-		const v = baseImage.get(col.name.toLowerCase());
-		return v === undefined ? undefined : { type: 'literal', value: v };
-	});
+function basisColumn(basis: TableSchema, name: string): ColumnSchema | undefined {
+	const index = basis.columnIndexMap.get(name.toLowerCase());
+	return index === undefined ? undefined : basis.columns[index];
+}
+
+/** What `column` stores of a written `value`, or undefined when a write refuses it. */
+function storedValue(value: SqlValue, column: ColumnSchema | undefined): SqlValue | undefined {
+	if (column === undefined) return undefined;
+	try {
+		return validateAndParse(value, column.logicalType, column.name);
+	} catch (e) {
+		log('lens-prover: column %s refuses the authored inverse image, degrading to safe: %O', column.name, e);
+		return undefined;
+	}
+}
+
+/**
+ * `value` as an expression of type `type`. A bare literal has the type its value suggests, so
+ * a stored DATETIME would be compared as plain text and miss the same instant written with
+ * `Z`. Undefined when a cast does not give `value` back, as for the JSON string `9`, which
+ * reads as a number.
+ */
+function typedLiteral(value: SqlValue, type: LogicalType): AST.Expression | undefined {
+	const literal: AST.LiteralExpr = { type: 'literal', value };
+	if (inferLogicalTypeFromValue(value) === type) return literal;
+	if (!sqlValueEquals(lenientCast(value, type), value)) return undefined;
+	return { type: 'cast', expr: literal, targetType: type.name };
+}
+
+/**
+ * The forward `get` over one stored basis row (lowercased column name → value), its result
+ * converted as a comparison with the logical column would convert it. Undefined when it is
+ * not const-evaluable.
+ */
+function evalForward(
+	db: Database,
+	forward: AST.Expression,
+	basis: TableSchema,
+	stored: ReadonlyMap<string, SqlValue>,
+	logicalType: LogicalType,
+): SqlValue | undefined {
+	const literals = new Map<string, AST.Expression>();
+	for (const [name, value] of stored) {
+		const column = basisColumn(basis, name);
+		const literal = column && typedLiteral(value, column.logicalType);
+		if (literal === undefined) return undefined;
+		literals.set(name, literal);
+	}
+	const got = evalDeployConstant(db, transformExpr(forward, col => literals.get(col.name.toLowerCase())));
+	return got === undefined ? undefined : comparedValue(got, logicalType) ?? got;
 }
 
 /**
@@ -1596,15 +1653,20 @@ function containsRelationalOperand(expr: AST.Expression): boolean {
 	return false;
 }
 
-/** SQL value equality for the enumeration (NULL equals only NULL — identity, not three-valued `=`). */
-function sqlValueEquals(a: SqlValue, b: SqlValue): boolean {
+/**
+ * SQL value equality for the enumeration (NULL equals only NULL — identity, not three-valued `=`).
+ * With `type`, equality as a column of that type has it: the durations 'PT1H' and 'PT60M' are
+ * equal. Without it, the two are equal only as stored.
+ */
+function sqlValueEquals(a: SqlValue, b: SqlValue, type?: LogicalType): boolean {
 	if (a === null || b === null) return a === null && b === null;
-	return compareSqlValues(a, b) === 0;
+	return createSemanticValueComparator(type)(a, b) === 0;
 }
 
 /** Render a domain value for a sited message / fingerprint (text quoted, so '1' ≠ 1). */
 function renderSqlValue(v: SqlValue): string {
 	if (v === null) return 'NULL';
+	if (isObjectClassValue(v)) return valueToText(v);
 	return typeof v === 'string' ? `'${v}'` : String(v);
 }
 

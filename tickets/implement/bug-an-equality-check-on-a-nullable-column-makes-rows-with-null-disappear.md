@@ -59,6 +59,7 @@ Rejected: attach `is not null` as a condition to each fact. Equivalence classes 
 
 - `check (b = 10 / a)` on NOT NULL columns is NULL at `a = 0`, so any `b` is stored.
 - `check (t = 5)` on a text column: `''` converts to NULL.
+- `check (t = a + 1)` on a text column `t`, with both columns NOT NULL: `'6'` and `'6.0'` both pass for `a = 5`, so `a` does not determine `t`. Run on the tree of 2026-12-29: with those two rows, `select a, t, count(*) from c group by a, t` returns one group of 2 instead of two groups of 1. The rule above already covers it if "must not turn a value into NULL" is read as "must not convert the column". The one-way arms of `handleEquality` and `recognizeGuardedBody` need that test for `col = <expression>`; `columnPairConverts` in the same file is the test for two columns.
 - `check (n in (1, null))`, `check (m between 1 and null)`, `check (a = null)` are never false, so they prove nothing.
 - `check (n > 5), check (n < 3)` on a nullable column: a row with NULL is stored, so the table is not empty.
 - A NOT NULL column that its module reports as unverified counts as nullable.

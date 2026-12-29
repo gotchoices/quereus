@@ -10,7 +10,7 @@ import { DEFAULT_ROWOP_MASK, RowOpFlag } from '../../src/schema/table.js';
 import type * as AST from '../../src/parser/ast.js';
 import type { DeclaredColumnInfo } from '../../src/planner/analysis/comparison-collation.js';
 import { INTEGER_TYPE, TEXT_TYPE } from '../../src/types/builtin-types.js';
-import { TIMESPAN_TYPE } from '../../src/types/temporal-types.js';
+import { TIMESPAN_TYPE, TIMESTAMP_TYPE } from '../../src/types/temporal-types.js';
 import { JSON_TYPE } from '../../src/types/json-type.js';
 
 // ---------------------------------------------------------------------------
@@ -74,12 +74,12 @@ const colMap = new Map<string, number>([
 
 const allDeterministic = () => true;
 
-// BINARY-declared TEXT metadata for every column — the value-discrimination
-// gate is a pass-through for these shapes; collation-gate behavior has its own
-// describe block below.
+// BINARY-declared TEXT metadata for every column but `qty`, which is INTEGER — the
+// value-discrimination gate is a pass-through for these shapes and no comparison
+// converts; both have their own describe blocks below.
 const colMeta: DeclaredColumnInfo[] = Array.from(
-	{ length: colMap.size },
-	() => ({ collation: 'BINARY', logicalType: TEXT_TYPE }),
+	colMap.keys(),
+	name => ({ collation: 'BINARY', logicalType: name === 'qty' ? INTEGER_TYPE : TEXT_TYPE }),
 );
 
 // ---------------------------------------------------------------------------
@@ -620,17 +620,17 @@ describe('extractCheckConstraints semantic-ordering gate', () => {
 	// `rule-predicate-inference-equivalence` does not read), so the extractor
 	// output IS the assertion here — see the ticket's arm-2 note.
 
-	it('implication-form check (status <> 1 or timespan_col = text_col) mints no guarded mirror pair', () => {
+	it("implication-form check (status <> 'x' or timespan_col = text_col) mints no guarded mirror pair", () => {
 		expectNoCrossColumnFacts(
 			extractCheckConstraints(
-				[check(or(bin('<>', col('status'), lit(1)), bin('=', col('a'), col('b'))))],
+				[check(or(bin('<>', col('status'), lit('x')), bin('=', col('a'), col('b'))))],
 				colMap, allDeterministic, mixed),
 			'guarded timespan = text');
 	});
 
 	it('implication-form check over a same-type pair keeps its guarded mirror FDs and the valueEquality tag', () => {
 		const result = extractCheckConstraints(
-			[check(or(bin('<>', col('status'), lit(1)), bin('=', col('a'), col('b'))))],
+			[check(or(bin('<>', col('status'), lit('x')), bin('=', col('a'), col('b'))))],
 			colMap, allDeterministic, sameType);
 		expect(result.fds).to.have.length(2);
 		expect(result.fds.every(fd => fd.valueEquality === true), 'valueEquality tag survives').to.equal(true);
@@ -640,19 +640,73 @@ describe('extractCheckConstraints semantic-ordering gate', () => {
 		expect(result.constantBindings).to.have.length(0);
 	});
 
-	it('implication-form one-way body (status <> 1 or text_col = trim(timespan_col)) is declined', () => {
+	it("implication-form one-way body (status <> 'x' or text_col = trim(timespan_col)) is declined", () => {
 		expectNoCrossColumnFacts(
 			extractCheckConstraints(
-				[check(or(bin('<>', col('status'), lit(1)), bin('=', col('b'), fn('trim', col('a')))))],
+				[check(or(bin('<>', col('status'), lit('x')), bin('=', col('b'), fn('trim', col('a')))))],
 				colMap, allDeterministic, mixed),
 			'guarded text = trim(timespan)');
 		// Same-type control keeps it.
 		const kept = extractCheckConstraints(
-			[check(or(bin('<>', col('status'), lit(1)), bin('=', col('b'), fn('trim', col('a')))))],
+			[check(or(bin('<>', col('status'), lit('x')), bin('=', col('b'), fn('trim', col('a')))))],
 			colMap, allDeterministic, sameType);
 		expect(kept.fds).to.have.length(1);
 		expect(kept.fds[0].determinants).to.deep.equal([0]);
 		expect(kept.fds[0].dependents).to.deep.equal([1]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Literal conversion: a recorded value is the one enforcement compares, and a
+// comparison that converts the column, or can be unknown, records nothing.
+// ---------------------------------------------------------------------------
+
+describe('extractCheckConstraints literal conversion', () => {
+	// `a` is a TIMESTAMP, `qty` an INTEGER, every other column TEXT.
+	const columns = colMeta.map((info, i) => (i === 0 ? { collation: 'BINARY', logicalType: TIMESTAMP_TYPE } : info));
+	const extract = (expr: AST.Expression) => extractCheckConstraints([check(expr)], colMap, allDeterministic, columns);
+	const JAN_2020 = Date.UTC(2020, 0, 1);
+
+	it('records a range limit, a list and a pin in the form enforcement compares', () => {
+		expect(extract(bin('>=', col('a'), lit('2020-01-01'))).domainConstraints).to.deep.equal(
+			[{ kind: 'range', column: 0, min: JAN_2020, minInclusive: true, maxInclusive: false }]);
+		expect(extract(bin('>=', col('qty'), lit('1.5'))).domainConstraints).to.deep.equal(
+			[{ kind: 'range', column: 6, min: 1.5, minInclusive: true, maxInclusive: false }]);
+		expect(extract(inExpr(col('qty'), [lit('1'), lit(2)])).domainConstraints).to.deep.equal(
+			[{ kind: 'enum', column: 6, values: [1, 2] }]);
+		expect(extract(bin('=', lit('2020-01-01'), col('a'))).constantBindings).to.deep.equal(
+			[{ attrs: [0], value: { kind: 'literal', value: JAN_2020 } }]);
+	});
+
+	it('keeps text the type rejects as text', () => {
+		expect(extract(bin('<', col('a'), lit('junk'))).domainConstraints).to.deep.equal(
+			[{ kind: 'range', column: 0, max: 'junk', minInclusive: false, maxInclusive: false }]);
+	});
+
+	const noFact: Array<[string, AST.Expression]> = [
+		['text_col <= 5', bin('<=', col('b'), lit(5))],
+		['text_col = 5', bin('=', col('b'), lit(5))],
+		["text_col between 'a' and 5", between(col('b'), lit('a'), lit(5))],
+		["int_col >= ''", bin('>=', col('qty'), lit(''))],
+		['int_col = null', bin('=', col('qty'), lit(null))],
+		['int_col in (1, null)', inExpr(col('qty'), [lit(1), lit(null)])],
+		['int_col = text_col', bin('=', col('qty'), col('b'))],
+		['timestamp_col = text_col', bin('=', col('a'), col('b'))],
+		["status <> 'x' or int_col = text_col", or(bin('<>', col('status'), lit('x')), bin('=', col('qty'), col('b')))],
+		['int_col <> text_col or x = y', or(bin('<>', col('qty'), col('b')), bin('=', col('x'), col('y')))],
+		['text_col <> 5 or x = y', or(bin('<>', col('b'), lit(5)), bin('=', col('x'), col('y')))],
+	];
+	for (const [label, expr] of noFact) {
+		it(`check (${label}) records nothing`, () => {
+			expect(extract(expr)).to.deep.equal({ fds: [], equivPairs: [], constantBindings: [], domainConstraints: [] });
+		});
+	}
+
+	it('converts the literal of a guard', () => {
+		const result = extract(or(bin('<', col('a'), lit('2020-01-01')), bin('=', col('x'), col('y'))));
+		expect(result.fds).to.have.length(2);
+		expect(result.fds[0].guard).to.deep.equal(
+			{ clauses: [{ kind: 'range', column: 0, min: JAN_2020, minInclusive: true, maxInclusive: false }] });
 	});
 });
 

@@ -1466,3 +1466,138 @@ apply schema tca28b_x;
 
 select count(*) as n from quereus_lens_advisories('tca28b_x');
 → [{"n": 0}]
+
+-- ===================================
+-- 29. A datetime list and a mapping that both write the instant with Z. The list is
+--     enumerated in stored form (no Z), so the value handed to the inverse and the text the
+--     forward yields both have to compare as datetimes. One-to-one ⇒ no advisory.
+-- ===================================
+
+declare schema dz29_b {
+	table Slot (
+		id integer primary key,
+		code text not null check (code in ('early', 'late'))
+	)
+}
+
+-- run
+
+apply schema dz29_b;
+
+-- run
+
+insert into dz29_b.Slot values (1, 'early');
+
+-- run
+
+declare logical schema dz29_x {
+	table Slot (
+		id integer primary key,
+		at datetime null check (at in ('2024-01-01T08:00:00Z', '2024-01-01T20:00:00Z'))
+	)
+}
+
+-- run
+
+declare lens for dz29_x over dz29_b {
+	view Slot as select id, case code when 'early' then '2024-01-01T08:00:00Z' else '2024-01-01T20:00:00Z' end as at
+		with inverse (code = case new.at when '2024-01-01T08:00:00Z' then 'early' else 'late' end)
+	from dz29_b.Slot
+}
+
+-- run
+
+apply schema dz29_x;
+
+-- run
+
+select count(*) as n from quereus_lens_advisories('dz29_x');
+→ [{"n": 0}]
+
+update dz29_x.Slot set at = '2024-01-01T20:00:00Z' where id = 1;
+select code from dz29_b.Slot where id = 1;
+→ [{"code": "late"}]
+
+-- ===================================
+-- 30. The mirror image: the basis column is the datetime, and its list proves the mapping
+--     one-to-one although the inverse writes the instant with Z.
+-- ===================================
+
+declare schema dz30_b {
+	table Slot (
+		id integer primary key,
+		at datetime not null check (at in ('2024-01-01T08:00:00Z', '2024-01-01T20:00:00Z'))
+	)
+}
+
+-- run
+
+apply schema dz30_b;
+
+-- run
+
+declare logical schema dz30_x {
+	table Slot (
+		id integer primary key,
+		code text null check (code in ('early', 'late'))
+	)
+}
+
+-- run
+
+declare lens for dz30_x over dz30_b {
+	view Slot as select id, case at when '2024-01-01T08:00:00Z' then 'early' else 'late' end as code
+		with inverse (at = case new.code when 'early' then '2024-01-01T08:00:00Z' else '2024-01-01T20:00:00Z' end)
+	from dz30_b.Slot
+}
+
+-- run
+
+apply schema dz30_x;
+
+-- run
+
+select count(*) as n from quereus_lens_advisories('dz30_x');
+→ [{"n": 0}]
+
+-- ===================================
+-- 31. Durations are equal by length: 'PT60M' read back is the 'PT1H' of the list, and the
+--     limit leaves 'PT10H' out of it. One-to-one ⇒ no advisory.
+-- ===================================
+
+declare schema du31_b {
+	table Shift (
+		id integer primary key,
+		mins text not null check (mins in ('30', '60'))
+	)
+}
+
+-- run
+
+apply schema du31_b;
+
+-- run
+
+declare logical schema du31_x {
+	table Shift (
+		id integer primary key,
+		length timespan null check (length in ('PT30M', 'PT1H', 'PT10H') and length <= 'PT100M')
+	)
+}
+
+-- run
+
+declare lens for du31_x over du31_b {
+	view Shift as select id, 'PT' || mins || 'M' as length
+		with inverse (mins = case new.length when 'PT30M' then '30' else '60' end)
+	from du31_b.Shift
+}
+
+-- run
+
+apply schema du31_x;
+
+-- run
+
+select count(*) as n from quereus_lens_advisories('du31_x');
+→ [{"n": 0}]
