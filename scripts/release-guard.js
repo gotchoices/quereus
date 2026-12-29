@@ -63,17 +63,18 @@ function readAtTag(tag, file) {
 	return git('ls-tree', '--name-only', tag, '--', file).trim() === '' ? null : git('show', `${tag}:${file}`);
 }
 
-/** Slugs of the tickets completed since `tag`. Read from the history, not the folder: completed
- *  tickets are swept out of it after a while. */
-function ticketsCompletedSince(tag) {
-	const added = git('log', `${tag}..HEAD`, '--no-renames', '--diff-filter=A', '--name-only', '--format=', '--', 'tickets/complete');
+/** Slugs of the tickets implemented or completed since `tag`. A ticket that still waits in `review/`
+ *  counts, because its code is already in the release. Read from the history, not the folders:
+ *  completed tickets are swept out after a while. */
+function ticketsLandedSince(tag) {
+	const added = git('log', `${tag}..HEAD`, '--no-renames', '--diff-filter=A', '--name-only', '--format=', '--', 'tickets/review', 'tickets/complete');
 	const slugs = added.split('\n').filter(Boolean).map(file => path.basename(file, '.md').replace(/^\d+(\.\d+)?-/, ''));
 	return [...new Set(slugs)].sort();
 }
 
 async function confirmNoResultChanged(tag) {
-	const tickets = ticketsCompletedSince(tag);
-	console.log(`\nTickets completed since ${tag}:\n${tickets.map(slug => `  - ${slug}`).join('\n') || '  (none)'}\n`);
+	const tickets = ticketsLandedSince(tag);
+	console.log(`\nTickets implemented or completed since ${tag}:\n${tickets.map(slug => `  - ${slug}`).join('\n') || '  (none)'}\n`);
 	const answer = await ask("Can any of these change the result of a query over the same rows? Type 'no' to continue: ");
 	if (answer.trim().toLowerCase() !== 'no') {
 		abort(`raise BUILTIN_SEMANTICS_EDITION in ${EDITION_FILE} and add a history line (docs/releasing.md, "The semantics edition").`);

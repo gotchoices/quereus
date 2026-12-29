@@ -145,12 +145,12 @@ This is a disclosure rule, not a compatibility promise — sync is Experimental 
 
 - One step for each release is enough, however many such changes it holds. The first change after a release raises the number and adds a history line to the constant's comment; later ones add their ticket's name to that line. If two branches both raise it, the merge keeps one step and both names.
 - When in doubt, raise it. A step too many costs one computation of each stored view. A step too few keeps wrong rows with no message.
-- It does not rise for a statement that used to be refused and now runs, for a change of speed or of row order without `limit`, or for a change in what a write accepts.
+- It does not rise for a statement that used to be refused and now runs, for a change of speed or of row order without `limit`, or for a change in what a write accepts when no expression, a check included, gives another value.
 
 **What the release guard does.** `scripts/release-guard.js` compares the number in the working tree with the one at the last release tag and prints both.
 
 - Higher: it prints the new history line. The release notes must say that stored views are computed again once at the first open.
-- Equal: it lists the tickets completed since the tag and asks whether any of them can change the result of a query over the same rows. Only `no` continues.
+- Equal: it lists the tickets implemented or completed since the tag (one still in `tickets/review/` has its code in the release) and asks whether any of them can change the result of a query over the same rows. Only `no` continues.
 - Lower, or not readable: it stops.
 
 ## Checklist
