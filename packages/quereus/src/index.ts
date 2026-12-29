@@ -241,7 +241,7 @@ export { Parser } from './parser/parser.js';
 export { Lexer, TokenType, KEYWORDS } from './parser/lexer.js';
 export { ParseError } from './parser/parser.js';
 export { tryFoldLiteral } from './parser/utils.js';
-export { quoteIdentifier, expressionToString } from './emit/ast-stringify.js';
+export { quoteIdentifier, expressionToString, astToString } from './emit/ast-stringify.js';
 
 // Schema management
 export { SchemaManager } from './schema/manager.js';
@@ -479,6 +479,9 @@ export type {
 	LensRelationBacking,
 } from './schema/lens.js';
 export type { LensDeployReport } from './schema/lens-prover.js';
+// Every column name an expression mentions, for a module that has to tell from DDL alone whether
+// a stored CHECK still fits its table.
+export { collectColumnRefNames } from './schema/lens-prover.js';
 
 // Re-export plugin manifest types (for plugin authors, but not the loader)
 export type {

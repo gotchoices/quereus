@@ -37,6 +37,7 @@ import {
 	type StoredDroppedColumnNote,
 } from './dropped-column-note.js';
 import { StoreModuleCatalog, holdsNoObjects, materializedViewNames, recordsRulesLoaded, type CatalogEntry } from './store-module-catalog.js';
+import { restoreLostRules } from './lost-rules.js';
 import { effectiveDdlRows, validateUniqueOverExistingRows } from './store-module-index-build.js';
 import { StoredViewReads } from './stored-view-reads.js';
 import type { TransactionCoordinator } from './transaction.js';
@@ -92,6 +93,8 @@ interface LoadedCatalog {
 	trustStoredRows: boolean;
 	/** Whether every maintained table that declares a rule or an index needs repair, on the record or not. */
 	repairAll: boolean;
+	/** The constraints an earlier version removed from a table entry that could not be put back. */
+	unrestored: RehydrationError[];
 }
 
 export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
@@ -227,7 +230,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *      same reason.
 	 *
 	 * **Repair.** Earlier versions loaded maintained tables without their rules and indexes. A
-	 * rehydrate that finds no `MV_RULES_LOADED_META_NAME` entry therefore has every such table
+	 * rehydrate that finds no `MV_RULES_LOADED_META_NAME` entry therefore puts back the constraints
+	 * those versions removed from a table entry ({@link restoreLostRules}), and has every such table
 	 * refilled and checked, and its index stores rebuilt ({@link repairMaintainedTables}).
 	 *
 	 * **Adopt trust.** Before anything loads, {@link seedStaleMvRecord} fills the record of
@@ -266,7 +270,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 
 		// In the queue, behind the catalog writes and the names of earlier events.
 		const asOf = this.storedViewReadsForgotten;
-		const { entries, trustStoredRows, repairAll } = await this.runOnPersistQueue(() => this.seedAndLoadCatalog());
+		const { entries, trustStoredRows, repairAll, unrestored } = await this.runOnPersistQueue(() => this.seedAndLoadCatalog(db));
 		this.keepStoredViewReads(new StoredViewReads(entries), asOf);
 		const result: RehydrationResult = { tables: [], indexes: [], views: [], materializedViews: [], errors: [] };
 		if (entries.length === 0) return result;
@@ -278,6 +282,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			);
 			result.errors.push({ ddl, error });
 		};
+		for (const { ddl, error } of unrestored) recordError(ddl, error);
 
 		// Classify every loaded entry by key prefix. The full-range catalog scan returns
 		// table, view, and MV entries intermixed; each must reach the correct phase — a
@@ -954,19 +959,25 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * decide whether stored rows may be trusted, and load the catalog, which is scanned once even
 	 * when the seed has to read it too.
 	 */
-	private async seedAndLoadCatalog(): Promise<LoadedCatalog> {
+	private async seedAndLoadCatalog(db: Database): Promise<LoadedCatalog> {
 		const seedEntries = await this.seedStaleMvRecord();
 		// A provider without an atomic commit is trusted for one rehydrate only: the marker spoke of
 		// the last close, and a commit that failed halfway since then would have left no trace on
 		// the record.
 		const trustStoredRows = this.atomicProvider || !this.rehydrated;
 		this.rehydrated = true;
-		const entries = seedEntries ?? await this.loadCatalogEntries();
+		const loaded = seedEntries ?? await this.loadCatalogEntries();
 		// NOTE: accepted tradeoff — rows an earlier version writes after the repair are not repaired
 		// again, because the entry is already there. Revisit if going back to a version from before
 		// the entry and then forward again becomes a supported path.
-		const repairAll = !trustStoredRows || !recordsRulesLoaded(entries);
-		return { entries, trustStoredRows, repairAll };
+		const repaired = recordsRulesLoaded(loaded);
+		const repairAll = !trustStoredRows || !repaired;
+		if (repaired) return { entries: loaded, trustStoredRows, repairAll, unrestored: [] };
+		const { entries, changed, unrestored } = restoreLostRules(loaded, (schemaName, name) => db.schemaManager.getTable(schemaName, name) !== undefined);
+		// Before anything is imported: the first event of a maintained table replaces its view entry,
+		// which until then is the only place that has these constraints.
+		for (const { key, ddl } of changed) await this.replaceCatalogEntryIfChanged(key, () => ddl);
+		return { entries, trustStoredRows, repairAll, unrestored };
 	}
 
 	/**

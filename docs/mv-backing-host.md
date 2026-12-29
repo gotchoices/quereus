@@ -170,7 +170,13 @@ Versions before the `\x00meta\x00mv_rules_loaded` catalog entry existed dropped 
 
 The index stores are rebuilt in the same way, with or without the entry, for every view that is on the record when `rehydrateCatalog` starts, because a refill in place leaves alone the index entries of a row it does not change. That covers a table the repairing open could not load, and a crash on a provider without an atomic commit, which can tear a table from its index stores and after which every view is on the record.
 
-Two things the repair cannot do. If an affected version rewrote the table bundle from the reduced table, the rules are gone from disk, which looks the same as a rule the user dropped. And if an older version writes to the store after the repair, the entry is already there, so those rows are not repaired.
+Before phase 1, the same rehydrate puts back the constraints that such a version removed from the table bundle (`restoreLostRules`, `packages/quereus-store/src/common/lost-rules.ts`). When it refilled a table at a reopen, it saved the bundle without constraints, but the view entry kept the declaration until a refresh or an attach rewrote that too. `drop constraint` is refused on a maintained table, so a constraint that only the view entry has was lost and not dropped. The bundle is written before anything is imported, because the first event of the table replaces the view entry. A constraint that no longer fits, because the table has lost a column it names or its parent table is not there, is left out. `RehydrationResult.errors` then names it, once, and gives the statement that declares it as `ddl`.
+
+What the repair cannot do:
+
+- **Rules missing from both entries stay lost.** That is so after a `refresh materialized view` in the affected version, and for a constraint added with `alter table`, which it wrote to the table bundle alone.
+- **Only constraints are put back.** Indexes were never in the view entry, and column defaults, column tags and the primary key's conflict action are not taken from it.
+- **Rows an older version writes after the repair are not repaired**, because the entry is already there.
 
 ### The record of stale views
 

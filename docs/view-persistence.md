@@ -202,7 +202,7 @@ without a refill, or, when that table declares rules or indexes,
 load gets its rules and indexes from the entry). Between phases 2 and 3 each
 live `StoreTable` gets its registered schema, indexes included, so that a refill in place
 maintains them; the first rehydrate of a store that earlier versions opened also
-repairs its maintained tables there. Phase 3 threads `{ trustBackings, adoptedBackings,
+[repairs its maintained tables](mv-backing-host.md#the-one-time-repair) there. Phase 3 threads `{ trustBackings, adoptedBackings,
 pendingDerivations, beforeRefill, validateUnique }` into each `importCatalog` call; `trustBackings` is decided
 **per entry** (this MV is not among those names), enabling the
 store-hosted-backing **adopt fast path** (no refill) when every gate passes — see

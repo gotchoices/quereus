@@ -468,7 +468,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	}
 
 	/** Write what `generateDDL` returns over the entry at `key`, unless there is none or it is the same. */
-	private async replaceCatalogEntryIfChanged(key: Uint8Array, generateDDL: () => string): Promise<void> {
+	protected async replaceCatalogEntryIfChanged(key: Uint8Array, generateDDL: () => string): Promise<void> {
 		const existingDDL = await this.readCatalogDDL(key);
 		if (existingDDL === undefined) return;
 		const newDDL = generateDDL();
