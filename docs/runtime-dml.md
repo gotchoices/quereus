@@ -147,7 +147,8 @@ capability flag, `VirtualTableModule.scanSnapshotIsolation` (default **false**):
   even if `update()` mutates the same table mid-scan. The memory module qualifies
   (it captures an immutable layer at `query()` entry and writes a fresh child
   layer), so `runUpdate`/`runDelete` **stream** the source, paying no buffering
-  cost. This is the common path.
+  cost. This is the common path. The flag covers only scans already open; see
+  [Scans opened after the first write](#scans-opened-after-the-first-write).
 - **Not snapshot-isolated (default)** — `runUpdate`/`runDelete` fully **drain**
   the source match set into an array (`drainBeforeWriting`), closing the scan cursor,
   **before** applying any write. The read phase now precedes the write phase in
@@ -170,6 +171,26 @@ module's flag.
 `INSERT … SELECT` reading the same table it inserts into is a *different* Halloween
 shape (the insert node, `runInsert`), not addressed by this read/write split; it
 relies on the memory savepoint snapshot plus the existing CTE/Halloween machinery.
+
+### Scans opened after the first write
+
+The condition and the new values of an `UPDATE` or `DELETE` are computed from the data as it was before the statement. Earlier statements of the same transaction stay visible. `scanSnapshotIsolation` does not give this on its own: a correlated subquery, or a join input that is reopened per outer row, opens a **new** scan, and a new scan sees what the transaction has written so far, this statement's rows included.
+
+So `emitUpdate` and `emitDelete` wrap their `run` in `separateReadPhase` (`runtime/emit/dml-read-phase.ts`). It walks the plan below the node, assignment values included, and computes every row before passing on the first when the plan holds either:
+
+- **a second table reference**, to any table. The statement also writes the materialized views over its target and, through foreign keys, child tables, and the optimizer may answer a subquery on the target from such a view;
+- **a relational node with two or more relational inputs**, because the target may be the input that is reopened.
+
+A plain condition on the target has neither and still streams. A statement that reads ahead holds its matching rows in memory.
+
+The buffer sits **below the constraint checks**, which keep running one row at a time between the writes: a self-referencing `on delete restrict` has to see that the statement already deleted a row's children. An error while reading row N is held back until the rows before it were passed on, so it takes effect at its own row, as when streaming; a declared `on conflict fail` depends on this. The executor's own drain for modules without the flag is separate and unchanged, so such a statement buffers the same row arrays twice.
+
+These reads are **not** covered and can still see rows the statement has written:
+
+- a correlated subquery on the target in the source of an `insert into t select … from t`. An insert never reads ahead, on any module, and its column defaults may depend on running row by row (`mutation_ordinal()`);
+- a subquery on the target in the `set` or `where` of `on conflict do update`;
+- a subquery in `returning`;
+- a function that reads tables through a statement of its own, since those reads are not in the plan.
 
 ## Per-row post-write pipeline and internal evictions
 

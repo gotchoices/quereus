@@ -333,6 +333,8 @@ with discounted_items as (
     returning id, OLD.price as original_price, NEW.price as sale_price;
 ```
 
+**Reads before writes:** the `where` condition and the `set` values are computed for every row from the data as it was before the statement, so a subquery on the target table does not see rows the statement has already changed. Changes made by earlier statements of the same transaction are visible. This does not cover a subquery in `returning`, or a function that runs a statement of its own: those can see the changed rows. Neither does it cover subqueries on the target in `insert … select` or in `on conflict do update`.
+
 ## 2.4 DELETE Statement
 
 The delete statement removes rows from a table. The target may also be an updatable view, non-recursive CTE, or subquery in `from` — see [§2.9 Updatable Views](sql-views.md#29-updatable-views).
@@ -390,6 +392,8 @@ with old_orders as (
   delete from order_items
   where order_id in (select id from old_orders);
 ```
+
+**Reads before writes:** the `where` condition is computed for every row from the data as it was before the statement, so a subquery on the target table does not see rows the statement has already changed. Changes made by earlier statements of the same transaction are visible. This does not cover a subquery in `returning`, or a function that runs a statement of its own: those can see the changed rows.
 
 ## 2.5 RETURNING Clause with NEW/OLD Qualifiers
 

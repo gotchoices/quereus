@@ -116,3 +116,45 @@ select id, b from dup_set order by id;
 → [{"id":1,"b":10}]
 
 drop table dup_set;
+
+-- ===================================
+-- 9. Subqueries on the target read the rows as they were before the statement
+-- ===================================
+
+create table swap_tasks (id integer primary key, swap_with integer, pos integer);
+insert into swap_tasks values (1, 2, 10), (2, 1, 20);
+
+update swap_tasks set pos = (select b.pos from swap_tasks b where b.id = swap_tasks.swap_with);
+
+select id, pos from swap_tasks order by id;
+→ [{"id":1,"pos":20},{"id":2,"pos":10}]
+
+-- An earlier statement of the same transaction stays visible.
+begin;
+update swap_tasks set pos = pos + 1;
+update swap_tasks set pos = (select b.pos from swap_tasks b where b.id = swap_tasks.swap_with);
+commit;
+
+select id, pos from swap_tasks order by id;
+→ [{"id":1,"pos":11},{"id":2,"pos":21}]
+
+drop table swap_tasks;
+
+create table renumber (id integer primary key, pos integer);
+insert into renumber values (1, 30), (2, 20), (3, 10);
+
+update renumber set pos = (select count(*) from renumber b where b.pos <= renumber.pos);
+
+select id, pos from renumber order by id;
+→ [{"id":1,"pos":3},{"id":2,"pos":2},{"id":3,"pos":1}]
+
+-- The condition reads the target through a view.
+create view renumber_v as select id, pos from renumber;
+
+update renumber set pos = pos + 10 where exists (select 1 from renumber_v v where v.pos = renumber.pos + 1);
+
+select id, pos from renumber order by id;
+→ [{"id":1,"pos":3},{"id":2,"pos":12},{"id":3,"pos":11}]
+
+drop view renumber_v;
+drop table renumber;

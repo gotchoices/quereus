@@ -120,3 +120,17 @@ select id, val from data_table order by id;
 
 drop table flag_table;
 drop table data_table;
+
+-- ===================================
+-- 9. The condition reads rows that sort before the current one, as they were before the statement
+-- ===================================
+
+create table seq_back (x integer primary key);
+insert into seq_back values (1), (2), (3), (4), (5);
+
+delete from seq_back where exists (select 1 from seq_back s where s.x = seq_back.x - 1);
+
+select x from seq_back order by x;
+→ [{"x":1}]
+
+drop table seq_back;

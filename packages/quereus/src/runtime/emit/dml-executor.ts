@@ -18,6 +18,7 @@ import { sqlValueIdentical, compareSqlValuesFast, BINARY_COLLATION } from '../..
 import { uniqueEnforcementComparators } from '../../schema/unique-enforcement.js';
 import { buildCellCoercion } from '../../types/validation.js';
 import { withAsyncRowContext } from '../context-helpers.js';
+import { drainBeforeWriting } from './dml-read-phase.js';
 import { REPR_STRICT } from '../strict-flags.js';
 import { assertRowConforms } from '../strict-representation.js';
 import type { RowDescriptor } from '../../planner/nodes/plan-node.js';
@@ -207,39 +208,6 @@ function moduleHasScanSnapshotIsolation(ctx: RuntimeContext, tableSchema: TableS
 }
 
 /**
- * Fully drain a source scan into an in-memory array, closing the scan cursor
- * before any write is applied. This is the read-phase / write-phase separation
- * that avoids the physical Halloween hazard for modules WITHOUT per-scan
- * snapshot isolation: a predicate DELETE/UPDATE must finish reading which rows
- * to change before it starts changing them, or the first write invalidates the
- * cursor path the scan is still walking.
- *
- * The drain runs on the first pull, which `runWithStatementSavepoints` makes with its
- * statement savepoint open. Reading a row is not free of side effects: the source
- * queues that row's deferred checks, and they must roll back with the statement.
- *
- * Under `statementAndRow` a drain failure is held back until the rows before it have
- * been yielded. The source raises NOT NULL and CHECK violations, so a declared FAIL can
- * land here, and the rows it keeps must be written by then. This also makes every
- * failure take effect at its own row's position, as it does when streaming: a FAIL at
- * row 2 still wins over an ABORT the drain met at row 3.
- */
-async function* drainBeforeWriting<T>(rows: AsyncIterable<T>, savepointMode: DmlSavepointMode): AsyncGenerator<T> {
-	const buffered: T[] = [];
-	let failure: { error: unknown } | undefined;
-	try {
-		for await (const row of rows) {
-			buffered.push(row);
-		}
-	} catch (error) {
-		if (savepointMode !== 'statementAndRow') throw error;
-		failure = { error };
-	}
-	yield* buffered;
-	if (failure) throw failure.error;
-}
-
-/**
  * Where the deferred-constraint queue stood as a DML row came in, so the executor can
  * tell the checks the row's own pull queued from earlier ones.
  */
@@ -263,16 +231,27 @@ interface DmlRowSource {
 }
 
 /**
- * Build the row source for `runWithStatementSavepoints`, with `drain` set when the
- * statement must finish reading before it writes (see {@link drainBeforeWriting}).
+ * Build the row source for `runWithStatementSavepoints`. `drain` is set for a module
+ * WITHOUT per-scan snapshot isolation (the physical Halloween hazard): the statement must
+ * finish reading which rows to change before it changes any, or the first write
+ * invalidates the cursor path the scan is still walking.
+ *
+ * The drain runs on the first pull, which `runWithStatementSavepoints` makes with its
+ * statement savepoint open. Reading a row is not free of side effects: the source
+ * queues that row's deferred checks, and they must roll back with the statement.
+ *
+ * Under `statementAndRow` a drain failure is held back until the rows before it have
+ * been yielded. The source raises NOT NULL and CHECK violations, so a declared FAIL can
+ * land here, and the rows it keeps must be written by then. A FAIL at row 2 also still
+ * wins over an ABORT the drain met at row 3.
  */
 function resolveDmlRowSource(ctx: RuntimeContext, rows: AsyncIterable<Row>, savepointMode: DmlSavepointMode, drain: boolean): DmlRowSource {
 	if (savepointMode !== 'statementAndRow') {
-		return { rows: drain ? drainBeforeWriting(rows, savepointMode) : rows, drained: drain };
+		return { rows: drain ? drainBeforeWriting(rows, false) : rows, drained: drain };
 	}
 	const rowChecks = new RowScopedDeferredChecks(ctx.db.getDeferredConstraints());
 	const pulled = rowChecks.pull(rows);
-	return { rows: rowChecks.feed(drain ? drainBeforeWriting(pulled, savepointMode) : pulled), rowChecks, drained: drain };
+	return { rows: rowChecks.feed(drain ? drainBeforeWriting(pulled, true) : pulled), rowChecks, drained: drain };
 }
 
 /**

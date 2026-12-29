@@ -7,6 +7,7 @@ import { StatusCode, type SqlValue, type Row } from '../../common/types.js';
 import type { EmissionContext } from '../emission-context.js';
 import { buildRowDescriptor, composeOldNewRow } from '../../util/row-descriptor.js';
 import { createRowSlot, withAsyncRowContext } from '../context-helpers.js';
+import { separateReadPhase } from './dml-read-phase.js';
 import { buildCellCoercion, buildRowCoercion } from '../../types/validation.js';
 
 export function emitUpdate(plan: UpdateNode, ctx: EmissionContext): Instruction {
@@ -143,7 +144,7 @@ export function emitUpdate(plan: UpdateNode, ctx: EmissionContext): Instruction 
 
 	return {
 		params: [sourceInstruction, ...assignmentEvaluators],
-		run: asRun(run),
+		run: asRun(separateReadPhase(plan, run)),
 		note: `transformUpdateRows(${plan.table.tableSchema.name}, ${plan.assignments.length} cols)`
 	};
 }

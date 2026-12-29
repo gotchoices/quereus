@@ -4,6 +4,7 @@ import { asRun } from '../types.js';
 import { emitPlanNode } from '../emitters.js';
 import type { Row } from '../../common/types.js';
 import type { EmissionContext } from '../emission-context.js';
+import { separateReadPhase } from './dml-read-phase.js';
 
 export function emitDelete(plan: DeleteNode, ctx: EmissionContext): Instruction {
 	// Expand the N-column source row into a flat 2N OLD/NEW row so the downstream
@@ -30,7 +31,7 @@ export function emitDelete(plan: DeleteNode, ctx: EmissionContext): Instruction 
 
 	return {
 		params: [sourceInstruction],
-		run: asRun(run),
+		run: asRun(separateReadPhase(plan, run)),
 		note: `deletePrep(${plan.table.tableSchema.name})`
 	};
 }

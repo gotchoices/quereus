@@ -456,6 +456,7 @@ export class MemoryTableModule implements VirtualTableModule<MemoryTable, Memory
 	 * layer untouched — so the scan cursor never observes its own statement's
 	 * writes. That is exactly per-scan snapshot isolation, so the DML executor may
 	 * STREAM predicate DELETE/UPDATE against memory tables (no eager buffering).
+	 * A scan opened after a write does see it; see `runtime/emit/dml-read-phase.ts`.
 	 */
 	readonly scanSnapshotIsolation = true as const;
 

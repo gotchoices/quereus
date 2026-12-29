@@ -224,6 +224,12 @@ export interface VirtualTableModule<
 	 *   cursor). The executor DRAINS the match set before mutating, so the cursor
 	 *   is closed before the first write.
 	 *
+	 * The promise covers scans already OPEN when the write happens. A scan opened later
+	 * (a correlated subquery's, or a join input reopened per outer row) sees the
+	 * statement's writes, as reads in a transaction must. The UPDATE/DELETE emitters
+	 * read ahead for plans that can open one (`runtime/emit/dml-read-phase.ts`), so a
+	 * module need not account for it.
+	 *
 	 * The false default is **correctness-first**: any durable / third-party store
 	 * is safe out of the box (it buffers) and opts into streaming only after it can
 	 * prove per-scan snapshot isolation. See `docs/runtime-dml.md` § "DML executor:
