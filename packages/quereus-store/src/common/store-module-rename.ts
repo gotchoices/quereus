@@ -48,6 +48,7 @@ export abstract class StoreModuleRename extends StoreModuleAlter {
 		const oldKey = `${schemaName}.${oldName}`.toLowerCase();
 		const newKey = `${schemaName}.${newName}`.toLowerCase();
 
+		this.assertNoUnfinishedDrop(schemaName, oldName);
 		if (this.tables.has(newKey)) {
 			throw new QuereusError(
 				`Store table '${newName}' already exists in schema '${schemaName}'`,

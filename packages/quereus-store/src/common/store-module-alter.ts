@@ -44,6 +44,8 @@ import {
 	shiftSchemaIndicesForDrop,
 	validateAddedForeignKeyOverExistingRows,
 } from '@quereus/quereus';
+import type { AtomicBatch } from './kv-store.js';
+import { completeDroppedColumn, deleteDroppedColumnNote, writeDroppedColumnNote, type DroppedColumnNote } from './dropped-column-note.js';
 import { StoreTable } from './store-table.js';
 import { withImplicitUniqueIndexes } from './implicit-unique-index.js';
 import { StoreModuleAlterColumn } from './store-module-alter-column.js';
@@ -88,6 +90,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		rows?: IssuerRowSources,
 	): Promise<TableSchema> {
 		this.ensureSchemaSubscription(db);
+		this.assertNoUnfinishedDrop(schemaName, tableName);
 		const table = this.getOrReconnectTable(db, schemaName, tableName);
 
 		if (!table) {
@@ -291,9 +294,13 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		// already re-encoded every row under the new column layout, so restoring the old
 		// cached schema on a persist failure would leave the table reading re-encoded rows
 		// through the pre-ALTER layout — worse than the divergence it repairs. Same for every
-		// other row-rewriting arm (ALTER PRIMARY KEY, ALTER COLUMN, and DROP COLUMN on a provider
-		// without atomic batches); the accepted tradeoff and its real fix are recorded in the
-		// `NOTE:` above `rebuildSecondaryIndexes` in `alterDropColumn`.
+		// other row-rewriting arm (ALTER PRIMARY KEY, ALTER COLUMN).
+		//
+		// NOTE: accepted tradeoff — from the first row write to `saveTableDDL` the stored rows are
+		// ahead of the catalog, so a stop or a failed write in between leaves the two diverged, on
+		// every provider and in each of these arms. Running the statement again repairs the table.
+		// The fix is a durable note covering the whole rewrite, as DROP COLUMN has
+		// (`dropped-column-note.ts`), not a reordering here.
 		table.updateSchema(updatedSchema);
 		await this.saveTableDDL(updatedSchema);
 
@@ -302,8 +309,9 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 
 	/** DROP COLUMN arm of {@link alterTable}: drop the column slot, reindex PK / indexes /
 	 *  UNIQUE, migrate rows, re-encode or tear down the affected physical index stores,
-	 *  and persist. On an atomic provider the rows, the re-encoded indexes and the catalog
-	 *  entry are one write ({@link writeDroppedColumn}). */
+	 *  and persist. The rows, the re-encoded indexes and the catalog entry are one write where the
+	 *  provider has atomic batches ({@link writeDroppedColumn}); elsewhere a stored note lets the
+	 *  next session finish them ({@link writeDroppedColumnInSteps}). */
 	private async alterDropColumn(
 		db: Database,
 		schemaName: string,
@@ -370,41 +378,20 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		);
 		const keyNormalizers = db.getKeyNormalizerResolver();
 
-		if (this.atomicProvider) {
-			// Adopted only once the write has succeeded: until then the old schema still
-			// describes what is stored, and a failed write leaves the table usable.
-			await this.writeDroppedColumn(table, updatedSchema, remap, narrowedIndexes, keyNormalizers);
-			table.updateSchema(updatedSchema);
+		// Ask for the batch itself, not `atomicProvider`: a provider may have the method and still
+		// return none, and LevelDB returns none until a store has been opened.
+		await table.openDataStore();
+		const batch = this.provider.beginAtomicBatch?.();
+		if (batch) {
+			await this.writeDroppedColumn(batch, table, updatedSchema, remap, narrowedIndexes, keyNormalizers);
 		} else {
-			await table.migrateRows(remap, null);
-
-			// AFTER `migrateRows`, because the rebuild reads the data store. It clears and
-			// rebuilds every index in the schema it is handed, so a schema whose `.indexes`
-			// holds only the narrowed ones keeps the pass off the untouched indexes.
-			//
-			// NOTE: accepted tradeoff — from the first row write to `saveTableDDL` the stored rows
-			// are ahead of the catalog, so a stop or a failed write in between leaves the two
-			// diverged. The same goes, on every provider, for `add column`, `alter primary key`
-			// and the row-rewriting `alter column` shapes, where running the statement again
-			// repairs the table. It does not repair this one: the rows are already short, so
-			// `StoreTable.migratedEntries` refuses them, which keeps the data but leaves the
-			// table unusable. The fix for any of them is one durable marker covering the whole
-			// physical rewrite, not a reordering here.
-			if (narrowedIndexes.length > 0) {
-				await this.rebuildSecondaryIndexes(
-					schemaName,
-					tableName,
-					table,
-					{ ...updatedSchema, indexes: narrowedIndexes },
-					keyNormalizers,
-				);
-			}
-
-			// The bare pair, not `adoptAndPersistSchema` — the rows and index stores above are
-			// already re-encoded, so a cached-schema restore would misread them.
-			table.updateSchema(updatedSchema);
-			await this.saveTableDDL(updatedSchema);
+			await this.writeDroppedColumnInSteps(
+				table, updatedSchema, { slot: colIndex, columns: oldSchema.columns.length }, remap, narrowedIndexes, keyNormalizers);
 		}
+		// Adopted only once everything is stored. A failure before that leaves either the old rows,
+		// which the old schema describes, or a refused table, whose old schema still lists every index
+		// store a `drop table` has to delete.
+		table.updateSchema(updatedSchema);
 
 		// Tear down each removed index's physical store — after the catalog write, for the
 		// same reason `dropIndex` orders it that way: the bundle must already omit the index
@@ -432,6 +419,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 	 * tracks the limit.
 	 */
 	private async writeDroppedColumn(
+		batch: AtomicBatch,
 		table: StoreTable,
 		updatedSchema: TableSchema,
 		remap: number[],
@@ -443,7 +431,6 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 		const { key: catalogKey, ddl } = this.tableCatalogEntry(updatedSchema);
 		const catalogValue = this.encodeCatalogDDL(ddl);
 
-		const batch = this.getCoordinator().beginWriteBatch();
 		try {
 			for await (const { key, value } of table.migratedEntries(remap, null)) {
 				batch.put(dataStore, key, value);
@@ -460,6 +447,54 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			throw e;
 		}
 		await batch.write();
+	}
+
+	/**
+	 * DROP COLUMN's physical rewrite where each store is written on its own: a note of what is being
+	 * done, the rows, the indexes in `narrowedIndexes`, then the catalog entry of `updatedSchema`
+	 * together with the removal of the note. After a stop the next session finishes from the note
+	 * (`StoreModuleSchemaSync.recoverDroppedColumns`).
+	 *
+	 * If the rows cannot be written, nothing has changed and the table stays usable. After any later
+	 * failure this session refuses the table, and the next one completes the drop although the
+	 * statement reported an error.
+	 */
+	private async writeDroppedColumnInSteps(
+		table: StoreTable,
+		updatedSchema: TableSchema,
+		dropped: Pick<DroppedColumnNote, 'slot' | 'columns'>,
+		remap: number[],
+		narrowedIndexes: readonly TableIndexSchema[],
+		keyNormalizers: KeyNormalizerResolver,
+	): Promise<void> {
+		const { schemaName, name: tableName } = updatedSchema;
+		const tableKey = `${schemaName}.${tableName}`.toLowerCase();
+		const catalogStore = await this.provider.getCatalogStore();
+		const { ddl } = this.tableCatalogEntry(updatedSchema);
+		const catalogValue = this.encodeCatalogDDL(ddl);
+		const note: DroppedColumnNote = {
+			phase: 'rows', schemaName, tableName, ...dropped, ddl, indexes: narrowedIndexes.map(index => index.name),
+		};
+
+		try {
+			// The note goes in only once every row is known to migrate: a damaged table is refused
+			// without one, since finishing its drop would destroy another column.
+			await table.migrateRows(remap, null, undefined, () => writeDroppedColumnNote(catalogStore, note));
+		} catch (e) {
+			await deleteDroppedColumnNote(catalogStore, note)
+				.catch((deleteError: unknown) => this.refuseUnfinishedDrop(tableKey, deleteError));
+			throw e;
+		}
+
+		try {
+			// After the rows, because the rebuild reads them back.
+			await this.rebuildSecondaryIndexes(
+				schemaName, tableName, table, { ...updatedSchema, indexes: narrowedIndexes }, keyNormalizers);
+			await completeDroppedColumn(catalogStore, note, catalogValue);
+		} catch (e) {
+			this.refuseUnfinishedDrop(tableKey, e);
+			throw e;
+		}
 	}
 
 	/** RENAME COLUMN arm of {@link alterTable}: schema-only rewrite (columns, indexes, self-FK,
@@ -625,7 +660,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 
 		// The bare pair, not `adoptAndPersistSchema` — `rekeyRows` above already re-keyed the
 		// data store, so a cached-schema restore would read the new key bytes through the old
-		// PK definition (see the accepted-tradeoff `NOTE:` in `alterDropColumn`).
+		// PK definition (see the accepted-tradeoff `NOTE:` in `alterAddColumn`).
 		table.updateSchema(updatedSchema);
 		await this.saveTableDDL(updatedSchema);
 

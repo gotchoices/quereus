@@ -162,9 +162,30 @@ Full cross-table atomicity would remove even these residues; it is unimplemented
 
 **On a provider with `beginAtomicBatch`** (LevelDB, IndexedDB) all three go in one atomic batch (`StoreModuleAlter.writeDroppedColumn`). A stop at any point leaves the table entirely old or entirely new. The connected table takes the new schema only after the write, so a failed write leaves it usable in the same session. The narrowed indexes are encoded from the rewritten rows themselves, because nothing in the batch can be read back before it is written. The stores of the indexes the drop removes are deleted afterwards; a stop before that leaves an unused store behind. The batch holds the whole table in memory.
 
-**On any other provider** each store is written on its own: rows, then indexes, then the catalog entry. A stop in between leaves the rows ahead of the entry.
+**On any other provider** (React Native LevelDB, NativeScript SQLite) each store is written on its own, and a stop can come between any two writes. So the statement first records what it is dropping (`StoreModuleAlter.writeDroppedColumnInSteps`), and the next session finishes from that record. The record is the *note*, a reserved meta entry in the catalog store, one per table: `\x00meta\x00dropping_column\x00{schema}.{table}`. Its value is JSON: the phase (`rows` or `indexes`), the position of the dropped column, the number of columns before the drop, the new catalog entry and the names of the narrowed indexes. All code that reads or writes it is in `dropped-column-note.ts`. The statement writes, in this order:
 
-**A short row is refused, on every provider.** `ADD COLUMN` and `DROP COLUMN` rewrite rows by position (`StoreTable.migratedEntries`). A row with fewer values than the catalog declares columns is what an interrupted `DROP COLUMN` leaves, and dropping the column again would destroy a different one. Either statement then fails with `CORRUPT` and writes nothing: `'main.t' declares 4 columns but stores a row of 3 values: an earlier schema change was interrupted`. Every row is checked, because rows written after the interruption have the full length. Which column is missing is not recorded, so the store cannot repair such a table by itself. A *longer* row is accepted: an interrupted `ADD COLUMN` leaves those, and running it again repairs the table.
+1. the note, in phase `rows`, once every row is known to be rewritable;
+2. the rows, in one batch;
+3. the narrowed indexes, rebuilt from the rewritten rows;
+4. the new catalog entry and the removal of the note, in one batch on the catalog store.
+
+**Finishing it at the next open.** A session looks for notes before `rehydrateCatalog` loads or `CREATE TABLE` opens the first stored table, and at the latest when it closes (`StoreModuleSchemaSync.recoverDroppedColumns`). Only a host that imports the result of `loadAllDDL()` by hand gets past this. The rows are one batch, so they are all in the old layout or all in the new one, and the number of values in a row tells which. For each note in phase `rows` the session
+
+1. removes the dropped column from every row that has at least the old number of values, and cuts off any beyond that number, which an interrupted `ADD COLUMN` can have left;
+2. in one batch on the catalog store, writes the new catalog entry and moves the note to phase `indexes`;
+3. after `rehydrateCatalog` has loaded the table, rebuilds the narrowed indexes and deletes the note.
+
+A stop during the recovery is harmless, because every step can be repeated. The change of phase is what makes that true for the rows: an `ADD COLUMN` after step 2 makes them as long as they were before the drop, and a second step 1 would cut them again. A session that never loads the table leaves the note in phase `indexes` for a later one. A note whose table has no catalog entry is deleted.
+
+If the table is a materialized view's own, the drop is undone instead. The engine drops such a column itself when a view is redefined (`ALTER TABLE m SET MAINTAINED AS …`), and the view's own catalog entry, written last, still has the column. The recovery deletes the rows that have already lost it and keeps the old catalog entry, and the view is recomputed. A session that finds any note recomputes every materialized view.
+
+**When a write fails and the session goes on.** If the rows could not be written, the note is deleted and the table is as it was. If a later write fails, or the note cannot be deleted, the table is between two layouts. The session then refuses every use of it except `DROP TABLE`, with `dropping a column of 'main.t' was interrupted; re-open the database to finish it` (`StoreModuleBase.unfinishedDrops`). Re-opening *completes* the drop, although the statement reported an error. Without the refusal, the note would later be applied to a table that had been renamed, recreated or given another column in the meantime. `DROP TABLE` deletes the note together with the catalog entry.
+
+If the recovery of one table fails, or its note cannot be read, that table is refused in the same way, `rehydrateCatalog` reports an error for it, and the other tables load. The note stays, so the next open tries again.
+
+**A power failure is not fully covered.** The order of the writes is certain when the process stops. The note is synced, but a write batch cannot be, so after a power failure a provider that keeps each store in its own file could have lost the rows and kept the catalog entry.
+
+**A short row is refused, on every provider.** `ADD COLUMN` and `DROP COLUMN` rewrite rows by position (`StoreTable.migratedEntries`). A row with fewer values than the catalog declares columns is what a `DROP COLUMN` interrupted under a version without the note left behind, and dropping the column again would destroy a different one. Either statement then fails with `CORRUPT` and writes nothing: `'main.t' declares 4 columns but stores a row of 3 values: an earlier schema change was interrupted`. Every row is checked, because rows written after the interruption have the full length. Which column is missing is not recorded, so the store cannot repair such a table by itself. A *longer* row is accepted: an interrupted `ADD COLUMN` leaves those, and running it again repairs the table.
 
 ## Per-column PK key collation
 

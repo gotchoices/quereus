@@ -120,6 +120,7 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 		indexSchema: TableIndexSchema,
 		rows?: IssuerRowSources,
 	): Promise<void> {
+		this.assertNoUnfinishedDrop(schemaName, tableName);
 		const table = this.getOrReconnectTable(db, schemaName, tableName);
 
 		if (!table) {
@@ -282,6 +283,7 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 		tableName: string,
 		indexName: string,
 	): Promise<void> {
+		this.assertNoUnfinishedDrop(schemaName, tableName);
 		const table = this.getOrReconnectTable(db, schemaName, tableName);
 
 		if (!table) {
@@ -394,14 +396,11 @@ export abstract class StoreModuleIndex extends StoreModuleSchemaSync {
 	 * them touches row data before the catalog write, so restoring the previous cached
 	 * schema is a COMPLETE undo.
 	 *
-	 * A path that HAS re-encoded the data store by this point (ADD COLUMN, ALTER PRIMARY KEY,
-	 * the row-rewriting `ALTER COLUMN` shapes, and DROP COLUMN on a provider without atomic
-	 * batches) must NOT use this:
+	 * A path that HAS re-encoded the data store by this point (ADD COLUMN, ALTER PRIMARY KEY
+	 * and the row-rewriting `ALTER COLUMN` shapes) must NOT use this:
 	 * putting the old schema back would leave the table reading re-encoded rows through
 	 * the old layout — strictly worse than the divergence it repairs. Their window is an
-	 * accepted tradeoff whose real fix is one durable marker covering the whole physical
-	 * rewrite; see the `NOTE:` above `rebuildSecondaryIndexes` in
-	 * `StoreModuleAlter.alterDropColumn`.
+	 * accepted tradeoff; see the `NOTE:` at the end of `StoreModuleAlter.alterAddColumn`.
 	 *
 	 * Ordering is swap-then-persist, deliberately: `StoreTableBase.updateSchema` validates
 	 * (key collations, semantic key transforms) before adopting anything, so a schema the

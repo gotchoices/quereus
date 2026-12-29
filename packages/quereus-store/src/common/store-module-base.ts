@@ -210,6 +210,14 @@ export abstract class StoreModuleBase {
 	protected lastPersistedStaleMvs: string | undefined;
 
 	/**
+	 * The tables a `drop column` left between two layouts, by qualified lowercased name, with what
+	 * stopped it. The note it stored (`dropped-column-note.ts`) lets the next session finish. This one
+	 * must not use the table until then, except to drop it: rows would be read in the wrong layout, and
+	 * the note would later be applied to a table that had changed since. A new subscription starts empty.
+	 */
+	protected readonly unfinishedDrops = new Map<string, Error>();
+
+	/**
 	 * Whether the provider exposes an atomic cross-store commit domain
 	 * ({@link KVStoreProvider.beginAtomicBatch}) — the capability the MV adopt fast
 	 * path's gate-5 drop hinges on. Fixed for the provider's lifetime, so cached at
@@ -279,6 +287,25 @@ export abstract class StoreModuleBase {
 			// so a bad arg can never disable the bounded-memory flush (see resolveMaxBatchBytes).
 			maxBatchBytes: resolveMaxBatchBytes(args?.max_batch_bytes),
 		};
+	}
+
+	/** Refuse a table that is in {@link unfinishedDrops}. */
+	assertNoUnfinishedDrop(schemaName: string, tableName: string): void {
+		if (this.unfinishedDrops.size === 0) return;
+		const cause = this.unfinishedDrops.get(`${schemaName}.${tableName}`.toLowerCase());
+		if (!cause) return;
+		throw new QuereusError(
+			`dropping a column of '${schemaName}.${tableName}' was interrupted; re-open the database to finish it`,
+			StatusCode.IOERR,
+			cause,
+		);
+	}
+
+	/** Put a table in {@link unfinishedDrops}. */
+	protected refuseUnfinishedDrop(table: string, cause: unknown): void {
+		const error = cause instanceof Error ? cause : new Error(String(cause));
+		console.warn(`[StoreModule] Dropping a column of '${table}' is unfinished, and the table is refused until the next open: ${error.message}`);
+		this.unfinishedDrops.set(table, error);
 	}
 
 	// --- Engine schema-change subscription (catalog-only tag persistence) ---

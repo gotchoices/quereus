@@ -107,6 +107,8 @@ export interface StoreTableModule {
 	 * await it first (see `StoreModuleSchemaSync.nameUnloadedReaders`).
 	 */
 	nameUnloadedReaders(tableNames: Iterable<string>): Promise<void>;
+	/** Throw if a `drop column` left the table's stored rows between two layouts in this session. */
+	assertNoUnfinishedDrop(schemaName: string, tableName: string): void;
 }
 
 /**
@@ -517,10 +519,15 @@ export abstract class StoreTableBase extends VirtualTable {
 	 * Ensure the data store is open and DDL is persisted.
 	 * Uses a promise-based singleton pattern to prevent race conditions
 	 * when multiple concurrent queries access the same table.
+	 *
+	 * Every read and write of rows comes through here, so this is also where a table that an
+	 * unfinished `drop column` made unreadable is refused, on each call and not only the first.
 	 */
-	protected ensureStore(): Promise<KVStore> {
+	protected async ensureStore(): Promise<KVStore> {
+		this.storeModule.assertNoUnfinishedDrop(this.schemaName, this.tableName);
+
 		if (this.store) {
-			return Promise.resolve(this.store);
+			return this.store;
 		}
 
 		if (this.storeInitPromise) {

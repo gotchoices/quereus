@@ -27,6 +27,7 @@ import {
 	STALE_MVS_META_NAME,
 	buildCatalogKey,
 	buildCatalogScanBounds,
+	buildDroppedColumnNoteKey,
 	buildMaterializedViewCatalogKey,
 	buildMetaCatalogKey,
 	buildViewCatalogKey,
@@ -139,8 +140,11 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * memory-mode tables (name materialized) and orders descriptors by the
 	 * `uniqueConstraints` array, so the bundle stays byte-deterministic — which
 	 * the compare-write in `persistCatalogIfChanged` relies on.
+	 *
+	 * Refuses a table with an unfinished `drop column`: the next session overwrites its entry.
 	 */
 	private buildCatalogEntry(tableSchema: TableSchema): string {
+		this.assertNoUnfinishedDrop(tableSchema.schemaName, tableSchema.name);
 		return [generateTableDDL(tableSchema), ...indexStatements(tableSchema)].join('\n');
 	}
 
@@ -228,12 +232,16 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	}
 
 	/**
-	 * Remove DDL from the catalog store when a table is dropped.
+	 * Remove DDL from the catalog store when a table is dropped, and with it the note of an unfinished
+	 * `drop column`, which must not be applied to a later table of the same name.
 	 */
 	async removeTableDDL(schemaName: string, tableName: string): Promise<void> {
-		const catalogKey = buildCatalogKey(schemaName, tableName);
 		const catalogStore = await this.provider.getCatalogStore();
-		await catalogStore.delete(catalogKey);
+		const batch = catalogStore.batch();
+		batch.delete(buildCatalogKey(schemaName, tableName));
+		batch.delete(buildDroppedColumnNoteKey(schemaName, tableName));
+		await batch.write();
+		this.unfinishedDrops.delete(`${schemaName}.${tableName}`.toLowerCase());
 	}
 
 	/**
@@ -454,6 +462,9 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * `StoreModuleSchemaSync.rehydrateCatalog` uses {@link loadCatalogEntries} (keys retained) to
 	 * classify them. Meta entries (e.g. the clean-shutdown marker) are not DDL
 	 * and are filtered out.
+	 *
+	 * What an interrupted change left behind is neither finished nor reported here, so a host that
+	 * opens its tables from this list can read rows in another layout than the entry declares.
 	 */
 	async loadAllDDL(): Promise<string[]> {
 		const catalogStore = await this.provider.getCatalogStore();

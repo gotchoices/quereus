@@ -282,8 +282,9 @@ export function parseTableCatalogKey(key: Uint8Array): string {
  * prefixes, so a meta key can never collide with a table entry, and the 'm'-vs
  * `\x00meta`/`\x00mview` byte sequences diverge at the second character.
  * The meta entries are the clean-shutdown marker ({@link CLEAN_SHUTDOWN_META_NAME}),
- * the durable stale-MV set ({@link STALE_MVS_META_NAME}) and the record that maintained
- * tables load with their rules ({@link MV_RULES_LOADED_META_NAME}).
+ * the durable stale-MV set ({@link STALE_MVS_META_NAME}), the record that maintained
+ * tables load with their rules ({@link MV_RULES_LOADED_META_NAME}) and the notes of columns
+ * being dropped ({@link buildDroppedColumnNoteKey}).
  */
 export function buildMetaCatalogKey(name: string): Uint8Array {
 	return encoder.encode(`${META_KEY_PREFIX}${name}`);
@@ -338,6 +339,27 @@ export const STALE_MVS_META_NAME = 'stale_mvs';
  * deleted. Only its presence matters.
  */
 export const MV_RULES_LOADED_META_NAME = 'mv_rules_loaded';
+
+/** Reserved start of the meta-entry names under which `dropped-column-note.ts` keeps its notes, one per table. */
+const DROPPED_COLUMN_META_PREFIX = 'dropping_column\x00';
+
+/** Build the catalog key of the note that a column of `schemaName.tableName` is being dropped. */
+export function buildDroppedColumnNoteKey(schemaName: string, tableName: string): Uint8Array {
+	assertKeyableIdentifiers(schemaName, tableName);
+	return buildMetaCatalogKey(`${DROPPED_COLUMN_META_PREFIX}${`${schemaName}.${tableName}`.toLowerCase()}`);
+}
+
+/** Bounds covering every key {@link buildDroppedColumnNoteKey} builds. */
+export function buildDroppedColumnNoteScanBounds(): { gte: Uint8Array; lt: Uint8Array } {
+	const prefix = buildMetaCatalogKey(DROPPED_COLUMN_META_PREFIX);
+	// The prefix ends in 0x00, so the increment cannot overflow.
+	return { gte: prefix, lt: incrementLastByte(prefix)! };
+}
+
+/** Inverse of {@link buildDroppedColumnNoteKey}: the qualified lowercased `schema.table` name. */
+export function parseDroppedColumnNoteKey(key: Uint8Array): string {
+	return decoder.decode(key.subarray(buildMetaCatalogKey(DROPPED_COLUMN_META_PREFIX).length));
+}
 
 /**
  * Classify a loaded catalog key by its reserved prefix so `rehydrateCatalog` can

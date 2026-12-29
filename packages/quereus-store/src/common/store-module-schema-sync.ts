@@ -26,7 +26,16 @@ import {
 	storedRowsMayDiffer,
 } from '@quereus/quereus';
 import { StoreTable } from './store-table.js';
-import { buildCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey, parseTableCatalogKey } from './key-builder.js';
+import { buildCatalogKey, buildMaterializedViewCatalogKey, classifyCatalogKey, parseMaterializedViewCatalogKey, parseTableCatalogKey } from './key-builder.js';
+import {
+	decodeDroppedColumnNote,
+	deleteDroppedColumnNote,
+	finishDroppedColumnRows,
+	loadDroppedColumnNotes,
+	undoDroppedColumn,
+	type DroppedColumnNote,
+	type StoredDroppedColumnNote,
+} from './dropped-column-note.js';
 import { StoreModuleCatalog, holdsNoObjects, materializedViewNames, recordsRulesLoaded, type CatalogEntry } from './store-module-catalog.js';
 import { effectiveDdlRows, validateUniqueOverExistingRows } from './store-module-index-build.js';
 import { StoredViewReads } from './stored-view-reads.js';
@@ -128,6 +137,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 
 	/** Whether {@link rehydrateCatalog} has already run for the current subscription. */
 	private rehydrated = false;
+
+	/**
+	 * The notes of dropped columns whose narrowed indexes still hold entries in the old layout, by
+	 * qualified lowercased table name. They wait for {@link rehydrateCatalog} to load the table.
+	 */
+	private readonly narrowedIndexNotes = new Map<string, DroppedColumnNote>();
 
 	/** See `StoreModuleIndex.rebuildSecondaryIndexes`, a later layer of the chain. */
 	protected abstract rebuildSecondaryIndexes(
@@ -309,6 +324,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// Before phase 3 as well as after it: a refill in place writes rows and index entries
 		// through these instances.
 		for (const name of this.reconcileLiveTables(db, recordError)) unloadedTables.add(name);
+		await this.rebuildNarrowedIndexes(db);
+		for (const [name, error] of this.unfinishedDrops) {
+			result.errors.push({ ddl: `<drop column of ${name}>`, error });
+			// If it is a materialized view's own table, nothing can be written to it.
+			unloadedTables.add(name);
+		}
 		const repairable = mvEntries.map(entry => entry.name)
 			.filter(name => !unloadedTables.has(name) && (repairAll || this.staleMvRecord.has(name)));
 		for (const name of await this.repairMaintainedTables(db, repairable, recordError)) unloadedTables.add(name);
@@ -597,6 +618,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		this.staleMvRecord.clear();
 		this.staleMvsAwaitingCommit.clear();
 		this.staleMvRecordSeeded = false;
+		this.unfinishedDrops.clear();
+		this.narrowedIndexNotes.clear();
 		this.forgetStoredViewReads();
 		this.rehydrated = false;
 		this.lastPersistedStaleMvs = undefined;
@@ -833,6 +856,11 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * (see {@link StoreModuleCatalog.takeStaleMvNames}). The names then leave by the ordinary
 	 * rules of {@link updateStaleMvRecord}.
 	 *
+	 * Also finishes the rows of any `drop column` the last session left undone, because `create` and
+	 * {@link rehydrateCatalog}, by which a session reaches a stored table, wait for this first. Then no
+	 * view's rows are vouched for: the table may be a view's own, and no event announces the change to
+	 * the views that read it.
+	 *
 	 * Runs only as a `persistQueue` task: events arrive while it reads, and its place in the queue
 	 * is what puts it ahead of the writes they cause. Not run at `registerModule`, so that a module
 	 * nobody uses never opens its catalog store. A failure leaves it to be tried again.
@@ -842,7 +870,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	private async seedStaleMvRecord(): Promise<CatalogEntry[] | undefined> {
 		if (this.staleMvRecordSeeded) return undefined;
 		const left = await this.takeStaleMvNames();
-		if (left) {
+		const recovered = await this.recoverDroppedColumns();
+		if (left && !recovered) {
 			this.recordInQueue(left);
 			this.staleMvRecordSeeded = true;
 			return undefined;
@@ -853,6 +882,71 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		if (holdsNoObjects(entries)) await this.writeRulesLoaded();
 		this.staleMvRecordSeeded = true;
 		return entries;
+	}
+
+	/**
+	 * Bring the rows and the catalog entry of every table with a note of a dropped column to the new
+	 * layout, or back to the old one if the table is a materialized view's own. The narrowed indexes
+	 * follow once the table is loaded ({@link rebuildNarrowedIndexes}; for a view's own table,
+	 * {@link repairMaintainedTables}). A table that cannot be recovered keeps its note and is refused;
+	 * the others go on.
+	 *
+	 * On an atomic provider too: it never writes a note, but an earlier version of it may have.
+	 *
+	 * @returns whether there was a note
+	 */
+	private async recoverDroppedColumns(): Promise<boolean> {
+		const notes = await loadDroppedColumnNotes(await this.provider.getCatalogStore());
+		for (const stored of notes) {
+			this.unfinishedDrops.delete(stored.table);
+			try {
+				await this.recoverDroppedColumn(stored);
+			} catch (e) {
+				this.refuseUnfinishedDrop(stored.table, e);
+			}
+		}
+		return notes.length > 0;
+	}
+
+	private async recoverDroppedColumn({ table, value }: StoredDroppedColumnNote): Promise<void> {
+		const note = decodeDroppedColumnNote(value);
+		const catalogStore = await this.provider.getCatalogStore();
+		if (await catalogStore.get(buildCatalogKey(note.schemaName, note.tableName)) === undefined) {
+			await deleteDroppedColumnNote(catalogStore, note);
+			return;
+		}
+		if (note.phase === 'rows') {
+			const dataStore = await this.getStore(note.schemaName, note.tableName, this.parseConfig(undefined));
+			if (await catalogStore.get(buildMaterializedViewCatalogKey(note.schemaName, note.tableName)) !== undefined) {
+				await undoDroppedColumn(dataStore, catalogStore, note);
+				return;
+			}
+			await finishDroppedColumnRows(dataStore, catalogStore, note);
+		}
+		this.narrowedIndexNotes.set(table, note);
+	}
+
+	/**
+	 * The last step of the recovery: rebuild the narrowed indexes of each loaded table from its rows and
+	 * delete its note. A table that did not load keeps its note.
+	 */
+	private async rebuildNarrowedIndexes(db: Database): Promise<void> {
+		for (const [name, note] of [...this.narrowedIndexNotes]) {
+			const table = this.tables.get(name);
+			if (!table || this.unfinishedDrops.has(name)) continue;
+			const schema = table.getSchema();
+			const narrowed = new Set(note.indexes.map(index => index.toLowerCase()));
+			const indexes = (schema.indexes ?? []).filter(index => narrowed.has(index.name.toLowerCase()));
+			try {
+				// A narrowed index is never UNIQUE, so there is no duplicate to look for.
+				await this.rebuildSecondaryIndexes(
+					schema.schemaName, schema.name, table, { ...schema, indexes }, db.getKeyNormalizerResolver(), /*skipDuplicateCheck*/ true);
+				await deleteDroppedColumnNote(await this.provider.getCatalogStore(), note);
+				this.narrowedIndexNotes.delete(name);
+			} catch (e) {
+				this.refuseUnfinishedDrop(name, e);
+			}
+		}
 	}
 
 	/**

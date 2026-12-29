@@ -322,8 +322,8 @@ export abstract class StoreModuleAlterColumn extends StoreModuleIndex {
 			// The bare pair: stored values, data-store keys or index entries above are already
 			// re-encoded, so restoring the old cached schema on a persist failure would read
 			// those bytes through the pre-ALTER layout — worse than the divergence it repairs.
-			// Same accepted tradeoff as every other row-rewriting arm; see the `NOTE:` above
-			// `rebuildSecondaryIndexes` in `StoreModuleAlter.alterDropColumn`.
+			// Same accepted tradeoff as in the ADD COLUMN and ALTER PRIMARY KEY arms; see the `NOTE:`
+			// at the end of `StoreModuleAlter.alterAddColumn`.
 			table.updateSchema(updatedSchema);
 			await this.saveTableDDL(updatedSchema);
 		} else {

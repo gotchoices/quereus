@@ -183,7 +183,7 @@ A refill in place leaves its rows in an open transaction, and its name waits for
 
 - on an atomic provider, the durable set, if there is one;
 - otherwise the clean-shutdown marker, if there is one;
-- if there is neither, or the one consulted is unreadable, every materialized view in the persisted catalog. An unreadable set does not fall back to the marker.
+- if there is neither, or the one consulted is unreadable, every materialized view in the persisted catalog. An unreadable set does not fall back to the marker. The same if the last session left a [`DROP COLUMN` unfinished](store-catalog-persistence.md#dropping-a-column), whatever it recorded: finishing it changes a table without any event that would name its readers.
 
 The names then leave by the rules above: a view this session creates, refills or adopts is maintained with its flags clear, so it goes. They are read at the first schema event, at `rehydrateCatalog` or at `closeAll`, whichever comes first, and never at `registerModule`, so a module nobody uses does not open its catalog store. The read runs on `persistQueue` ahead of the event's own catalog writes; otherwise the last rule would name a view the event was adding. A set written before the read finishes waits for it and includes what it found. If the catalog cannot be read, `closeAll` rejects and writes neither entry. A set write that fails is logged and tried again at the next schema event.
 

@@ -248,7 +248,7 @@ export class TransactionCoordinator {
    * A batch spanning this module's stores: the provider's {@link AtomicBatch} when it has a
    * shared commit domain, else a {@link PerStoreBatch}. Used by {@link commit}, and by writes
    * that bypass the transaction but must still land several stores together (the backing
-   * host's `replaceContents`, and `drop column`).
+   * host's `replaceContents`).
    */
   beginWriteBatch(): AtomicBatch {
     return this.atomicBatchFactory?.() ?? new PerStoreBatch();

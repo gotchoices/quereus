@@ -369,13 +369,18 @@ export class StoreTable extends StoreTableConstraints {
 	 * Migrate all stored rows from the old column layout to a new one, as {@link migratedEntries}
 	 * lays them out. The batch is only written once every row migrates, so a refused row, a
 	 * throwing evaluator or a NOT NULL violation leaves the store untouched.
+	 *
+	 * @param beforeWrite awaited once every row has migrated and before any is written
 	 */
-	async migrateRows(remap: number[], defaultValue: SqlValue, backfill?: ColumnBackfill): Promise<void> {
+	async migrateRows(
+		remap: number[], defaultValue: SqlValue, backfill?: ColumnBackfill, beforeWrite?: () => Promise<void>,
+	): Promise<void> {
 		const store = await this.ensureStore();
 		const batch = store.batch();
 		for await (const { key, value } of this.migratedEntries(remap, defaultValue, backfill)) {
 			batch.put(key, value);
 		}
+		await beforeWrite?.();
 		await batch.write();
 	}
 
@@ -388,10 +393,11 @@ export class StoreTable extends StoreTableConstraints {
 	 * `new.<col>`), derives the new column's value from each existing row instead of the
 	 * single `defaultValue`, and rejects a NULL it produces for a NOT NULL column.
 	 *
-	 * Refuses a row with fewer values than the table declares columns: a `drop column` that was
-	 * interrupted before its catalog write left it, and mapping it by the declared layout would
-	 * destroy another column. Which column is missing is recorded nowhere. A longer row is
-	 * accepted, because an interrupted `add column` leaves those and running it again repairs them.
+	 * Refuses a row with fewer values than the table declares columns: an earlier version's
+	 * `drop column` was interrupted before its catalog write and left it, and mapping it by the
+	 * declared layout would destroy another column. That version did not record which column is
+	 * missing (`dropped-column-note.ts` does now). A longer row is accepted, because an interrupted
+	 * `add column` leaves those and running it again repairs them.
 	 *
 	 * Reads the committed store, so the caller flushes first; see {@link mapRowsAtIndex}.
 	 */

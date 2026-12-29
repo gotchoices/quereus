@@ -22,11 +22,12 @@
  *   `store-module-rename.ts`       - ALTER TABLE ... RENAME TO (two-phase)
  *   `store-module.ts`              - this file: module lifecycle, capabilities, backing host
  *
- * Four groups read no module state and stand beside the layers:
+ * Five groups read no module state and stand beside the layers:
  *   `store-module-access-plan.ts`    - which access path this module advertises
  *   `store-module-index-build.ts`    - index population + UNIQUE validation over a row stream
  *   `store-module-schema-rewrite.ts` - pure schema-to-schema rewrites around DDL
  *   `stored-view-reads.ts`           - which tables and views each stored materialized view reads
+ *   `dropped-column-note.ts`         - the record of a DROP COLUMN in progress, and finishing it
  *
  * A layer may call downward, never upward. Nothing enforces that explicitly — it holds
  * because a base class cannot name a subclass member, so an upward call fails to compile.
@@ -383,6 +384,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// nothing for a view over it; with another collation, say, the view can yield other rows.
 		// Ahead of the checks, so that nothing they rely on changes while this waits.
 		await this.nameUnloadedReaders([tableSchema.name], () => this.holdsTableDefinition(reconciledSchema));
+		this.assertNoUnfinishedDrop(tableSchema.schemaName, tableSchema.name);
 
 		if (this.tables.has(tableKey)) {
 			throw new QuereusError(
