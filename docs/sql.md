@@ -385,8 +385,8 @@ with_inverse_clause = "with" "inverse" "(" column_name "=" expr { "," column_nam
 from_clause        = "from" table_or_subquery { "," table_or_subquery } ;
 
 table_or_subquery  = table_name [ [ "as" ] table_alias ] 
-                   | "(" select_stmt ")" [ "as" ] table_alias
-                   | "(" ( insert_stmt | update_stmt | delete_stmt ) ")" [ "as" ] table_alias
+                   | "(" select_stmt ")" [ [ "as" ] table_alias [ "(" column_alias { "," column_alias } ")" ] ]
+                   | "(" ( insert_stmt | update_stmt | delete_stmt ) ")" [ [ "as" ] table_alias [ "(" column_alias { "," column_alias } ")" ] ]
                    | function_name "(" [ expr { "," expr } ] ")" [ [ "as" ] table_alias [ "(" column_alias { "," column_alias } ")" ] ]
                    | join_clause ;
 

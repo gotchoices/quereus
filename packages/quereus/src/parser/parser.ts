@@ -1185,7 +1185,7 @@ export class Parser {
 		};
 	}
 
-	/** Parses a table-valued function source: name(arg1, ...) [AS alias] */
+	/** Parses a table-valued function source: name(arg1, ...) [[AS] alias [(col1, ...)]] */
 	private functionSource(startToken: Token): AST.FunctionSource {
 
 		const name = this.tableIdentifier(); // name has its own loc

@@ -1,5 +1,5 @@
 ---
-description: A query can name the columns of a table function, as in `generate_series(1, 3) as g(n)`. The engine left those names out when it wrote the query back as SQL text, so saved views broke or showed swapped columns after a reopen. The names are now written; this needs a review.
+description: A query can name the columns of a table function, as in `generate_series(1, 3) as g(n)`. The engine left those names out when it wrote the query back as SQL text, so saved views broke or showed swapped columns after a reopen. The names are now written.
 architecture: docs/view-persistence.md
 files:
   - packages/quereus/src/emit/ast-stringify.ts   # `sourceAliasToString`, and its three callers in `fromClauseToString` and `subqueryTargetToString`
@@ -34,12 +34,27 @@ With the list removed again from the function case only, 8 tests in the four fil
 
 Results: `@quereus/quereus` 11723 passing and lint clean; `@quereus/store` 2211 passing.
 
-# Known gaps
-
-- "Reopen" in the persistence tests is a second in-memory `Database` that imports the generated DDL, as elsewhere in that file. No test reopens a real store with such a view, and `yarn test:store` was not run. The `@quereus/store` suite passed but has no case for this.
-- The ticket says `apply schema` replaces an affected view once. That is reasoned from the text comparison, not tested.
-- The emitter writes only the name of a schema-qualified function source (`main.f(1)` becomes `f(1)`). This was so before. The planner also looks at the name alone, so I saw no effect on results and left it.
-
 # Release note
 
 Added to the untracked `.release-notes.pending.md`, after the entry on lost parentheses. It says that a view already saved without the names has to be created again. The file is gitignored, so it does not appear in the diff.
+
+## Review findings
+
+**Checked.** The implement diff; the parser, AST, planner node and every other place in `src` that handles a function source (scope analysis, column and table rename, clones for view writes); the docs and the release note.
+
+**Correctness: no defects found.** The helper writes what the parser accepts, and no alias, an empty list, a short list and quoted names are all covered. Keeping the space in ` as a (b, c)` is right, because the subquery text is already saved in catalogs. Clones spread the node, so the list survives view rewriting.
+
+**Gaps from the handoff, now closed by a throwaway script (not kept):**
+- Store-backed reopen, with the `@quereus/store` module closed and its catalog loaded in a new session over in-memory key-value stores: a view with swapped names and a materialized view with a named column returned the same rows, and the materialized view followed a later update. LevelDB files on disk were not used.
+- `apply schema` over a view defined without the names: the diff showed one drop and one create, the view then read correctly, and a second diff was empty.
+- No permanent test was added for either: the emitted text is what both depend on, and it is already pinned.
+
+**Minor, fixed here.** The grammar in `docs/sql.md` left the column list off both subquery forms and showed their alias as required in `from`, where it is optional. The doc comment on the parser's `functionSource` did not mention the list.
+
+**Tests.** Kept as they are. The exact-text, reserved-word, random round-trip and persistence tests each check something different.
+
+**Left alone.** A schema-qualified function source loses its schema when written. The planner ignores that schema too, so results do not differ, and it predates this change.
+
+**Tickets and tripwires filed: none.** Nothing found was a remaining defect or depended on a future condition.
+
+**Results.** `@quereus/quereus` 11723 passing, lint clean; `@quereus/store` 2211 passing against a fresh engine build. `yarn test:store` was not run: the change is in the emitter, which does not depend on the storage module. The review's own edits are to docs and one comment.
