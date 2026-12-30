@@ -104,8 +104,8 @@ function sortReadsUnselectedColumn(
  * the sort has to read it from the projection's output.
  *
  * NOTE: that sort reads the unselected columns from the projection's live source row, so it
- * still fails with "No row context found" when `ruleProjectionPruning` removes one from the
- * view or subquery below. To close that, compute the item in an extra projection under the
+ * still fails with "No row context found" when `ruleProjectionPruning` or join elimination
+ * removes one from the input. To close that, compute the item in an extra projection under the
  * sort and let the final projection read it.
  */
 function buildPreProjectionSortKeys(
@@ -269,21 +269,13 @@ export function createProjectionOutputScope(projectionNode: RelationalPlanNode):
 		new ColumnReferenceNode(scope, expression as AST.ColumnExpr, columns[index].type, attributes[index].id, index));
 }
 
-/**
- * A scope of the output column names of `relation`, each resolved by `build` from the
- * column's index.
- *
- * An unaliased parameter in the select list is an output column named like the parameter
- * (`?`, `:rate`). Those names are left out: parameters are looked up by the same key, so a
- * `?` in the clause would find the column instead of its own value.
- */
+/** A scope of the output column names of `relation`, each resolved by `build` from the column's index. */
 function createOutputNameScope(
 	relation: RelationalPlanNode,
 	build: (index: number, expression: AST.Expression, scope: Scope) => ScalarPlanNode
 ): RegisteredScope {
 	const names = new RegisteredScope();
 	relation.getType().columns.forEach(({ name }, index) => {
-		if (name === '?' || name.startsWith(':')) return;
 		names.registerSymbol(name.toLowerCase(), (expression, scope) => build(index, expression, scope));
 	});
 	return names;

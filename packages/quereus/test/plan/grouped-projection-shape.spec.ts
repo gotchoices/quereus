@@ -109,8 +109,8 @@ describe('Plan shape: grouped-query final projection', () => {
 	});
 
 	it('keeps the non-grouped pre-projection sort path intact', async () => {
-		// `shouldApplyOrderByBeforeProjection` is unreachable for grouped queries
-		// now, but still drives this shape: Project above Sort, no aggregate.
+		// `buildFinalProjections` does not run for grouped queries, but it still
+		// drives this shape: Project above Sort, no aggregate.
 		const rows = await planRows(db, "SELECT upper(g) AS x FROM gk ORDER BY g");
 		const project = single(rows, 'PROJECT');
 		const sort = single(rows, 'SORT');

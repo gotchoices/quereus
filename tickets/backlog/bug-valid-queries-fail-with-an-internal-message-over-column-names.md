@@ -1,5 +1,5 @@
 ---
-description: A valid query with a counting subquery that uses an outer column twice fails with an internal message. A renamed subquery shows its inner column names under `select *`.
+description: A valid query with a counting subquery that uses an outer column twice fails with an internal message. So does sorting by a random or otherwise non-repeatable result column together with a column that is not selected. A renamed subquery shows its inner column names under `select *`.
 architecture: docs/sql-select.md
 difficulty: medium
 repro: each row below was shown by a run on v6.3.0 (sync server: on the v6.4.0 source); v6.4.0 has the same code by reading
@@ -15,6 +15,7 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 | ~~Sorting by a joined column that is not selected can fail with an internal message. Selecting the column avoids it.~~ Fixed by `bug-sorting-by-an-alias-and-an-unselected-column-fails-or-sorts-wrongly`. | Sorting by a parent's name, for example. | medium |
 | ~~A query with two table functions over one table can fail with an internal message.~~ The example below gives the expected rows in a run on 2026-12-29; which change did that was not looked up. | Two `json_each` calls without aliases. | small |
 | A valid counting subquery over a join can fail with an internal message. | Using the outer row's column twice inside the subquery. | small |
+| Sorting by a non-deterministic output column and by a column that is not selected can fail with an internal message, when a view, subquery or joined parent table supplies that column. Selecting the column avoids it. | Sorting by `random()` under an alias, or by an application function not registered as deterministic, with a second key. | medium |
 | `select *` over `(…) as s(x, y)` shows the inner column names. | Renaming columns this way. With `using` such a join fails or returns wrong rows. | small |
 
 **Where to look:** packages/quereus/src/planner/building (select, order by, from), src/planner/nodes (attribute ids of a table function call). This names the area; the cause was not traced here.
@@ -62,6 +63,26 @@ select o.id, (select count(*) from (select d.cid from d where d.k = o.k) x join 
 -- today: No row context found for column fk
 -- expected: (1, 1)
 ```
+
+**Sorting by a non-deterministic output column and a column that is not selected**
+
+Added 2026-12-29 by the review of `bug-sorting-by-an-alias-and-an-unselected-column-fails-or-sorts-wrongly`, run on the working tree of that day. Before that ticket both queries failed with "Column not found: r".
+
+```sql
+create table t (id integer primary key, name text not null);
+create table s (id integer primary key, tid integer not null references t(id));
+create view v as select id, name, name || '!' as label from t;
+insert into t values (1, 'b'), (2, 'a');
+insert into s values (1, 1), (2, 2);
+select random() is not null as r, name from v order by r, label;
+-- today: No row context found for column label
+-- expected: (true, 'a'), (true, 'b')
+select random() is not null as r, s.id from s join t on t.id = s.tid order by r, t.name;
+-- today: No row context found for column name
+-- expected: (true, 2), (true, 1)
+```
+
+Site: `buildFinalProjections` (`packages/quereus/src/planner/building/select-modifiers.ts`). Such an item must be computed once, so the sort stays above the projection and reads the other column from the projection's live source row. `ruleProjectionPruning` and join elimination do not see that use and remove the column. Computing the item in an extra projection under the sort, and reading it in the final projection, removes the dependency; `order by 1, id` would then also compute such an item once. When it is fixed, take the caveat out of `docs/sql-select.md` § 3.5 and the `NOTE:` at `buildPreProjectionSortKeys`.
 
 **`select *` over `(…) as s(x, y)`**
 

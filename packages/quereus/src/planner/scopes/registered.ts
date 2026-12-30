@@ -29,13 +29,11 @@ export class RegisteredScope implements Scope {
 	) { }
 
 	/**
-	 * Registers a symbol (like a table alias, CTE name, or parameter) with a factory function
-	 * that can produce a ReferenceNode for it when encountered in an expression.
+	 * Registers a column under a name, with a factory function that produces a
+	 * ReferenceNode for it when the name is encountered in an expression.
 	 *
 	 * @param symbolKey The unique string key for this symbol in the current scope.
-	 *  For tables/aliases: lower-case name.
-	 *  For qualified schema.table: "schema.table" (lower-case).
-	 *  For parameters: ":name" or ":index".
+	 *  Bare: lower-case column name. Qualified: "qualifier.column" (lower-case).
 	 * @param getReference A factory function that takes the matching symbol and the current Scope,
 	 *  and returns an appropriate ReferenceNode.
 	 */
@@ -57,7 +55,13 @@ export class RegisteredScope implements Scope {
 		this.ambiguousSymbols.add(symbolKey.toLowerCase());
 	}
 
+	/**
+	 * A parameter is never found here, only through the parent: an unaliased parameter in a
+	 * select list is a column named like the parameter (`?`, `:rate`), so the two share a key,
+	 * and `select id * ? from (select ?, id from t)` would find the column.
+	 */
 	resolveSymbol(symbolKey: string, expression: AST.Expression): PlanNode | typeof Ambiguous | undefined {
+		if (expression.type === 'parameter') return this.parent?.resolveSymbol(symbolKey, expression);
 		const lowerSymbolKey = symbolKey.toLowerCase();
 		if (this.ambiguousSymbols.has(lowerSymbolKey)) {
 			return Ambiguous;

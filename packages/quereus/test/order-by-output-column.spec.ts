@@ -5,7 +5,7 @@ import type { SqlValue } from '../src/common/types.js';
 /**
  * ORDER BY names an output column while another key is a column that is not selected.
  * The results for deterministic items are in test/logic/28.2-orderby-expression-extras.sqllogic;
- * these two cases need an application function or bound parameters.
+ * these cases need an application function or bound parameters.
  */
 describe('ORDER BY an output column beside an unselected one', () => {
 	let db: Database;
@@ -46,5 +46,10 @@ describe('ORDER BY an output column beside an unselected one', () => {
 		expect(await collect('select ?, row_number() over (order by id) as n from t order by id * ?', [7, -1])).to.deep.equal([
 			{ '?': 7, n: 3 }, { '?': 7, n: 2 }, { '?': 7, n: 1 },
 		]);
+	});
+
+	it('gives a parameter its own value when a subquery in from has a column of the same name', async () => {
+		expect(await collect('select id * ? as n from (select ?, id from t) d where id > ? order by id * ?', [10, 7, 1, -1]))
+			.to.deep.equal([{ n: 30 }, { n: 20 }]);
 	});
 });

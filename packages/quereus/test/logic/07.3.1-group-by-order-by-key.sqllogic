@@ -80,8 +80,8 @@ select g, upper(g) x from gk group by g order by g;
 select cast(v as text) x, count(*) c from gk group by v order by v;
 → [{"x":"1","c":1},{"x":"2","c":1},{"x":"3","c":1}]
 
--- Contrast: the non-grouped path still applies ORDER BY before the projection
--- (this is what `shouldApplyOrderByBeforeProjection` exists for) — 'a' appears
+-- Contrast: the non-grouped path still applies ORDER BY before the projection,
+-- because the key reads a column that is not selected — 'a' appears
 -- twice because there is no grouping here.
 select upper(g) x from gk order by g;
 → [{"x":"A"},{"x":"A"},{"x":"B"}]
