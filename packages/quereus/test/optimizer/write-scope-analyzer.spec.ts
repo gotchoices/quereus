@@ -16,6 +16,7 @@ import {
 
 const SCHEMA = `
 	create table t (id integer primary key, v text, n integer, name text) using memory;
+	create table copy (id integer primary key, v text, n integer, name text) using memory;
 	create table s (id integer primary key, v text) using memory;
 	create table p (id integer primary key) using memory;
 	create table c (id integer primary key, pid integer references p(id)) using memory;
@@ -100,6 +101,11 @@ describe('Statement.getWriteScope', () => {
 			expect(source, 'source table read').to.not.equal(undefined);
 			expect(source!.scope).to.deep.equal({ kind: 'full' });
 			expect(write.selfIndependent).to.equal(false);
+		});
+
+		it('insert … select * reads every column of the source, not only the filtered one', () => {
+			const write = onlyWrite(scopeFor(db, `insert into copy select * from t where name = 'a'`));
+			expect(readOf(write, 't')!.columns).to.deep.equal(new Set(['id', 'v', 'n', 'name']));
 		});
 
 		it('or ignore / or replace surface as the disposition', () => {

@@ -27,6 +27,7 @@ import { FunctionFlags } from '../../common/constants.js';
 import { extractBindings, type BindingMode } from './binding-extractor.js';
 import { classifyNonDetFunction } from './non-det-functions.js';
 import { relationKeyOf } from './relation-key.js';
+import { computeResultColumns } from './result-columns.js';
 import { extractConstraintsForTable } from './constraint-extractor.js';
 import { planTimeLiteralValue } from './predicate-shape.js';
 import { compareSqlValues } from '../../util/comparison.js';
@@ -315,12 +316,12 @@ export interface AnalyzeReadsOptions {
 	 */
 	readonly followRelations?: boolean;
 	/**
-	 * Pin a table's columns to `'all'` when an output relation forwards the table's
-	 * whole attribute set (`select *`). Default true. Write-scope turns it off: a write
-	 * serves no rows to a caller, and the DML prep nodes forward their target's
-	 * attributes without reading them.
+	 * Whether a caller is served the rows `root` emits. Default true: every output
+	 * column counts as read, and a table whose whole attribute set is forwarded to the
+	 * output (`select *`) is pinned to `'all'`. Write-scope turns it off: a write site
+	 * emits the row it stores, and storing a column does not read it.
 	 */
-	readonly wholeRowOutputs?: boolean;
+	readonly outputIsResult?: boolean;
 	/** Adjust the watch built for one table reference, or drop it by returning `undefined`. */
 	readonly refineWatch?: (ref: TableReferenceNode, watch: TableWatch) => TableWatch | undefined;
 }
@@ -334,7 +335,7 @@ export interface AnalyzeReadsOptions {
 export function analyzeReads(root: PlanNode, options: AnalyzeReadsOptions = {}): ReadAnalysis {
 	const { perRelation } = extractBindings(root as RelationalPlanNode);
 	const tableRefs = collectTableRefs(root, options.followRelations ?? true);
-	const columnsByRelKey = collectColumnReads(root, tableRefs, options.wholeRowOutputs ?? true);
+	const columnsByRelKey = collectColumnReads(root, tableRefs, options.outputIsResult ?? true);
 	const nonDetSources: NonDetSource[] = [];
 	const unboundParams = new Set<number | string>();
 	collectNonDeterminism(root, nonDetSources, unboundParams, perRelation);
@@ -445,69 +446,65 @@ function collectTableRefs(plan: PlanNode, followRelations: boolean): TableRefere
 }
 
 /**
- * Walk the plan and, for each TableReference, collect the set of output
- * column indices that any scalar expression in the plan reads. The value is
- * either the explicit set of read column indices, or the `'all'` sentinel when
- * the plan serves the table's whole row to its output (a `select *` /
- * non-enumerable star — see below).
+ * For each TableReference, the output column indices the statement's result can depend
+ * on: either the explicit set of indices, or the `'all'` sentinel when the plan serves
+ * the table's whole row to its output (a `select *` / non-enumerable star — see below).
+ * A table no column of which is referenced has no entry.
  */
 function collectColumnReads(
 	plan: PlanNode,
 	tableRefs: readonly TableReferenceNode[],
-	wholeRowOutputs: boolean,
-): Map<string, Set<number> | 'all'> {
-	const result = new Map<string, Set<number> | 'all'>();
-	const attrToRelKeyAndIdx = new Map<number, { relKey: string; colIdx: number }>();
-	const refByRelKey = new Map<string, TableReferenceNode>();
+	outputIsResult: boolean,
+): Map<string, ReadonlySet<number> | 'all'> {
+	const result = new Map<string, ReadonlySet<number> | 'all'>();
+	const resultColumns = computeResultColumns(plan, outputIsResult);
+	const referencedAttrIds = collectReferencedAttrIds(plan);
 	for (const ref of tableRefs) {
-		const relKey = relationKeyOf(ref);
-		refByRelKey.set(relKey, ref);
-		const attrs = ref.getAttributes();
-		attrs.forEach((a, i) => attrToRelKeyAndIdx.set(a.id, { relKey, colIdx: i }));
-	}
-
-	function visit(node: PlanNode): void {
-		if (node instanceof ColumnReferenceNode) {
-			const info = attrToRelKeyAndIdx.get(node.attributeId);
-			if (info) {
-				const cur = result.get(info.relKey);
-				// A relKey already pinned to 'all' (whole-row read) stays 'all';
-				// individual column reads can't narrow it.
-				if (cur !== 'all') {
-					const s = cur ?? new Set<number>();
-					s.add(info.colIdx);
-					result.set(info.relKey, s);
-				}
-			}
+		const columns = resultColumns.get(ref);
+		if (columns && columns.size > 0) {
+			result.set(relationKeyOf(ref), columns);
+		} else if (ref.getAttributes().some(a => referencedAttrIds.has(a.id))) {
+			// Needed for its rows only. An empty set would read as "no change matters",
+			// so the primary key stands for the rows' existence.
+			result.set(relationKeyOf(ref), new Set(ref.tableSchema.primaryKeyDefinition.map(d => d.index)));
 		}
-		for (const c of node.getChildren()) visit(c as unknown as PlanNode);
 	}
-	visit(plan);
-	if (!wholeRowOutputs) return result;
+	if (!outputIsResult) return result;
 
 	// `select *` (and any unresolved/whole-row star projection) is elided by the
 	// planner to a passthrough that forwards the base table's OWN attribute ids
-	// straight to the plan output, with no intervening ColumnReferenceNode — so
-	// the scan above never records those columns and the watch would under-report
-	// its read set (typically to just the WHERE-predicate column). When an output
-	// relation forwards a table reference's ENTIRE attribute set, the whole row is
-	// served to the caller: pin that table to 'all' so it maps downstream to a
-	// row-level dep, not a cell dep on the predicate column. Under-counting here
-	// is unsound for a host that emits precise pk+column change events (it would
-	// miss changes to every non-predicate column); over-counting only costs an
-	// extra wakeup. See `docs/change-scope.md` and the binding DepSpec contract.
+	// straight to the plan output. When an output relation forwards a table
+	// reference's ENTIRE attribute set, the whole row is served to the caller: pin
+	// that table to 'all' so it maps downstream to a row-level dep, not one cell dep
+	// per column. See `docs/change-scope.md` and the binding DepSpec contract.
 	const outputAttrIds = new Set<number>();
 	for (const rel of collectOutputRelations(plan)) {
 		for (const attr of rel.getAttributes()) outputAttrIds.add(attr.id);
 	}
-	for (const [relKey, ref] of refByRelKey) {
+	for (const ref of tableRefs) {
 		const attrs = ref.getAttributes();
 		if (attrs.length > 0 && attrs.every(a => outputAttrIds.has(a.id))) {
-			result.set(relKey, 'all');
+			result.set(relationKeyOf(ref), 'all');
 		}
 	}
 
 	return result;
+}
+
+/**
+ * Every attribute id a `ColumnReferenceNode` in the plan names. The visited set matters:
+ * a plan is a DAG, and a chain of CTEs each reading the previous one twice would
+ * otherwise be walked 2^depth times.
+ */
+function collectReferencedAttrIds(plan: PlanNode): Set<number> {
+	const ids = new Set<number>();
+	const seen = new Set<PlanNode>([plan]);
+	// A Set iterates in insertion order and visits members added on the way.
+	for (const node of seen) {
+		if (node instanceof ColumnReferenceNode) ids.add(node.attributeId);
+		for (const child of node.getChildren()) seen.add(child);
+	}
+	return ids;
 }
 
 /**
@@ -594,16 +591,12 @@ function extractParamId(expr: ScalarPlanNode): number | string | undefined {
 
 /* --- Scope building ------------------------------------------------------ */
 
-function buildColumnSet(ref: TableReferenceNode, indices: Set<number> | 'all' | undefined): ReadonlySet<string> | 'all' {
+/** The lowercased names of `indices`, sorted; no indices at all means nothing narrower than `'all'` can be said. */
+function buildColumnSet(ref: TableReferenceNode, indices: ReadonlySet<number> | 'all' | undefined): ReadonlySet<string> | 'all' {
 	if (indices === 'all') return 'all';
 	if (indices === undefined || indices.size === 0) return 'all';
 	const attrs = ref.getAttributes();
-	const names = new Set<string>();
-	for (const idx of indices) {
-		const attr = attrs[idx];
-		if (attr) names.add(attr.name.toLowerCase());
-	}
-	return names;
+	return new Set([...indices].map(idx => attrs[idx].name.toLowerCase()).sort());
 }
 
 /**

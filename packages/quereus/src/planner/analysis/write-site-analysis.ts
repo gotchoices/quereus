@@ -116,7 +116,7 @@ function analyzeWriteSite(inputs: WriteSiteInputs, db: Database): WriteScope {
 		// The executor's own target is reachable only through `.table` (a relation, not
 		// a child), so a children-only walk is what keeps it out of the reads.
 		followRelations: false,
-		wholeRowOutputs: false,
+		outputIsResult: false,
 		refineWatch: (ref, watch) => ref === targetRef ? targetReads(watch, selection) : watch,
 	});
 	const assigned = operation === 'update' ? new Set(columns.map(c => c.column)) : undefined;
@@ -230,7 +230,7 @@ function findTargetReference(source: RelationalPlanNode, tableSchema: TableSchem
 /**
  * The target's own watch keeps only the non-key columns the write read; the key is
  * the selection's business. Nothing column-specific read (`'all'` here can only mean
- * that, with the whole-row rule off) or nothing left → no watch.
+ * that, with the output not a result) or nothing left → no watch.
  */
 function targetReads(watch: TableWatch, selection: TargetSelection): TableWatch | undefined {
 	if (watch.columns === 'all') return undefined;

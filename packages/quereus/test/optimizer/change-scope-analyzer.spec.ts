@@ -229,10 +229,8 @@ describe('analyzeChangeScope', () => {
 
 		it('select * from Entity where id = ? (whole-row PK read) → rows scope with columns = "all"', async () => {
 			// A `select *` is elided to a passthrough that forwards the base table's
-			// OWN attribute ids to the output with no ColumnReferenceNode, so the
-			// ColumnReferenceNode scan records only the WHERE-predicate column (`id`).
-			// The whole-row-forwarded detection must pin `columns` to 'all' (→ a
-			// row-level dep downstream), not a cell dep on `id`.
+			// OWN attribute ids to the output. The whole-row-forwarded detection must
+			// pin `columns` to 'all' (→ a row-level dep downstream), not list them.
 			await db.exec('CREATE TABLE Entity (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER) USING memory');
 			const scope = scopeFor(db, 'select * from Entity where id = ?', [200]);
 			const w = findWatch(scope, 'main', 'entity');
@@ -292,6 +290,115 @@ describe('analyzeChangeScope', () => {
 			// The unbound parameter indices should reflect both ? in the statement.
 			expect(scope.unboundParameters).to.include.members([1, 2]);
 		});
+	});
+});
+
+describe('columns follow what the result can depend on', () => {
+	let db: Database;
+	before(async () => {
+		db = new Database();
+		await db.exec(`
+			create table T (id integer primary key, name text null, secret text null, n integer null) using memory;
+			create table U (id integer primary key, tid integer null, note text null, x integer null) using memory;
+			create table Single (name text null, primary key ()) using memory;
+			create view V as select s.name as name, s.secret as secret from (select t.id as id, t.name as name, t.secret as secret from T t) s;
+			create view V2 as select name, max(secret) as secret, count(*) as c from T group by name;
+			create view V3 as select 't' as k, name, secret, n from T union all select 'u', note, note, x from U;
+			insert into T values (1, 'a', 's1', 10), (2, 'b', 's2', 20), (3, 'a', 's3', 30), (4, 'c', 's0', 5), (5, null, 's5', null);
+			insert into U values (1, 1, 'n1', 7), (2, 1, 'n2', 3), (3, 2, 'a', 9), (4, null, 'n4', 1), (5, 9, 'n5', null);
+		`);
+	});
+	after(async () => { await db.close(); });
+
+	function columnsByTable(sql: string): Record<string, string[] | 'all'> {
+		return Object.fromEntries(scopeFor(db, sql).watches.map(w =>
+			[w.table.table, w.columns === 'all' ? 'all' as const : [...w.columns]]));
+	}
+
+	const EXACT: ReadonlyArray<[sql: string, columns: Record<string, string[] | 'all'>]> = [
+		// Columns of a derived table the statement does not use.
+		[`select name from V where name = 'a'`, { t: ['name'] }],
+		['select name from V2', { t: ['name'] }],
+		['select name from V3', { t: ['name'], u: ['note'] }],
+		['select name from (select name, n, row_number() over (order by secret) rn from T) q', { t: ['name', 'secret'] }],
+		// A star passed through an operator that drops or re-mints its columns' attribute ids.
+		[`select id, tid, note, x from U union all select * from T where name = 'a'`, { t: ['id', 'n', 'name', 'secret'], u: 'all' }],
+		['with c as (select * from T where id > 1) select name from c', { t: ['id', 'name'] }],
+		['with c as (select * from T where id > 1) select * from c', { t: ['id', 'n', 'name', 'secret'] }],
+		// Needed for its rows only: the primary key, or 'all' when the key has no columns.
+		['select count(*) from V', { t: ['id'] }],
+		[`select count(*) from (select name || 'x' as y from Single) q`, { single: 'all' }],
+		// RETURNING serves the deleted row's columns; one nobody uses does not count.
+		['delete from T where id = 1 returning name', { t: ['id', 'name'] }],
+		['select z.id from (delete from T where id = 1 returning id, name) z', { t: ['id'] }],
+	];
+	for (const [sql, columns] of EXACT) {
+		it(sql, () => { expect(columnsByTable(sql)).to.deep.equal(columns); });
+	}
+
+	it('every column whose change moves the result is listed', async () => {
+		const queries = [
+			`select name from V where name = 'a'`,
+			`select c from V2 where secret > 's2'`,
+			`select k from V3 where secret = 'a'`,
+			'select id, (select max(note) from U where U.tid = T.id) m from T',
+			'select id, (select count(*) from U where U.tid = T.id) m from T',
+			`select id, tid, note, x from U union all select * from T where name = 'a'`,
+			'with c as (select * from T where id > 1) select name from c',
+			'with c as (select * from T) select a.name from c a join c b on a.id = b.n / 10',
+			'select name, rn from (select name, n, row_number() over (partition by name order by secret) rn from T) q',
+			'select f from (select id, lag(secret) over (order by n) f, sum(n) over (partition by name) g from T) q',
+			'select T.name, U.note from T left join U on U.tid = T.id',
+			'select name, hit from T left join U on U.tid = T.id exists right as hit',
+			'select l.m from T join lateral (select T.name || note as m, x from U where U.tid = T.id) l on true',
+			'select name from T where exists (select 1 from U where U.tid = T.id)',
+			'select name from T where id in (select tid from U where x > 3)',
+			'select count(*) from (select distinct name from T) q',
+			'select name from (select name, n from T except select note, x from U) q',
+			'with recursive r(i, nm) as (select id, name from T where id = 1 union all select r.i + 1, T.name from r join T on T.id = r.i + 1) select nm from r',
+			'select name from T order by secret limit 2',
+			'select name from (select name, secret from T order by n limit 2) q',
+			'select name from T group by name having max(n) > 15',
+		];
+		const mutations: ReadonlyArray<[table: string, column: string, values: string[]]> = [
+			['t', 'id', ['id + 100']],
+			['t', 'name', [`case when name = 'a' then 'b' else 'a' end`]],
+			['t', 'secret', [`'s' || (9 - id)`, `'a'`]],
+			['t', 'n', ['100 - id', 'null']],
+			['u', 'id', ['id + 100']],
+			['u', 'tid', ['3 - id']],
+			['u', 'note', [`'z' || (9 - id)`]],
+			['u', 'x', ['50 - id']],
+		];
+		const statements = queries.map(sql => db.prepare(sql));
+		const listed = queries.map(columnsByTable);
+		// Row order is not part of what a column list promises, so rows are compared as a bag.
+		const results = () => Promise.all(statements.map(async statement => {
+			const rows: string[] = [];
+			for await (const row of statement.all()) rows.push(JSON.stringify(Object.values(row)));
+			return rows.sort().join('\n');
+		}));
+
+		const missed: string[] = [];
+		const moved = new Set<string>();
+		const before = await results();
+		for (const [table, column, values] of mutations) {
+			for (const value of values) {
+				await db.exec('begin');
+				await db.exec(`update ${table} set ${column} = ${value}`);
+				const after = await results();
+				await db.exec('rollback');
+				queries.forEach((sql, i) => {
+					if (after[i] === before[i]) return;
+					moved.add(sql);
+					const columns = listed[i][table];
+					if (columns !== 'all' && !columns?.includes(column)) missed.push(`${table}.${column}: ${sql}`);
+				});
+			}
+		}
+		await Promise.all(statements.map(statement => statement.finalize()));
+		expect(missed).to.deep.equal([]);
+		expect(queries.filter(sql => !moved.has(sql)), 'queries no mutation moved').to.deep.equal([]);
 	});
 });
 

@@ -80,20 +80,14 @@ type NonDetSource =
 
 For each `TableWatch.columns`:
 
-- A `ReadonlySet<string>` lists the lowercased column names actually
-  read by the plan (output projection plus filter/group/order/aggregate
-  inputs).
-- The sentinel `'all'` is used in two cases: when the plan does not read
-  any column-specific data (e.g. `select count(*) from t`), AND when the
-  plan serves a table's *whole row* to its output (a `select *`, which the
-  planner elides to a passthrough that forwards the base table's entire
-  attribute set with no per-column `ColumnReferenceNode`). In the latter
-  case pinning to `'all'` keeps the read set sound — a downstream host that
-  emits precise pk+column change events would otherwise miss changes to
-  every non-predicate column of the watched row.
+- A `ReadonlySet<string>` lists, in sorted order, the lowercased names of the columns the statement's *result* can depend on: the output columns plus the filter, join, group, order, window and aggregate inputs that decide which rows and values come out. A column that a view or derived table computes but the statement does not use is not listed: over `create view v as select name, secret from t`, `select name from v where name = 'a'` lists `name` only.
+- A table needed for its *rows only* lists its primary key columns. `select count(*) from v`, with `v` as above, depends on which rows exist and on no column's value, so it lists the key of `t`. The key stands for the rows' existence: an empty set would tell a host that compares it with the columns a change touched that inserts and deletes do not matter. A table whose primary key has no columns reports `'all'` here.
+- The sentinel `'all'` is used when the plan references no column of the table at all (e.g. `select count(*) from t`), and when the plan serves a table's *whole row* to its output (`select *`).
+
+An expression that is not listed because nothing uses it might have raised an error (say, a failing cast) had it been evaluated. Whether an unused expression is evaluated is up to the optimizer, so that error is not part of what the list promises.
 
 A `kind: 'full'` watch with `columns: {a, b}` is meaningful: the
-underlying query scans the table but only reads `a` and `b`. A future
+underlying query scans the table but its result depends only on `a` and `b`. A future
 watcher narrows row-change firings to changes that touch a watched
 column.
 
@@ -178,9 +172,13 @@ scope mentions.
 1. Calls `extractBindings(plan)` from `binding-extractor.ts` to obtain
    a `BindingMode` per `TableReferenceNode` instance (see
    [optimizer-assertions.md](optimizer-assertions.md)).
-2. Walks the scalar-expression tree to collect, per
-   `TableReferenceNode`, the set of column indices its
-   `ColumnReferenceNode`s touch.
+2. Walks the plan top-down (`planner/analysis/result-columns.ts`) to collect, per
+   `TableReferenceNode`, the set of column indices the result can depend on. The walk
+   starts from every output column of the statement and pushes the demand towards the
+   tables: a projection asks its input only for what its demanded columns read, while a
+   filter, join condition, group key, sort key or window argument always counts. An
+   operator the walk does not model asks for every column of its inputs, so an operator
+   added later can only widen the list.
 3. Walks the scalar-expression tree to collect
    `nonDeterministicSources`:
    - Function calls whose schema does **not** carry
@@ -214,7 +212,8 @@ For an UPDATE / INSERT / DELETE plan:
 
 - **With `RETURNING`**: the analyzer treats the RETURNING projection as
   a SELECT over the affected rows. Watches reflect the rows being
-  returned (typically a `rows` scope on the target table's PK).
+  returned (typically a `rows` scope on the target table's PK), and
+  `columns` lists the columns the RETURNING expressions read from them.
 - **Without `RETURNING`**: the statement does not surface table state
   to the caller. `watches` is empty. Parameters in the WHERE / SET
   clauses still appear in `unboundParameters` so a caller binding the
@@ -333,6 +332,9 @@ describes more.
   clauses are internal to the CTE bodies, not the statement's own). NOTE: if
   narrowing ever matters, scope the table walk to the main child and union the
   effects' *write* targets only.
+- **Some operators keep every column of their inputs.** `distinct`, `union`, `intersect`, `except`, a recursive `with` and any operator the column walk does not model count every column they receive, even one the statement drops afterwards. For `distinct` and the deduplicating set operations this is often exact, since every column decides which rows are equal.
+- **A left join that cannot affect the result still counts its condition.** In `select t.name from t left join u on u.id = t.id`, the join matches at most one row and none of `u`'s columns are used, but `u[id]` and `t[id]` are listed when the optimizer has not removed the join.
+- **Key columns can stand for "rows only".** A primary key in `columns` does not say whether the result depends on the key's value or only on which rows exist (see [`columns` semantics](#columns-semantics)).
 - **MV source projection is whole-table.** Reading a materialized view projects
   to a `{kind:'full'}` watch per source table (see
   [Materialized-view reference projection](#materialized-view-reference-projection)).

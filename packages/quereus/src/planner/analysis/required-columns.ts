@@ -24,6 +24,10 @@
  * Every expression an operator evaluates is one of its children (OPT-009 in
  * docs/invariants.md), so walking `getChildren()` reaches every reference. A scan this
  * walk never reaches is left unstamped, which means "every column".
+ *
+ * `result-columns.ts` answers a different question, for change scopes: which columns the
+ * statement's *result* can depend on. An unused projection is still evaluated, so its
+ * inputs are required here and are not counted there; the two are kept separate.
  */
 
 import type { PlanNode } from '../nodes/plan-node.js';
