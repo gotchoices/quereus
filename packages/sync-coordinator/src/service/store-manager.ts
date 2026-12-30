@@ -73,6 +73,7 @@ export interface StoreContext {
 export interface StoreManagerHooks {
   /**
    * Resolve a database ID to a storage path relative to dataDir.
+   * Closing, disk eviction and S3 keys resolve it without a context, so the path must not depend on one.
    * @param databaseId The database identifier (any string)
    * @param context Optional auth context for auth-aware path resolution
    * @returns The storage path relative to dataDir
@@ -81,7 +82,8 @@ export interface StoreManagerHooks {
   resolveStoragePath?: (databaseId: string, context?: StoreContext) => string;
 
   /**
-   * Validate a database ID.
+   * Validate a database ID. Disk eviction and the HTTP routes ask without a context;
+   * a database refused then keeps its local folder if a snapshot is needed to delete it.
    * @param databaseId The database identifier to validate
    * @param context Optional auth context for auth-aware validation
    * @returns True if valid, false otherwise
@@ -231,12 +233,8 @@ export class StoreManager {
    */
   async acquire(databaseId: string, context?: StoreContext): Promise<StoreEntry> {
     // Reject once shutdown has begun — the store map is being torn down and a
-    // handle vended here would never be closed by shutdown().
-    // NOTE: best-effort only — this checks _shuttingDown at entry, but the awaits
-    // below (pendingCloses, evictLRU, openAndRestore) can yield to a shutdown() that
-    // flips the flag mid-acquire, so a handle could still be opened after teardown
-    // started. Harmless today: no caller acquires concurrently with shutdown. If that
-    // ever changes, re-check _shuttingDown after each await and back out the open.
+    // handle vended here would never be closed by shutdown(). A shutdown that begins
+    // during an open is handled in makeRoomAndOpen.
     if (this._shuttingDown) {
       throw new StoreUnavailableError(`Cannot acquire store ${databaseId}: StoreManager is shutting down`);
     }
@@ -278,7 +276,6 @@ export class StoreManager {
     this.pendingOpens.set(databaseId, openPromise);
     try {
       entry = await openPromise;
-      this.stores.set(databaseId, entry);
       serviceLog('Store acquired (opened): %s', databaseId);
       return entry;
     } finally {
@@ -419,7 +416,16 @@ export class StoreManager {
     if (this.stores.size >= this.config.maxOpenStores) {
       await this.evictLRU();
     }
-    return this.openAndRestore(databaseId, context);
+    const entry = await this.openAndRestore(databaseId, context);
+
+    // A shutdown closes only what is in `stores`, and an eviction pass can be opening a
+    // store when it begins. No await may come between this check and the registration.
+    if (this._shuttingDown) {
+      await this.closeUnregistered(databaseId, entry.store);
+      throw new StoreUnavailableError(`Store ${databaseId} was opened while the StoreManager was shutting down`);
+    }
+    this.stores.set(databaseId, entry);
+    return entry;
   }
 
   /**
@@ -480,7 +486,7 @@ export class StoreManager {
       }
       return entry;
     } catch (err) {
-      await this.closeAfterFailedOpen(databaseId, store);
+      await this.closeUnregistered(databaseId, store);
       throw err;
     }
   }
@@ -518,12 +524,12 @@ export class StoreManager {
     await rm(markerPath, { force: true });
   }
 
-  /** Close the handle so that a retry in this process is not locked out. */
-  private async closeAfterFailedOpen(databaseId: string, store: LevelDBStore): Promise<void> {
+  /** Close a handle that is not in `stores`, so that a later open is not locked out. */
+  private async closeUnregistered(databaseId: string, store: LevelDBStore): Promise<void> {
     try {
       await store.close();
     } catch (err) {
-      serviceLog('Error closing store %s after a failed open: %O', databaseId, err);
+      serviceLog('Error closing store %s, which was never served: %O', databaseId, err);
     }
   }
 

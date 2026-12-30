@@ -16,7 +16,7 @@ Checked 2026-12-24 on commits 0bf6ea84c and d6b5a3aa7 and tag v6.4.0: with the `
 
 ## Scope
 
-This ticket corrects the documentation only. It does not connect the settings to the stock server. Doing that would expose every operator who sets `S3_BUCKET` to three open bugs in restore and eviction: `bug-coordinator-stale-snapshot-blocks-store-open`, `bug-coordinator-deletes-changes-it-never-backed-up` and `bug-restored-sync-server-skips-the-too-old-check`.
+This ticket corrects the documentation only. It does not connect the settings to the stock server. Doing that would expose every operator who sets `S3_BUCKET` to two open bugs in restore: `bug-coordinator-stale-snapshot-blocks-store-open` and `bug-restored-sync-server-skips-the-too-old-check`. (A third, the deletion of local copies that were not backed up, was fixed on 2026-12-30.)
 
 ## Edge cases & interactions
 
@@ -31,4 +31,4 @@ No test is owed. Verify by reading the README against `createCoordinatorServer` 
 - Say at the top of the README's S3 section that the stock server does not read these variables and keeps its data only on local disk, so operators need their own backups.
 - Rewrite the section, its table and its MinIO example for a host that constructs `CoordinatorService` with `s3Config`.
 - Check the rest of the README and `docs/` for other statements that the stock server backs up to S3.
-- Add a `NOTE:` at `parseS3ConfigFromEnv` that it is deliberately not connected to the stock server until the three bugs above are fixed.
+- Add a `NOTE:` at `parseS3ConfigFromEnv` that it is deliberately not connected to the stock server until the two bugs above are fixed.

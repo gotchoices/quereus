@@ -249,6 +249,29 @@ describe('StoreManager', () => {
       await manager.shutdown(); // Second call should not throw
       expect(manager.openCount).to.equal(0);
     });
+
+    it('should close a store whose open ends after the shutdown', async () => {
+      let finishRestore!: () => void;
+      const restoreMayFinish = new Promise<void>(resolve => { finishRestore = resolve; });
+      let restoreStarted!: () => void;
+      const restoring = new Promise<void>(resolve => { restoreStarted = resolve; });
+      const stopping = new StoreManager({
+        dataDir: testDataDir,
+        onStoreCreated: async () => {
+          restoreStarted();
+          await restoreMayFinish;
+        },
+      });
+
+      const acquired = stopping.acquire(TEST_DATABASE_ID).then(() => undefined, err => err);
+      await restoring;
+      await stopping.shutdown();
+      finishRestore();
+      expect(await acquired).to.be.instanceOf(StoreUnavailableError);
+
+      // LevelDB refuses a second handle on the folder while the first one is open.
+      await manager.acquire(TEST_DATABASE_ID);
+    });
   });
 
   describe('disk eviction', () => {

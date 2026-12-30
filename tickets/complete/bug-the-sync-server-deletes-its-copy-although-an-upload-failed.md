@@ -60,7 +60,7 @@ Each fault was put back in a scratch copy, one at a time (eight in all), and the
 
 # Validation
 
-All 165 tests of the package pass, run as three parallel groups; typecheck passes. The full `yarn test` was not run: no other package's source changed, and none depends on this one.
+After the review, all 166 tests of the package pass, run as three parallel groups; typecheck passes; the package has no lint. The full `yarn test` was not run: no other package's source changed, and none depends on this one.
 
 # Known gaps
 
@@ -80,6 +80,26 @@ All 165 tests of the package pass, run as three parallel groups; typecheck passe
 
 # Other tickets touched
 
-- `backlog/7-bug-coordinator-deletes-changes-it-never-backed-up` is the same fault. It carries a note to close it once this passes review.
+- `bug-coordinator-deletes-changes-it-never-backed-up` was the same fault. The review moved it from `backlog/` to `complete/`.
 - `backlog/bug-the-sync-server-keeps-old-backups-and-mishandles-databases-at-its-limits`: the fixed parts are struck out. Old snapshots are still never removed.
-- `implement/bug-coordinator-ignores-its-documented-s3-settings` counts this fault among three open bugs; two are left.
+- `implement/bug-coordinator-ignores-its-documented-s3-settings` counted this fault among three open bugs. The review corrected it to the two that are left.
+
+## Review findings
+
+**Fixed in this pass**
+
+- **A store opened during a shutdown was never closed.** A shutdown closes only registered stores. A comment in `StoreManager.acquire` accepted this because nothing opened a store during a shutdown, and said what to do if that changed. This ticket changed it: an eviction pass now opens stores by itself. `makeRoomAndOpen` now closes such a store and refuses the open with `StoreUnavailableError`. A test in `store-manager.spec.ts` failed before the fix and passes now.
+- **Hooks called without a login context.** Eviction now also opens stores, and does so without the context that `resolveStoragePath` and `isValidDatabaseId` can receive. Closing, S3 keys and the HTTP routes already did the same, so no behaviour was changed. The comments on both hooks now say it, and what follows for a validator that refuses.
+
+**Checked, nothing found**
+
+- *Order of batches and snapshots.* A batch gets its timestamp after its apply, and a snapshot before its first read, so a batch that a snapshot may lack is always replayed; two in the same millisecond are included too. `S3Coverage` errs towards "not covered" in every order of apply, read and upload I could construct.
+- *`applied === 0` means no upload.* The server has no table definitions, so it never sets changes aside as belonging to an unknown table, and an apply files its changes in one write. Nothing can be stored while the count is zero, except changes an earlier attempt already recorded as not uploaded.
+- *Merge into an old copy.* Read against the change applicator in `quereus-sync`: equal records are skipped, deletions win on both sides, retired tables stay retired, and merged rows get new positions, so connected clients receive them. A schema change cannot slip in between the alignment and the rows.
+- *Races in `StoreManager`.* Open against deletion, open against open at the limit, and deletion against shutdown (a half-deleted folder counts as new and is restored).
+- *Tests.* Read, and each one pins a contract of its own; none was cut. The fault-injection runs of the implement stage were not repeated. The gaps listed above stay untested: they need artificial timing, and reading the code showed no fault.
+- *Docs.* `docs/sync-coordinator.md`, `docs/sync.md` and the README match the code.
+
+**Tripwires.** No new ones. The three `NOTE:` comments in `coordinator-service.ts` were reviewed and stay: S3 requests without a timeout, a server clock set back, memory use of the merge.
+
+**Tickets filed.** None. `coordinator-service.ts` has 949 lines (`wc -l`), about 120 of them new. The S3 part (restore, merge, snapshot, eviction decision) would be the piece to extract, but its size causes no fault today, so it is only mentioned here.
