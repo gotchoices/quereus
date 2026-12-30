@@ -50,6 +50,18 @@ When inserting a row that would violate a `UNIQUE`, `PRIMARY KEY`, `NOT NULL`, `
 - **`OR IGNORE`**: Silently skip the row that would cause a conflict and continue with the next row.
 - **`OR REPLACE`**: For `UNIQUE`/`PRIMARY KEY` conflicts, delete the existing row and insert the new one (destructive—loses unspecified column values). For `NOT NULL` conflicts, substitute the column's `DEFAULT` value if one is declared (otherwise behaves like `ABORT`). `CHECK` and foreign-key constraints are *not* relaxed by `REPLACE` — those still abort.
 
+**A foreign key to the same table.** The parent of a row in a tree may be the row itself, or a row that comes later in the same statement. A plain `INSERT` accepts both, because it checks foreign keys at `COMMIT`, and so do the `OR` clauses:
+
+- **`OR REPLACE`** checks such a key at `COMMIT`, as a plain `INSERT` does.
+- **`OR IGNORE`**, **`OR FAIL`** and **`OR ROLLBACK`** check it as each row is read. A row whose parent is not there yet is held, and tried again after the last row of the source. `insert or ignore into tree values (2, 1), (1, null)` therefore inserts both rows. A row that still has no parent is skipped by `OR IGNORE`; the other two raise for the first such row, after the last row of the source and not at the row itself.
+
+What follows from holding a row:
+
+- It is written, and returned by `RETURNING`, after the other rows of the statement. If a later row has the same key, that row is written first and the held one is the duplicate.
+- `OR FAIL` keeps the valid rows that come after a row without a parent. When another violation stops the statement while a row is held, the held row is not written.
+- A column default that reads the table does not see the rows that are held. `mutation_ordinal()` counts the rows of the source, so a skipped row leaves a gap.
+- Two or more rows that are each other's parent, such as `(1, 2), (2, 1)`, are treated as rows without a parent: none of them can be written before another. A plain `INSERT` and `OR REPLACE` accept them.
+
 **Writes through a logical table stored as several basis tables.** An `OR IGNORE` / `OR REPLACE` / `OR FAIL` clause, and any `ON CONFLICT DO …` clause, is **refused at plan time** when the target is a logical (lens) table whose rows are each stored as more than one basis row: the write fans out one basis table at a time, so the clause would resolve for one basis table's part of a row and leave the rest written or orphaned. `OR ABORT` and `OR ROLLBACK` are accepted — each undoes the whole statement. See [lens-default-mapper.md § INSERT](lens-default-mapper.md#insert).
 
 **Per-constraint defaults.** A column- or table-level constraint may carry its own `ON CONFLICT <action>` clause:

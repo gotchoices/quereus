@@ -19,6 +19,18 @@ export interface ReferencedKeyColumn {
   readonly keyEquality: string | undefined;
 }
 
+/**
+ * When a foreign key of a table to itself is judged under an INSERT's OR clause, which
+ * would otherwise judge it as the row is read: before the row itself, or a parent listed
+ * later in the statement, is stored.
+ *
+ * - `commit`: left for commit, as under ABORT. OR REPLACE does not relax foreign keys, and
+ *   its rows must be written in source order because the last one with a key wins.
+ * - `retry`: judged as the row is read; a row whose parent is missing is held and judged
+ *   again once the source has ended (OR IGNORE, OR FAIL, OR ROLLBACK).
+ */
+export type SelfReferenceTiming = 'commit' | 'retry';
+
 export interface ConstraintCheck {
   constraint: RowConstraintSchema;  // The constraint metadata
   expression: ScalarPlanNode;       // Pre-built expression node
@@ -52,6 +64,9 @@ export interface ConstraintCheck {
    * {@link ConstraintCheckCommitOnly}. Always implies `needsDeferred`.
    */
   commitOnly?: ConstraintCheckCommitOnly;
+  /** For 'fk-child' checks of an INSERT whose OR clause is not ABORT, when the parent is the
+   *  table being written. */
+  selfReference?: SelfReferenceTiming;
 }
 
 /**

@@ -4,7 +4,7 @@ import { RowOpFlag, type RowOpMask, resolveReferencedColumnsForEnforcement, fore
 import type { Database } from '../../core/database.js';
 import { ConflictResolution } from '../../common/constants.js';
 import type { Attribute, ScalarPlanNode } from '../nodes/plan-node.js';
-import type { ConstraintCheck } from '../nodes/constraint-check-node.js';
+import type { ConstraintCheck, SelfReferenceTiming } from '../nodes/constraint-check-node.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import { buildExpression } from './expression.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
@@ -27,25 +27,9 @@ const log = createLogger('planner:fk-builder');
  */
 function synthesizeFKSubquery(
 	fromTableName: string,
-	columnPairs: Array<{ leftTable: string; leftCol: string; rightTable: string; rightCol: string }>,
+	columnPairs: readonly FKColumnPair[],
 	fromSchema?: string,
 ): AST.SelectStmt {
-	const conditions: AST.Expression[] = columnPairs.map(({ leftTable, leftCol, rightTable, rightCol }) => ({
-		type: 'binary',
-		operator: '=',
-		left: { type: 'column', name: leftCol, table: leftTable } as AST.ColumnExpr,
-		right: { type: 'column', name: rightCol, table: rightTable } as AST.ColumnExpr,
-	} as AST.BinaryExpr));
-
-	const whereExpr = conditions.length === 1
-		? conditions[0]
-		: conditions.reduce((acc, cond) => ({
-			type: 'binary',
-			operator: 'AND',
-			left: acc,
-			right: cond,
-		} as AST.BinaryExpr));
-
 	return {
 		type: 'select',
 		columns: [{ type: 'column', expr: { type: 'literal', value: 1 } as AST.LiteralExpr }],
@@ -53,8 +37,28 @@ function synthesizeFKSubquery(
 			type: 'table',
 			table: { type: 'identifier', name: fromTableName, schema: fromSchema },
 		} as AST.TableSource],
-		where: whereExpr,
+		where: andChain(columnPairs.map(columnPairEquality)),
 	};
+}
+
+interface FKColumnPair {
+	leftTable: string;
+	leftCol: string;
+	rightTable: string;
+	rightCol: string;
+}
+
+function columnPairEquality({ leftTable, leftCol, rightTable, rightCol }: FKColumnPair): AST.Expression {
+	return {
+		type: 'binary',
+		operator: '=',
+		left: { type: 'column', name: leftCol, table: leftTable } as AST.ColumnExpr,
+		right: { type: 'column', name: rightCol, table: rightTable } as AST.ColumnExpr,
+	} as AST.BinaryExpr;
+}
+
+function andChain(conditions: readonly AST.Expression[]): AST.Expression {
+	return conditions.reduce((acc, cond) => ({ type: 'binary', operator: 'AND', left: acc, right: cond } as AST.BinaryExpr));
 }
 
 /**
@@ -69,6 +73,9 @@ function synthesizeFKSubquery(
  * for the lens, which resolve against the logical view named by `fromSchema`).
  * Shared by the physical child-side FK check and the lens FK collector so the
  * synthesis lives in exactly one place.
+ *
+ * `admitOwnParent` puts {@link ownParentExpr} before the EXISTS, for a self-referencing
+ * FK judged before its row is written.
  */
 export function synthesizeFKExistsExpr(
 	parentTableName: string,
@@ -76,6 +83,7 @@ export function synthesizeFKExistsExpr(
 	childColumns: readonly string[],
 	qualifier: 'NEW' | 'OLD',
 	fromSchema?: string,
+	admitOwnParent = false,
 ): AST.Expression {
 	const pairs = childColumns.map((childCol, i) => ({
 		leftTable: parentTableName,
@@ -91,7 +99,32 @@ export function synthesizeFKExistsExpr(
 
 	// MATCH SIMPLE (SQL default): FK is satisfied when any referencing column is NULL.
 	// Wrap EXISTS with OR-chained IS NULL guards to skip the subquery in that case.
-	return orChainNullGuards(childColumns, qualifier, existsExpr);
+	const parentFound: AST.Expression = admitOwnParent
+		? { type: 'binary', operator: 'OR', left: ownParentExpr(parentColumns, childColumns, qualifier), right: existsExpr } as AST.BinaryExpr
+		: existsExpr;
+	return orChainNullGuards(childColumns, qualifier, parentFound);
+}
+
+/**
+ * The row is its own parent: `<q>.<ref_i> IS NOT NULL AND … AND <q>.<ref_i> = <q>.<child_i> …`.
+ *
+ * Each equality has the operands of the EXISTS lookup's, so the two agree on collation and
+ * type. The IS NOT NULL terms keep the result two-valued: a referenced UNIQUE column may be
+ * NULL, and a check that evaluates to NULL passes, which would admit a row with no parent.
+ */
+function ownParentExpr(parentColumns: readonly string[], childColumns: readonly string[], qualifier: 'NEW' | 'OLD'): AST.Expression {
+	const present = parentColumns.map((parentCol): AST.Expression => ({
+		type: 'unary',
+		operator: 'IS NOT NULL',
+		expr: { type: 'column', name: parentCol, table: qualifier } as AST.ColumnExpr,
+	} as AST.UnaryExpr));
+	const equal = childColumns.map((childCol, i) => columnPairEquality({
+		leftTable: qualifier,
+		leftCol: parentColumns[i],
+		rightTable: qualifier,
+		rightCol: childCol,
+	}));
+	return andChain([...present, ...equal]);
 }
 
 /** `<q>.<c1> IS NULL OR … OR <q>.<cn> IS NULL OR <terminal>` — the MATCH SIMPLE guard chain. */
@@ -177,6 +210,7 @@ function synthesizeExistsCheck(
 	parentTable: TableSchema,
 	parentColIndices: number[],
 	qualifier: 'new' | 'old',
+	admitOwnParent: boolean,
 ): AST.Expression {
 	const parentColumns = parentColIndices.map(i => parentTable.columns[i].name);
 	const childColumns = fk.columns.map(childColIdx => childTable.columns[childColIdx].name);
@@ -189,7 +223,30 @@ function synthesizeExistsCheck(
 		childColumns,
 		qualifier.toUpperCase() as 'NEW' | 'OLD',
 		parentTable.schemaName,
+		admitOwnParent,
 	);
+}
+
+function isSameTable(a: TableSchema, b: TableSchema): boolean {
+	return a.schemaName.toLowerCase() === b.schemaName.toLowerCase()
+		&& a.name.toLowerCase() === b.name.toLowerCase();
+}
+
+/**
+ * When a self-referencing FK is judged under the INSERT's OR clause; undefined for the
+ * ordinary deferral of ABORT. See {@link SelfReferenceTiming}.
+ */
+function selfReferenceTiming(onConflict: ConflictResolution | undefined): SelfReferenceTiming | undefined {
+	switch (onConflict) {
+		case ConflictResolution.REPLACE:
+			return 'commit';
+		case ConflictResolution.IGNORE:
+		case ConflictResolution.FAIL:
+		case ConflictResolution.ROLLBACK:
+			return 'retry';
+		default:
+			return undefined;
+	}
 }
 
 /**
@@ -219,6 +276,9 @@ function synthesizeNotExistsCheck(
  * `assignedColumns`, given for an UPDATE, skips a FK none of whose columns the statement
  * assigns: its values are the ones last written, already checked (or queued) then, and
  * the parent side's actions cover the parent going away (docs/sql-constraints.md § 7.6).
+ *
+ * `onConflict` is an INSERT's OR clause, which decides when a FK of the table to itself is
+ * judged ({@link ConstraintCheck.selfReference}).
  */
 export function buildChildSideFKChecks(
 	ctx: PlanningContext,
@@ -228,6 +288,7 @@ export function buildChildSideFKChecks(
 	newAttributes: Attribute[],
 	contextAttributes: ReadonlyArray<MutationContextAttribute> = [],
 	assignedColumns?: ReadonlySet<number>,
+	onConflict?: ConflictResolution,
 ): ConstraintCheck[] {
 	if (!tableSchema.foreignKeys || tableSchema.foreignKeys.length === 0) return [];
 	// Child-side only applies to INSERT and UPDATE
@@ -250,6 +311,9 @@ export function buildChildSideFKChecks(
 		);
 
 		const constraintName = fk.name ?? `_fk_${tableSchema.name}`;
+		const selfReference = parentSchema && isSameTable(parentSchema, tableSchema)
+			? selfReferenceTiming(onConflict)
+			: undefined;
 
 		let existsExpr: AST.Expression;
 		// Set only for the absent-parent fallback: the null-guard chain is engine-
@@ -269,8 +333,10 @@ export function buildChildSideFKChecks(
 			// than skip, so an unenforceable constraint never looks enforced.
 			const parentColIndices = resolveReferencedColumnsForEnforcement(fk, parentSchema, tableSchema);
 
-			// Synthesize EXISTS(SELECT 1 FROM parent WHERE parent.ref = NEW.fk)
-			existsExpr = synthesizeExistsCheck(fk, tableSchema, parentSchema, parentColIndices, 'new');
+			// Synthesize EXISTS(SELECT 1 FROM parent WHERE parent.ref = NEW.fk). Only a check
+			// judged before its row is written admits the row as its own parent: at commit the
+			// lookup finds the row, and the queued values may be stale (a later UPDATE of the key).
+			existsExpr = synthesizeExistsCheck(fk, tableSchema, parentSchema, parentColIndices, 'new', selfReference === 'retry');
 		}
 
 		// Build as a RowConstraintSchema so it integrates with existing infrastructure
@@ -336,6 +402,7 @@ export function buildChildSideFKChecks(
 				needsDeferred: true,
 				kind: 'fk-child',
 				violationMessage,
+				selfReference,
 			});
 		} finally {
 			if (needsSchemaSwitch) ctx.schemaManager.setCurrentSchema(originalCurrentSchema);
@@ -559,10 +626,7 @@ export function getBatchableRestrictFks(
 	for (const { childTable, fk } of db.schemaManager.getReferencingForeignKeys(tableSchema.schemaName, tableSchema.name)) {
 		const action = operation === 'delete' ? fk.onDelete : fk.onUpdate;
 		if (action !== 'restrict') return undefined;
-		if (childTable.schemaName.toLowerCase() === tableSchema.schemaName.toLowerCase()
-			&& childTable.name.toLowerCase() === tableSchema.name.toLowerCase()) {
-			return undefined;
-		}
+		if (isSameTable(childTable, tableSchema)) return undefined;
 		// Raises on a column-count mismatch, exactly as the per-row builders do —
 		// the batch is the ONLY enforcement on this route (the per-row parent-side
 		// checks are not built when batching applies), so it must not skip.

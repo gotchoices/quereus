@@ -1037,7 +1037,7 @@ export function buildInsertStmt(
 	if (!stmt.skipRowChecks && foreignKeysChecked) {
 		const fkChecks = buildChildSideFKChecks(
 			schemaAuthoredCtx, tableReference.tableSchema, RowOpFlag.INSERT,
-			oldAttributes, newAttributes, contextAttributes
+			oldAttributes, newAttributes, contextAttributes, undefined, stmt.onConflict
 		);
 		constraintChecks.push(...fkChecks);
 	}

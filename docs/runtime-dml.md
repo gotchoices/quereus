@@ -187,7 +187,7 @@ The buffer sits **below the constraint checks**, which keep running one row at a
 
 These reads are **not** covered and can still see rows the statement has written:
 
-- a correlated subquery on the target in the source of an `insert into t select … from t`. An insert never reads ahead, on any module, and its column defaults may depend on running row by row (`mutation_ordinal()`);
+- a correlated subquery on the target in the source of an `insert into t select … from t`. An insert never reads ahead, on any module, and its column defaults may depend on running row by row (`mutation_ordinal()`). One kind of row is read before it is written: under `or ignore`, `or fail` or `or rollback`, a row whose parent is missing from its own table is held until the source has ended (`admitWithRetry` in `runtime/emit/constraint-check.ts`; [SQL DML § Conflict Resolution](sql-dml.md#conflict-resolution-or-clause));
 - a subquery on the target in the `set` or `where` of `on conflict do update`;
 - a subquery in `returning`;
 - a function that reads tables through a statement of its own, since those reads are not in the plan.

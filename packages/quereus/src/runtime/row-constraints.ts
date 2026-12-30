@@ -1,4 +1,4 @@
-import type { ConstraintCheck, ReferencedKeyColumn } from '../planner/nodes/constraint-check-node.js';
+import type { ConstraintCheck, ReferencedKeyColumn, SelfReferenceTiming } from '../planner/nodes/constraint-check-node.js';
 import type { RuntimeContext } from './types.js';
 import type { Row, SqlValue, OutputValue } from '../common/types.js';
 import { ConstraintError, constraintErrorForAction } from '../common/errors.js';
@@ -52,6 +52,8 @@ export interface ConstraintMetadataEntry {
 	messageValued?: boolean;
 	/** Carried from {@link ConstraintCheck.commitOnly}: deferred under every conflict action. */
 	commitOnly: boolean;
+	/** Carried from {@link ConstraintCheck.selfReference}. */
+	selfReference?: SelfReferenceTiming;
 }
 
 export interface NotNullDefaultRuntime {
@@ -72,11 +74,15 @@ export interface NotNullDefaultRuntime {
  * Result of evaluating constraints for a single row.
  *
  * - skip=true → caller should drop this row (IGNORE resolution)
+ * - hold=true → the row's only failures are parents missing from its own table; a later
+ *   row may supply them, so the caller should judge it again. Only given when asked for
+ *   (`mayHold` of {@link evaluateRowConstraints}).
  * - replacedRow → caller should use this row instead of the input (REPLACE
  *   substituted a DEFAULT for a NOT NULL violation)
  */
 export interface RowConstraintResult {
 	skip: boolean;
+	hold?: boolean;
 	replacedRow?: Row;
 }
 
@@ -158,6 +164,7 @@ export function buildConstraintMetadata(
 		violationMessage: check.violationMessage,
 		messageValued: check.messageValued,
 		commitOnly: check.commitOnly !== undefined,
+		selfReference: check.selfReference,
 	}));
 }
 
@@ -172,6 +179,9 @@ export function buildConstraintMetadata(
  * `showRow` is invoked with the row as finally substituted, so a caller whose
  * binding is a lazy getter can swap what the CHECK / FK expressions read after a
  * REPLACE NOT NULL DEFAULT substitution.
+ *
+ * `mayHold` lets a row whose parent is missing from its own table come back as `hold`
+ * instead of being skipped or raised (see {@link ConstraintCheck.selfReference}).
  */
 export async function evaluateRowConstraints(
 	rctx: RuntimeContext,
@@ -184,6 +194,7 @@ export async function evaluateRowConstraints(
 	notNullDefaults: NotNullDefaultRuntime[],
 	contextRow: Row | undefined,
 	showRow: (row: Row) => void,
+	mayHold = false,
 ): Promise<RowConstraintResult> {
 	// The row arrives with its NEW section already converted to declared column
 	// types (the DML emitters convert up front, driven by static types), so both
@@ -199,8 +210,8 @@ export async function evaluateRowConstraints(
 	showRow(row);
 
 	// CHECK constraints (and synthetic FK existence checks built as RowConstraintSchema).
-	const ckResult = await checkCheckConstraints(rctx, scope, tableSchema, metadata, evaluators, stmtOR, row, contextRow);
-	if (ckResult.skip) return { skip: true };
+	const ckResult = await checkCheckConstraints(rctx, scope, tableSchema, metadata, evaluators, stmtOR, row, contextRow, mayHold);
+	if (ckResult.skip || ckResult.hold) return ckResult;
 
 	return { skip: false, replacedRow: nnResult.replacedRow };
 }
@@ -318,9 +329,11 @@ async function checkCheckConstraints(
 	stmtOR: ConflictResolution | undefined,
 	flatRow: Row,
 	contextRow: Row | undefined,
+	mayHold: boolean,
 ): Promise<RowConstraintResult> {
 	const queue = rctx.db.getDeferredConstraints();
 	const queuedBefore = queue.lastQueuedSeq();
+	let hold = false;
 	// Computed on the first deferral only; most rows defer nothing.
 	let rowIdentity: DeferredRowIdentity | undefined;
 	for (let i = 0; i < constraintMetadata.length; i++) {
@@ -352,11 +365,12 @@ async function checkCheckConstraints(
 		// must be applied at row time, so they pull a deferrable check forward — right for a
 		// check reading OTHER relations, which already hold their final state. A commit-only
 		// check reads the relation this write lands in: at row time it cannot see the row
-		// and would pass a violation, so it stays deferred whatever the action.
+		// and would pass a violation, so it stays deferred whatever the action. So does a
+		// foreign key to this same table under OR REPLACE.
 		const effectiveAction = resolveConflictAction(stmtOR, metadata.schema.defaultConflict);
 		const mustEvaluateNow = effectiveAction !== ConflictResolution.ABORT;
 
-		if (metadata.shouldDefer && (metadata.commitOnly || !mustEvaluateNow)) {
+		if (metadata.shouldDefer && (metadata.commitOnly || metadata.selfReference === 'commit' || !mustEvaluateNow)) {
 			const activeConnectionId = rctx.activeConnection?.connectionId;
 			// Wrap so the deferred queue's evaluation at COMMIT throws the same
 			// attributed message as the immediate path below, instead of the queue's
@@ -365,11 +379,12 @@ async function checkCheckConstraints(
 			// returning a failing value, so the queue's own generic message never fires
 			// here (a message-valued pass IS NULL, which the queue treats as a pass).
 			// Throwing is the whole of the deferred failure contract — no IGNORE/REPLACE
-			// leg: an ABORT action reaches this branch, and so does a commit-only check
-			// under any action. A statement OR clause other than ABORT never meets a
-			// commit-only check here (the INSERT builder refuses that statement —
-			// `rejectConflictClauseForCommitOnlyChecks`), so a non-ABORT action on this
-			// path can only be a constraint-level `on conflict`, which then acts as ABORT.
+			// leg: an ABORT action reaches this branch, so does a commit-only check under
+			// any action, and so does a self-referencing FK under OR REPLACE, which raises
+			// a violation as ABORT does. A statement OR clause other than ABORT never meets
+			// a commit-only check here (the INSERT builder refuses that statement —
+			// `rejectConflictClauseForCommitOnlyChecks`), so any other non-ABORT action on
+			// this path is a constraint-level `on conflict`, which then acts as ABORT.
 			// The message is computed at evaluation time: a message-valued constraint's
 			// message IS its evaluated value, unknowable before commit.
 			const deferredEvaluator = async (dctx: RuntimeContext): Promise<SqlValue> => {
@@ -397,6 +412,12 @@ async function checkCheckConstraints(
 		const result = (rawResult instanceof Promise ? await rawResult : rawResult) as SqlValue;
 
 		if (constraintFailed(metadata, result)) {
+			// Keep judging: a check that fails for another reason decides the row now.
+			if (mayHold && metadata.selfReference === 'retry') {
+				hold = true;
+				continue;
+			}
+
 			const baseMessage = constraintViolationMessage(metadata, result);
 
 			if (effectiveAction === ConflictResolution.IGNORE) {
@@ -410,5 +431,7 @@ async function checkCheckConstraints(
 			throw constraintErrorForAction(effectiveAction, baseMessage);
 		}
 	}
-	return { skip: false };
+	// Judging the row again queues its deferred checks again.
+	if (hold) queue.withdrawRowChecks(constraintMetadata[0].baseTable, queuedBefore);
+	return { skip: false, hold };
 }

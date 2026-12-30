@@ -294,3 +294,188 @@ select id from sd_tree order by id;
 → [{"id":1},{"id":2}]
 
 drop table sd_tree;
+
+-- ===================================
+-- 11. INSERT OR <action> into a self-referencing table — a row that is its own parent, or
+--     listed before its parent, is as valid as under a plain INSERT
+-- ===================================
+
+create table st (id integer primary key, pid integer null references st(id));
+
+-- 11a. Both shapes under every clause
+insert or ignore into st values (1, 1);
+insert or ignore into st values (3, 2), (2, null);
+insert or replace into st values (11, 11);
+insert or replace into st values (13, 12), (12, null);
+insert or fail into st values (21, 21);
+insert or fail into st values (23, 22), (22, null);
+insert or rollback into st values (31, 31);
+insert or rollback into st values (33, 32), (32, null);
+
+select id, pid from st order by id;
+→ [{"id":1,"pid":1},{"id":2,"pid":null},{"id":3,"pid":2},{"id":11,"pid":11},{"id":12,"pid":null},{"id":13,"pid":12},{"id":21,"pid":21},{"id":22,"pid":null},{"id":23,"pid":22},{"id":31,"pid":31},{"id":32,"pid":null},{"id":33,"pid":32}]
+
+update st set pid = null;
+delete from st;
+
+-- 11b. IGNORE: four levels with the children first; a mixed order; the parents listed upwards
+-- before the root. Rows written late are returned late.
+insert or ignore into st values (4, 3), (3, 2), (2, 1), (1, null) returning id;
+→ [{"id":1},{"id":2},{"id":3},{"id":4}]
+
+update st set pid = null;
+delete from st;
+
+insert or ignore into st values (5, 3), (2, 1), (6, 5), (1, null), (4, 6), (3, 2);
+
+select id from st order by id;
+→ [{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6}]
+
+update st set pid = null;
+delete from st;
+
+insert or ignore into st values (2, 1), (3, 2), (4, 3), (1, null);
+
+select id from st order by id;
+→ [{"id":1},{"id":2},{"id":3},{"id":4}]
+
+update st set pid = null;
+delete from st;
+
+-- 11c. IGNORE still leaves out a row without a parent (8), and with it that row's child (9)
+insert or ignore into st values (9, 8), (2, 1), (8, 99), (1, null);
+
+select id from st order by id;
+→ [{"id":1},{"id":2}]
+
+update st set pid = null;
+delete from st;
+
+-- 11d. FAIL raises for the first row without a parent, after the source has ended, so the
+-- valid rows on both sides of it stay. ROLLBACK keeps nothing.
+insert or fail into st values (2, 1), (8, 99), (1, null), (3, 2);
+-- error: _fk_st_pid
+
+select id from st order by id;
+→ [{"id":1},{"id":2},{"id":3}]
+
+update st set pid = null;
+delete from st;
+
+begin;
+insert into st values (50, null);
+insert or rollback into st values (2, 1), (8, 99), (1, null);
+-- error: _fk_st_pid
+
+select count(*) as cnt from st;
+→ [{"cnt":0}]
+
+-- 11e. REPLACE keeps the source order, so the last row with a key wins, and it does not
+-- relax the foreign key: a missing parent fails at commit
+insert or replace into st values (2, 1), (1, null), (2, 2), (3, 2);
+
+select id, pid from st order by id;
+→ [{"id":1,"pid":null},{"id":2,"pid":2},{"id":3,"pid":2}]
+
+begin;
+insert or replace into st values (4, 99);
+commit;
+-- error: _fk_st_pid
+
+select count(*) as cnt from st where id = 4;
+→ [{"cnt":0}]
+
+update st set pid = null;
+delete from st;
+
+-- 11f. Two rows that are each other's parent: neither can be written before the other, so
+-- only the check at commit accepts them
+insert or ignore into st values (1, 2), (2, 1);
+
+select count(*) as cnt from st;
+→ [{"cnt":0}]
+
+insert into st values (1, 2), (2, 1);
+insert or replace into st values (3, 4), (4, 3);
+
+select count(*) as cnt from st;
+→ [{"cnt":4}]
+
+drop table st;
+
+-- 11g. A parent left out for another reason counts as missing: 2 repeats 1's tag, so its
+-- child 3 goes too
+create table st_tag (id integer primary key, pid integer null references st_tag(id), tag text null unique);
+
+insert or ignore into st_tag values (3, 2, 'c'), (1, null, 'a'), (2, 1, 'a');
+
+select id from st_tag order by id;
+→ [{"id":1}]
+
+drop table st_tag;
+
+-- 11h. A referenced column that is NULL is nobody's parent, not even the row's own
+create table st_null (id integer primary key, code text null unique, up text null references st_null(code));
+
+insert or ignore into st_null values (1, null, 'x'), (2, 'y', 'y');
+
+select id from st_null order by id;
+→ [{"id":2}]
+
+drop table st_null;
+
+-- 11i. A key of two columns, compared column by column
+create table st_pair (
+	a integer, b integer, pa integer null, pb integer null,
+	primary key (a, b),
+	foreign key (pa, pb) references st_pair(a, b)
+);
+
+insert or ignore into st_pair values (1, 2, 1, 1), (1, 1, 1, 1), (2, 1, 1, 2), (3, 3, 3, 4);
+
+select a, b from st_pair order by a, b;
+→ [{"a":1,"b":1},{"a":1,"b":2},{"a":2,"b":1}]
+
+drop table st_pair;
+
+-- 11j. The key's collation decides who the parent is, for the row itself as for a later one
+create table st_nc (name text collate nocase primary key, up text collate nocase null references st_nc(name));
+
+insert or ignore into st_nc values ('kid', 'ROOT'), ('Self', 'sELF'), ('root', null);
+
+select name from st_nc order by name;
+→ [{"name":"kid"},{"name":"root"},{"name":"Self"}]
+
+drop table st_nc;
+
+-- 11k. Two foreign keys to the same table: the row needs both parents
+create table st_two (
+	id integer primary key,
+	mother integer null references st_two(id),
+	father integer null references st_two(id)
+);
+
+insert or ignore into st_two values (3, 1, 2), (4, 1, 99), (5, 5, 2), (1, null, null), (2, null, null);
+
+select id from st_two order by id;
+→ [{"id":1},{"id":2},{"id":3},{"id":5}]
+
+drop table st_two;
+
+-- 11l. mutation_ordinal() counts the rows of the source, so a held row and the next one get
+-- different keys
+create table st_ord (id integer primary key default (mutation_ordinal() * 10), pid integer null references st_ord(id));
+
+insert or ignore into st_ord (pid) values (20), (null), (10) returning id;
+→ [{"id":20},{"id":10},{"id":30}]
+
+-- a statement fed by the returned rows gets a different number for each of them too
+create table st_log (n integer primary key default (mutation_ordinal()), id integer);
+
+insert into st_log (id) select id from (insert or ignore into st_ord values (4, 3), (3, 2), (2, 1), (1, null) returning id);
+
+select count(*) as cnt from st_log;
+→ [{"cnt":4}]
+
+drop table st_log;
+drop table st_ord;

@@ -5,15 +5,96 @@ import type { Row } from '../../common/types.js';
 import type { EmissionContext } from '../emission-context.js';
 import { emitPlanNode, emitCallFromPlan } from '../emitters.js';
 import { StatusCode, type SqlValue, type OutputValue } from '../../common/types.js';
-import { QuereusError } from '../../common/errors.js';
+import { QuereusError, throwIfAborted } from '../../common/errors.js';
+import { ConflictResolution } from '../../common/constants.js';
 import { withAsyncRowContext, createRowSlot } from '../context-helpers.js';
 import { composeCombinedDescriptor } from '../descriptor-helpers.js';
 import { buildCellCoercion } from '../../types/validation.js';
+import { stampMutationOrdinal } from '../mutation-ordinal.js';
 import {
 	buildConstraintMetadata,
 	evaluateRowConstraints,
 	type NotNullDefaultRuntime,
+	type RowConstraintResult,
 } from '../row-constraints.js';
+
+/** A row kept back because its parent is missing from its own table, with its source ordinal. */
+interface HeldRow {
+	flatRow: Row;
+	ordinal: number | undefined;
+}
+
+/** Judges one row; with `mayHold`, a row whose parent is missing comes back as `hold`. */
+type JudgeRow = (flatRow: Row, mayHold: boolean) => Promise<RowConstraintResult>;
+
+/**
+ * Yield the source's rows that satisfy the constraints, holding back those whose parent
+ * is missing from the table being written ({@link ConstraintCheck.selfReference} `retry`)
+ * until the source has ended and every other row is written.
+ *
+ * The executor counts the rows it is handed, and a held row is not handed on as it is
+ * read, so the source is stamped here with its own ordinals: otherwise the row after a held
+ * one would read the same `mutation_ordinal()`.
+ */
+async function* admitWithRetry(
+	rctx: RuntimeContext,
+	source: AsyncIterable<Row>,
+	judge: JudgeRow,
+	onConflict: ConflictResolution | undefined,
+): AsyncIterable<Row> {
+	const held: HeldRow[] = [];
+	for await (const flatRow of stampMutationOrdinal(rctx, source)) {
+		const verdict = await judge(flatRow, true);
+		if (verdict.hold) {
+			held.push({ flatRow, ordinal: rctx.mutationOrdinal });
+		} else if (!verdict.skip) {
+			yield flatRow;
+		}
+	}
+
+	const orphans = yield* admitHeldRows(rctx, held, judge);
+	// Nothing was written since the pass that left these, so IGNORE need not judge them again.
+	if (onConflict === ConflictResolution.IGNORE) return;
+	for (const { flatRow } of orphans) {
+		const verdict = await judge(flatRow, false);
+		if (!verdict.skip) yield flatRow;
+	}
+}
+
+/**
+ * Judge the held rows again, pass after pass, until one admits none; returns the rows left,
+ * in source order. The consumer writes each yielded row before pulling the next, so a row
+ * sees the parents admitted before it in the same pass. Passes alternate direction, from the
+ * last row first: a list with the children first takes one pass that way.
+ *
+ * NOTE: each pass admits at least every row whose parent is already stored, so the passes
+ * number at most the depth of the held tree, plus one that admits none. If a deep tree in
+ * scattered order ever shows up as slow, retry a row only once its parent's key is written.
+ */
+async function* admitHeldRows(rctx: RuntimeContext, held: HeldRow[], judge: JudgeRow): AsyncGenerator<Row, HeldRow[]> {
+	let pending = held;
+	let lastFirst = true;
+	while (pending.length > 0) {
+		const stillHeld: HeldRow[] = [];
+		for (const row of lastFirst ? pending.slice().reverse() : pending) {
+			throwIfAborted(rctx.signal);
+			const verdict = await judge(row.flatRow, true);
+			if (verdict.hold) {
+				stillHeld.push(row);
+			} else if (!verdict.skip) {
+				// What reads the ordinal downstream (RETURNING, an insert fed by this one) gets
+				// the row's own, not the count of rows handed on.
+				rctx.mutationOrdinal = row.ordinal;
+				yield row.flatRow;
+			}
+		}
+		if (lastFirst) stillHeld.reverse();
+		if (stillHeld.length === pending.length) break;
+		pending = stillHeld;
+		lastFirst = !lastFirst;
+	}
+	return pending;
+}
 
 export function emitConstraintCheck(plan: ConstraintCheckNode, ctx: EmissionContext): Instruction {
 	// Get the table schema to access constraints
@@ -70,6 +151,7 @@ export function emitConstraintCheck(plan: ConstraintCheckNode, ctx: EmissionCont
 	);
 
 	const scope = { operation: plan.operation, hasNewSection: Boolean(plan.newRowDescriptor) };
+	const retriesMissingParents = constraintMetadata.some(metadata => metadata.selfReference === 'retry');
 
 	async function* run(rctx: RuntimeContext, inputRows: AsyncIterable<Row>, ...evaluatorFunctions: Array<(ctx: RuntimeContext) => OutputValue>): AsyncIterable<Row> {
 		if (!inputRows) {
@@ -125,43 +207,45 @@ export function emitConstraintCheck(plan: ConstraintCheckNode, ctx: EmissionCont
 			? composeCombinedDescriptor(contextDescriptor, flatRowDescriptor)
 			: flatRowDescriptor;
 
-		try {
-			for await (const inputRow of inputRows) {
-				let flatRow = inputRow;
+		const judge: JudgeRow = (flatRow, mayHold) => {
+			// The row expressions see through `combinedDescriptor`. The getter is
+			// called lazily per lookup, so evaluateRowConstraints can swap it mid-row:
+			// after a REPLACE NOT NULL DEFAULT substitution, CHECK / FK must read
+			// the row AS SUBSTITUTED. The row arrives already converted to declared
+			// column types (the DML emitters convert the NEW section up front), so
+			// no separate coerced view exists — the substituted row IS what flows
+			// downstream.
+			let visibleRow: Row = flatRow;
 
-				// The row expressions see through `combinedDescriptor`. The getter is
-				// called lazily per lookup, so evaluateRowConstraints can swap it mid-row:
-				// after a REPLACE NOT NULL DEFAULT substitution, CHECK / FK must read
-				// the row AS SUBSTITUTED. The row arrives already converted to declared
-				// column types (the DML emitters convert the NEW section up front), so
-				// no separate coerced view exists — the substituted row IS what flows
-				// downstream.
-				let visibleRow: Row = flatRow;
-
-				const evaluation = await withAsyncRowContext(
+			return withAsyncRowContext(
+				rctx,
+				combinedDescriptor,
+				() => contextRow ? [...contextRow, ...visibleRow] : visibleRow,
+				() => evaluateRowConstraints(
 					rctx,
-					combinedDescriptor,
-					() => contextRow ? [...contextRow, ...visibleRow] : visibleRow,
-					() => evaluateRowConstraints(
-						rctx,
-						scope,
-						tableSchema,
-						flatRow,
-						constraintMetadata,
-						constraintEvalFunctions,
-						stmtOR,
-						defaultsRuntime,
-						contextRow,
-						row => { visibleRow = row; },
-					),
-				);
+					scope,
+					tableSchema,
+					flatRow,
+					constraintMetadata,
+					constraintEvalFunctions,
+					stmtOR,
+					defaultsRuntime,
+					contextRow,
+					row => { visibleRow = row; },
+					mayHold,
+				),
+			);
+		};
 
+		try {
+			if (retriesMissingParents) {
+				yield* admitWithRetry(rctx, inputRows, judge, stmtOR);
+				return;
+			}
+			for await (const inputRow of inputRows) {
+				const evaluation = await judge(inputRow, false);
 				if (evaluation.skip) continue;
-				if (evaluation.replacedRow) {
-					flatRow = evaluation.replacedRow;
-				}
-
-				yield flatRow;
+				yield evaluation.replacedRow ?? inputRow;
 			}
 		} finally {
 			if (contextSlot) {
