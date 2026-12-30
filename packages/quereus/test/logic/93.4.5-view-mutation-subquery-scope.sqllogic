@@ -537,3 +537,21 @@ select id, lbl from qc_v order by id;
 update qc_v set x = 77 where lbl = 'two';
 select id, x from qc_t order by id;
 → [{"id":1,"x":10},{"id":2,"x":77}]
+
+-- --- (ad) a `with recursive` member that does not recurse reads the table of its own name ---
+-- `id` in its body is a column of the table `rcm_s`, not of the member `rcm_s(k)`. Taken for the
+-- member's, it is no local name and would be rewritten to the view's `id`, so every row matched.
+create table rcm_t (id integer primary key, x integer);
+create table rcm_s (id integer primary key);
+insert into rcm_t values (1, 10), (2, 20);
+insert into rcm_s values (2);
+create view rcm_v as select id as id, x as x from rcm_t;
+
+update rcm_v set x = 77 where id in (with recursive rcm_s(k) as (select id from rcm_s union all select 5) select k from rcm_s);
+select id, x from rcm_t order by id;
+→ [{"id":1,"x":10},{"id":2,"x":77}]
+
+-- The first query of a member that recurses reads the table of that name too.
+update rcm_v set x = 88 where id in (with recursive rcm_s(k) as (select id from rcm_s union all select k + 3 from rcm_s where k < 3) select k from rcm_s);
+select id, x from rcm_t order by id;
+→ [{"id":1,"x":10},{"id":2,"x":88}]

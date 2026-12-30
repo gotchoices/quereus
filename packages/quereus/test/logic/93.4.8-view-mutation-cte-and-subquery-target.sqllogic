@@ -115,6 +115,18 @@ select * from nr order by id;
 with recursive r as (select 1 as n union all select n+1 from r where n<3) update r set n=0;
 -- error: recursive cte has no recoverable base operation
 
+-- A compound member that does not read its own name is written, or refused, as under plain `with`.
+create table nr_l (id integer primary key, color text);
+create table nr_r (id integer primary key, color text);
+insert into nr_l values (1,'red'),(2,'green');
+insert into nr_r values (3,'blue');
+with recursive u as (select id, color from nr_l union exists left as l, exists right as r select id, color from nr_r)
+    update u set color='z' where id in (1, 3);
+select * from nr_l union all select * from nr_r order by id;
+→ [{"id":1,"color":"z"},{"id":2,"color":"green"},{"id":3,"color":"z"}]
+with recursive u as (select id, color from nr_l union select id, color from nr_r) update u set color='y' where id = 1;
+-- error: view body operator 'SetOperation' is not updateable in phase 1
+
 -- Reject parity — an aggregate-bodied CTE target and the equivalent aggregate view both
 -- reject with the SAME body-shape diagnostic ("not updateable in phase 1").
 create table agg_t (id integer primary key, g integer, v integer);

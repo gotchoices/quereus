@@ -2,7 +2,7 @@ import type * as AST from '../../parser/ast.js';
 import type { PlanningContext } from '../planning-context.js';
 import { isViewSchema } from '../../schema/view.js';
 import { storedBodyContext } from '../stored-body-context.js';
-import { isRecursiveCte } from '../building/with.js';
+import { isRecursiveCte } from '../analysis/recursive-cte-shape.js';
 
 /**
  * The one scope-aware column-substitution primitive the view-mutation backward
@@ -539,27 +539,38 @@ type CteColumnScope = ReadonlyMap<string, ReadonlySet<string> | null>;
 
 const NO_CTES: CteColumnScope = new Map();
 
+/** What the body of one `with` member sees. */
+interface CteBodyScopes {
+	/** The definitions before the member: all that a member which does not recurse sees. */
+	readonly body: CteColumnScope;
+	/** Set when the member recurses: `body` plus the member, seen by the queries after its first. */
+	readonly repeated?: CteColumnScope;
+}
+
 /**
  * The CTE scopes a select's `with` clause sets up — the static twin of `buildWithClause` /
  * `buildCommonTableExpr` (`building/with.ts`), which must stay in step with it. The select
  * itself (its FROM, nested sub-selects and compound legs) sees every member layered over
  * the enclosing definitions; member `i`'s body sees the enclosing definitions plus members
- * `0..i-1`, and itself when it is recursive ({@link isRecursiveCte}). A member's columns
- * are its declared column list, else its body's {@link projectionOutputNames}.
+ * `0..i-1`, and itself after its first query when it recurses ({@link isRecursiveCte}). A
+ * member's columns are its declared column list, else its body's {@link projectionOutputNames}.
  */
 function withClauseCteScopes(
 	withClause: AST.WithClause | undefined,
 	outer: CteColumnScope,
-): { visible: CteColumnScope; bodies: CteColumnScope[] } {
+): { visible: CteColumnScope; bodies: CteBodyScopes[] } {
 	if (!withClause) return { visible: outer, bodies: [] };
 	const visible = new Map(outer);
-	const bodies: CteColumnScope[] = [];
+	const bodies: CteBodyScopes[] = [];
 	for (const cte of withClause.ctes) {
 		const name = cte.name.toLowerCase();
 		const columns = cte.columns && cte.columns.length > 0
 			? new Set(cte.columns.map(c => c.toLowerCase()))
 			: projectionOutputNames(cte.query);
-		bodies.push(isRecursiveCte(withClause.recursive, cte) ? new Map(visible).set(name, columns) : new Map(visible));
+		bodies.push({
+			body: new Map(visible),
+			repeated: isRecursiveCte(withClause.recursive, cte) ? new Map(visible).set(name, columns) : undefined,
+		});
 		visible.set(name, columns);
 	}
 	return { visible, bodies };
@@ -784,7 +795,15 @@ export function transformScopedQuery(
 	// the enclosing row but not this select's FROM — on this select's environment
 	// (`buildSelectStmt` plans the `with` clause on `contextWithSchemaPath`, i.e. `fromCtx`),
 	// seeing only the definitions before it (see {@link withClauseCteScopes}).
-	const onCte = (q: AST.QueryExpr, i: number): AST.QueryExpr => transformScopedQuery(fromCtx, scope, q, shadowed, tainted, aliasShadowed, cteScopes.bodies[i]);
+	const onCte = (q: AST.QueryExpr, i: number): AST.QueryExpr => {
+		const { body, repeated } = cteScopes.bodies[i];
+		const under = (part: AST.QueryExpr, visible: CteColumnScope): AST.QueryExpr =>
+			transformScopedQuery(fromCtx, scope, part, shadowed, tainted, aliasShadowed, visible);
+		if (!repeated || q.type !== 'select') return under(q, body);
+		// In the first query of a recursion the member's name is an outer object still.
+		const first = under({ ...q, compound: undefined }, body) as AST.SelectStmt;
+		return { ...first, compound: (under(q, repeated) as AST.SelectStmt).compound };
+	};
 	return rebuildSelect(sel, onExpr, onNested, onLeg, onCte);
 }
 

@@ -8,6 +8,8 @@ import { buildInsertStmt } from './insert.js';
 import { buildUpdateStmt } from './update.js';
 import { buildDeleteStmt } from './delete.js';
 import { buildRowCountExpression } from './row-count-expression.js';
+import { buildWithContext } from './select-context.js';
+import { splitRecursiveCte, type RecursiveCteShape } from '../analysis/recursive-cte-shape.js';
 import { PlanNode, type Attribute, type RelationalPlanNode, type ScalarPlanNode } from '../nodes/plan-node.js';
 import { QuereusError, quereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
@@ -87,20 +89,6 @@ function rejectNestedDataModifyingCte(cte: AST.CommonTableExpr): never {
 }
 
 /**
- * True when `cte` is the recursive (self-referential) member of a WITH clause —
- * the `recursive` keyword AND a compound (UNION / UNION ALL) SELECT body, which is
- * the exact shape {@link buildCommonTableExpr} routes to {@link buildRecursiveCTE}.
- * A `with recursive` clause whose member is a plain non-compound body is NOT itself
- * recursive (a *sibling* member may carry the self-reference), so it stays on the
- * ordinary CTE path — and remains a valid DML write target. The CTE-name DML target
- * resolver reuses this to reject only a genuinely-recursive target with the
- * structured `recursive-cte` diagnostic, never merely on the `recursive` keyword.
- */
-export function isRecursiveCte(recursive: boolean, cte: AST.CommonTableExpr): boolean {
-	return recursive && cte.query.type === 'select' && !!cte.query.compound;
-}
-
-/**
  * True when `cte`'s body writes rows — an `insert` / `update` / `delete` with a
  * `RETURNING` clause (the parser requires one for a CTE body). Such a CTE is built
  * with `materialize` already on; see the call site in {@link buildCommonTableExpr}.
@@ -146,15 +134,11 @@ export function buildCommonTableExpr(
 	}
 	cteContext.scope = cteScope;
 
-	// Check if this is a recursive CTE with UNION structure. Recursive CTEs
-	// require a SELECT body with a compound (UNION / UNION ALL) leg — VALUES
-	// or DML bodies cannot be recursive and fall through to the normal path
-	// (which will report the right error for non-SELECT recursive bodies).
-	if (isRecursiveCte(isRecursive, cte)) {
-		return buildRecursiveCTE(cteContext, cte, visibleCTEs, options);
+	const recursion = splitRecursiveCte(isRecursive, cte);
+	if (recursion) {
+		return buildRecursiveCTE(cteContext, cte, recursion, visibleCTEs, options);
 	}
 
-	// For non-recursive CTEs or recursive CTEs without UNION structure.
 	// CTE bodies are QueryExprs; SELECT and VALUES bodies build straight to a
 	// relation. DML bodies (RETURNING enforced by the parser) lower through
 	// the DML builders — the resulting ReturningNode is the CTE's surface.
@@ -240,58 +224,40 @@ export function buildCommonTableExpr(
 }
 
 /**
- * Builds a recursive CTE node from a CTE with UNION structure.
+ * Builds a recursive CTE node from a CTE whose body reads its own rows, split into `shape`.
  */
 function buildRecursiveCTE(
 	ctx: PlanningContext,
 	cte: AST.CommonTableExpr,
+	shape: RecursiveCteShape,
 	existingCTEs: Map<string, CTEScopeNode>,
 	options?: AST.WithClauseOptions
 ): RecursiveCTENode {
-	const selectStmt = cte.query as AST.SelectStmt;
+	const body = cte.query as AST.SelectStmt;
+	const { base, step, isUnionAll } = shape;
 
-	// Validate recursive CTE structure - check for compound operation
-	if (!selectStmt.compound) {
+	// VALUES / DML legs would compile but never recurse meaningfully.
+	if (step.type !== 'select') {
 		throw new QuereusError(
-			`Recursive CTE '${cte.name}' must use UNION or UNION ALL`,
-			StatusCode.ERROR
-		);
-	}
-
-	// LIMIT/OFFSET on the outer compound apply to the entire recursive output;
-	// strip them from the base case AST and capture them for the RecursiveCTENode.
-	const outerLimit = selectStmt.limit;
-	const outerOffset = selectStmt.offset;
-
-	// Extract base case (the main SELECT) and recursive case (the compound part)
-	const baseCaseStmt: AST.SelectStmt = {
-		...selectStmt,
-		compound: undefined,
-		limit: undefined,
-		offset: undefined
-	};
-
-	// Recursive CTE: the recursive leg of the compound must itself be a SELECT
-	// (the only form that can carry self-reference + projection). VALUES /
-	// DML legs would compile but never recurse meaningfully.
-	if (selectStmt.compound.select.type !== 'select') {
-		throw new QuereusError(
-			`Recursive CTE '${cte.name}' recursive leg must be a SELECT (got ${selectStmt.compound.select.type}).`,
+			`Recursive CTE '${cte.name}' recursive leg must be a SELECT (got ${step.type}).`,
 			StatusCode.UNSUPPORTED,
 			undefined,
-			selectStmt.compound.select.loc?.start.line,
-			selectStmt.compound.select.loc?.start.column,
+			step.loc?.start.line,
+			step.loc?.start.column,
 		);
 	}
-	const recursiveCaseStmt: AST.SelectStmt = selectStmt.compound.select;
-	const isUnionAll = selectStmt.compound.op === 'unionAll';
 
-	// Build the base case query (without CTE self-reference)
-	// Pass existingCTEs so the base case can reference earlier CTEs
-	const baseCaseQuery = buildSelectStmt(ctx, baseCaseStmt, existingCTEs) as RelationalPlanNode;
+	// The body's own `with schema` and `with` clauses cover every query of the compound, as they
+	// do in an ordinary one (`buildSelectStmt`), so both cases are built inside them.
+	const pathContext = body.schemaPath ? { ...ctx, schemaPath: body.schemaPath } : ctx;
+	const { contextWithCTEs: bodyContext, cteNodes: bodyCTEs } = buildWithContext(pathContext, body, existingCTEs);
 
-	const limitExpr: ScalarPlanNode | undefined = outerLimit ? buildRowCountExpression(ctx, outerLimit, 'LIMIT') : undefined;
-	const offsetExpr: ScalarPlanNode | undefined = outerOffset ? buildRowCountExpression(ctx, outerOffset, 'OFFSET') : undefined;
+	// The CTE's own name is not among `bodyCTEs`: in the base case it means an outer object.
+	const baseCaseQuery = buildSelectStmt(bodyContext, base, bodyCTEs) as RelationalPlanNode;
+
+	// LIMIT/OFFSET of the body apply to the entire recursive output.
+	const limitExpr: ScalarPlanNode | undefined = body.limit ? buildRowCountExpression(bodyContext, body.limit, 'LIMIT') : undefined;
+	const offsetExpr: ScalarPlanNode | undefined = body.offset ? buildRowCountExpression(bodyContext, body.offset, 'OFFSET') : undefined;
 
 	// Validate declared column count matches the base case projection arity
 	if (cte.columns && cte.columns.length > 0) {
@@ -331,7 +297,7 @@ function buildRecursiveCTE(
 	// ends; the common case, where the step widens nothing, builds the step once.
 	let workingTypes = recursiveCTENode.getAttributes().map(attr => attr.type);
 	for (;;) {
-		const recursiveCaseQuery = buildRecursiveCase(ctx, cte.name, recursiveCaseStmt, existingCTEs, recursiveCTENode, workingTypes);
+		const recursiveCaseQuery = buildRecursiveCase(bodyContext, cte.name, step, bodyCTEs, recursiveCTENode, workingTypes);
 		recursiveCTENode.setRecursiveCaseQuery(recursiveCaseQuery);
 		const widened = widenedTypes(workingTypes, recursiveCTENode.getAttributes());
 		if (!widened) break;
@@ -367,7 +333,8 @@ function buildRecursiveCase(
 	const recursiveCteMap = new Map<string, CTEScopeNode>(existingCTEs);
 	recursiveCteMap.set(cteName.toLowerCase(), internalRefNode);
 
-	return buildSelectStmt(ctx, recursiveCaseStmt, recursiveCteMap) as RelationalPlanNode;
+	// On the context too: a `with` clause of the step's own resolves its members through it.
+	return buildSelectStmt({ ...ctx, cteNodes: recursiveCteMap }, recursiveCaseStmt, recursiveCteMap) as RelationalPlanNode;
 }
 
 /**

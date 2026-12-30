@@ -19,7 +19,7 @@ select ... from cte_name ...
 ```
 
 **Options:**
-- `recursive`: Enables recursive processing for the CTE
+- `recursive`: Lets each CTE of the clause name itself; one that does not is an ordinary CTE (see [Recursive CTEs](#372-recursive-ctes))
 - `column_name_list`: Optional explicit column names for the CTE  
 - `materialized` / `not materialized`: Hints for optimization - by default, results are cached if accessed more than once. A CTE that reads a column of an outer query is an exception; see [Optimization and Performance](#373-optimization-and-performance)
 
@@ -159,6 +159,22 @@ with recursive cte_name as (
   recursive_case_query     -- Query that references cte_name (recursive part)
 )
 ```
+
+`recursive` applies to the whole `WITH` clause, but a CTE recurses only when a query after the first one of its compound body reads the CTE's own name, at any depth. Every other CTE in the clause gives the same rows as under plain `with`, whatever its set operator. A name that is qualified with a schema, or that a nested `with` declares again, is not the CTE's own.
+
+**Starting and recursive queries.** Both cases can be several queries. The first query is always a starting one: the CTE's name in it means an outer table, view or earlier CTE. A later query is recursive when it reads the CTE's own name, and a starting one when it does not. So a recursion may start from several lists: `a union all b union all step`.
+
+**Mixed operators.** A chain without parentheses groups from the right: `a union b union all step` means `a union (b union all step)`.
+
+| Body | Result |
+|---|---|
+| `a union all b union all step` | The recursion keeps duplicates |
+| `a union b union step`, `a union b union all step` | The first `union` covers every query, so the recursion removes duplicates |
+| `a union all b union step` | Error: the `union` covers `b` and `step` but not `a`, which one recursion cannot express. Write `(a union all b) union step` |
+| `a union all step1 union step2` | The recursion keeps duplicates; the `union` removes only those among the new rows of one round |
+| `a except step`, and the same with `intersect` or `diff` | Error: a recursion only adds rows |
+
+A part of the chain that cannot be taken apart is one query, evaluated as written in each round when it reads the CTE's name. That is a chain in parentheses with its own `with`, `with schema`, `order by` or `limit`, and a part joined by `except`, `intersect` or `diff`. So `a union b except step`, which means `a union (b except step)`, is accepted: each round adds the rows of `b` that `step` does not return for the previous round's rows. PostgreSQL refuses a recursive reference to the right of `except`.
 
 **Standard Semantics (ISO SQL-2016 §7.14):**
 According to the SQL standard, recursive CTE evaluation follows this algorithm:

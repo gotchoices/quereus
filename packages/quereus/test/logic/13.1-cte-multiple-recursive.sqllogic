@@ -80,7 +80,6 @@ SELECT id FROM entity_tree ORDER BY id;
 → [{"id":1},{"id":2},{"id":3},{"id":4}]
 
 -- Test case 4: Three CTEs where third references first two
--- Note: cte3 uses UNION (not UNION ALL) to avoid being treated as recursive
 WITH RECURSIVE
   cte1(id) AS (
     SELECT 1
@@ -102,3 +101,118 @@ SELECT id FROM cte3 ORDER BY id;
 
 DROP TABLE Entity;
 
+-- A member that does not read its own name is an ordinary one, whatever its set operator.
+create table t1 (id integer primary key);
+create table t2 (id integer primary key);
+create table t0 (id integer primary key);
+insert into t1 values (1), (2);
+insert into t2 values (2), (3);
+
+with recursive a as (select id from t1 except select id from t2) select * from a order by id;
+→ [{"id":1}]
+with recursive a as (select id from t1 intersect select id from t2) select * from a order by id;
+→ [{"id":2}]
+with recursive a as (select id from t1 diff select id from t2) select * from a order by id;
+→ [{"id":1},{"id":3}]
+with recursive a as (select id from t1 union all select id from t2) select * from a order by id;
+→ [{"id":1},{"id":2},{"id":2},{"id":3}]
+with recursive a as (select id from t0 union select id from t2) select * from a order by id;
+→ [{"id":2},{"id":3}]
+with recursive a as (select id from t0 union all select id from t2) select * from a order by id;
+→ [{"id":2},{"id":3}]
+
+-- The same beside a member that recurses.
+with recursive
+  n(i) as (select 1 union all select i + 1 from n where i < 3),
+  a(i) as (select i from n except select id from t1)
+select i from a;
+→ [{"i":3}]
+
+-- The name in the first query, or with a schema, is the table. So is one that a nested `with` hides.
+with recursive t1 as (select id from t1 union all select 9) select * from t1 order by id;
+→ [{"id":1},{"id":2},{"id":9}]
+with recursive t1 as (select 9 as id union all select id from main.t1) select * from t1 order by id;
+→ [{"id":1},{"id":2},{"id":9}]
+with recursive a as (
+  select id from t1
+  union all
+  select id from (with a as (select id from t2) select id from a) s
+) select * from a order by id;
+→ [{"id":1},{"id":2},{"id":2},{"id":3}]
+
+-- A nested member of the same name still reads the outer one in its own first query, so this recurses.
+with recursive a(n) as (
+  select 1
+  union all
+  select n from (with recursive a(n) as (select n + 10 from a where n < 10 union all select n + 1 from a where n < 13) select n from a) s
+) select * from a order by n;
+→ [{"n":1},{"n":11},{"n":12},{"n":13}]
+
+-- A recursion that starts from several queries, with the empty one in each position.
+with recursive a(n) as (select id from t1 union all select id from t2 union all select n + 10 from a where n < 10)
+select * from a order by n;
+→ [{"n":1},{"n":2},{"n":2},{"n":3},{"n":11},{"n":12},{"n":12},{"n":13}]
+with recursive a(n) as (select id from t0 union select id from t2 union select n + 10 from a where n < 10)
+select * from a order by n;
+→ [{"n":2},{"n":3},{"n":12},{"n":13}]
+with recursive a(n) as (select id from t2 union select id from t0 union select n + 10 from a where n < 10)
+select * from a order by n;
+→ [{"n":2},{"n":3},{"n":12},{"n":13}]
+
+-- Two recursive queries, and a starting query after a recursive one.
+with recursive a(n) as (
+  select 1 union all select n + 10 from a where n < 10 union all select n + 20 from a where n < 10 union all values (5)
+) select * from a order by n;
+→ [{"n":1},{"n":5},{"n":11},{"n":15},{"n":21},{"n":25}]
+
+-- `union` first: it covers the whole chain, so the recursion keeps one copy of equal rows.
+with recursive a(n) as (select id from t1 union select id from t2 union all select n + 1 from a where n < 5)
+select * from a order by n;
+→ [{"n":1},{"n":2},{"n":3},{"n":4},{"n":5}]
+
+-- `limit` / `offset` on the whole body count the rows of the whole recursion.
+with recursive a(n) as (select id from t1 union all select id from t2 union all select n + 10 from a limit 3 offset 3)
+select * from a order by n;
+→ [{"n":3},{"n":11},{"n":12}]
+
+-- A nested chain with a clause of its own is one query, evaluated as written in each round.
+with recursive a(n) as (
+  select 1
+  union all
+  (select id from t2 where id > 5 union all select n + 1 from a where n < 4 limit 1)
+) select * from a order by n;
+→ [{"n":1},{"n":2},{"n":3},{"n":4}]
+
+-- So is `except` inside the step, with the own name on either side of it: a union (b except step).
+with recursive a(n) as (select 1 union select id from t2 except select n + 1 from a) select * from a order by n;
+→ [{"n":1},{"n":2},{"n":3}]
+
+-- A step's own `with`, and the body's own `with`, are the ones the step reads, not a table of that name.
+with recursive t1(id) as (
+  select 5
+  union all
+  (with s as (select id + 1 as id from t1 where id < 7) select id from s)
+) select * from t1 order by id;
+→ [{"id":5},{"id":6},{"id":7}]
+with recursive a(n) as (
+  with t2 as (select 3 as id)
+  select 1
+  union all
+  select a.n + 1 from a join t2 on a.n < t2.id
+) select * from a order by n;
+→ [{"n":1},{"n":2},{"n":3}]
+
+-- A recursion only adds rows.
+with recursive a(n) as (select id from t1 except select n + 1 from a) select * from a;
+-- error: reads its own rows to the right of EXCEPT
+
+-- a union all (b union step): the `union` covers a part that one recursion cannot express.
+with recursive a(n) as (select id from t1 union all select id from t2 union select n + 10 from a where n < 10) select * from a;
+-- error: Put the starting queries in parentheses
+with recursive a(n) as ((select id from t1 union all select id from t2) union select n + 10 from a where n < 10)
+select * from a order by n;
+→ [{"n":1},{"n":2},{"n":3},{"n":11},{"n":12},{"n":13}]
+
+drop table t0;
+drop table t1;
+drop table t2;

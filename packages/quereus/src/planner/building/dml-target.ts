@@ -3,7 +3,7 @@ import type { PlanningContext } from '../planning-context.js';
 import type { MutableViewLike } from '../mutation/single-source.js';
 import { raiseMutationDiagnostic } from '../mutation/mutation-diagnostic.js';
 import { flattenCteBody } from '../mutation/cte-flatten.js';
-import { isRecursiveCte } from './with.js';
+import { isRecursiveCte } from '../analysis/recursive-cte-shape.js';
 
 /**
  * Resolve a DML target identifier against the statement's own leading WITH clause,
@@ -22,9 +22,8 @@ import { isRecursiveCte } from './with.js';
  *    schema-qualified) → `undefined` (ordinary schema dispatch).
  *  - Name miss against `withClause.ctes` → `undefined`.
  *  - A genuinely-recursive (self-referential) target → the structured `recursive-cte`
- *    diagnostic (never a generic table-not-found miss). Gated on the actual recursive
- *    shape ({@link isRecursiveCte}), so a `with recursive` clause whose *target* member
- *    is a plain non-self-referential body is still writable.
+ *    diagnostic (never a generic table-not-found miss). A `with recursive` member that
+ *    does not recurse ({@link isRecursiveCte}) is a target as under plain `with`.
  *  - Otherwise → an ephemeral view-like over the CTE body.
  *
  * The CTE body itself is re-planned by the substrate against its own base table(s);
