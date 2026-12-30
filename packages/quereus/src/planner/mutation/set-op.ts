@@ -563,7 +563,7 @@ function analyzeSetOpView(ctx: PlanningContext, view: MutableViewLike): SetOpAna
 
 	const branches: [SetOpBranch, SetOpBranch] = [
 		buildBranch(view, 'left', leftBranchSelect(sel), dataColCount, flags, sel.schemaPath),
-		buildBranch(view, 'right', rightBranchSelect(view, compound.select), dataColCount, flags, sel.schemaPath),
+		buildBranch(view, 'right', rightBranchSelect(view, sel), dataColCount, flags, sel.schemaPath),
 	];
 
 	return { op: compound.op, root: relRoot, viewColScope, viewColNames, viewColTypes, dataColCount, dataColNames, surfacedInnerFlagNames, flags, branches };
@@ -598,7 +598,7 @@ function analyzeSetOpBranches(view: MutableViewLike, branchView: MutableViewLike
 	const innerFlags: MembershipFlag[] = (compound.existence ?? []).map(e => ({ name: e.name, side: e.branch }));
 	return [
 		buildBranch(view, 'left', leftBranchSelect(sel), dataColCount, innerFlags, sel.schemaPath),
-		buildBranch(view, 'right', rightBranchSelect(view, compound.select), dataColCount, innerFlags, sel.schemaPath),
+		buildBranch(view, 'right', rightBranchSelect(view, sel), dataColCount, innerFlags, sel.schemaPath),
 	];
 }
 
@@ -667,18 +667,14 @@ function withDeclaredPath(sel: AST.SelectStmt, declaredPath: string[] | undefine
 }
 
 /**
- * Give a branch's sub-selects the branch's own `with` and `with schema` clauses. A write
- * copies them into a base-table statement, where they resolve names through the environment
- * that `buildViewMutation` stamped on them ({@link AST.StoredBodyEnv}). That one has the
- * clauses of the whole body, so those written inside a branch's parentheses would be missing.
- *
- * NOTE: the stamped environment holds one `with` clause and one path. When the whole body has
- * a `with` it is kept, and a right branch's own clauses do not reach its sub-selects. If such
- * views need to be writable, let the environment hold a chain of clauses.
+ * Stamp a branch's sub-selects with the branch's own `with` and `with schema` clauses, those it
+ * took from the compound included. A write copies them into a base-table statement, where they
+ * resolve names through the environment on them ({@link AST.StoredBodyEnv}). The one that
+ * `buildViewMutation` stamped has the clauses of the whole body, not those written inside a
+ * branch's parentheses.
  */
 function withOwnEnvironment(view: MutableViewLike, sel: AST.SelectStmt): AST.SelectStmt {
-	const bodyWith = view.selectAst.type === 'select' ? view.selectAst.withClause : undefined;
-	if (!(sel.withClause || sel.schemaPath) || bodyWith || view.ephemeral) return sel;
+	if (!(sel.withClause || sel.schemaPath) || view.ephemeral) return sel;
 	const storedBodyEnv: AST.StoredBodyEnv = {
 		homeSchema: view.schemaName,
 		schemaPath: sel.schemaPath,
@@ -705,8 +701,9 @@ function leftmostLeafSelect(branchSelect: AST.SelectStmt): AST.SelectStmt {
 	return cur;
 }
 
-/** The right operand's SELECT. */
-function rightBranchSelect(view: MutableViewLike, right: AST.QueryExpr): AST.SelectStmt {
+/** The right operand's SELECT ({@link rightOperandWithClause}), which must be one to be writable. */
+function rightBranchSelect(view: MutableViewLike, sel: AST.SelectStmt): AST.SelectStmt {
+	const right = rightOperandWithClause(sel);
 	if (right.type !== 'select') {
 		raiseMutationDiagnostic({
 			reason: 'unsupported-set-op',
@@ -715,6 +712,22 @@ function rightBranchSelect(view: MutableViewLike, right: AST.QueryExpr): AST.Sel
 		});
 	}
 	return right;
+}
+
+/**
+ * The right operand of `sel`, with the `with` clause of the compound on it: like the left one
+ * ({@link leftBranchSelect}), it is planned as a statement of its own.
+ *
+ * NOTE: a statement holds one `with` clause and one schema path, so an operand with a `with` or
+ * `with schema` of its own does not get the compound's, and a write fails with `Table '…' not
+ * found` when a sub-select of the operand reads a definition of the compound. If such views need
+ * to be writable, let a statement carry a chain of clauses.
+ */
+function rightOperandWithClause(sel: AST.SelectStmt): AST.QueryExpr {
+	const right = sel.compound!.select;
+	if (!sel.withClause || right.type !== 'select') return right;
+	const operand = unwrapBranchSelect(right);
+	return operand.withClause || operand.schemaPath ? right : { ...operand, withClause: sel.withClause };
 }
 
 /**
@@ -1676,7 +1689,7 @@ function flaglessShape(sel: AST.SelectStmt): FlaglessShape | null {
 		const leftLeg = withDeclaredPath(withoutOrderBy(unwrapBranchSelect(leftBranchSelect(cur))), declared);
 		if (!isWritableLeafLeg(leftLeg)) return null;
 		legs.push(leftLeg);
-		const right = cur.compound!.select;
+		const right = rightOperandWithClause(cur);
 		if (right.type !== 'select') return null;
 		const rightEff = withDeclaredPath(withoutOrderBy(unwrapBranchSelect(right)), declared);
 		if (!rightEff.compound) {

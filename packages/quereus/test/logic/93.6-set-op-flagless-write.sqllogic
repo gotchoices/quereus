@@ -906,3 +906,23 @@ select id, x from lga order by id;
 delete from LGO where id = 12;
 select id, x from lgb order by id;
 → [{"id":11,"x":111}]
+
+-- A `with` covers every leg of the compound it is written on, for the whole body (LGW) and for a
+-- compound that is itself a leg (LGN). The right leg's sub-select finds it on a write too.
+create view LGW as
+  with pick as (select 11 as id)
+  select id, x, 'a' as src from lga union all select id, x, 'b' as src from lgb where id in (select id from pick);
+create view LGN as
+  select id, x, 'a' as src from lga
+  union all
+  (with pick as (select 11 as id)
+    select id, x, 'c' as src from lga where id in (select id from pick) union all select id, x, 'b' as src from lgb where id in (select id from pick));
+insert into lgb values (14,140);
+update LGW set x = 0 where src = 'b';
+select id, x from lgb order by id;
+→ [{"id":11,"x":0},{"id":14,"x":140}]
+update LGN set x = 1 where src = 'b';
+select id, x from lgb order by id;
+→ [{"id":11,"x":1},{"id":14,"x":140}]
+select id, x from lga order by id;
+→ [{"id":1,"x":10},{"id":2,"x":21}]

@@ -416,7 +416,7 @@ is an error, not a silent no-op.
 
 - An operand with its own `limit` / `offset` makes the view read-only. A write finds an operand's rows by their values, so it could change a row that the limit leaves out. A membership view is refused with `unsupported-limit`, a flag-less one with the refusal of any other non-writable set-operation body, and `view_info` / `column_info` report `NO`.
 - An `order by` alone shows every row, so the operand stays writable and the clause is ignored.
-- An operand's own `with` and `with schema` replace those of the body in the environment its sub-selects resolve names in (`withOwnEnvironment`). When the body has a `with` too, a left operand with either clause is not writable, and a right operand's own definitions are not found.
+- Each operand is planned as a statement of its own, so the compound's `with` goes on both (`leftBranchSelect`, `rightOperandWithClause`), and its sub-selects resolve names through the clauses it then has (`withOwnEnvironment`). A statement holds one `with` and one `with schema`, so an operand that has either of its own does not get the compound's `with`. On the left it is then not writable. On the right it is, unless a sub-select or definition in it reads a definition of the compound: that write fails with `Table '…' not found`.
 
 **Static surfaces gate on branch writability.** `view_info` / `column_info` for a
 membership body now mirror the **non-decomposable join shape gate**: they confirm the
