@@ -187,13 +187,8 @@ export function deepCopyJson(data: JSONValue): JSONValue {
 	if (Array.isArray(data)) {
 		return data.map(deepCopyJson);
 	}
-	const copy: Record<string, JSONValue> = {};
-	for (const key in data) {
-		if (Object.prototype.hasOwnProperty.call(data, key)) {
-			copy[key] = deepCopyJson((data as Record<string, JSONValue>)[key]);
-		}
-	}
-	return copy;
+	// `fromEntries` defines each key; assigning `copy['__proto__']` would set the prototype and lose the key
+	return Object.fromEntries(Object.entries(data).map(([key, value]) => [key, deepCopyJson(value)]));
 }
 
 /**

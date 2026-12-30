@@ -470,10 +470,10 @@ Both return the same columns:
 
 | Column | Type | Description |
 |---|---|---|
-| `key` | TEXT? | Array index or property name |
+| `key` | ANY? | Array index (INTEGER) or property name (TEXT) |
 | `value` | ANY? | A scalar as it is; a nested array or object as JSON text |
 | `type` | TEXT | `'null'`, `'true'`, `'false'`, `'integer'`, `'real'`, `'text'`, `'array'`, `'object'` |
-| `atom` | TEXT? | Scalar value; `NULL` for arrays/objects |
+| `atom` | ANY? | Scalar value; `NULL` for arrays/objects |
 | `id` | INTEGER | Unique element ID |
 | `parent` | INTEGER? | Parent element ID |
 | `fullkey` | TEXT | Full JSON path to this element |
