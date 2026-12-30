@@ -310,9 +310,14 @@ describe('columns follow what the result can depend on', () => {
 	});
 	after(async () => { await db.close(); });
 
+	/** A table read through several references has a watch for each; their columns are merged. */
 	function columnsByTable(sql: string): Record<string, string[] | 'all'> {
-		return Object.fromEntries(scopeFor(db, sql).watches.map(w =>
-			[w.table.table, w.columns === 'all' ? 'all' as const : [...w.columns]]));
+		const merged: Record<string, string[] | 'all'> = {};
+		for (const { table: { table }, columns } of scopeFor(db, sql).watches) {
+			const have = merged[table] ?? [];
+			merged[table] = have === 'all' || columns === 'all' ? 'all' : [...new Set([...have, ...columns])].sort();
+		}
+		return merged;
 	}
 
 	const EXACT: ReadonlyArray<[sql: string, columns: Record<string, string[] | 'all'>]> = [
@@ -349,6 +354,7 @@ describe('columns follow what the result can depend on', () => {
 			'select name, rn from (select name, n, row_number() over (partition by name order by secret) rn from T) q',
 			'select f from (select id, lag(secret) over (order by n) f, sum(n) over (partition by name) g from T) q',
 			'select T.name, U.note from T left join U on U.tid = T.id',
+			'select a.name from T a join T b on a.id = b.id where b.n > 5',
 			'select name, hit from T left join U on U.tid = T.id exists right as hit',
 			'select l.m from T join lateral (select T.name || note as m, x from U where U.tid = T.id) l on true',
 			'select name from T where exists (select 1 from U where U.tid = T.id)',

@@ -159,11 +159,12 @@ export type WatchScope =
 export interface TableWatch {
 	readonly table: QualifiedName;
 	/**
-	 * Columns of the table actually read by the plan. `'all'` covers both
-	 * count-style plans that read nothing column-specific AND whole-row reads
-	 * (`select *`) that forward the table's entire attribute set to the output —
-	 * in either case the watch maps downstream to a row-level dep rather than a
-	 * cell dep on an enumerated column subset.
+	 * Columns of the table the statement's result can depend on; a table needed for
+	 * its rows only lists its primary key. `'all'` covers both count-style plans that
+	 * reference no column of the table AND whole-row reads (`select *`) that forward
+	 * the table's entire attribute set to the output — in either case the watch maps
+	 * downstream to a row-level dep rather than a cell dep on an enumerated column
+	 * subset. See `docs/change-scope.md` § `columns` semantics.
 	 */
 	readonly columns: ReadonlySet<string> | 'all';
 	readonly scope: WatchScope;
@@ -491,20 +492,26 @@ function collectColumnReads(
 	return result;
 }
 
-/**
- * Every attribute id a `ColumnReferenceNode` in the plan names. The visited set matters:
- * a plan is a DAG, and a chain of CTEs each reading the previous one twice would
- * otherwise be walked 2^depth times.
- */
+/** Every attribute id a `ColumnReferenceNode` in the plan names. */
 function collectReferencedAttrIds(plan: PlanNode): Set<number> {
 	const ids = new Set<number>();
+	for (const node of distinctNodes(plan)) {
+		if (node instanceof ColumnReferenceNode) ids.add(node.attributeId);
+	}
+	return ids;
+}
+
+/**
+ * Every node of the plan, once each. A plan is a DAG: walked by path instead, a chain of
+ * CTEs each reading the previous one twice costs 2^depth visits.
+ */
+function distinctNodes(plan: PlanNode): ReadonlySet<PlanNode> {
 	const seen = new Set<PlanNode>([plan]);
 	// A Set iterates in insertion order and visits members added on the way.
 	for (const node of seen) {
-		if (node instanceof ColumnReferenceNode) ids.add(node.attributeId);
 		for (const child of node.getChildren()) seen.add(child);
 	}
-	return ids;
+	return seen;
 }
 
 /**
@@ -536,7 +543,7 @@ function collectNonDeterminism(
 	// nondeterministic sources (though they remain in unboundParameters).
 	const rowBindingParams = collectRowBindingParams(plan, perRelation);
 
-	function visit(node: PlanNode): void {
+	for (const node of distinctNodes(plan)) {
 		if (node instanceof ScalarFunctionCallNode) {
 			const isDet = (node.functionSchema.flags & FunctionFlags.DETERMINISTIC) !== 0;
 			if (!isDet) out.push(classifyNonDetFunction(node.functionSchema.name));
@@ -548,9 +555,7 @@ function collectNonDeterminism(
 				out.push({ kind: 'parameter', index: id });
 			}
 		}
-		for (const c of node.getChildren()) visit(c as unknown as PlanNode);
 	}
-	visit(plan);
 }
 
 /** Collect every parameter id used as the value side of a row/group binding equality. */

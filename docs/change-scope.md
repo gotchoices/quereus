@@ -294,8 +294,8 @@ the analyzer treats them differently and you should too:
 ## Known imprecisions
 
 `analyzeChangeScope` is a sound, **conservative** static analysis: it
-never describes *less* than what the query may read, but it sometimes
-describes more.
+never describes *less* than what the query's result can depend on, but it
+sometimes describes more.
 
 - **Subquery-sourced row bindings.** Equality of a key against a
   subquery (`where pk in (select id from premium)`) collapses to

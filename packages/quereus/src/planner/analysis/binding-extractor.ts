@@ -59,6 +59,11 @@ export interface PlanBindings {
  * first covered unique key (lex-min by column index). For `'group'`,
  * `groupKeys.get(relKey)` from `analyzeRowSpecific` is copied through
  * verbatim — already in the table reference's output-column space.
+ *
+ * NOTE: the constraint walks under `analyzeRowSpecific` follow every path, not every node,
+ * so a chain of CTEs each reading the previous one twice costs 2^depth (measured 76 ms at
+ * depth 14, 1.3 s at depth 18). Optimizing such a plan grows the same way and costs more;
+ * if that is ever fixed, this is the next limit.
  */
 export function extractBindings(plan: PlanNode | RelationalPlanNode): PlanBindings {
 	const { classifications, groupKeys } = analyzeRowSpecific(plan);
