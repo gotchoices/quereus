@@ -323,6 +323,37 @@ describe('IND-driven existence folding', () => {
 		expect(out).to.have.lengthOf(0);
 	});
 
+	// The foreign key guarantees a parent row that agrees on the key, not one that
+	// also satisfies a second equality which gave no key pair.
+	describe('second equality that is not a join key', () => {
+		async function expectSplit(child: string, extra: string, exists: number[], notExists: number[]): Promise<void> {
+			const sub = `(select 1 from p where p.id = c.pid and ${extra})`;
+			const ids = async (not: string) =>
+				(await results(db, `select id from ${child} c where ${not} exists ${sub} order by id`)).map(r => r.id);
+			expect(await ids(''), 'exists').to.deep.equal(exists);
+			expect(await ids('not'), 'not exists').to.deep.equal(notExists);
+		}
+
+		it('compares a NOCASE column, over a non-null and a nullable foreign key', async () => {
+			await db.exec('create table p (id integer primary key, code text collate nocase) using memory');
+			await db.exec('create table c1 (id integer primary key, pid integer not null references p(id), code text) using memory');
+			await db.exec('create table c2 (id integer primary key, pid integer null references p(id), code text) using memory');
+			await db.exec("insert into p values (1, 'x')");
+			await db.exec("insert into c1 values (10, 1, 'y'), (11, 1, 'X')");
+			await db.exec("insert into c2 values (20, 1, 'y'), (21, 1, 'X'), (22, null, 'x')");
+			await expectSplit('c1', 'p.code = c.code', [11], [10]);
+			await expectSplit('c2', 'p.code = c.code', [21], [20, 22]);
+		});
+
+		it('compares a timespan with a text column', async () => {
+			await db.exec('create table p (id integer primary key, len timespan) using memory');
+			await db.exec('create table c (id integer primary key, pid integer not null references p(id), len text) using memory');
+			await db.exec("insert into p values (1, 'PT1H')");
+			await db.exec("insert into c values (10, 1, 'PT2H'), (11, 1, 'PT60M')");
+			await expectSplit('c', 'p.len = c.len', [11], [10]);
+		});
+	});
+
 	it('does NOT fold when the parent side has a row-reducing filter', async () => {
 		await setupSchema();
 		// `SELECT id FROM parent WHERE id = 1` survives as a filtered subquery on

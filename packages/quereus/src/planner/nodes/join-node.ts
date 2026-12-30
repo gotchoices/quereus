@@ -61,50 +61,86 @@ export interface ExistenceColumnSpec {
  * (`l.x = r.b collate nocase`) is structurally rejected. That exclusion is
  * load-bearing — do not "improve" this with a collate-unwrapping step without
  * re-deriving the gate above against the wrapper's collation.
+ *
+ * Conjuncts that yield no pair are dropped without notice. A caller that concludes
+ * "every left row has a match" must use {@link splitEquiPairsFromCondition} and
+ * decline on `hasResidual`.
  */
 export function extractEquiPairsFromCondition(
 	condition: ScalarPlanNode | undefined,
 	leftAttrs: readonly Attribute[],
 	rightAttrs: readonly Attribute[],
-): Array<{ left: number; right: number }> {
-	const pairs: Array<{ left: number; right: number }> = [];
-	const cond = condition ? normalizePredicate(condition) : undefined;
-	if (!cond) return pairs;
+): JoinEquiPair[] {
+	return splitEquiPairsFromCondition(condition, leftAttrs, rightAttrs).pairs;
+}
+
+/** One `left column = right column` conjunct, as output column positions of each side. */
+export interface JoinEquiPair {
+	left: number;
+	right: number;
+}
+
+export interface JoinConditionSplit {
+	readonly pairs: JoinEquiPair[];
+	/**
+	 * True when some conjunct produced no pair, so the condition can still reject a
+	 * row combination on which every pair agrees.
+	 */
+	readonly hasResidual: boolean;
+}
+
+/**
+ * {@link extractEquiPairsFromCondition} plus whether the pairs are the whole
+ * condition. An equality between two columns can be residual too: one the gates
+ * above reject, one with both columns on the same side, or one that reads a column
+ * of an enclosing query.
+ */
+export function splitEquiPairsFromCondition(
+	condition: ScalarPlanNode | undefined,
+	leftAttrs: readonly Attribute[],
+	rightAttrs: readonly Attribute[],
+): JoinConditionSplit {
+	const pairs: JoinEquiPair[] = [];
+	if (!condition) return { pairs, hasResidual: false };
+	let hasResidual = false;
 
 	const leftIdToIndex = new Map<number, number>();
 	leftAttrs.forEach((a, i) => leftIdToIndex.set(a.id, i));
 	const rightIdToIndex = new Map<number, number>();
 	rightAttrs.forEach((a, i) => rightIdToIndex.set(a.id, i));
 
-	const stack: ScalarPlanNode[] = [cond];
+	const stack: ScalarPlanNode[] = [normalizePredicate(condition)];
 	while (stack.length) {
 		const n = stack.pop()!;
-		if (n instanceof BinaryOpNode) {
-			const op = n.expression.operator;
-			if (op === 'AND') {
-				stack.push(n.left, n.right);
-				continue;
-			}
-			if (op === '=') {
-				if (n.left instanceof ColumnReferenceNode && n.right instanceof ColumnReferenceNode
-					&& isValueDiscriminatingEquality(n.left, n.right)
-					&& semanticOrderingsAgree(n.left.getType().logicalType, n.right.getType().logicalType)) {
-					let lIdx = leftIdToIndex.get(n.left.attributeId);
-					let rIdx = rightIdToIndex.get(n.right.attributeId);
-					if (lIdx !== undefined && rIdx !== undefined) {
-						pairs.push({ left: lIdx, right: rIdx });
-					} else {
-						lIdx = leftIdToIndex.get(n.right.attributeId);
-						rIdx = rightIdToIndex.get(n.left.attributeId);
-						if (lIdx !== undefined && rIdx !== undefined) {
-							pairs.push({ left: lIdx, right: rIdx });
-						}
-					}
-				}
-			}
+		if (n instanceof BinaryOpNode && n.expression.operator === 'AND') {
+			stack.push(n.left, n.right);
+			continue;
 		}
+		const pair = equiPairOf(n, leftIdToIndex, rightIdToIndex);
+		if (pair) pairs.push(pair);
+		else hasResidual = true;
 	}
-	return pairs;
+	return { pairs, hasResidual };
+}
+
+/** The pair a single conjunct contributes, or undefined when it cannot serve as a join key. */
+function equiPairOf(
+	conjunct: ScalarPlanNode,
+	leftIdToIndex: ReadonlyMap<number, number>,
+	rightIdToIndex: ReadonlyMap<number, number>,
+): JoinEquiPair | undefined {
+	if (!(conjunct instanceof BinaryOpNode) || conjunct.expression.operator !== '=') return undefined;
+	const { left: a, right: b } = conjunct;
+	if (!(a instanceof ColumnReferenceNode) || !(b instanceof ColumnReferenceNode)) return undefined;
+	if (!isValueDiscriminatingEquality(a, b)) return undefined;
+	if (!semanticOrderingsAgree(a.getType().logicalType, b.getType().logicalType)) return undefined;
+
+	for (const [l, r] of [[a, b], [b, a]]) {
+		const left = leftIdToIndex.get(l.attributeId);
+		const right = rightIdToIndex.get(r.attributeId);
+		if (left !== undefined && right !== undefined) return { left, right };
+	}
+	return undefined;
 }
 
 /**

@@ -274,6 +274,54 @@ describe('ruleJoinElimination', () => {
 		await db.exec('DROP VIEW order_view');
 	});
 
+	// A column equality that cannot serve as a join key is still a condition: it can
+	// reject the one parent row the foreign key guarantees.
+	describe('second equality that is not a join key', () => {
+		beforeEach(async () => {
+			await db.exec(`create table p (
+				id integer primary key, code text collate nocase, a integer, b integer, g_id integer
+			) using memory`);
+			await db.exec(`create table c (
+				id integer primary key, pid integer not null references p(id), code text, a integer, b integer
+			) using memory`);
+			await db.exec('create table g (id integer primary key) using memory');
+			await db.exec("insert into p values (1, 'x', 1, 1, 100), (2, 'x', 1, 2, 200)");
+			await db.exec("insert into c values (10, 1, 'y', 1, 2), (11, 1, 'X', 1, 1), (12, 2, 'x', 3, 3)");
+			await db.exec('insert into g values (100), (200), (300)');
+		});
+
+		const KEY = 'p.id = c.pid';
+		const cases = [
+			{ name: 'a NOCASE column', extra: 'p.code = c.code', ids: [11, 12] },
+			{ name: 'two columns of the child', extra: 'c.a = c.b', ids: [11, 12] },
+			{ name: 'two columns of the parent', extra: 'p.a = p.b', ids: [10, 11] },
+		];
+		for (const { name, extra, ids } of cases) {
+			it(`keeps the INNER join and filters: ${name}`, async () => {
+				const from = `from c join p on ${KEY} and ${extra}`;
+				expect(await results(db, `select c.id ${from} order by c.id`)).to.deep.equal(ids.map(id => ({ id })));
+				expect(await results(db, `select count(*) as n ${from}`)).to.deep.equal([{ n: ids.length }]);
+			});
+
+			it(`still eliminates the LEFT join: ${name}`, async () => {
+				const from = `from c left join p on ${KEY} and ${extra}`;
+				for (const q of [`select c.id ${from}`, `select count(*) as n ${from}`]) {
+					expect(joinCount(await planRows(db, q)), q).to.equal(0);
+				}
+				expect(await results(db, `select c.id ${from} order by c.id`)).to.deep.equal([{ id: 10 }, { id: 11 }, { id: 12 }]);
+				expect(await results(db, `select count(*) as n ${from}`)).to.deep.equal([{ n: 3 }]);
+			});
+		}
+
+		it('keeps the INNER join and filters: a column of an outer query', async () => {
+			const on = `join p on ${KEY} and p.g_id = g.id`;
+			expect(await results(db, `select g.id, (select count(*) from c ${on}) as n from g order by g.id`))
+				.to.deep.equal([{ id: 100, n: 2 }, { id: 200, n: 1 }, { id: 300, n: 0 }]);
+			expect(await results(db, `select g.id, (select max(id) from (select c.id from c ${on})) as m from g order by g.id`))
+				.to.deep.equal([{ id: 100, m: 11 }, { id: 200, m: 12 }, { id: 300, m: null }]);
+		});
+	});
+
 	// FK→PK alignment compares base-table column positions. A sub-select renames,
 	// reorders and drops columns, so the join condition's *output* positions are
 	// translated through `resolveTableColumnMapping` first. Without the

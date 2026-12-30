@@ -40,8 +40,11 @@
  * with no remote-vtab plugin in tree the rule is inert by design.
  *
  * Join-spine branch eligibility mirrors `ruleJoinElimination`:
- *   - AND-of-column-equalities ON-clause (any residual disqualifies the
- *     branch — leave it as a normal nested-loop join),
+ *   - AND-of-column-equalities ON-clause (any other conjunct disqualifies the
+ *     branch — leave it as a normal nested-loop join). An equality that gives no
+ *     key pair stays in the branch and filters it,
+ *   - neither the ON-clause nor a lateral lookup side reads a sibling lookup's
+ *     column (a branch sees only the outer row),
  *   - FK→PK alignment validated via `lookupCoveringFK` + `checkFkPkAlignment`,
  *     on *base-table* column indices: each equi-pair's output positions are
  *     first translated through `resolveTableColumnMapping`, since a sub-select
@@ -85,7 +88,7 @@ import { lookupCoveringFK, isRowPreservingPathToTable, mapColumnsToTable, resolv
 import { collectExternalReferences } from '../../cache/correlation-detector.js';
 import { collectScalarSubqueries, substituteSubqueries } from '../../analysis/scalar-subqueries.js';
 import { CapabilityDetectors, PlanNodeCharacteristics } from '../../framework/characteristics.js';
-import { isAndOfColumnEqualities } from './rule-join-elimination.js';
+import { collectAttrIds, isAndOfColumnEqualities } from './rule-join-elimination.js';
 import { FanOutLookupJoinNode, isCrossBranchMode, isLeftBranchMode, type FanOutBranchSpec, type FanOutBranchMode } from '../../nodes/fanout-lookup-join-node.js';
 import { nullSuppliedColumn } from '../../nodes/join-utils.js';
 
@@ -497,6 +500,13 @@ function recognizeBranch(
 	const outerAttrIdToIdx = new Map<number, number>();
 	outerAttrs.forEach((a, i) => outerAttrIdToIdx.set(a.id, i));
 
+	// The lookup and the whole condition run inside the branch, where only the outer
+	// row is installed. A sibling lookup's column has no value there, whether an
+	// equality that gave no pair names it or a lateral lookup reads it.
+	const readIds = collectExternalReferences(join.right);
+	collectAttrIds(join.condition, readIds);
+	if (leftAttrs.some(a => readIds.has(a.id) && !outerAttrIdToIdx.has(a.id))) return null;
+
 	// Translate each equi-pair from "(left subtree column index, right column
 	// index)" to "(outer column index, right column index)". The left subtree
 	// may span multiple joins, but the equi-pair's left attribute must
@@ -505,9 +515,7 @@ function recognizeBranch(
 	const outerCols: number[] = [];
 	const rightCols: number[] = [];
 	for (const p of pairs) {
-		const leftAttrId = leftAttrs[p.left]?.id;
-		if (leftAttrId === undefined) return null;
-		const outerIdx = outerAttrIdToIdx.get(leftAttrId);
+		const outerIdx = outerAttrIdToIdx.get(leftAttrs[p.left].id);
 		if (outerIdx === undefined) return null;
 		outerCols.push(outerIdx);
 		rightCols.push(p.right);

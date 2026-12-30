@@ -6,7 +6,7 @@
  *
  * Pattern:
  *   SemiJoin(L, R, p)
- *     where p is an AND-of-column-equalities,
+ *     where p is an AND of column equalities that all became key pairs,
  *     L's equi columns form a declared FK referencing R's PK, and
  *     R is a row-preserving path to its base table (projections included — the
  *     uncorrelated `IN` arm hands the join the subquery's SELECT list verbatim,
@@ -29,13 +29,11 @@ import type { PlanNode, ScalarPlanNode, Attribute } from '../../nodes/plan-node.
 import type { OptContext } from '../../framework/context.js';
 import type { Scope } from '../../scopes/scope.js';
 import type * as AST from '../../../parser/ast.js';
-import { JoinNode, extractEquiPairsFromCondition } from '../../nodes/join-node.js';
+import { JoinNode, splitEquiPairsFromCondition } from '../../nodes/join-node.js';
 import { FilterNode } from '../../nodes/filter.js';
 import { UnaryOpNode, BinaryOpNode } from '../../nodes/scalar.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
-import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
 import { lookupCoveringFK, isRowPreservingPathToTable, resolveTableColumnMapping, mapColumnsToTable } from '../../util/ind-utils.js';
-import { isAndOfColumnEqualities } from '../join/rule-join-elimination.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 
 const log = createLogger('optimizer:rule:semi-join-fk-trivial');
@@ -45,13 +43,12 @@ export function ruleSemiJoinFkTrivial(node: PlanNode, _context: OptContext): Pla
 	if (node.joinType !== 'semi') return null;
 	if (!node.condition) return null;
 
-	const normalized = normalizePredicate(node.condition);
-	if (!isAndOfColumnEqualities(normalized)) return null;
-
 	const leftAttrs = node.left.getAttributes();
 	const rightAttrs = node.right.getAttributes();
-	const pairs = extractEquiPairsFromCondition(node.condition, leftAttrs, rightAttrs);
-	if (pairs.length === 0) return null;
+	const { pairs, hasResidual } = splitEquiPairsFromCondition(node.condition, leftAttrs, rightAttrs);
+	// The FK guarantees a parent row that agrees on the key, not one that also
+	// satisfies anything else in the condition.
+	if (pairs.length === 0 || hasResidual) return null;
 
 	// Equi-pairs index each side's OUTPUT columns; the FK lookup speaks base-table
 	// column indices. Translate before comparing — a projection on either side can

@@ -330,6 +330,78 @@ describe('ruleFanOutLookupJoin', () => {
 	});
 
 	// ----------------------------------------------------------------------
+	// A branch runs with only the outer row installed, and its filter carries the
+	// whole ON condition, including equalities that gave no key pair.
+	// ----------------------------------------------------------------------
+	describe('second equality that is not a join key', () => {
+		async function setupNocase(): Promise<void> {
+			for (const t of ['cust', 'prod', 'region']) {
+				await db.exec(`create table ${t} (id integer primary key, code text collate nocase) using hi_lat_memory`);
+				await db.exec(`insert into ${t} values (1, 'x'), (2, 'y')`);
+			}
+			await db.exec(`create table orders (
+				order_id integer primary key,
+				customer_id integer not null references cust(id),
+				product_id integer not null references prod(id),
+				region_id integer not null references region(id),
+				code text
+			) using memory`);
+			await db.exec("insert into orders values (1, 1, 1, 1, 'X'), (2, 1, 1, 1, 'y'), (3, 1, 1, 2, 'y')");
+			for (const t of ['orders', 'cust', 'prod', 'region']) await db.exec(`analyze ${t}`);
+		}
+
+		const sql = (kind: 'inner' | 'left', extra: string) =>
+			`select o.order_id, c.code as cc, p.code as pc, r.code as rc from orders o
+			 ${kind} join cust c on o.customer_id = c.id
+			 ${kind} join prod p on o.product_id = p.id
+			 ${kind} join region r on o.region_id = r.id and ${extra}`;
+		const row = (order_id: number, rc: string | null) => ({ order_id, cc: 'x', pc: 'x', rc });
+
+		it('clusters when it names a column of the outer row', async () => {
+			await setupNocase();
+			for (const kind of ['inner', 'left'] as const) {
+				const mode = `atMostOne-${kind}`;
+				expect(fanOutBranchModes(await planRows(db, sql(kind, 'r.code = o.code')))).to.deep.equal([mode, mode, mode]);
+			}
+		});
+
+		forkExecTest('filters the branch when it names a column of the outer row', async () => {
+			await setupNocase();
+			expect(await results(db, sql('inner', 'r.code = o.code') + ' order by o.order_id'))
+				.to.deep.equal([row(1, 'x'), row(3, 'y')]);
+			expect(await results(db, sql('left', 'r.code = o.code') + ' order by o.order_id'))
+				.to.deep.equal([row(1, 'x'), row(2, null), row(3, 'y')]);
+		});
+
+		it('does NOT cluster when it names a column of a sibling lookup', async () => {
+			await setupNocase();
+			for (const kind of ['inner', 'left'] as const) {
+				expect(hasFanOut(await planRows(db, sql(kind, 'r.code = c.code')))).to.equal(false);
+			}
+		});
+
+		// The LEFT form runs as hash joins over `EagerPrefetch`, which trips the same
+		// strict-fork false positive (docs/runtime-parallel.md § EagerPrefetchNode).
+		forkExecTest('returns the right rows when it names a column of a sibling lookup', async () => {
+			await setupNocase();
+			expect(await results(db, sql('inner', 'r.code = c.code') + ' order by o.order_id'))
+				.to.deep.equal([row(1, 'x'), row(2, 'x')]);
+			expect(await results(db, sql('left', 'r.code = c.code') + ' order by o.order_id'))
+				.to.deep.equal([row(1, 'x'), row(2, 'x'), row(3, null)]);
+		});
+
+		it('does NOT cluster when a lateral lookup reads a sibling lookup', async () => {
+			await setupNocase();
+			const q = `select o.order_id, c.code as cc, p.code as pc, r.code as rc from orders o
+				join cust c on o.customer_id = c.id
+				join prod p on o.product_id = p.id
+				join lateral (select id, code from region where region.code = c.code) r on o.region_id = r.id`;
+			expect(hasFanOut(await planRows(db, q))).to.equal(false);
+			expect(await results(db, q + ' order by o.order_id')).to.deep.equal([row(1, 'x'), row(2, 'x')]);
+		});
+	});
+
+	// ----------------------------------------------------------------------
 	// FK→PK alignment compares base-table column positions. A sub-select on a
 	// lookup branch renumbers columns, so an untranslated comparison can accept
 	// the wrong column as the PK column and classify a genuinely 1:n branch as

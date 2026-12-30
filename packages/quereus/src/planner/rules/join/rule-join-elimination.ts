@@ -18,8 +18,10 @@
  *     columns must be NOT NULL — otherwise NULL FK rows that wouldn't have
  *     matched on the join would now survive.
  *
- * Non-equi residual conjuncts in the ON-clause disqualify the rewrite (they
- * may alter cardinality beyond the FK→PK guarantee).
+ * A conjunct that is not a column equality disqualifies the rewrite. For an INNER
+ * join so does a column equality that gives no key pair (`hasResidual` of
+ * `splitEquiPairsFromCondition`): it can reject the parent row the FK guarantees.
+ * A LEFT/RIGHT join keeps its preserved row either way and is still eliminated.
  *
  * The FK→PK alignment step speaks *base-table* column indices. The equi-pairs
  * arrive as each side's output column positions, which a sub-select in the FROM
@@ -39,7 +41,7 @@ import { LimitOffsetNode } from '../../nodes/limit-offset.js';
 import { DistinctNode } from '../../nodes/distinct-node.js';
 import { AliasNode } from '../../nodes/alias-node.js';
 import { AggregateNode } from '../../nodes/aggregate-node.js';
-import { JoinNode, extractEquiPairsFromCondition } from '../../nodes/join-node.js';
+import { JoinNode, splitEquiPairsFromCondition } from '../../nodes/join-node.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
 import { BinaryOpNode } from '../../nodes/scalar.js';
 import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
@@ -78,12 +80,27 @@ export function ruleJoinElimination(node: PlanNode, _context: OptContext): PlanN
 	// demand scan cannot see the dependency and the join could be wrongly eliminated
 	// out from under a live flag. Keep the flag-bearing join intact (read half).
 	if (join.hasExistenceColumns) return null;
+	const preserved = eliminateUnreferencedSide(join, demanded);
+	if (!preserved) return null;
+
+	log('Eliminating %s join under Project; preserved side has %d attrs',
+		join.joinType, preserved.getAttributes().length);
+
+	const newSource = rebuildChain(chain, preserved);
+	return rebuildProject(node, newSource);
+}
+
+/**
+ * The side of `join` that survives when the other side is neither demanded above
+ * the join nor able to change its row count; null when both sides must stay.
+ */
+function eliminateUnreferencedSide(join: JoinNode, demanded: ReadonlySet<number>): RelationalPlanNode | null {
 	if (join.joinType !== 'left' && join.joinType !== 'right' && join.joinType !== 'inner') return null;
 	if (!join.condition) return null;
 
 	const leftAttrs = join.left.getAttributes();
 	const rightAttrs = join.right.getAttributes();
-	const pairs = extractEquiPairsFromCondition(join.condition, leftAttrs, rightAttrs);
+	const { pairs, hasResidual } = splitEquiPairsFromCondition(join.condition, leftAttrs, rightAttrs);
 	if (pairs.length === 0) return null;
 
 	const normalized = normalizePredicate(join.condition);
@@ -94,33 +111,19 @@ export function ruleJoinElimination(node: PlanNode, _context: OptContext): PlanN
 	const usesLeft = setsIntersect(demanded, leftIds);
 	const usesRight = setsIntersect(demanded, rightIds);
 
-	let preserved: RelationalPlanNode | null = null;
 	switch (join.joinType) {
 		case 'left':
-			if (usesRight) return null;
-			preserved = tryEliminate(join, 'right', pairs);
-			break;
+			return usesRight ? null : tryEliminate(join, 'right', pairs);
 		case 'right':
-			if (usesLeft) return null;
-			preserved = tryEliminate(join, 'left', pairs);
-			break;
+			return usesLeft ? null : tryEliminate(join, 'left', pairs);
 		case 'inner':
-			if (!usesRight) {
-				preserved = tryEliminate(join, 'right', pairs);
-			}
-			if (!preserved && !usesLeft) {
-				preserved = tryEliminate(join, 'left', pairs);
-			}
-			break;
+			// An outer join keeps every preserved row whatever the condition says, so it
+			// needs only "at most one match". An inner join needs exactly one, and a
+			// residual can reject the match the foreign key guarantees.
+			if (hasResidual) return null;
+			return (usesRight ? null : tryEliminate(join, 'right', pairs))
+				?? (usesLeft ? null : tryEliminate(join, 'left', pairs));
 	}
-
-	if (!preserved) return null;
-
-	log('Eliminating %s join under Project; preserved side has %d attrs',
-		join.joinType, preserved.getAttributes().length);
-
-	const newSource = rebuildChain(chain, preserved);
-	return rebuildProject(node, newSource);
 }
 
 export function collectAttrIds(expr: PlanNode, out: Set<number>): void {
@@ -187,8 +190,10 @@ function setsIntersect(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean 
 /**
  * AND-of-equalities check: every conjunct must be `colRef = colRef`. Any other
  * predicate shape (range comparison, non-equality, OR, function calls, …)
- * disqualifies the rewrite — those residuals can change row counts beyond what
- * the FK→PK guarantee covers.
+ * disqualifies the rewrite.
+ *
+ * This looks at shape only and does not mean that every conjunct became a key pair;
+ * `hasResidual` of `splitEquiPairsFromCondition` answers that.
  */
 export function isAndOfColumnEqualities(expr: ScalarPlanNode): boolean {
 	if (!(expr instanceof BinaryOpNode)) return false;
@@ -365,41 +370,7 @@ export function ruleJoinEliminationUnderAggregate(node: PlanNode, _context: OptC
 	// inner-only gate used to make this guard implicit, since flags only exist on
 	// outer joins.) See `ruleJoinElimination` for the same guard.
 	if (join.hasExistenceColumns) return null;
-	if (join.joinType !== 'left' && join.joinType !== 'right' && join.joinType !== 'inner') return null;
-	if (!join.condition) return null;
-
-	const leftAttrs = join.left.getAttributes();
-	const rightAttrs = join.right.getAttributes();
-	const pairs = extractEquiPairsFromCondition(join.condition, leftAttrs, rightAttrs);
-	if (pairs.length === 0) return null;
-
-	const normalized = normalizePredicate(join.condition);
-	if (!isAndOfColumnEqualities(normalized)) return null;
-
-	const leftIds = new Set(leftAttrs.map(a => a.id));
-	const rightIds = new Set(rightAttrs.map(a => a.id));
-	const usesLeft = setsIntersect(demanded, leftIds);
-	const usesRight = setsIntersect(demanded, rightIds);
-
-	let preserved: RelationalPlanNode | null = null;
-	switch (join.joinType) {
-		case 'left':
-			if (usesRight) return null;
-			preserved = tryEliminate(join, 'right', pairs);
-			break;
-		case 'right':
-			if (usesLeft) return null;
-			preserved = tryEliminate(join, 'left', pairs);
-			break;
-		case 'inner':
-			if (!usesRight) {
-				preserved = tryEliminate(join, 'right', pairs);
-			}
-			if (!preserved && !usesLeft) {
-				preserved = tryEliminate(join, 'left', pairs);
-			}
-			break;
-	}
+	const preserved = eliminateUnreferencedSide(join, demanded);
 	if (!preserved) return null;
 
 	log('Eliminating %s join under Aggregate; preserved side has %d attrs',
