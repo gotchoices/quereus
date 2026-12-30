@@ -1093,6 +1093,33 @@ function decideAlterTable(db: Database, change: SchemaChangeToApply): SchemaChan
   }
 }
 
+/**
+ * Whether the local catalog shows that an alteration which ran here was taken back, as a
+ * failed commit does on a module whose DDL rolls back with its transaction. False for one
+ * the catalog cannot answer for: a table that is gone, or a statement with no trace that
+ * can be compared (tags, an unnamed CHECK).
+ */
+export function alterationWasUndone(db: Database, change: SchemaChangeToApply): boolean {
+  const { stmt } = parseMigrationDDL(change.ddl);
+  const local = db.schemaManager.getTable(change.schema, change.table);
+  if (stmt?.type !== 'alterTable' || !local) return false;
+  const action = stmt.action;
+  switch (action.type) {
+    case 'addColumn':
+      // Not `decideAddColumn`, which throws on a column that has been retyped since.
+      return localColumn(local, action.column.name) === undefined;
+    case 'addConstraint':
+      if (!action.constraint.name && action.constraint.type !== 'unique') return false;
+      break;
+    case 'setTags':
+    case 'dropTags':
+    case 'setMaintained':
+    case 'dropMaintained':
+      return false;
+  }
+  return decideAlterTable(db, change) === 'execute';
+}
+
 /** Position of the local column named `name`, or undefined. */
 function localColumnIndex(table: TableSchema, name: string): number | undefined {
   return table.columnIndexMap.get(name.toLowerCase());

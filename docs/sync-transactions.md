@@ -55,7 +55,7 @@ consumes that grouped batch and records the whole transaction under **one** base
 onTransactionCommit(batch):
   localSchema = batch.schemaEvents where !remote
   localData   = batch.dataEvents   where !remote and its table is still in the basis
-  if both empty: return                 // all-remote echo, or empty/idle commit
+  if both empty: end the note, return   // all-remote echo, or empty/idle commit
   base  = hlcManager.tick()             // ONE tick per transaction; opSeq 0
   txnId = deterministicTxnId(base)      // stable over (wallTime, counter, siteId)
   opSeq = 0; kvBatch = kv.batch()
@@ -65,6 +65,7 @@ onTransactionCommit(batch):
   edit of a row sync never recorded, or the deletion):
      record column-version / tombstone + change-log entry, hlc = {...base, opSeq: opSeq++}
   persist HLC clock state (wallTime/counter only) into kvBatch
+  end the transaction's note in kvBatch // see Pending captures
   kvBatch.write()                       // all metadata for the transaction, atomically
   emit ONE local-change event { transactionId: txnId, changes, pendingSync: true }
 ```
@@ -131,6 +132,51 @@ Edge cases:
 - **`opSeq` exhaustion** — `opSeq` is a uint32; a transaction whose fact count would
   exceed `MAX_OPSEQ` throws a `QuereusError` (telemetered as an error sync-state)
   rather than wrapping. Practically unreachable.
+
+### Pending captures
+
+Recording runs after the engine has committed, so a process that stops in between would leave rows that no other device ever hears of. A **pending capture** closes that gap. It is a note of what a transaction is about to commit, under `pc:` in the metadata store (`metadata/pending-capture.ts`):
+
+1. `db.onBeforeTransactionCommit` ([usage-events.md § Before a Commit](usage-events.md#before-a-commit)) hands the sync layer the keys of the changed rows and the schema events, before the first storage module commits. The note is written with a disk sync, and the commit waits for it. If it cannot be written, the commit fails.
+2. The engine commits.
+3. The `kvBatch` that records the transaction also deletes the note.
+
+At every moment a committed change is therefore either noted or recorded. The cost is one more synced write for each transaction with local changes. Transactions that touch only memory tables, only rows from sync, or only tables that are not recorded (derived materialized-view rows, tables no receiver could write) get no note. A note names keys and no values, and is split over several `pc:` keys past about 1 MiB.
+
+**When a note outlives its transaction:**
+
+- **The commit failed.** One storage module may have committed before another failed, so the note stays until the next start. Sequence numbers only rise, so a later commit never writes over it.
+- **Recording failed.** The note is still there because the batch that deletes it did not land.
+- **Recording skipped rows because the catalog no longer had their table.** This happens when a database closes with recordings still queued, and when a later transaction dropped or renamed the table first. The same batch writes those rows back into the note, with the table's generation ([sync.md § Table identity](sync.md#table-identity)). A drop retires the generation, which ends the note.
+
+A commit that reported no change to record deletes its note as soon as the engine reports the outcome.
+
+**Recovery** (`sync/recover-pending-captures.ts`) runs while `createSyncModule` opens the manager, ahead of every new commit. It compares each noted row, as stored now, with its records:
+
+| Stored row | Its records | Recorded |
+|---|---|---|
+| exists | none | an insert |
+| exists | other values | an update of the cells that differ |
+| missing | cells, or no tombstone for a noted delete | a delete |
+| equal | equal | nothing |
+
+A schema event is recorded when the catalog shows its effect, or when a later noted event built on it. All schema events come first, then each note's rows under the names the tables have now. Each step records and shrinks its notes in one batch, so an interrupted recovery continues at the next start.
+
+What the host has to do:
+
+- **Load the catalog before creating the sync manager.** A row whose table is missing from the catalog has to wait for a later start.
+- **Have no transaction open while creating it.** Recovery would wait for that transaction, so it logs a warning and leaves the notes for the next start. It does the same while a snapshot is partly applied, because the cleared metadata would make every row look changed.
+- **At an orderly close, wait for `syncManager.whenCommitsSettled()`**, then close the metadata store, then the database. Recording reads the table definitions, and closing the database clears them. Skipping the wait loses nothing, but the changes go out only after the next start, with a later timestamp.
+
+What a recovered change cannot know, and what is not recovered:
+
+- **Its time.** It gets a new timestamp at the start that recovers it. If another device edited the same cell in between, the recovered edit wins although it is older.
+- **The old row of a delete.** The change event of a recovered delete has no old values.
+- **A changed primary key.** The table's records are still filed under the old key, and re-filing them needs the rows as they were. Recovery leaves the table alone, drops the rows noted for it and logs an error.
+- **An `alter table` that stops before its commit.** Its rows can be written before the transaction ends, and the note comes with the commit.
+- **Rows that filled a replicated materialized view when it was created.** The engine does not list them as changed rows.
+
+A manager without `transactionSource` or `getTableSchema`, or whose source is not a `Database`, writes no notes.
 
 ### Deterministic transaction id
 

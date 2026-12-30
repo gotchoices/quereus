@@ -2142,6 +2142,7 @@ __metadata:
     comlink: "npm:^4.4.2"
     dexie: "npm:4.4.3"
     eslint: "npm:^9.39.2"
+    fake-indexeddb: "npm:^6.2.5"
     lucide-react: "npm:1.18.0"
     monaco-editor: "npm:^0.55.1"
     papaparse: "npm:^5.5.3"

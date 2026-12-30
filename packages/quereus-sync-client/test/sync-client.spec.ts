@@ -184,6 +184,8 @@ class MockSyncManager implements SyncManager {
     return { wallTime: BigInt(Date.now()), counter: 0, siteId: this.siteId, opSeq: 0 };
   }
 
+  async whenCommitsSettled(): Promise<void> {}
+
   async getChangesSince(peerSiteId: SiteId, sinceHLC?: HLC): Promise<ChangeSet[]> {
     this.getChangesSinceCalls.push({ peerSiteId, sinceHLC });
     return this.changeSetsPast(sinceHLC);

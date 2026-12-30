@@ -65,6 +65,7 @@ import {
 	type DatabaseSchemaChangeEvent,
 	type MaintenanceCollisionEvent,
 	type TransactionCommitBatch,
+	type BeforeTransactionCommitListener,
 	type DataChangeSubscriptionOptions,
 	type SchemaChangeSubscriptionOptions,
 } from './database-events.js';
@@ -340,6 +341,18 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/** @internal */
 	getDeferredConstraints(): DeferredConstraintQueue {
 		return this.deferredConstraints;
+	}
+
+	/** @internal See `TransactionManagerContext.findTableByKey`. */
+	findTableByKey(tableKey: string): TableSchema | undefined {
+		// Tried against each schema rather than split at the dot, which either name may contain.
+		for (const schema of this.schemaManager._getAllSchemas()) {
+			const prefix = `${schema.name.toLowerCase()}.`;
+			if (!tableKey.startsWith(prefix)) continue;
+			const table = schema.getTable(tableKey.slice(prefix.length));
+			if (table) return table;
+		}
+		return undefined;
 	}
 
 	/** @internal See `TransactionManagerContext.orderBackingConnectionsForCommit`. */
@@ -1668,8 +1681,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 
 	/**
 	 * @internal Whether the engine must generate/collect schema-change events —
-	 * true when any `onSchemaChange` OR `onTransactionCommit` listener is
-	 * registered. Companion to {@link needsDataEvents}; consulted by the schema
+	 * true when any `onSchemaChange`, `onTransactionCommit` OR
+	 * `onBeforeTransactionCommit` listener is registered. Companion to {@link needsDataEvents}; consulted by the schema
 	 * manager's auto-event gate.
 	 */
 	_needsSchemaEvents(): boolean {
@@ -1740,6 +1753,37 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	onTransactionCommit(listener: (batch: TransactionCommitBatch) => void): () => void {
 		this.checkOpen();
 		return this.eventEmitter.onTransactionCommit(listener);
+	}
+
+	/**
+	 * Subscribe to transactions about to commit, to write something durable first or to
+	 * refuse the commit. The listener runs after the assertions and deferred constraints
+	 * have passed and before the first storage module commits, and the commit waits for it.
+	 * A listener that throws fails the commit, and the transaction rolls back.
+	 *
+	 * It receives the primary keys of the changed rows and the schema events. A function it
+	 * returns is called with the outcome: `true` once the transaction has committed and
+	 * its events have been delivered, `false` when it failed. After `false`, part of the
+	 * transaction may still be stored if it spans several storage modules.
+	 *
+	 * Not called on a rollback, or for a transaction that changed nothing. The listener runs
+	 * inside the commit, so it must not run statements on this database: they would wait
+	 * for the commit that waits for them.
+	 *
+	 * @param listener Callback invoked before each commit
+	 * @returns Unsubscribe function
+	 *
+	 * @example
+	 * ```typescript
+	 * const off = db.onBeforeTransactionCommit(async ({ changedRows }) => {
+	 *   const id = await journal.append(changedRows);
+	 *   return (committed) => { if (committed) void journal.remove(id); };
+	 * });
+	 * ```
+	 */
+	onBeforeTransactionCommit(listener: BeforeTransactionCommitListener): () => void {
+		this.checkOpen();
+		return this.eventEmitter.onBeforeTransactionCommit(listener);
 	}
 
 	/**
@@ -2547,17 +2591,17 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/** Public API used by DML emitters to record changes. The full row plus
 	 *  PK column indices are passed so the change capture can project the
 	 *  columns that any active DeltaExecutor subscription has registered
-	 *  demand for. */
-	public _recordInsert(baseTable: string, newRow: Row, pkIndices: readonly number[]): void {
-		this.transactionManager.recordInsert(baseTable, newRow, pkIndices);
+	 *  demand for. `remote` is set by the external-row ingestion seam only. */
+	public _recordInsert(baseTable: string, newRow: Row, pkIndices: readonly number[], remote = false): void {
+		this.transactionManager.recordInsert(baseTable, newRow, pkIndices, remote);
 	}
 
-	public _recordDelete(baseTable: string, oldRow: Row, pkIndices: readonly number[]): void {
-		this.transactionManager.recordDelete(baseTable, oldRow, pkIndices);
+	public _recordDelete(baseTable: string, oldRow: Row, pkIndices: readonly number[], remote = false): void {
+		this.transactionManager.recordDelete(baseTable, oldRow, pkIndices, remote);
 	}
 
-	public _recordUpdate(baseTable: string, oldRow: Row, newRow: Row, pkIndices: readonly number[]): void {
-		this.transactionManager.recordUpdate(baseTable, oldRow, newRow, pkIndices);
+	public _recordUpdate(baseTable: string, oldRow: Row, newRow: Row, pkIndices: readonly number[], remote = false): void {
+		this.transactionManager.recordUpdate(baseTable, oldRow, newRow, pkIndices, remote);
 	}
 
 	/**

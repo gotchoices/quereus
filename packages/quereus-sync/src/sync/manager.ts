@@ -34,6 +34,16 @@ export interface SyncManager {
   getSiteId(): SiteId;
 
   /**
+   * Resolves once every local transaction committed so far has been recorded.
+   *
+   * Recording runs behind the engine's commit, so a host that is closing waits for this
+   * first, then closes the metadata store, then the database: recording reads the table
+   * definitions, which closing the database clears. A commit a host does not wait for is
+   * not lost. It is recorded at the next start, with that start's timestamp.
+   */
+  whenCommitsSettled(): Promise<void>;
+
+  /**
    * Get current HLC for state comparison.
    */
   getCurrentHLC(): HLC;

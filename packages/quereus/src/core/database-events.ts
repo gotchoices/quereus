@@ -144,6 +144,45 @@ export interface TransactionCommitBatch {
 	readonly schemaEvents: ReadonlyArray<DatabaseSchemaChangeEvent>;
 }
 
+/** One row of {@link PendingTransaction.changedRows}. */
+export interface ChangedRow {
+	/** Schema name containing the table. */
+	schemaName: string;
+	/** Table name, as of the commit. */
+	tableName: string;
+	/** Primary key values, under the key the table had when the row was written. */
+	key: SqlValue[];
+	/** What the transaction as a whole did to the row. */
+	type: 'insert' | 'update' | 'delete';
+	/** True when the row was changed only through `Database.ingestExternalRowChanges` or
+	 *  `Database.ingestExternalRowWrite`. A cascade or a maintained table's row that the
+	 *  ingestion caused is local. */
+	remote: boolean;
+}
+
+/**
+ * What a transaction is about to commit, passed to
+ * {@link DatabaseEventEmitter.onBeforeTransactionCommit}.
+ */
+export interface PendingTransaction {
+	/**
+	 * Every row the transaction changed. It may name a row that did not change, because a
+	 * table's rows are listed under each table that has carried their table's name in this
+	 * transaction, so a listener that needs certainty reads the row. A row inserted and
+	 * deleted again is absent, and so are the rows of a table the transaction dropped.
+	 */
+	readonly changedRows: ReadonlyArray<ChangedRow>;
+	/** The transaction's schema events, in order, as {@link TransactionCommitBatch} will carry them. */
+	readonly schemaEvents: ReadonlyArray<DatabaseSchemaChangeEvent>;
+}
+
+/** Called with whether the transaction committed. */
+export type TransactionOutcomeListener = (committed: boolean) => void;
+
+export type BeforeTransactionCommitListener = (
+	transaction: PendingTransaction,
+) => void | TransactionOutcomeListener | Promise<void | TransactionOutcomeListener>;
+
 export type DatabaseDataChangeListener = (event: DatabaseDataChangeEvent) => void;
 export type DatabaseSchemaChangeListener = (event: DatabaseSchemaChangeEvent) => void;
 export type MaintenanceCollisionListener = (event: MaintenanceCollisionEvent) => void;
@@ -309,6 +348,7 @@ export class DatabaseEventEmitter {
 	private schemaListeners = new Set<DatabaseSchemaChangeListener>();
 	private collisionListeners = new Set<MaintenanceCollisionListener>();
 	private transactionCommitListeners = new Set<TransactionCommitListener>();
+	private beforeCommitListeners = new Set<BeforeTransactionCommitListener>();
 	private maxListeners = DEFAULT_MAX_LISTENERS;
 
 	/** Batched events waiting for commit (base transaction level) */
@@ -484,6 +524,65 @@ export class DatabaseEventEmitter {
 	}
 
 	/**
+	 * Subscribe to transactions about to commit. The listener runs after the assertions and
+	 * deferred constraints have passed and before the first connection commits, and the
+	 * commit waits for it. Listeners run one after another, in subscription order. One that
+	 * throws fails the commit, and the transaction rolls back.
+	 *
+	 * A function the listener returns is called once with the outcome, after the events of a
+	 * successful commit have been delivered. `false` does not mean that nothing was stored:
+	 * of several connections, some may have committed before one failed.
+	 *
+	 * Not called on a rollback, or for a transaction that changed nothing. The listener runs
+	 * inside the commit, so it must not run statements on the same database.
+	 */
+	onBeforeTransactionCommit(listener: BeforeTransactionCommitListener): () => void {
+		this.beforeCommitListeners.add(listener);
+		this.checkListenerCount('before-commit', this.beforeCommitListeners.size);
+		log('Added before-commit listener, total: %d', this.beforeCommitListeners.size);
+		return () => {
+			this.beforeCommitListeners.delete(listener);
+			log('Removed before-commit listener, total: %d', this.beforeCommitListeners.size);
+		};
+	}
+
+	/**
+	 * Check if there are any before-commit listeners registered.
+	 */
+	hasBeforeCommitListeners(): boolean {
+		return this.beforeCommitListeners.size > 0;
+	}
+
+	/** The schema events batched so far, in the order a commit would deliver them. */
+	batchedSchemaChanges(): DatabaseSchemaChangeEvent[] {
+		return this.allSchemaEventStores().flat()
+			.map(({ moduleName, event }) => this.toSchemaChangeEvent(moduleName, event));
+	}
+
+	/**
+	 * Run the before-commit listeners. Each outcome function is pushed to `outcomes` as its
+	 * listener returns it, so the caller has those of the earlier listeners when a later one
+	 * throws.
+	 */
+	async announceCommit(transaction: PendingTransaction, outcomes: TransactionOutcomeListener[]): Promise<void> {
+		for (const listener of [...this.beforeCommitListeners]) {
+			const outcome = await listener(transaction);
+			if (outcome) outcomes.push(outcome);
+		}
+	}
+
+	/** Report a transaction's outcome. A listener that throws is logged, as on the other channels. */
+	reportOutcome(outcomes: readonly TransactionOutcomeListener[], committed: boolean): void {
+		for (const outcome of outcomes) {
+			try {
+				outcome(committed);
+			} catch (e) {
+				errorLog('Transaction-outcome listener error: %O', e);
+			}
+		}
+	}
+
+	/**
 	 * Whether the engine must collect data-change events for delivery — true when
 	 * any per-event {@link onDataChange} listener OR any {@link onTransactionCommit}
 	 * listener is registered. A transaction-commit listener needs the grouped data
@@ -502,15 +601,18 @@ export class DatabaseEventEmitter {
 
 	/**
 	 * Whether the engine must collect schema-change events for delivery — true when
-	 * any per-event {@link onSchemaChange} listener OR any {@link onTransactionCommit}
-	 * listener is registered. Companion to {@link needsDataEvents}; consulted by the
+	 * any per-event {@link onSchemaChange} listener, any {@link onTransactionCommit}
+	 * listener OR any {@link onBeforeTransactionCommit} listener is registered (the last
+	 * takes its row keys from the change log, so {@link needsDataEvents} does not count it).
+	 * Companion to {@link needsDataEvents}; consulted by the
 	 * schema manager's auto-event gate (see `schema/manager.ts`).
 	 *
 	 * Always false inside a {@link withPublicEventsSuppressed} scope, as above.
 	 */
 	needsSchemaEvents(): boolean {
 		if (this.publicEventSuppressionDepth > 0) return false;
-		return this.schemaListeners.size > 0 || this.transactionCommitListeners.size > 0;
+		return this.schemaListeners.size > 0 || this.transactionCommitListeners.size > 0
+			|| this.beforeCommitListeners.size > 0;
 	}
 
 	/**
@@ -1352,11 +1454,12 @@ export class DatabaseEventEmitter {
 		const schemaCount = this.schemaListeners.size;
 		const collisionCount = this.collisionListeners.size;
 		const txCommitCount = this.transactionCommitListeners.size;
+		const beforeCommitCount = this.beforeCommitListeners.size;
 
-		if (dataCount > 0 || schemaCount > 0 || collisionCount > 0 || txCommitCount > 0) {
+		if (dataCount > 0 || schemaCount > 0 || collisionCount > 0 || txCommitCount > 0 || beforeCommitCount > 0) {
 			warnLog(
-				'removeAllListeners() called with %d data, %d schema, %d collision, and %d transaction-commit listeners still registered — possible listener leak',
-				dataCount, schemaCount, collisionCount, txCommitCount
+				'removeAllListeners() called with %d data, %d schema, %d collision, %d transaction-commit, and %d before-commit listeners still registered — possible listener leak',
+				dataCount, schemaCount, collisionCount, txCommitCount, beforeCommitCount
 			);
 		}
 
@@ -1364,6 +1467,7 @@ export class DatabaseEventEmitter {
 		this.schemaListeners.clear();
 		this.collisionListeners.clear();
 		this.transactionCommitListeners.clear();
+		this.beforeCommitListeners.clear();
 		this.batchedDataEvents = [];
 		this.batchedSchemaEvents = [];
 		this.batchedCollisionEvents = [];

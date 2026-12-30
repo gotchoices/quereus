@@ -1007,6 +1007,10 @@ class QuereusWorker implements QuereusWorkerAPI {
   }
 
   async close(): Promise<void> {
+    // From here on requireDb() refuses every new statement.
+    const db = this.db;
+    this.db = null;
+
     // Stop the maintenance loop before nulling syncManager below, so a timer
     // firing mid-teardown cannot race the manager out from under a sweep.
     this.stopSyncMaintenance();
@@ -1022,6 +1026,10 @@ class QuereusWorker implements QuereusWorkerAPI {
       await this.syncClient.disconnect();
       this.syncClient = null;
     }
+
+    // The commits made so far are recorded behind the engine. Wait for that while the
+    // metadata store takes writes and the database still has its table definitions.
+    await this.syncManager?.whenCommitsSettled();
 
     // Clean up KV store
     if (this.kvStore) {
@@ -1049,13 +1057,12 @@ class QuereusWorker implements QuereusWorkerAPI {
     this.syncEventHistory = [];
     this.currentStorageModule = 'memory';
 
-    if (this.db) {
+    if (db) {
       try {
-        await this.db.close();
+        await db.close();
       } catch (error) {
         console.warn('Error closing database:', error);
       }
-      this.db = null;
     }
 
     // After the database, so that the store can record a clean shutdown for the next open.

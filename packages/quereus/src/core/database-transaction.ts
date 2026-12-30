@@ -16,9 +16,10 @@ import { appendAll } from '../util/append-all.js';
 import { QuereusError, TransactionActiveError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
 import type { VirtualTableConnection } from '../vtab/connection.js';
-import type { DatabaseEventEmitter } from './database-events.js';
+import type { ChangedRow, DatabaseEventEmitter, DatabaseSchemaChangeEvent, TransactionOutcomeListener } from './database-events.js';
 import type { DeferredConstraintQueue } from '../runtime/deferred-constraint-queue.js';
 import type { AssertionViolation } from './database-assertions.js';
+import type { TableSchema } from '../schema/table.js';
 
 const log = createLogger('core:transaction');
 const debugLog = log.extend('debug');
@@ -41,6 +42,8 @@ export interface TransactionManagerContext {
 	isConnectionRegistered(connection: VirtualTableConnection): boolean;
 	/** Get the database event emitter */
 	getEventEmitter(): DatabaseEventEmitter;
+	/** The table a lowercased `schema.table` change-log key names in the current catalog. */
+	findTableByKey(tableKey: string): TableSchema | undefined;
 	/** Get the deferred constraint queue */
 	getDeferredConstraints(): DeferredConstraintQueue;
 	/** Run global assertions before commit. When `sink` is supplied (report
@@ -76,6 +79,8 @@ export type CapturedOp = 'insert' | 'update' | 'delete';
  */
 interface CapturedRow {
 	op: CapturedOp;
+	/** True when every change to the row came through the external-row ingestion seam. */
+	remote: boolean;
 	/** Projection of the OLD row (DELETE always, UPDATE when capture-relevant cols changed). */
 	oldProjection?: SqlValue[];
 	/** Projection of the NEW row (INSERT always, UPDATE when capture-relevant cols changed). */
@@ -494,6 +499,7 @@ export class TransactionManager {
 
 		this.closingTransaction = true;
 		let commitSucceeded = false;
+		const outcomes: TransactionOutcomeListener[] = [];
 		try {
 			// Evaluate global assertions and deferred row constraints BEFORE
 			// committing. With a sink (report mode) a violation is collected and the
@@ -504,6 +510,7 @@ export class TransactionManager {
 			await this.ctx.getDeferredConstraints().runDeferredRows(
 				identity => this.changeLogRowExists(identity.tableKey, identity.primaryKey));
 
+			await this.announceCommit(outcomes);
 			await this.commitOpenConnections();
 			commitSucceeded = true;
 
@@ -547,7 +554,18 @@ export class TransactionManager {
 			} else {
 				this.ctx.getEventEmitter().discardBatch();
 			}
+			this.ctx.getEventEmitter().reportOutcome(outcomes, commitSucceeded);
 		}
+	}
+
+	/** Runs the `onBeforeTransactionCommit` listeners, unless the transaction changed nothing. */
+	private async announceCommit(outcomes: TransactionOutcomeListener[]): Promise<void> {
+		const emitter = this.ctx.getEventEmitter();
+		if (!emitter.hasBeforeCommitListeners()) return;
+		const schemaEvents = emitter.batchedSchemaChanges();
+		const changedRows = this.getChangedRows(schemaEvents);
+		if (changedRows.length + schemaEvents.length === 0) return;
+		await emitter.announceCommit({ changedRows, schemaEvents }, outcomes);
 	}
 
 	/**
@@ -817,6 +835,8 @@ export class TransactionManager {
 		}
 		const prev = existing.op;
 		const next = incoming.op;
+		const remote = existing.remote && incoming.remote;
+		existing.remote = remote;
 		if (prev === 'insert' && next === 'delete') {
 			tableMap.delete(pkKey);
 			return;
@@ -851,7 +871,7 @@ export class TransactionManager {
 			return;
 		}
 		// Defensive fallback for any unanticipated combination — replace.
-		tableMap.set(pkKey, incoming);
+		tableMap.set(pkKey, { ...incoming, remote });
 	}
 
 	/**
@@ -907,25 +927,27 @@ export class TransactionManager {
 	}
 
 	/** Record an INSERT operation, capturing the new row's projected columns. */
-	recordInsert(baseTable: string, newRow: Row, pkIndices: readonly number[]): void {
+	recordInsert(baseTable: string, newRow: Row, pkIndices: readonly number[], remote = false): void {
 		const lower = baseTable.toLowerCase();
 		const cols = this.captureColumnsFor(lower, pkIndices);
 		const pkProjection = this.projectRow(newRow, pkIndices);
 		const newProjection = this.projectRow(newRow, cols);
 		this.mergeRecord(lower, this.serializeKeyTuple(pkProjection), {
 			op: 'insert',
+			remote,
 			newProjection,
 		});
 	}
 
 	/** Record a DELETE operation, capturing the old row's projected columns. */
-	recordDelete(baseTable: string, oldRow: Row, pkIndices: readonly number[]): void {
+	recordDelete(baseTable: string, oldRow: Row, pkIndices: readonly number[], remote = false): void {
 		const lower = baseTable.toLowerCase();
 		const cols = this.captureColumnsFor(lower, pkIndices);
 		const pkProjection = this.projectRow(oldRow, pkIndices);
 		const oldProjection = this.projectRow(oldRow, cols);
 		this.mergeRecord(lower, this.serializeKeyTuple(pkProjection), {
 			op: 'delete',
+			remote,
 			oldProjection,
 		});
 	}
@@ -944,7 +966,7 @@ export class TransactionManager {
 	 * consumer ever treats a change-log split as an assertion that the row MOVED, share the
 	 * comparator instead of the encoder.
 	 */
-	recordUpdate(baseTable: string, oldRow: Row, newRow: Row, pkIndices: readonly number[]): void {
+	recordUpdate(baseTable: string, oldRow: Row, newRow: Row, pkIndices: readonly number[], remote = false): void {
 		const lower = baseTable.toLowerCase();
 		const cols = this.captureColumnsFor(lower, pkIndices);
 		const oldPk = this.projectRow(oldRow, pkIndices);
@@ -954,12 +976,12 @@ export class TransactionManager {
 		const oldProjection = this.projectRow(oldRow, cols);
 		const newProjection = this.projectRow(newRow, cols);
 		if (oldPkKey === newPkKey) {
-			this.mergeRecord(lower, oldPkKey, { op: 'update', oldProjection, newProjection });
+			this.mergeRecord(lower, oldPkKey, { op: 'update', remote, oldProjection, newProjection });
 		} else {
 			// PK changed: delete-then-insert semantics so per-group/per-row
 			// dispatch sees both keys.
-			this.mergeRecord(lower, oldPkKey, { op: 'delete', oldProjection });
-			this.mergeRecord(lower, newPkKey, { op: 'insert', newProjection });
+			this.mergeRecord(lower, oldPkKey, { op: 'delete', remote, oldProjection });
+			this.mergeRecord(lower, newPkKey, { op: 'insert', remote, newProjection });
 		}
 	}
 
@@ -1049,6 +1071,57 @@ export class TransactionManager {
 		collect(this.changeLog);
 		for (const layer of this.changeLogLayers) collect(layer);
 		return tuples;
+	}
+
+	/**
+	 * Every changed row of the transaction. `schemaEvents` are its schema events so far,
+	 * which name the renames the log's table keys have not followed.
+	 */
+	private getChangedRows(schemaEvents: readonly DatabaseSchemaChangeEvent[]): ChangedRow[] {
+		const rows: ChangedRow[] = [];
+		for (const [tableKey, records] of this.netChanges()) {
+			if (records.size === 0) continue;
+			for (const table of this.tablesUnderKey(tableKey, schemaEvents)) {
+				for (const [pkKey, record] of records) {
+					rows.push({
+						schemaName: table.schemaName,
+						tableName: table.name,
+						key: decodeKeyTuple(pkKey),
+						type: record.op,
+						remote: record.remote,
+					});
+				}
+			}
+		}
+		return rows;
+	}
+
+	/** The change log with its open savepoint layers merged in. Leaves both as they are. */
+	private netChanges(): ChangeLogLayer {
+		if (this.changeLogLayers.length === 0) return this.changeLog;
+		const net: ChangeLogLayer = new Map();
+		for (const layer of [this.changeLog, ...this.changeLogLayers]) {
+			for (const [table, rowMap] of layer) {
+				for (const [pkKey, record] of rowMap) this.mergeRecordInto(net, table, pkKey, { ...record });
+			}
+		}
+		return net;
+	}
+
+	/**
+	 * The existing tables the rows logged under `tableKey` can belong to: the one with that
+	 * name, and the one a rename in this transaction took it to. Both exist when a new table
+	 * took the old name, and the log cannot tell their rows apart.
+	 */
+	private tablesUnderKey(tableKey: string, schemaEvents: readonly DatabaseSchemaChangeEvent[]): TableSchema[] {
+		const keys = new Set([tableKey]);
+		for (const event of schemaEvents) {
+			if (event.oldObjectName === undefined) continue;
+			if (keys.has(`${event.schemaName}.${event.oldObjectName}`.toLowerCase())) {
+				keys.add(`${event.schemaName}.${event.objectName}`.toLowerCase());
+			}
+		}
+		return [...keys].flatMap(key => this.ctx.findTableByKey(key) ?? []);
 	}
 
 	/**

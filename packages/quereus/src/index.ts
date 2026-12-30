@@ -121,6 +121,10 @@ export type {
 	MaintenanceCollisionEvent,
 	TransactionCommitBatch,
 	TransactionCommitListener,
+	ChangedRow,
+	PendingTransaction,
+	BeforeTransactionCommitListener,
+	TransactionOutcomeListener,
 	DataChangeSubscriptionOptions,
 	SchemaChangeSubscriptionOptions,
 } from './core/database-events.js';

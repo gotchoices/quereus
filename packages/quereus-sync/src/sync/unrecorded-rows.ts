@@ -184,19 +184,35 @@ export async function adoptUnrecordedRows(
 	return adopted;
 }
 
+/** The slice of `StoreModule` that reaches a table's stored rows without a statement. */
+interface ExternalWriter {
+	getTableForExternalWrite(db: Database, schema: string, table: string):
+		{ readRowByPk(pk: SqlValue[]): Promise<Row | null> } | undefined;
+}
+
 /**
- * Whether a receiver could apply this table's rows. The apply path writes only to store
- * tables, directly or through a wrapper exposing the store as `underlying`, the ownership
- * rule of `StoreModule.getTableForExternalWrite`. One row of any other table fails the
+ * The module holding a table's stored rows, when it has an external write path: the store
+ * module, directly or as the `underlying` of a wrapper, the ownership rule of
+ * `StoreModule.getTableForExternalWrite`.
+ */
+export function externalWriterOf(table: TableSchema): ExternalWriter | undefined {
+	const writable = (module: unknown): module is ExternalWriter =>
+		typeof (module as { getTableForExternalWrite?: unknown } | undefined)?.getTableForExternalWrite === 'function';
+	const module: unknown = table.vtabModule;
+	if (writable(module)) return module;
+	const underlying = (module as { underlying?: unknown } | undefined)?.underlying;
+	return writable(underlying) ? underlying : undefined;
+}
+
+/**
+ * Whether a receiver could apply this table's rows. The apply path writes only to tables
+ * with an {@link externalWriterOf}. One row of any other table fails the
  * receiver's whole batch, so it would stop every other device from syncing and every new
  * device from bootstrapping. Such a table cannot sync in any direction today, so local
  * capture records nothing for it either (`SyncManagerImpl.filterCapturableDataEvents`).
  */
 export function receiversCanWrite(table: TableSchema): boolean {
-	const writable = (module: unknown): boolean =>
-		typeof (module as { getTableForExternalWrite?: unknown } | undefined)?.getTableForExternalWrite === 'function';
-	const module: unknown = table.vtabModule;
-	return writable(module) || writable((module as { underlying?: unknown } | undefined)?.underlying);
+	return externalWriterOf(table) !== undefined;
 }
 
 /**

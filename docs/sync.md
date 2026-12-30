@@ -284,6 +284,7 @@ CRDT metadata is stored alongside data in the same KV store using distinct key p
 | `sm:⟨schema⟩⟨kind⟩⟨object⟩{version:010}` | Schema migration (`kind`: `table`\|`index`) | `{ddl, hlc, position?}` |
 | `si:` | Site identity | `{siteId, createdAt}` |
 | `hc:` | HLC state | `{wallTime, counter}` |
+| `pc:{sequence:016}:{part:06}` | Pending capture: the keys and schema events of a local transaction, written before it commits and deleted by the batch that records it (see [sync-transactions.md § Pending captures](sync-transactions.md#pending-captures)). A version that does not know the prefix ignores it | JSON `{schemaEvents, tables}` |
 | `fv:` | Sync-metadata format version | decimal string (see *Metadata format version*) |
 | `sc:{snapshotId}` | Snapshot checkpoint — resume position of an interrupted streaming apply (see *Checkpoint presence means partial data*) | `{snapshotId, siteId, hlc, completedTables, entriesProcessed, …}` |
 | `df:` | Delta floor — greatest filing position of any tombstone this replica has pruned; below it no incremental delta is complete (see *The delta floor*) | serialized HLC |
@@ -574,10 +575,19 @@ reactive events fire **exactly once** for each change, whether local or remote.
 
 #### Event Flow
 
-- **Local**: user SQL → engine commits txn → `db.onTransactionCommit` (grouped, `remote=false`) → SyncManager records metadata under one HLC → UI receives the per-event store events.
+- **Local**: user SQL → `db.onBeforeTransactionCommit`, where the SyncManager notes the changed rows on disk → engine commits txn → `db.onTransactionCommit` (grouped, `remote=false`) → SyncManager records metadata under one HLC → UI receives the per-event store events.
 - **Remote**: SyncManager applies the change via `applyToStore` → store executes and emits with `remote=true` → SyncManager ignores its own echo → UI receives the event.
 
 Either way the UI receives exactly one event from the Store. The `remote` flag decides whether the SyncManager records CRDT metadata (local) or skips (remote).
+
+#### Opening and Closing
+
+Recording runs behind the engine's commit, so the order in which a host opens and closes the parts matters:
+
+1. **Open**: register the store module, load its catalog (`storeModule.rehydrateCatalog(db)`), then `createSyncModule`. While it opens, the sync manager records what the previous run committed but did not get to record, and it needs the table definitions for that.
+2. **Close**: start no new statements, stop the sync client and any maintenance timer, `await syncManager.whenCommitsSettled()`, close the metadata store, close the database (`db.close()`), and close the storage (`storeModule.closeAll()`).
+
+A process that stops without this loses no change: see [Sync: Transactions § Pending captures](sync-transactions.md#pending-captures).
 
 #### The `remote` Flag
 
@@ -816,4 +826,5 @@ Known gaps, tracked in [`docs/todo.md` § Sync Engine Remaining Work](todo.md#sy
   awaits Store-level support (see [Future: Store Isolation](#store-isolation-store-phase-8---future)).
 - **Transports** — only the WebSocket client ships; HTTP-polling fallback is future work.
 - **Test coverage** — tombstone-TTL fallback, large-dataset streaming, network-resume, and
-  crash-recovery scenarios are not yet exercised.
+  most crash-recovery scenarios are not yet exercised. Local commits that a stopped process
+  left unrecorded are (`test/sync/pending-capture.spec.ts`).

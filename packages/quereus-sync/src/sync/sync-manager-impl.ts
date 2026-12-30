@@ -12,12 +12,14 @@ import type {
 	Database,
 	KeyNormalizerResolver,
 	LensDeploymentSnapshot,
+	PendingTransaction,
 	TableSchema,
 	TransactionCommitBatch,
+	TransactionOutcomeListener,
 	DatabaseDataChangeEvent,
 	DatabaseSchemaChangeEvent,
 } from '@quereus/quereus';
-import { QuereusError, StatusCode, SYNC_EVICT_TAG, sqlValueIdentical } from '@quereus/quereus';
+import { QuereusError, StatusCode, SYNC_EVICT_TAG, SYNC_REPLICATE_TAG, sqlValueIdentical } from '@quereus/quereus';
 import type { GetTableSchemaCallback, TransactionCommitSource } from '../create-sync-module.js';
 import { HLCManager, type HLC, compareHLC, createHLC, deterministicTxnId, MAX_OPSEQ } from '../clock/hlc.js';
 import {
@@ -34,6 +36,13 @@ import { PeerStateStore } from '../metadata/peer-state.js';
 import { DeltaFloorStore } from '../metadata/delta-floor.js';
 import { SchemaMigrationStore } from '../metadata/schema-migration.js';
 import { ChangeLogStore, type ChangeLogEntry } from '../metadata/change-log.js';
+import {
+	isEmptyCapture,
+	PendingCaptureStore,
+	type NotedTable,
+	type PendingCapture,
+	type PendingCaptureNote,
+} from '../metadata/pending-capture.js';
 import { filingPosition } from '../metadata/filing-position.js';
 import { QuarantineStore, holdPosition, type QuarantineEntry } from '../metadata/quarantine.js';
 import {
@@ -98,6 +107,8 @@ import {
 	listSnapshotCheckpoints as listSnapshotCheckpointsImpl,
 	clearSnapshotCheckpoint as clearSnapshotCheckpointImpl,
 } from './snapshot-checkpoint.js';
+import { recoverPendingCaptures, withGeneration } from './recover-pending-captures.js';
+import { catalogKey, originOfName } from './table-names.js';
 import {
 	adoptUnrecordedRows as adoptUnrecordedRowsImpl,
 	announcementFor,
@@ -172,6 +183,19 @@ export function mapSchemaMigrationType(event: DatabaseSchemaChangeEvent): Schema
 	}
 }
 
+/**
+ * Stages what becomes of a transaction's note into the batch that records it.
+ * `outsideBasis` holds the tables whose rows were skipped because the catalog did not have
+ * them, by {@link catalogKey}.
+ */
+type SettleNote = (kvBatch: WriteBatch, outsideBasis: ReadonlySet<string>) => void;
+
+/** A {@link NotedTable} whose rows are still being collected. */
+interface NotedTableDraft extends NotedTable {
+	readonly written: SqlValue[][];
+	readonly deleted: SqlValue[][];
+}
+
 /** One table's uncaptured facts in a transaction, for the log line. */
 interface SkippedTable {
 	count: number;
@@ -218,29 +242,6 @@ function columnNameAt(definition: TableSchema | undefined, i: number): string {
 }
 
 /**
- * The name a table had before this transaction's own renames, which is the name whose
- * migrations storage holds, and whether the transaction created it under any name along
- * the way (then its own create is recorded and nothing needs announcing).
- */
-function originOfName(
-	localSchema: DatabaseSchemaChangeEvent[],
-	schema: string,
-	table: string,
-): { name: string; createdHere: boolean } {
-	const isTableEvent = (e: DatabaseSchemaChangeEvent, name: string): boolean =>
-		e.objectType === 'table' && e.schemaName === schema && e.objectName === name;
-	const visited = new Set<string>();
-	let name = table;
-	for (;;) {
-		if (localSchema.some(e => e.type === 'create' && isTableEvent(e, name))) return { name, createdHere: true };
-		const rename = localSchema.find(e => e.type === 'alter' && e.oldObjectName !== undefined && isTableEvent(e, name));
-		if (!rename || visited.has(name)) return { name, createdHere: false };
-		visited.add(name);
-		name = rename.oldObjectName!;
-	}
-}
-
-/**
  * The engine behind a transaction source, when it is one. `TransactionCommitSource` is
  * the narrow slice the capture subscribes to; the primary-key re-key pass also has to
  * READ the table (`rekey-on-pk-change.ts`), which only a full `Database` can do.
@@ -271,6 +272,7 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 	readonly quarantine: QuarantineStore;
 	readonly basisLifecycle: BasisLifecycleStore;
 	readonly tableIdentity: TableIdentityStore;
+	private readonly pendingCaptures: PendingCaptureStore;
 	readonly syncEvents: SyncEventEmitterImpl;
 	readonly applyToStore?: ApplyToStoreCallback;
 	private readonly getTableSchema?: GetTableSchemaCallback;
@@ -309,6 +311,10 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 	// ever shows up, serialize per table instead.
 	// NOTE: snapshot applies are not on this queue, so a delta apply can still overlap one.
 	private applyQueue: Promise<void> = Promise.resolve();
+
+	// The note of the transaction that is committing now, until its commit batch claims it.
+	// One at a time: the engine commits under its execution mutex.
+	private committingNote?: PendingCaptureNote;
 
 	// Settles when every adoption started so far has. A snapshot apply waits on it: see applySnapshot.
 	private adoptionsInFlight: Promise<void> = Promise.resolve();
@@ -378,6 +384,7 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 		this.schemaMigrations = new SchemaMigrationStore(kv);
 		this.quarantine = new QuarantineStore(kv);
 		this.basisLifecycle = new BasisLifecycleStore(kv);
+		this.pendingCaptures = new PendingCaptureStore(kv);
 	}
 
 	/**
@@ -473,6 +480,7 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 		// The name ↔ generation map is bounded by the table count, so it is held whole
 		// in memory; load it before the first commit can be captured below.
 		await manager.tableIdentity.load();
+		const notes = await manager.pendingCaptures.load();
 
 		// Capture local changes at the engine transaction boundary: one grouped
 		// `onTransactionCommit` batch ⇒ one transaction ⇒ one HLC. The store's
@@ -482,6 +490,17 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 		transactionSource?.onTransactionCommit((batch) => {
 			manager.enqueueTransactionCommit(batch);
 		});
+
+		// A note is only of use to a manager that can compare rows with their records.
+		const { db } = manager;
+		if (db && getTableSchema) {
+			transactionSource?.onBeforeTransactionCommit?.(transaction => manager.noteTransaction(transaction));
+			// First on the commit chain, so no new commit is recorded ahead of an older one.
+			await manager.onCommitChain(() => recoverPendingCaptures(
+				manager, db, manager.pendingCaptures, notes,
+				(batch, settleNotes) => manager.recordCommitBatch(batch, settleNotes),
+			));
+		}
 
 		return manager;
 	}
@@ -897,9 +916,100 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 			// The capture below must still be chained, so this commit is recorded either way.
 			console.error('[Sync] Could not mark a local commit for the apply in flight, which may overwrite its cells:', error);
 		}
+		const note = this.committingNote;
+		this.committingNote = undefined;
 		this.commitChain = this.commitChain
-			.then(() => this.handleTransactionCommit(batch))
+			.then(() => this.handleTransactionCommit(batch, note))
 			.catch(error => console.error('[Sync] Commit chain link failed:', error));
+	}
+
+	/**
+	 * Write down what a transaction changes before it commits (`metadata/pending-capture.ts`).
+	 * Runs inside the engine's commit, which waits for it, so it must not wait for the commit
+	 * chain: a capture on it may be waiting for the engine. A note that cannot be written
+	 * fails the commit, since the change could never be told from one that was recorded.
+	 *
+	 * NOTE: a failed commit keeps its note until the next start, because it may have stored
+	 * part of the transaction. A host whose commits fail often accumulates notes meanwhile;
+	 * if that ever matters, recover them while running.
+	 */
+	private async noteTransaction(transaction: PendingTransaction): Promise<TransactionOutcomeListener | undefined> {
+		const capture = this.pendingCaptureOf(transaction);
+		if (isEmptyCapture(capture)) return undefined;
+		let note: PendingCaptureNote;
+		try {
+			note = await this.pendingCaptures.write(capture);
+		} catch (error) {
+			const cause = toError(error);
+			throw new QuereusError(`The sync metadata store could not note the transaction before its commit: ${cause.message}`, StatusCode.ERROR, cause);
+		}
+		this.committingNote = note;
+		return committed => {
+			const unclaimed = this.committingNote === note;
+			this.committingNote = undefined;
+			// Committed, and no batch came for it: none of its modules reported a change.
+			if (committed && unclaimed) {
+				this.onCommitChain(() => this.pendingCaptures.discard(note))
+					.catch(error => console.error('[Sync] Could not delete the note of a commit that needed no recording:', error));
+			}
+		};
+	}
+
+	/**
+	 * What capture is about to record for a transaction, as far as it can be told before the
+	 * commit. Leaves out what a later start could not recover: memory tables, which it no
+	 * longer has, and tables this manager cannot read rows of. Those are also the tables
+	 * whose rows capture skips ({@link captureSkip}).
+	 */
+	private pendingCaptureOf({ changedRows, schemaEvents }: PendingTransaction): PendingCapture {
+		const localSchema = schemaEvents.filter(event => !event.remote
+			&& event.moduleName.toLowerCase() !== 'memory' && mapSchemaMigrationType(event) !== undefined);
+		const tables = new Map<string, NotedTableDraft | null>();
+		for (const { schemaName, tableName, key, type, remote } of changedRows) {
+			if (remote) continue;
+			const id = joinKeyParts(schemaName, tableName);
+			let table = tables.get(id);
+			if (table === undefined) {
+				table = this.draftNotedTable(schemaName, tableName, localSchema) ?? null;
+				tables.set(id, table);
+			}
+			if (table) (type === 'delete' ? table.deleted : table.written).push(key);
+		}
+		return { schemaEvents: localSchema, tables: [...tables.values()].filter(table => table !== null) };
+	}
+
+	/** A note entry for one table with no rows yet, or nothing when capture records no rows of it. */
+	private draftNotedTable(
+		schema: string,
+		table: string,
+		localSchema: DatabaseSchemaChangeEvent[],
+	): NotedTableDraft | undefined {
+		const definition = this.getTableSchema?.(schema, table);
+		if (!definition || !receiversCanWrite(definition)) return undefined;
+		// A materialized view's rows are derived on every device, unless it opted in.
+		if (definition.derivation && definition.tags?.[SYNC_REPLICATE_TAG] !== true) return undefined;
+		const origin = originOfName(localSchema, schema, table);
+		const generation = origin.createdHere ? undefined : this.tableIdentity.generationOf(schema, origin.name);
+		return {
+			schema,
+			table,
+			...(generation !== undefined ? { generation } : {}),
+			keyColumns: definition.primaryKeyDefinition.map(({ index }) => definition.columns[index].name),
+			written: [],
+			deleted: [],
+		};
+	}
+
+	/**
+	 * End a note with the batch that records its transaction, except for rows capture could
+	 * not file because the catalog no longer had their table. Their note is all that is left
+	 * of them when the database is closing. It ends with the table's generation otherwise.
+	 */
+	private settleNote(note: PendingCaptureNote, kvBatch: WriteBatch, outsideBasis: ReadonlySet<string>): void {
+		const tables = note.capture.tables
+			.filter(({ schema, table }) => outsideBasis.has(catalogKey(schema, table)))
+			.map(table => withGeneration(this, table, kvBatch));
+		this.pendingCaptures.settleBatch(kvBatch, note, { schemaEvents: [], tables });
 	}
 
 	/** See {@link SyncContext.trackLocalWrites}. */
@@ -939,8 +1049,7 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 
 	/**
 	 * Await the commit-recording tail — resolves once every commit enqueued so far
-	 * has fully recorded (through its KV batch write). Test/diagnostic hook for
-	 * deterministic draining without a timed sleep.
+	 * has fully recorded (through its KV batch write). See {@link SyncManager.whenCommitsSettled}.
 	 */
 	whenCommitsSettled(): Promise<void> {
 		return this.commitChain;
@@ -978,9 +1087,9 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 	 * Record one committed local transaction, telling listeners rather than the caller
 	 * if that fails: nobody awaits this but the commit chain, which must stay usable.
 	 */
-	private async handleTransactionCommit(batch: TransactionCommitBatch): Promise<void> {
+	private async handleTransactionCommit(batch: TransactionCommitBatch, note: PendingCaptureNote | undefined): Promise<void> {
 		try {
-			await this.recordCommitBatch(batch);
+			await this.recordCommitBatch(batch, note && ((kvBatch, outsideBasis) => this.settleNote(note, kvBatch, outsideBasis)));
 		} catch (error) {
 			console.error('[Sync] Error handling transaction commit:', error);
 			this.syncEvents.emitSyncStateChange({
@@ -1016,18 +1125,28 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 	 * A table the facts belong to that no recorded migration brought into existence is
 	 * announced with them ({@link announceUnrecordedTables}), so its definition reaches
 	 * every device that lacks it.
+	 *
+	 * `settleNote` ends the transaction's note in the same batch, or in one of its own when
+	 * there is nothing to record.
 	 */
-	private async recordCommitBatch(batch: TransactionCommitBatch): Promise<void> {
+	private async recordCommitBatch(batch: TransactionCommitBatch, settleNote?: SettleNote): Promise<void> {
 		// Capture only LOCAL facts. An all-remote group is a pure sync-apply echo:
 		// its metadata was already recorded by the apply path. A mixed group
 		// (local + remote in one transaction — unusual) records only its local
 		// facts; opSeq is assigned only to recorded facts so they stay contiguous.
 		const localSchema = batch.schemaEvents.filter(e => !e.remote);
-		const localData = this.filterCapturableDataEvents(
+		const { kept: localData, outsideBasis } = this.filterCapturableDataEvents(
 			batch.dataEvents.filter(e => !e.remote),
 			localSchema,
 		);
-		if (localSchema.length === 0 && localData.length === 0) return;
+		if (localSchema.length === 0 && localData.length === 0) {
+			if (settleNote) {
+				const kvBatch = this.kv.batch();
+				settleNote(kvBatch, outsideBasis);
+				await kvBatch.write();
+			}
+			return;
+		}
 
 		// Announcements come AFTER the transaction's own schema events: a rename in the
 		// same transaction must `move` the table's generation before the announcement's
@@ -1085,6 +1204,7 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 
 		// Persist HLC clock state (wallTime/counter only — opSeq is never persisted).
 		persistHLCStateBatch(this, kvBatch);
+		settleNote?.(kvBatch, outsideBasis);
 
 		await kvBatch.write();
 
@@ -1188,15 +1308,19 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 	 *
 	 * A relay-only manager (no `getTableSchema` oracle) reports every table in basis,
 	 * so nothing is skipped there.
+	 *
+	 * `outsideBasis` names the tables skipped for the first reason, by {@link catalogKey},
+	 * without those this transaction dropped: their rows may still have to be recorded.
 	 */
 	private filterCapturableDataEvents(
 		events: DatabaseDataChangeEvent[],
 		localSchema: DatabaseSchemaChangeEvent[],
-	): DatabaseDataChangeEvent[] {
+	): { kept: DatabaseDataChangeEvent[]; outsideBasis: ReadonlySet<string> } {
 		// NOTE: one oracle lookup per ROW (a schema-map hit today, and dwarfed by the
 		// per-row record work below). If `getTableSchema` ever becomes expensive, memo
 		// the verdict per table for the duration of the transaction.
 		const skips = new Map<string, SkippedTable>();
+		const outsideBasis = new Set<string>();
 		const kept = events.filter(event => {
 			const skip = this.captureSkip(event.schemaName, event.tableName, localSchema);
 			if (!skip) return true;
@@ -1204,11 +1328,12 @@ export class SyncManagerImpl implements SyncManager, SyncContext {
 			const seen = skips.get(tableKey);
 			if (seen) seen.count++;
 			else skips.set(tableKey, { ...skip, count: 1 });
+			if (skip.reason === 'outside the basis') outsideBasis.add(catalogKey(event.schemaName, event.tableName));
 			return false;
 		});
 
 		if (skips.size > 0) this.logSkippedTables(skips);
-		return kept;
+		return { kept, outsideBasis };
 	}
 
 	/** Why one table's facts are not captured, or `undefined` when they are. */

@@ -6,7 +6,7 @@
  */
 
 import type { KVStore } from '@quereus/store';
-import type { KeyNormalizerResolver, TableSchema, TransactionCommitBatch } from '@quereus/quereus';
+import type { BeforeTransactionCommitListener, KeyNormalizerResolver, TableSchema, TransactionCommitBatch } from '@quereus/quereus';
 import { SyncManagerImpl } from './sync/sync-manager-impl.js';
 import { SyncEventEmitterImpl } from './sync/events.js';
 import { DEFAULT_SYNC_CONFIG, type SyncConfig, type ApplyToStoreCallback, type DropLocalTableCallback } from './sync/protocol.js';
@@ -30,6 +30,13 @@ export type GetTableSchemaCallback = (schemaName: string, tableName: string) => 
 export interface TransactionCommitSource {
   /** Subscribe to grouped per-transaction commit batches. Returns an unsubscribe. */
   onTransactionCommit(listener: (batch: TransactionCommitBatch) => void): () => void;
+
+  /**
+   * Subscribe to transactions about to commit, which each wait for the listener. A
+   * `Database` has it. Without it, a process that stops right after a commit can leave
+   * that commit unrecorded, and nothing finds it at the next start.
+   */
+  onBeforeTransactionCommit?(listener: BeforeTransactionCommitListener): () => void;
 }
 
 /**
@@ -110,8 +117,15 @@ export interface CreateSyncModuleOptions extends Partial<SyncConfig> {
  *
  * This function:
  * 1. Creates a SyncManager that tracks CRDT metadata
- * 2. Subscribes to store events to record changes
- * 3. Returns the sync manager and event emitter for UI integration
+ * 2. Subscribes to the engine's transactions to record local changes
+ * 3. Records what an earlier run committed and did not get to record
+ * 4. Returns the sync manager and event emitter for UI integration
+ *
+ * The database's catalog must be loaded first (`StoreModule.rehydrateCatalog`): step 3
+ * compares stored rows with their records, and a table the catalog does not have yet has
+ * to wait for the next start. No transaction may be open on the database either.
+ *
+ * To close, wait for `syncManager.whenCommitsSettled()`, then close `kv`, then the database.
  *
  * @param kv - The KV store to use for metadata storage
  * @param options - Optional sync configuration, callbacks, and the engine

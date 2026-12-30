@@ -24,6 +24,8 @@
  *   df: - Delta floor (single record: the greatest filing position of any tombstone this
  *         replica has pruned — the position below which it can no longer serve a complete
  *         incremental delta; see `metadata/delta-floor.ts`)
+ *   pc: - Pending capture: what a local transaction changed, written before it commits and
+ *         deleted by the batch that records it (see `metadata/pending-capture.ts`)
  */
 
 import type { SqlValue } from '@quereus/quereus';
@@ -54,6 +56,7 @@ export const SYNC_KEY_PREFIX = {
   SNAPSHOT_CHECKPOINT: encoder.encode('sc:'),
   TABLE_GENERATION: encoder.encode('tg:'),
   DELTA_FLOOR: encoder.encode('df:'),
+  PENDING_CAPTURE: encoder.encode('pc:'),
 } as const;
 
 /**
@@ -292,6 +295,32 @@ export function buildAllTableGenerationScanBounds(): { gte: Uint8Array; lt: Uint
   return {
     gte: SYNC_KEY_PREFIX.TABLE_GENERATION,
     lt: incrementLastByte(SYNC_KEY_PREFIX.TABLE_GENERATION),
+  };
+}
+
+// ============================================================================
+// Pending captures (`pc:`)
+// ============================================================================
+
+/**
+ * Build the key of one part of a pending-capture note.
+ * Format: pc:{sequence}:{part}, both zero-padded so notes scan in the order they were written.
+ */
+export function buildPendingCaptureKey(sequence: number, part: number): Uint8Array {
+  return encoder.encode(`pc:${String(sequence).padStart(16, '0')}:${String(part).padStart(6, '0')}`);
+}
+
+/** Parse a pending-capture key, the inverse of {@link buildPendingCaptureKey}. */
+export function parsePendingCaptureKey(key: Uint8Array): { sequence: number; part: number } | null {
+  const match = /^pc:(\d+):(\d+)$/.exec(decoder.decode(key));
+  return match ? { sequence: Number(match[1]), part: Number(match[2]) } : null;
+}
+
+/** Build scan bounds over every pending-capture note, oldest first. */
+export function buildAllPendingCapturesScanBounds(): { gte: Uint8Array; lt: Uint8Array } {
+  return {
+    gte: SYNC_KEY_PREFIX.PENDING_CAPTURE,
+    lt: incrementLastByte(SYNC_KEY_PREFIX.PENDING_CAPTURE),
   };
 }
 

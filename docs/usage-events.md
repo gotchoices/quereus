@@ -279,4 +279,29 @@ await db.exec("rollback");
 
 Savepoint semantics are also supported: events within a savepoint are tracked separately and discarded on `ROLLBACK TO SAVEPOINT` or merged on `RELEASE`.
 
+## Before a Commit
+
+`db.onBeforeTransactionCommit(listener)` runs a listener just before a transaction commits: after its assertions and deferred constraints have passed, and before any storage module commits. The commit waits for it. Use it to note durably what is about to happen, when that note has to survive a process that stops right after the commit. `@quereus/sync` does this ([sync-transactions.md § Pending captures](sync-transactions.md#pending-captures)).
+
+```typescript
+const unsubscribe = db.onBeforeTransactionCommit(async ({ changedRows, schemaEvents }) => {
+  const id = await journal.write(changedRows.map(row => [row.type, row.tableName, row.key]));
+  // Optional: called once the outcome is known
+  return (committed) => {
+    if (committed) void journal.markDone(id);
+  };
+});
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `changedRows` | `ChangedRow[]` | The net change of each row: `{ schemaName, tableName, key, type, remote }`. `type` is `'insert' \| 'update' \| 'delete'`. An update that changes the primary key is a delete of the old key and an insert of the new one. `remote` is `true` when every write to the row came from `ingestExternalRowChanges` or `ingestExternalRowWrite` |
+| `schemaEvents` | `DatabaseSchemaChangeEvent[]` | The schema events the commit is going to deliver |
+
+- **A listener that throws or rejects makes the commit fail**, and the transaction rolls back.
+- **The listener may return a function**, which is called with `true` after the commit has delivered its events, or with `false` when the commit failed. After `false`, a transaction over several storage modules can still have committed in one of them.
+- **Do not run statements on the same database in the listener.** The commit holds the execution lock while it waits.
+- It is not called for a rollback, nor for a transaction that changed nothing.
+- `changedRows` comes from the engine's own change log, so it also covers modules that emit no data events. When a transaction renames a table and gives the old name to a new one, it lists the rows under both, so it can name a row that did not change. It does not list rows written without DML, such as the ones `create materialized view` fills in.
+
 For module-level event integration (implementing events in custom virtual table modules), see [Database-Level Event System](./module-events.md).

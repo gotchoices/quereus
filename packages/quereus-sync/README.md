@@ -24,12 +24,21 @@ npm install @quereus/sync @quereus/store
 ## Quick Start
 
 ```typescript
-import { StoreEventEmitter, LevelDBStore } from '@quereus/store';
+import { Database } from '@quereus/quereus';
+import { LevelDBProvider, LevelDBStore } from '@quereus/plugin-leveldb';
+import { StoreEventEmitter, StoreModule } from '@quereus/store';
 import { createSyncModule, createStoreAdapter } from '@quereus/sync';
 
-// Create the store with event emitter
+// Create the database and its store with event emitter
+const db = new Database();
 const storeEvents = new StoreEventEmitter();
+const storeModule = new StoreModule(new LevelDBProvider({ basePath: './data' }), storeEvents);
+db.registerModule('store', storeModule);
 const kv = await LevelDBStore.open({ path: './sync-metadata' });
+
+// Load the stored tables BEFORE creating the sync module: while it opens, it records
+// what the last run committed but did not get to record, and needs the tables for that.
+await storeModule.rehydrateCatalog(db);
 
 // Create sync module (tracks CRDT metadata, emits sync events).
 // `db` is the Quereus Database; `storeModule` is the StoreModule the synced
@@ -61,6 +70,19 @@ const toPush = await syncManager.getChangesToPush(serverSiteId, sentWatermark);
 const result = await syncManager.applyChanges(changeSets);
 ```
 
+### Closing
+
+A local commit is recorded for sync just after the engine commits it. Start no new statements, wait for the recording, and then close in this order:
+
+```typescript
+await syncManager.whenCommitsSettled(); // every commit so far is recorded
+await kv.close();                       // the sync metadata
+await db.close();                       // clears the table definitions, which recording reads
+await storeModule.closeAll();           // the data
+```
+
+A process that stops without this loses no change. Each local transaction leaves a note in `kv` before it commits, and the next `createSyncModule` records what the notes still name, with a new timestamp. See [Pending captures](../../docs/sync-transactions.md#pending-captures) for the details and limits.
+
 ## Architecture
 
 ```
@@ -72,6 +94,7 @@ const result = await syncManager.applyChanges(changeSets);
 │  ├── ColumnVersionStore (LWW metadata)                      │
 │  ├── TombstoneStore (deletion tracking)                     │
 │  ├── ChangeLogStore (changes in filing order)               │
+│  ├── PendingCaptureStore (commits not yet recorded)         │
 │  ├── PeerStateStore (delta sync state)                      │
 │  ├── SchemaMigrationStore (DDL tracking)                    │
 │  └── SchemaVersionStore (schema conflict resolution)        │
@@ -197,7 +220,7 @@ This means concurrent updates to *different* columns of the same row both apply,
 - `createSyncModule(kv, options?)` - Factory to create sync manager and event emitter. Pass `transactionSource` (the engine `Database`) to capture local changes at the transaction boundary; omit it for a relay-only deployment (e.g. a coordinator)
 - `createStoreAdapter({ db, storeModule, events, applyForeignKeyActions? })` - Creates an `ApplyToStoreCallback` for applying remote changes. Applies rows through `StoreTable.applyExternalRowChanges` (table-owned keying, secondary-index maintenance) and reports each invocation as one `Database.ingestExternalRowWrite` batch (materialized-view maintenance, `Database.watch` capture, commit-time assertions), with the row writes inside its exec-mutex hold so a local edit made while the apply is in flight keeps the cells it changed. `applyForeignKeyActions` (default `false`) opts inbound update/delete into parent-side FK actions — only enable when the replication stream does not already carry the origin's cascade effects; cascaded child writes are recorded as *local* changes and propagate outward. The callback is host-driven: never invoke it from within statement execution. It writes only while no transaction is open on `db`: it waits for one that is, and logs a warning after 10 seconds, so code that has a transaction open must not await `applyChanges` before ending it ([details](../../docs/sync-transactions.md#a-batch-waits-for-an-open-transaction)). Inbound **assertion** violations are *detect-and-notify*: a local commit-time global assertion the merged batch trips is reported via `onAssertionViolation` while the data and its derived effects (MV, `Database.watch`) converge on the first apply — no divergence, no throw, no retry (trust-the-origin: the data must land regardless). A genuine per-change **storage** failure still aborts: it is collected in `ApplyToStoreResult.errors`, the consumer leaves CRDT metadata uncommitted, and the next sync attempt re-resolves and converges (value-identical re-application is suppressed)
 - `registerBasisLifecycleTvf(db, syncManager)` - Opt-in: register the `quereus_basis_lifecycle()` introspection TVF against an engine `Database`, so a developer can list legacy / retirement-candidate basis tables from SQL (`select "table", state, "unmappedSince" from quereus_basis_lifecycle() where state = 'derivation-source-only'`). A pure read-only convenience over `SyncManager.getBasisTableLifecycle()`; call once after `createSyncModule(...)`
-- `SyncManager` - Main sync coordination interface
+- `SyncManager` - Main sync coordination interface. `whenCommitsSettled()` resolves once every local commit so far is recorded; see [Closing](#closing)
 - `SyncEventEmitter` / `SyncEventEmitterImpl` - Event subscription interface and implementation
 
 ### Maintenance Exports

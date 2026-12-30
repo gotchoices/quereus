@@ -213,9 +213,9 @@ async function ingestHoldingMutex(
 				// then FK actions.
 				if (captureChanges) {
 					switch (change.op) {
-						case 'insert': db._recordInsert(tableKey, change.newRow, pkIndices); break;
-						case 'delete': db._recordDelete(tableKey, change.oldRow, pkIndices); break;
-						case 'update': db._recordUpdate(tableKey, change.oldRow, change.newRow, pkIndices); break;
+						case 'insert': db._recordInsert(tableKey, change.newRow, pkIndices, true); break;
+						case 'delete': db._recordDelete(tableKey, change.oldRow, pkIndices, true); break;
+						case 'update': db._recordUpdate(tableKey, change.oldRow, change.newRow, pkIndices, true); break;
 					}
 				}
 

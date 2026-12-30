@@ -5,6 +5,7 @@ import {
 	DefaultVTableEventEmitter,
 	type DatabaseDataChangeEvent,
 	type DatabaseSchemaChangeEvent,
+	type PendingTransaction,
 	type TransactionCommitBatch,
 } from '../src/index.js';
 
@@ -607,6 +608,124 @@ describe('Transaction-Commit Grouping', () => {
 		assert.equal(goodCalled, true);
 		offBad();
 		offGood();
+	});
+});
+
+describe('Database.onBeforeTransactionCommit', () => {
+	let db: Database;
+	let seen: PendingTransaction[];
+
+	beforeEach(async () => {
+		db = new Database();
+		seen = [];
+		await db.exec('create table a (id integer primary key, v text)');
+		await db.exec('create table b (id integer primary key, v text)');
+		await db.exec("insert into a values (1, 'x'), (2, 'x')");
+	});
+
+	afterEach(async () => {
+		await db.close();
+	});
+
+	/** The rows of the only transaction seen, as `table:key:type`, with a `:remote` mark. */
+	function rowsSeen(): string[] {
+		assert.equal(seen.length, 1);
+		return seen[0].changedRows
+			.map(row => [row.tableName, JSON.stringify(row.key), row.type, ...(row.remote ? ['remote'] : [])].join(':'))
+			.sort();
+	}
+
+	it('is awaited before any connection commits, and learns of the commit after its events', async () => {
+		const order: string[] = [];
+		db.onTransactionCommit(() => order.push('events'));
+		db.onBeforeTransactionCommit(async (transaction) => {
+			seen.push(transaction);
+			await new Promise(resolve => setTimeout(resolve, 5));
+			order.push('listener');
+			return (committed) => order.push(`outcome ${committed}`);
+		});
+
+		await db.exec('begin');
+		await db.exec("insert into a values (3, 'y')");
+		await db.exec("insert into b values (1, 'y')");
+		for (const connection of db.getAllConnections()) {
+			const commit = connection.commit.bind(connection);
+			connection.commit = () => { order.push('commit'); return commit(); };
+		}
+		await db.exec('commit');
+
+		assert.deepEqual([...new Set(order)], ['listener', 'commit', 'events', 'outcome true']);
+		assert.deepEqual(rowsSeen(), ['a:[3]:insert', 'b:[1]:insert']);
+	});
+
+	it('names each row the transaction changed, by the table name at commit, and its schema events', async () => {
+		db.onBeforeTransactionCommit((transaction) => { seen.push(transaction); });
+
+		await db.exec('begin');
+		await db.exec("insert into a values (3, 'y'), (4, 'y')");
+		await db.exec('savepoint s');
+		await db.exec('update a set id = 20 where id = 2');
+		await db.exec('delete from a where id = 4');
+		await db.exec('alter table a rename to renamed');
+		await db.exec('drop table b');
+		await db.exec('commit');
+
+		assert.deepEqual(rowsSeen(), ['renamed:[20]:insert', 'renamed:[2]:delete', 'renamed:[3]:insert']);
+		assert.deepEqual(
+			seen[0].schemaEvents.map(e => [e.type, e.oldObjectName, e.objectName]),
+			[['alter', 'a', 'renamed'], ['drop', undefined, 'b']]);
+	});
+
+	it('marks a row only the ingestion seam changed as remote', async () => {
+		db.onBeforeTransactionCommit((transaction) => { seen.push(transaction); });
+
+		await db.exec('begin');
+		await db.exec("update a set v = 'local' where id = 1");
+		await db.ingestExternalRowChanges([
+			{ schemaName: 'main', tableName: 'a', change: { op: 'update', oldRow: [1, 'local'], newRow: [1, 'peer'] } },
+			{ schemaName: 'main', tableName: 'a', change: { op: 'update', oldRow: [2, 'x'], newRow: [2, 'peer'] } },
+		]);
+		await db.exec('commit');
+
+		assert.deepEqual(rowsSeen(), ['a:[1]:update', 'a:[2]:update:remote']);
+	});
+
+	it('fails the commit when a listener throws, and tells the earlier listeners', async () => {
+		const outcomes: boolean[] = [];
+		db.onBeforeTransactionCommit(() => (committed) => { outcomes.push(committed); });
+		const off = db.onBeforeTransactionCommit(() => { throw new Error('refused'); });
+
+		await assert.rejects(db.exec("update a set v = 'y' where id = 1"), /refused/);
+
+		off();
+		assert.deepEqual(outcomes, [false]);
+		assert.deepEqual(await db.get('select v from a where id = 1'), { v: 'x' });
+	});
+
+	it('reports a commit that fails in a connection', async () => {
+		const outcomes: boolean[] = [];
+		db.onBeforeTransactionCommit(() => (committed) => { outcomes.push(committed); });
+
+		await db.exec('begin');
+		await db.exec("insert into b values (1, 'y')");
+		for (const connection of db.getAllConnections()) {
+			connection.commit = () => { throw new Error('storage failed'); };
+		}
+		await assert.rejects(db.exec('commit'), /storage failed/);
+
+		assert.deepEqual(outcomes, [false]);
+	});
+
+	it('is not called for a rollback or a transaction that changed nothing', async () => {
+		db.onBeforeTransactionCommit((transaction) => { seen.push(transaction); });
+
+		await db.exec('begin');
+		await db.exec("insert into a values (3, 'y')");
+		await db.exec('rollback');
+		await db.exec('select * from a');
+		await db.exec('update a set v = 1 where id = 99');
+
+		assert.equal(seen.length, 0);
 	});
 });
 
