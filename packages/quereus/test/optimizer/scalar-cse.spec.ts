@@ -154,4 +154,45 @@ describe('Scalar CSE (common subexpression elimination)', () => {
 		const projects = planRows.filter((r: any) => r.op === 'PROJECT');
 		expect(projects.length).to.equal(1);
 	});
+
+	// --- Which rows a shared expression is evaluated for ---
+
+	describe('evaluates a shared expression only where the query as written would', () => {
+		let calls: SqlValue[];
+
+		beforeEach(async () => {
+			calls = [];
+			db.createScalarFunction('probe', { numArgs: 1, deterministic: true }, (v: SqlValue) => {
+				calls.push(v);
+				return v;
+			});
+			await db.exec("create table items (id integer primary key, kind text, v text)");
+			await db.exec("insert into items values (1, 'n', '12'), (2, 't', 'abc'), (3, 'n', '34')");
+		});
+
+		it('once per row where it is always evaluated', async () => {
+			await collect("select probe(v) as a, probe(v) || 'x' as b from items where probe(v) <> '' order by probe(v)");
+			expect(calls).to.have.members(['12', 'abc', '34']);
+		});
+
+		it('not for a row the filter rejects', async () => {
+			await collect("select probe(v) as a, probe(v) || 'x' as b, length(v) as l from items where length(v) = 2");
+			expect(calls).to.have.members(['12', '34']);
+		});
+
+		it('not for a row whose CASE takes another branch', async () => {
+			await collect("select case when kind = 'n' then probe(v) end as a, case when kind = 'n' then probe(v) || 'x' end as b from items");
+			expect(calls).to.not.include('abc');
+		});
+
+		it('not ahead of a guard that reads another shared column', async () => {
+			await collect("select length(v) as l from items where length(v) = 2 and probe(v) <> ''");
+			expect(calls).to.have.members(['12', '34']);
+		});
+
+		it('still shares when the later condition compares a column with a constant', async () => {
+			await collect("select probe(v) as a from items where probe(v) <> '' and kind = 'n'");
+			expect(calls).to.have.members(['12', '34']);
+		});
+	});
 });

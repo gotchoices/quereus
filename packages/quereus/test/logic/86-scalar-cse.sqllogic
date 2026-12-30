@@ -44,3 +44,64 @@ select length(name) as len, value * 2 as doubled FROM t WHERE id = 1;
 
 DROP TABLE orders;
 DROP TABLE t;
+
+-- Sharing an expression never evaluates it for a row the query as written keeps away
+-- from it. integer('abc') raises, so each query below fails if its conversion is
+-- computed for row 2.
+create table items (id integer primary key, kind text, v text);
+insert into items values (1, 'n', '12'), (2, 't', 'abc'), (3, 'n', '7');
+
+-- In the branches of two CASEs
+select case when kind = 'n' then integer(v) else 0 end as a,
+       case when kind = 'n' then integer(v) * 2 end as b
+from items order by id;
+→ [{"a":12,"b":24},{"a":0,"b":null},{"a":7,"b":14}]
+
+-- Twice in the select list, over a filter that rejects the row
+select integer(v) as x, integer(v) * 2 as y, length(v) as l from items where length(v) = 2;
+→ [{"x":12,"y":24,"l":2}]
+
+-- In the first WHEN, which runs for every row the filter lets through
+select case when integer(v) > 10 then integer(v) else 0 end as a from items where length(v) < 3 order by id;
+→ [{"a":12},{"a":0}]
+
+-- In a later WHEN
+select case when kind = 't' then 'text' when integer(v) > 10 then 'big' else 'small' end as a,
+       case when kind = 't' then 0 when integer(v) > 10 then 1 else 2 end as b
+from items order by id;
+→ [{"a":"big","b":1},{"a":"text","b":0},{"a":"small","b":2}]
+
+-- In ELSE
+select case when kind = 't' then 0 else integer(v) end as a,
+       case when kind = 't' then 0 else integer(v) * 2 end as b
+from items order by id;
+→ [{"a":12,"b":24},{"a":0,"b":0},{"a":7,"b":14}]
+
+-- On the right of AND and OR, which skip it when it holds a subquery and the left side decides
+select kind = 'n' and integer(v) > (select max(id) + 5 from items) as a,
+       kind = 'n' and integer(v) * 2 > (select max(id) + 5 from items) as b
+from items order by id;
+→ [{"a":true,"b":true},{"a":false,"b":false},{"a":false,"b":true}]
+
+select kind = 't' or integer(v) > (select max(id) + 5 from items) as a,
+       kind = 't' or integer(v) * 2 > (select max(id) + 5 from items) as b
+from items order by id;
+→ [{"a":true,"b":true},{"a":true,"b":true},{"a":false,"b":true}]
+
+-- In sort keys above a filter
+select id, integer(v) as x from items where length(v) < 3 order by integer(v);
+→ [{"id":3,"x":7},{"id":1,"x":12}]
+
+-- In the second condition of a WHERE and in the select list
+select integer(v) as x from items where length(v) < 3 and integer(v) > 10;
+→ [{"x":12}]
+
+-- A guard that reads a shared column stays ahead of the condition it guards
+select length(v) as l from items where length(v) < 3 and integer(v) > 10;
+→ [{"l":2}]
+
+-- The same guard, written as NOT (... or ...)
+select length(v) as l from items where not (length(v) >= 3 or integer(v) < (select max(id) + 5 from items));
+→ [{"l":2}]
+
+drop table items;

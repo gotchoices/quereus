@@ -23,19 +23,15 @@
  * which is why the rule refuses when any conjunct's subtree carries a side
  * effect.
  *
- * NOTE (tripwire): "row set identical" is a claim about VALUES, not about
- * thrown errors. A conjunct written after a guard (`v <> 0 and 10 / v > 1`)
- * may run on rows the guard would have rejected once it sorts ahead of the
- * guard. Harmless today — every arithmetic edge quereus defines returns NULL
- * rather than throwing (division by zero included, pinned in
- * test/logic/07.7.4-where-conjunct-ordering.sqllogic), and a cheap guard
- * already sorts first. It only becomes real if a scalar function that THROWS
- * on bad input ships and a query guards it with a conjunct in a more expensive
- * tier (e.g. `exists (...) and parse(x) > 0`). Selectivity adds a SECOND route
- * past a guard: a statistics-strong conjunct can now sort ahead of a cheaper
- * same-tier guard even where cost alone would have kept the guard first. At
- * that point either gate the reorder on a per-function "may raise" trait or
- * tell users to guard with CASE, as PostgreSQL does.
+ * NOTE: "row set identical" is a claim about VALUES, not about thrown errors.
+ * A scalar expression can raise (`integer('abc')`, or a function an application
+ * registered), so a condition written after its guard may run, and raise, on
+ * rows the guard would have rejected once it sorts ahead of it: because the
+ * guard sits in a more expensive tier (`exists (...) and integer(v) > 0`), or
+ * because statistics rate the later condition as the stronger filter. WHERE
+ * therefore promises no evaluation order, as in PostgreSQL; CASE is the way to
+ * guard a conversion (docs/optimizer-costing.md). If keeping the written order
+ * ever matters more, gate the reorder on a per-function "may raise" trait.
  */
 
 import { createLogger } from '../../../common/logger.js';

@@ -60,16 +60,7 @@ The module is deliberately **not** re-exported from
 imports plan-node + characteristics (and now `DEFAULT_FILTER_SELECTIVITY` from
 `nodes/filter.ts` itself), so a re-export would create an import cycle.
 
-Reordering preserves the row set (AND commutes under three-valued logic, and a
-Filter rejects `false` and `NULL` alike) but it does **not** preserve which
-conjuncts get evaluated, so a guard idiom (`v <> 0 and 10 / v > 1`) is only
-safe while no scalar expression raises. Every arithmetic edge quereus defines
-returns NULL rather than throwing, so this is inert today; note that
-selectivity adds a second route past a guard — a statistics-strong conjunct
-can sort ahead of a cheaper same-tier guard even where cost alone would have
-kept the guard first. If a scalar function
-that throws on bad input ever ships, gate the reorder on a per-function
-"may raise" trait, or require CASE for guarding as PostgreSQL does.
+Reordering preserves the row set (AND commutes under three-valued logic, and a Filter rejects `false` and `NULL` alike) but it does **not** preserve which conjuncts get evaluated, and a scalar expression can raise an error: `integer('abc')` does, and so can a function an application registers (arithmetic does not — division by zero returns NULL). So the order of the conditions in a `where` is not a guard. The conversion in `where kind = 'n' and integer(v) > 5` runs first when statistics rate its condition as the stronger filter, and one guarded by a subquery (`where exists (…) and integer(v) > 5`) runs first because the subquery sits in a more expensive tier. Guard a conversion with `case`, as in PostgreSQL: `where case when kind = 'n' then integer(v) > 5 end`. A `case` evaluates only the branch it takes, and `ruleScalarCSE` keeps that true for a conversion the query repeats ([Optimizer Rules](optimizer-rules.md)).
 
 ### Module cost profile
 

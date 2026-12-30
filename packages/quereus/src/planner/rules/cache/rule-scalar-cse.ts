@@ -2,15 +2,28 @@
  * Rule: Scalar Common Subexpression Elimination (CSE)
  *
  * Detects duplicate scalar expression computations across a ProjectNode and
- * its immediate relational child chain (Filter, Sort), then injects a
- * lower ProjectNode that computes each deduplicated expression once.
+ * the Filter / Sort operators directly under it, then injects a ProjectNode
+ * that computes each deduplicated expression once and has the other occurrences
+ * read its column.
+ *
+ * An expression can raise an error (`integer('abc')`, or a function an application
+ * registered), so sharing must never evaluate one for a row for which the query as
+ * written would not. The chain is therefore walked bottom-up, one operator at a time,
+ * and an expression is computed directly below an operator only when
+ * - that operator evaluates it for EVERY row it reads (see `alwaysEvaluatedOperands`
+ *   and `alwaysEvaluates`), and
+ * - it occurs at least twice in that operator and the ones above it.
+ * An expression that fails the first test at one operator may pass it at a higher one:
+ * above a filter, the rows the filter rejects are gone.
  *
  * Guards:
- * - Only deduplicate deterministic expressions
+ * - Only deduplicate deterministic, side-effect-free expressions
  * - Skip bare column references and literals (cost 0, cheap to recompute), and a
  *   comparison of a column with a literal or parameter, or an AND / OR of those (cheap,
  *   and seek keys)
  * - Require at least 2 occurrences of the same fingerprint
+ * - Do not share below a filter whose conditions predicate pushdown would then reorder
+ *   (see `pushdownBypassesGuard`)
  *
  * Pass: Structural (top-down)
  * Node type: PlanNodeType.Project
@@ -20,33 +33,37 @@ import { createLogger } from '../../../common/logger.js';
 import type { PlanNode, ScalarPlanNode, Attribute, RelationalPlanNode } from '../../nodes/plan-node.js';
 import { PlanNode as PlanNodeClass } from '../../nodes/plan-node.js';
 import type { OptContext } from '../../framework/context.js';
+import type { Scope } from '../../scopes/scope.js';
 import { PlanNodeType } from '../../nodes/plan-node-type.js';
 import { ProjectNode, type Projection } from '../../nodes/project-node.js';
 import { FilterNode } from '../../nodes/filter.js';
-import { SortNode, type SortKey } from '../../nodes/sort.js';
+import { SortNode } from '../../nodes/sort.js';
 import { ColumnReferenceNode } from '../../nodes/reference.js';
-import { BinaryOpNode, CastNode } from '../../nodes/scalar.js';
+import { BinaryOpNode, CaseExprNode, CastNode } from '../../nodes/scalar.js';
 import { fingerprintExpression } from '../../analysis/expression-fingerprint.js';
 import { isComparisonOperator } from '../../analysis/comparison-collation.js';
-import type * as AST from '../../../parser/ast.js';
+import { splitConjuncts, combineConjuncts } from '../../analysis/predicate-conjuncts.js';
+import { collectPredicateAttributeIds } from '../../analysis/predicate-dependencies.js';
+import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
 
 const log = createLogger('optimizer:rule:scalar-cse');
 
-/** Where an expression lives in the chain */
-interface ExprLocation {
-	/** Which node in the chain ('project', 'filter', 'sort') */
-	owner: 'project' | 'filter' | 'sort';
-	/** Index within the owner (projection index, or sort key index; 0 for filter predicate) */
-	index: number;
-	/** The expression node */
-	node: ScalarPlanNode;
+/** One operator of the chain, with the scalar expressions it evaluates per row. */
+interface ChainOperator {
+	readonly node: FilterNode | SortNode | ProjectNode;
+	/** In evaluation order. A filter contributes its conjuncts, never the AND that joins them. */
+	readonly expressions: readonly ScalarPlanNode[];
 }
 
-/** Group of expressions sharing the same fingerprint */
-interface FingerprintGroup {
-	fingerprint: string;
-	locations: ExprLocation[];
+/** The occurrences of one expression, by fingerprint. */
+interface Occurrences {
+	/** Distinct node instances: one node object reached twice counts once. */
+	readonly nodes: Set<ScalarPlanNode>;
+	/** An occurrence the lowest operator evaluates for every row it reads, if there is one. */
+	unconditional?: ScalarPlanNode;
 }
+
+type Fingerprinter = (node: ScalarPlanNode) => string;
 
 /** The operand under any chain of casts. Classification only: nothing here rewrites the operand. */
 function underCasts(node: ScalarPlanNode): ScalarPlanNode {
@@ -61,6 +78,9 @@ function underCasts(node: ScalarPlanNode): ScalarPlanNode {
  * skips, and the shapes constraint extraction turns into index seek keys. Sharing one through
  * a computed column hides it from extraction, so `(a = 1 and b = 10) or (a = 1 and b = 20)`
  * would scan instead of seeking an index on `(a, b)`, to save a comparison or two per row.
+ *
+ * Such a predicate cannot raise an error either (a cast is lenient, a comparison total),
+ * which `pushdownBypassesGuard` relies on.
  */
 function isColumnConstantPredicate(node: ScalarPlanNode): boolean {
 	if (!(node instanceof BinaryOpNode)) return false;
@@ -77,306 +97,256 @@ function isColumnConstantPredicate(node: ScalarPlanNode): boolean {
 	return (isColumn(node.left) && isConstant(node.right)) || (isConstant(node.left) && isColumn(node.right));
 }
 
-/**
- * Recursively collect all scalar subexpression locations from a scalar expression tree.
- * Each subexpression that is non-trivial and deterministic gets its own location entry.
- */
-function collectSubexpressions(
-	root: ScalarPlanNode,
-	owner: ExprLocation['owner'],
-	index: number,
-	out: ExprLocation[]
-): void {
-	// Skip column references and literals - they're trivially cheap - and comparisons of
-	// one with the other (and AND / OR of those), which are cheap too and must stay visible
-	// to seek extraction.
-	if (root.nodeType === PlanNodeType.ColumnReference || root.nodeType === PlanNodeType.Literal
-		|| isColumnConstantPredicate(root)) {
-		return;
-	}
-	// Skip non-deterministic expressions
-	if (root.physical.deterministic === false) {
-		return;
-	}
-	// Skip side-effect-bearing expressions: deduplicating N copies of a
-	// `(insert ... returning ...)` scalar into a single shared computation
-	// would silently change the number of writes.
-	if (root.physical.readonly === false) {
-		return;
-	}
-	// Skip parameter references - cheap to evaluate
-	if (root.nodeType === PlanNodeType.ParameterReference) {
-		return;
-	}
-
-	out.push({ owner, index, node: root });
-
-	// Recurse into children (scalar children only)
-	for (const child of root.getChildren()) {
-		if (child.getType().typeClass === 'scalar') {
-			collectSubexpressions(child as ScalarPlanNode, owner, index, out);
-		}
-	}
+/** May this expression be computed once and shared at all? */
+function isShareable(node: ScalarPlanNode): boolean {
+	return node.nodeType !== PlanNodeType.ColumnReference
+		&& node.nodeType !== PlanNodeType.Literal
+		&& node.nodeType !== PlanNodeType.ParameterReference
+		&& !isColumnConstantPredicate(node)
+		&& node.physical.deterministic !== false
+		// Deduplicating N copies of a `(insert ... returning ...)` scalar into a single
+		// shared computation would silently change the number of writes.
+		&& node.physical.readonly !== false;
 }
 
 /**
- * Collect the relational child chain under a ProjectNode.
- * Returns [filter?, sort?, bottomSource] where filter/sort are optional
- * intermediate nodes and bottomSource is the first non-Filter/non-Sort child.
+ * How many of `node`'s leading children are evaluated whenever `node` is. AND, OR and CASE
+ * are the only scalar operators whose emitters skip an operand (`runtime/emit/binary.ts`,
+ * `runtime/emit/case.ts`); a scalar emitter that starts to do so has to be added here.
+ *
+ * NOTE: AND / OR skip the right operand only when it holds a subquery, so counting just the
+ * left one loses some sharing that would be safe. If that ever costs a query, ask
+ * `binary.ts`'s `usesShortCircuit` instead.
  */
-function collectChain(project: ProjectNode): {
-	filter: FilterNode | null;
-	sort: SortNode | null;
-	bottomSource: RelationalPlanNode;
-} {
-	let current: RelationalPlanNode = project.source;
-	let filter: FilterNode | null = null;
-	let sort: SortNode | null = null;
+function alwaysEvaluatedOperands(node: ScalarPlanNode): number {
+	if (node instanceof CaseExprNode) return node.baseExpr ? 2 : 1; // [base,] first WHEN
+	if (node instanceof BinaryOpNode) {
+		const op = node.expression.operator;
+		if (op === 'AND' || op === 'OR') return 1;
+	}
+	return Infinity;
+}
 
-	// Walk at most two levels: Filter then Sort, or Sort then Filter
-	for (let i = 0; i < 2; i++) {
-		if (!filter && current instanceof FilterNode) {
-			filter = current;
-			current = current.source;
-		} else if (!sort && current instanceof SortNode) {
-			sort = current;
-			current = current.source;
-		} else {
-			break;
+/** Does `operator` evaluate its expression at `index` for every row it reads? A filter stops at the first condition that rejects. */
+function alwaysEvaluates(operator: ChainOperator, index: number): boolean {
+	return index === 0 || !(operator.node instanceof FilterNode);
+}
+
+/** Visit every shareable subexpression of `root`, saying whether it is evaluated for every row. */
+function visitShareable(
+	root: ScalarPlanNode,
+	unconditional: boolean,
+	visit: (node: ScalarPlanNode, unconditional: boolean) => void,
+): void {
+	if (!isShareable(root)) return;
+	visit(root, unconditional);
+
+	const always = alwaysEvaluatedOperands(root);
+	root.getChildren().forEach((child, i) => {
+		if (child.getType().typeClass === 'scalar') {
+			visitShareable(child as ScalarPlanNode, unconditional && i < always, visit);
 		}
+	});
+}
+
+function toChainOperator(node: ChainOperator['node']): ChainOperator {
+	if (node instanceof FilterNode) return { node, expressions: splitConjuncts(node.predicate) };
+	if (node instanceof SortNode) return { node, expressions: node.sortKeys.map(key => key.expression) };
+	return { node, expressions: node.projections.map(proj => proj.node) };
+}
+
+/** The Filter / Sort operators under `project` and `project` itself, bottom-up, and what they read. */
+function collectChain(project: ProjectNode): { operators: ChainOperator[]; bottomSource: RelationalPlanNode } {
+	const operators = [toChainOperator(project)];
+	let current: RelationalPlanNode = project.source;
+	while (current instanceof FilterNode || current instanceof SortNode) {
+		operators.unshift(toChainOperator(current));
+		current = current.source;
+	}
+	return { operators, bottomSource: current };
+}
+
+/** `operator` over `source`, evaluating its (possibly rewritten) expressions. */
+function rebuildOperator({ node, expressions }: ChainOperator, source: RelationalPlanNode): RelationalPlanNode {
+	if (!(node instanceof FilterNode)) return node.withChildren([source, ...expressions]) as RelationalPlanNode;
+
+	const written = splitConjuncts(node.predicate);
+	const predicate = expressions.every((expr, i) => expr === written[i]) ? node.predicate : combineConjuncts([...expressions])!;
+	return node.withChildren([source, predicate]) as RelationalPlanNode;
+}
+
+/**
+ * The expressions worth computing once below `operators[0]`, by fingerprint. Each maps to
+ * the occurrence to compute: always one that `operators[0]` evaluates for every row.
+ */
+function findShared(operators: readonly ChainOperator[], fingerprint: Fingerprinter): Map<string, ScalarPlanNode> {
+	const groups = new Map<string, Occurrences>();
+	operators.forEach((operator, height) => operator.expressions.forEach((expr, index) => {
+		visitShareable(expr, height === 0 && alwaysEvaluates(operator, index), (node, unconditional) => {
+			const key = fingerprint(node);
+			let group = groups.get(key);
+			if (!group) groups.set(key, group = { nodes: new Set() });
+			group.nodes.add(node);
+			if (unconditional) group.unconditional ??= node;
+		});
+	}));
+
+	const shared = new Map<string, ScalarPlanNode>();
+	for (const [key, { nodes, unconditional }] of groups) {
+		if (unconditional && nodes.size >= 2) shared.set(key, unconditional);
+	}
+	return shared;
+}
+
+/**
+ * A Project over `source` that passes every column through and appends one computed column
+ * per shared expression, plus the reference that reads each, by fingerprint.
+ */
+function injectSharedColumns(
+	scope: Scope,
+	source: RelationalPlanNode,
+	shared: ReadonlyMap<string, ScalarPlanNode>,
+): { project: ProjectNode; references: Map<string, ColumnReferenceNode> } {
+	const sourceAttributes = source.getAttributes();
+	const columnReference = (attr: Attribute, index: number) =>
+		new ColumnReferenceNode(scope, { type: 'column', name: attr.name }, attr.type, attr.id, index);
+
+	const projections: Projection[] = sourceAttributes.map((attr, i) => ({
+		node: columnReference(attr, i),
+		alias: attr.name,
+		attributeId: attr.id,
+	}));
+	const attributes: Attribute[] = sourceAttributes.map(attr => ({ ...attr }));
+	const references = new Map<string, ColumnReferenceNode>();
+
+	for (const [key, node] of shared) {
+		const id = PlanNodeClass.nextAttrId();
+		const attr: Attribute = {
+			id,
+			name: `$cse_${id}`,
+			type: node.getType(),
+			sourceRelation: 'cse',
+			relationName: 'cse',
+		};
+		references.set(key, columnReference(attr, attributes.length));
+		projections.push({ node, alias: attr.name, attributeId: id });
+		attributes.push(attr);
 	}
 
-	return { filter, sort, bottomSource: current };
+	return {
+		project: new ProjectNode(scope, source, projections, undefined, attributes, true),
+		references,
+	};
+}
+
+/** `expr` with every shared subexpression replaced by the reference that reads its column. */
+function readShared(
+	expr: ScalarPlanNode,
+	references: ReadonlyMap<string, ColumnReferenceNode>,
+	fingerprint: Fingerprinter,
+): ScalarPlanNode {
+	// Nothing inside a column-constant predicate was collected, so nothing there is replaced.
+	if (isColumnConstantPredicate(expr)) return expr;
+	if (isShareable(expr)) {
+		const reference = references.get(fingerprint(expr));
+		if (reference) return reference;
+	}
+
+	const children = expr.getChildren();
+	const replaced = children.map(child => child.getType().typeClass === 'scalar'
+		? readShared(child as ScalarPlanNode, references, fingerprint)
+		: child);
+	return replaced.some((child, i) => child !== children[i]) ? expr.withChildren(replaced) as ScalarPlanNode : expr;
+}
+
+/**
+ * Would sharing below this filter let predicate pushdown run one of its conditions ahead of
+ * the one that guards it? Pushdown carries a condition below the injected Project unless it
+ * reads one of the Project's own columns (`canPushBelowProject`), so a condition that reads
+ * no shared column overtakes every earlier one that does. That is harmless only for a
+ * condition that cannot raise an error.
+ *
+ * Reads the normalized conditions because pushdown does: `not (a or b)` is two of them.
+ *
+ * NOTE: `x is null`, `x in (1, 2)` and the like cannot raise an error either, but are treated
+ * as if they could. That only costs the sharing; widen the test if it ever matters.
+ */
+function pushdownBypassesGuard(conditions: readonly ScalarPlanNode[], sharedIds: ReadonlySet<number>): boolean {
+	const readsShared = (expr: ScalarPlanNode) => [...collectPredicateAttributeIds(expr)].some(id => sharedIds.has(id));
+
+	let sharedColumnRead = false;
+	for (const condition of conditions) {
+		// Ask before normalizing, which turns `x = 1 or x = 2` into an IN. A comparison of a
+		// shared column with a constant is not harmless here: it may be the guard.
+		if (isColumnConstantPredicate(condition) && !readsShared(condition)) continue;
+		for (const conjunct of splitConjuncts(normalizePredicate(condition))) {
+			if (readsShared(conjunct)) {
+				sharedColumnRead = true;
+			} else if (sharedColumnRead && !isColumnConstantPredicate(conjunct)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Share what can be computed once directly below `operators[0]`: the injected Project over
+ * `source`, and `operators` reading its columns. Null when nothing can.
+ */
+function shareBelow(
+	scope: Scope,
+	source: RelationalPlanNode,
+	operators: readonly ChainOperator[],
+	fingerprint: Fingerprinter,
+): { source: ProjectNode; operators: ChainOperator[] } | null {
+	const shared = findShared(operators, fingerprint);
+	if (shared.size === 0) return null;
+
+	const { project, references } = injectSharedColumns(scope, source, shared);
+	const rewritten = operators.map(({ node, expressions }) => ({
+		node,
+		expressions: expressions.map(expr => readShared(expr, references, fingerprint)),
+	}));
+
+	const sharedIds = new Set([...references.values()].map(reference => reference.attributeId));
+	if (rewritten.some(({ node, expressions }) => node instanceof FilterNode && pushdownBypassesGuard(expressions, sharedIds))) {
+		log('Not sharing below %s: pushdown would run a condition ahead of its guard', operators[0].node.nodeType);
+		return null;
+	}
+
+	log('Sharing %d expression(s) below %s', shared.size, operators[0].node.nodeType);
+	return { source: project, operators: rewritten };
+}
+
+/** `fingerprintExpression`, remembered per node: each operator of the chain re-reads the ones above it. */
+function createFingerprinter(): Fingerprinter {
+	const known = new Map<ScalarPlanNode, string>();
+	return node => {
+		let result = known.get(node);
+		if (result === undefined) known.set(node, result = fingerprintExpression(node));
+		return result;
+	};
 }
 
 export function ruleScalarCSE(node: PlanNode, _context: OptContext): PlanNode | null {
-	if (node.nodeType !== PlanNodeType.Project) {
-		return null;
-	}
+	if (!(node instanceof ProjectNode)) return null;
 
-	const project = node as ProjectNode;
-	const { filter, sort, bottomSource } = collectChain(project);
+	const { operators, bottomSource } = collectChain(node);
+	const fingerprint = createFingerprinter();
 
-	// Collect all subexpressions from the chain
-	const allLocations: ExprLocation[] = [];
-
-	// Collect from projections
-	for (let i = 0; i < project.projections.length; i++) {
-		collectSubexpressions(project.projections[i].node, 'project', i, allLocations);
-	}
-
-	// Collect from filter predicate
-	if (filter) {
-		collectSubexpressions(filter.predicate, 'filter', 0, allLocations);
-	}
-
-	// Collect from sort keys
-	if (sort) {
-		for (let i = 0; i < sort.sortKeys.length; i++) {
-			collectSubexpressions(sort.sortKeys[i].expression, 'sort', i, allLocations);
+	let source = bottomSource;
+	let pending = operators;
+	let changed = false;
+	while (pending.length > 0) {
+		const sharing = shareBelow(node.scope, source, pending, fingerprint);
+		if (sharing) {
+			({ source, operators: pending } = sharing);
+			changed = true;
 		}
+		source = rebuildOperator(pending[0], source);
+		pending = pending.slice(1);
 	}
 
-	if (allLocations.length === 0) {
-		return null;
-	}
-
-	// Group by fingerprint
-	const groups = new Map<string, ExprLocation[]>();
-	for (const loc of allLocations) {
-		const fp = fingerprintExpression(loc.node);
-		let group = groups.get(fp);
-		if (!group) {
-			group = [];
-			groups.set(fp, group);
-		}
-		group.push(loc);
-	}
-
-	// Find groups with duplicates (2+ locations with distinct node identities)
-	const duplicateGroups: FingerprintGroup[] = [];
-	for (const [fingerprint, locations] of groups) {
-		// Deduplicate by node identity - same node object appearing in multiple positions
-		// counts as one, we need at least 2 distinct node instances
-		const uniqueNodes = new Set(locations.map(l => l.node));
-		if (uniqueNodes.size >= 2) {
-			duplicateGroups.push({ fingerprint, locations });
-		}
-	}
-
-	if (duplicateGroups.length === 0) {
-		return null;
-	}
-
-	log('Found %d duplicate expression groups in Project chain', duplicateGroups.length);
-
-	// For each duplicate group, pick the canonical instance and create a computed column
-	const injectedProjections: Projection[] = [];
-	const injectedAttributes: Attribute[] = [];
-
-	// Map from canonical node id to the new attribute/column ref info
-	const replacements = new Map<string, { attrId: number; colRef: ColumnReferenceNode; canonical: ScalarPlanNode }>();
-
-	// We'll build the injected projections: passthrough of bottomSource + computed columns
-	// First, collect passthrough from the bottomSource
-	const bottomAttrs = bottomSource.getAttributes();
-
-	// Index for the new columns starts after passthrough columns
-	let nextColIndex = bottomAttrs.length;
-
-	for (const group of duplicateGroups) {
-		const canonical = group.locations[0].node;
-		const attrId = PlanNodeClass.nextAttrId();
-		const alias = `$cse_${attrId}`;
-
-		const colRefExpr: AST.ColumnExpr = {
-			type: 'column',
-			name: alias,
-		} as AST.ColumnExpr;
-
-		const colRef = new ColumnReferenceNode(
-			project.scope,
-			colRefExpr,
-			canonical.getType(),
-			attrId,
-			nextColIndex
-		);
-
-		injectedProjections.push({
-			node: canonical,
-			alias,
-			attributeId: attrId,
-		});
-
-		injectedAttributes.push({
-			id: attrId,
-			name: alias,
-			type: canonical.getType(),
-			sourceRelation: 'cse',
-			relationName: 'cse',
-		});
-
-		replacements.set(group.fingerprint, { attrId, colRef, canonical });
-		nextColIndex++;
-	}
-
-	// Build the passthrough projections for the injected ProjectNode
-	const passthroughProjections: Projection[] = bottomAttrs.map((attr, i) => {
-		const colRefExpr: AST.ColumnExpr = {
-			type: 'column',
-			name: attr.name,
-		} as AST.ColumnExpr;
-
-		const colRef = new ColumnReferenceNode(
-			project.scope,
-			colRefExpr,
-			attr.type,
-			attr.id,
-			i
-		);
-
-		return {
-			node: colRef,
-			alias: attr.name,
-			attributeId: attr.id,
-		} as Projection;
-	});
-
-	// Combine passthrough + computed projections
-	const allInjectedProjections = [...passthroughProjections, ...injectedProjections];
-
-	// Build predefined attributes for the injected ProjectNode
-	const predefinedAttributes: Attribute[] = [
-		...bottomAttrs.map(a => ({ ...a })),
-		...injectedAttributes,
-	];
-
-	// Create the injected ProjectNode
-	const injectedProject = new ProjectNode(
-		project.scope,
-		bottomSource,
-		allInjectedProjections,
-		undefined,
-		predefinedAttributes,
-		true // preserveInputColumns
-	);
-
-	// Now replace all duplicate occurrences in the outer nodes with ColumnReferenceNodes
-	// We need to rebuild: project projections, filter predicate, sort keys
-
-	// Helper: replace all occurrences of any duplicate group's nodes with colRefs
-	function replaceAllDuplicates(expr: ScalarPlanNode): ScalarPlanNode {
-		// Nothing inside a column-constant predicate was collected, so nothing there is replaced.
-		if (isColumnConstantPredicate(expr)) return expr;
-
-		// Check if this exact expression matches a fingerprint group
-		if (expr.nodeType !== PlanNodeType.ColumnReference &&
-			expr.nodeType !== PlanNodeType.Literal &&
-			expr.nodeType !== PlanNodeType.ParameterReference &&
-			expr.physical.deterministic !== false &&
-			expr.physical.readonly !== false) {
-			const fp = fingerprintExpression(expr);
-			const rep = replacements.get(fp);
-			if (rep) {
-				return rep.colRef;
-			}
-		}
-
-		// Recurse into children
-		const children = expr.getChildren();
-		if (children.length === 0) return expr;
-
-		const newChildren: PlanNode[] = [];
-		let changed = false;
-		for (const child of children) {
-			if (child.getType().typeClass === 'scalar') {
-				const replaced = replaceAllDuplicates(child as ScalarPlanNode);
-				newChildren.push(replaced);
-				if (replaced !== child) changed = true;
-			} else {
-				newChildren.push(child);
-			}
-		}
-
-		if (!changed) return expr;
-		return expr.withChildren(newChildren) as ScalarPlanNode;
-	}
-
-	// Rebuild sort (innermost in the outer chain, sits on injectedProject)
-	let newSortOrSource: RelationalPlanNode = injectedProject;
-	if (sort) {
-		const newSortKeys: SortKey[] = sort.sortKeys.map(key => ({
-			expression: replaceAllDuplicates(key.expression),
-			direction: key.direction,
-			nulls: key.nulls,
-		}));
-		newSortOrSource = new SortNode(sort.scope, injectedProject, newSortKeys);
-	}
-
-	// Rebuild filter
-	let newFilterOrSource: RelationalPlanNode = newSortOrSource;
-	if (filter) {
-		const newPredicate = replaceAllDuplicates(filter.predicate);
-		newFilterOrSource = new FilterNode(filter.scope, newSortOrSource, newPredicate);
-	}
-
-	// Rebuild the outer project
-	const origAttributes = project.getAttributes();
-	const newProjections = project.projections.map((proj, i) => ({
-		node: replaceAllDuplicates(proj.node),
-		alias: proj.alias,
-		attributeId: origAttributes[i].id,
-	}));
-
-	const newProject = new ProjectNode(
-		project.scope,
-		newFilterOrSource,
-		newProjections,
-		undefined,
-		origAttributes,
-		project.preserveInputColumns
-	);
-
-	log('Injected CSE ProjectNode with %d computed columns', injectedProjections.length);
-	return newProject;
+	return changed ? source : null;
 }
