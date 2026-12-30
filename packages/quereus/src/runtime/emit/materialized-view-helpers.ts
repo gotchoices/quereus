@@ -2691,14 +2691,16 @@ export function tryRecompileMaterializedViewLive(
 		// The source sets already agree (gate 2); this refreshes which declared NOT NULLs
 		// the body verifies — which a source's verification change alters without touching
 		// any declaration, so the shape gates above pass.
-		const verificationChanged = !sameMembers(d.unverifiedNotNull ?? [], shape.unverifiedNotNull);
+		const priorUnverified = d.unverifiedNotNull ?? [];
+		const verificationChanged = !sameMembers(priorUnverified, shape.unverifiedNotNull);
+		const notNullLost = shape.unverifiedNotNull.some(i => !priorUnverified.includes(i));
 		adoptShapeFacts(d, shape);
 		const current = verificationChanged ? reregisterMaintainedRecord(db, backing) : backing;
 		// Body-function drift gate: registration already marked the MV stale and released
 		// the plan it had just built, so there is nothing left to keep live. Decline, so
 		// the caller's stale path re-asserts the same state and no log claims a live view.
 		if (db.registerMaterializedView(current)) return false;
-		if (current !== backing) announceVerificationChange(db, backing, current);
+		if (current !== backing) announceVerificationChange(db, backing, current, notNullLost);
 		log('Recompiled materialized view %s.%s in place after a genuine source change',
 			mv.schemaName, mv.name);
 		return true;
@@ -2723,15 +2725,22 @@ function reregisterMaintainedRecord(db: Database, table: MaintainedTableSchema):
  * Announces a maintained table's verification change as a genuine `table_modified` (distinct
  * old and new records): statements reading the table re-plan, and a table maintained from it
  * re-derives through its own recompile. Not the MV manager's `emitBackingInvalidation`,
- * whose same-object payload means "cascade staleness".
+ * whose same-object payload means "cascade staleness". `notNullLost` says whether a column
+ * became unverified, which the two records cannot show because they share the derivation.
  */
-function announceVerificationChange(db: Database, oldRecord: TableSchema, newRecord: MaintainedTableSchema): void {
+function announceVerificationChange(
+	db: Database,
+	oldRecord: TableSchema,
+	newRecord: MaintainedTableSchema,
+	notNullLost: boolean,
+): void {
 	db.schemaManager.getChangeNotifier().notifyChange({
 		type: 'table_modified',
 		schemaName: newRecord.schemaName,
 		objectName: newRecord.name,
 		oldObject: oldRecord,
 		newObject: newRecord,
+		derivedNotNullLost: notNullLost,
 	});
 }
 

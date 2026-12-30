@@ -469,7 +469,7 @@ The `SchemaChangeEvent` discriminated union includes:
 |------------|---------|------|
 | `table_added` | `newObject: TableSchema` | After `createTable` |
 | `table_removed` | `oldObject: TableSchema` | After `dropTable` |
-| `table_modified` | `oldObject`, `newObject: TableSchema` | After `createIndex` or table alteration; also after a change in constraint verification state (`setConstraintVerification`, or a maintained table whose body now verifies a different set of its NOT NULLs), whose two records differ only in that state — no DDL changed, and no `db.onSchemaChange()` event fires |
+| `table_modified` | `oldObject`, `newObject: TableSchema`; `derivedNotNullLost?` when a maintained table's body stops verifying a NOT NULL (its two records share the derivation, so comparing them does not show it) | After `createIndex` or table alteration; also after a change in constraint verification state (`setConstraintVerification`, or a maintained table whose body now verifies a different set of its NOT NULLs), whose two records differ only in that state — no DDL changed, and no `db.onSchemaChange()` event fires |
 | `function_added` | `newObject: FunctionSchema` | After function registration |
 | `function_removed` | `oldObject: FunctionSchema` | After function removal |
 | `function_modified` | `oldObject`, `newObject: FunctionSchema` | After function replacement |

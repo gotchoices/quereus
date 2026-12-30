@@ -37,7 +37,14 @@ interface SchemaObjectModified<Type extends string, T> {
 
 export type TableAddedEvent = SchemaObjectAdded<'table_added', TableSchema>;
 export type TableRemovedEvent = SchemaObjectRemoved<'table_removed', TableSchema>;
-export type TableModifiedEvent = SchemaObjectModified<'table_modified', TableSchema>;
+export type TableModifiedEvent = SchemaObjectModified<'table_modified', TableSchema> & {
+	/**
+	 * Set when a maintained table's body stops verifying a NOT NULL it verified before. The
+	 * old and new records share one derivation, already updated, so comparing
+	 * `columnNeverNullOnRead` between them cannot show this loss.
+	 */
+	readonly derivedNotNullLost?: boolean;
+};
 
 // ── Function events ────────────────────────────────────────────────
 

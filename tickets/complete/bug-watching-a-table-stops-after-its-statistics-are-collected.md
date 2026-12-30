@@ -3,6 +3,8 @@ description: A program that asks to be told when a table changes used to stop he
 architecture: docs/change-scope.md#schema-change-invalidation
 files:
   - packages/quereus/src/core/database-watchers.ts   # the schema listener; `scopesSurviveTableChange`, `retainsEvery`, `baseKey` at the end of the file
+  - packages/quereus/src/schema/change-events.ts   # `TableModifiedEvent.derivedNotNullLost` (review)
+  - packages/quereus/src/runtime/emit/materialized-view-helpers.ts   # `announceVerificationChange` sets it (review)
   - packages/quereus/src/core/database.ts   # doc comment of `watch`
   - packages/quereus/test/logic/change-scope.spec.ts   # `describe('schema changes of the watched table')`
   - docs/change-scope.md   # § Schema-change invalidation
@@ -25,7 +27,7 @@ The listener in `WatcherManager` ended every subscription of a table on any `tab
 
 A renamed table is announced under its new name, so the listener now also ends the subscriptions held under `event.oldObject`'s name.
 
-# Behaviour to check
+# Contract
 
 The table in `docs/change-scope.md` § Schema-change invalidation is the contract. Two consequences of comparing by identity: renaming or retagging a constraint, or marking a check or foreign key unverified, replaces its object and ends the subscription, as before. Renaming a table also ends the subscriptions of other tables whose foreign keys refer to it, as before, because those foreign key objects are rewritten.
 
@@ -40,14 +42,25 @@ The table in `docs/change-scope.md` § Schema-change invalidation is the contrac
 
 With the old listener logic put back temporarily, the ten cases that describe new behaviour failed (seven *keeps firing*, automatic refresh, exact key, rename).
 
-# Validation
+# Validation (implement stage)
 
 `packages/quereus`: `logic.spec.ts` 419 passing, all other specs 11321 passing and 23 pending, lint clean. `tsc -b tsconfig.build.json` and the test scripts of all other workspaces pass. The three bundled apps were not built, and `yarn test:store` was not run.
 
-# Known gaps
+# Limits
 
-- For a maintained table (a materialized view), the engine announces a changed `not null` verification with old and new records that share one derivation object, already updated (`reregisterMaintainedRecord`). The third condition therefore sees no difference and the subscription stays. Before this change it ended. Read from the source, not reproduced. A scope names a maintained table only when it was built by hand or comes from a view over another view. I did not find a query whose scope becomes wrong this way, and did not prove there is none.
-- No test covers a dropped or added unique constraint, a dropped unique index, or a changed primary key. The first three go through the same `retainsEvery` check as the tested foreign key and check.
-- The memory module is the only one the new tests run on. The store module's `alterTable` appears, from reading its check-constraint code, to keep the objects of untouched constraints; a third-party module that rebuilds them ends the subscription on such a change, which is the old behaviour and is documented.
+- No test covers a dropped unique constraint or index, or a changed primary key. By reading, the first two go through the same `retainsEvery` check as the tested foreign key and check, and the key comparison is `isBodyIrrelevantTableChange`'s.
+- A third-party module whose `alterTable` rebuilds every constraint object ends the subscription on such a change. That is the old behaviour and is documented.
+- The program is not told that its subscription ended; only a log line is written. Out of scope, needs new public API.
 
-Out of scope, as in the original ticket: telling the program that its subscription ended (needs new public API; the log line stays), and a later constraint change on a table that the optimizer had already removed from the scope.
+## Review findings
+
+Checked: the implement diff, every place in the engine that announces `table_modified`, what `isBodyIrrelevantTableChange` and `columnNeverNullOnRead` compare, the materialized view recompile path, the store's use of a shared derivation, the tests, and `docs/change-scope.md`, `docs/incremental-maintenance.md`, `docs/schema.md`.
+
+- **Fixed: the handoff's first known gap was a real regression.** `select id from outer_mv where customer_id is not null or exists (select 1 from customers)`, over a materialized view over another one, omits `customers` while the `not null` is verified. When the base column became unverified, the inner view's event showed no difference between its two records (they share one updated derivation), so the watch stayed and missed `customers`. Reproduced. The old record cannot be given a copy of the derivation, because the store reads a different derivation as a newly attached body. The event now carries `derivedNotNullLost`, set only when a column becomes unverified, and the listener ends the subscription on it. One test added, `docs/schema.md` and `docs/change-scope.md` updated.
+- **Filed: `bug-a-watch-ignores-a-redefined-view` (backlog).** A scope does not record the views its query read through, so redefining a plain or materialized view leaves the watch on the old tables. Reproduced for both; older than this ticket. The already documented limit about a table removed by its own constraint has the same cause and is an arm of that ticket. `docs/change-scope.md` now states the limit.
+- **Rename:** ending the subscriptions of both the new and the old name is correct; the second call finds nothing on any other change.
+- **Tests:** kept as written. The table-driven cases each cover a different source of the event; none restates the implementation or mocks anything.
+- **Tripwires:** none. The comparison runs only on schema changes, over one table's columns and constraints.
+- **Source hygiene, error handling, cleanup:** nothing found. The new functions are small, and disposal still goes through the one existing path.
+
+Validation after the review changes: `packages/quereus` full test run 11741 passing, 23 pending, 0 failing; lint clean; `tsc -b tsconfig.build.json` clean. Not run: `yarn test:store`, the other workspaces' tests, and the three bundled apps.

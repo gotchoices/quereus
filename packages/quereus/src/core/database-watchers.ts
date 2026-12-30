@@ -33,11 +33,10 @@ import type {
 	WatchHandler,
 } from '../planner/analysis/change-scope.js';
 import type { Database } from './database.js';
-import type { SchemaChangeEvent } from '../schema/change-events.js';
+import type { SchemaChangeEvent, TableModifiedEvent } from '../schema/change-events.js';
 import { baseKeyIsInSchema, splitBaseKey } from '../util/qualified-name.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
 import { isBodyIrrelevantTableChange } from '../runtime/emit/materialized-view-helpers.js';
-import type { TableSchema } from '../schema/table.js';
 import { columnNeverNullOnRead } from '../vtab/capabilities.js';
 
 const log = createLogger('core:watchers');
@@ -110,7 +109,7 @@ export class WatcherManager {
 			if (event.type === 'table_removed') {
 				this.invalidateForTable(baseKey(event.schemaName, event.objectName));
 			} else if (event.type === 'table_modified') {
-				if (scopesSurviveTableChange(event.oldObject, event.newObject)) return;
+				if (scopesSurviveTableChange(event)) return;
 				this.invalidateForTable(baseKey(event.schemaName, event.objectName));
 				// A rename is announced under the new name, but the subscriptions hold the old one.
 				// On any other change this is the same key and finds nothing left.
@@ -385,14 +384,15 @@ function baseKey(schemaName: string, tableName: string): string {
 }
 
 /**
- * Whether every scope computed against `oldObject` still names all the changes that can
+ * Whether every scope computed against the event's old record still names all the changes that can
  * alter its query's result. The columns and primary key must be the same, and no fact the
  * optimizer may have used to drop a table from the plan may be gone: a removed join
  * leaves its table out of the scope, and a subscription cannot recompute its scope.
  * A new fact can only make a scope smaller, so the wider old one stays valid.
  */
-function scopesSurviveTableChange(oldObject: TableSchema, newObject: TableSchema): boolean {
-	return isBodyIrrelevantTableChange(oldObject, newObject)
+function scopesSurviveTableChange({ oldObject, newObject, derivedNotNullLost }: TableModifiedEvent): boolean {
+	return !derivedNotNullLost
+		&& isBodyIrrelevantTableChange(oldObject, newObject)
 		&& retainsEvery(oldObject.checkConstraints, newObject.checkConstraints)
 		&& retainsEvery(oldObject.foreignKeys, newObject.foreignKeys)
 		&& retainsEvery(oldObject.uniqueConstraints, newObject.uniqueConstraints)

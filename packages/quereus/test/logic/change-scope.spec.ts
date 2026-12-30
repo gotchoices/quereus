@@ -533,6 +533,24 @@ describe('Database.watch (integration)', () => {
 			expect(await eventsFromOneChange()).to.equal(0);
 		});
 
+		it('ends when a watched materialized view stops verifying a NOT NULL', async () => {
+			await db.exec(`
+				create materialized view inner_mv as select id, customer_id from tasks;
+				create materialized view outer_mv as select id, customer_id from inner_mv;
+			`);
+			// The verified NOT NULL folds the predicate to true, so the scope omits `customers`.
+			// It names `inner_mv`, not `tasks`, so only the view's own event can end it.
+			const scope = db.prepare(
+				'select id from outer_mv where customer_id is not null or exists (select 1 from customers)').getChangeScope();
+			expect(scope.watches.map(w => w.table.table)).to.deep.equal(['inner_mv']);
+			db.watch(scope, e => { fired.push(e); });
+			await db.exec("insert into tasks values (2, 'b', null, 1)");
+			expect(fired, 'fires before the change').to.have.length(1);
+			db.schemaManager.setConstraintVerification('main', 'tasks', { notNull: { customer_id: false } });
+			await db.exec("insert into tasks values (3, 'c', null, 1)");
+			expect(fired).to.have.length(1);
+		});
+
 		it('keeps firing after an automatic statistics refresh', async () => {
 			watchQuery('select * from tasks');
 			await db.exec(`

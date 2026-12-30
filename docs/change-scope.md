@@ -468,7 +468,7 @@ A subscription holds only its scope and cannot recompute it, so it ends when a s
 | Statistics (`analyze`, or the automatic refresh), a plain index, a table or column tag, a default | stays |
 | A check, foreign key or unique constraint (including a unique index) added | stays |
 | A check, foreign key or unique constraint dropped or replaced (renamed, retagged, or marked unverified) | ends |
-| A `not null` marked unverified | ends |
+| A `not null` marked unverified, or no longer verified by a materialized view's body | ends |
 | A column added, dropped, renamed, or given another type, collation, `not null` or generated expression | ends |
 | Another primary key | ends |
 | The table renamed or dropped, or its schema removed | ends |
@@ -477,7 +477,7 @@ Constraints count because `getChangeScope()` reads the optimized plan. For `sele
 
 When a subscription ends, its capture-spec demand is released, the kernel forgets it, and further commits do not fire it. A warning is logged with the `Subscription.id`; the program is not told in any other way. To continue watching, build a fresh `ChangeScope` against the new schema and re-subscribe. Auto-rebind is deferred.
 
-A table that a constraint removed from the scope completely is not named by the subscription, so a later change of that table's own constraints does not end it.
+A table that a constraint removed from the scope completely is not named by the subscription, so a later change of that table's own constraints does not end it. The same holds for a view or materialized view the query read through: the subscription names only the tables below it, so giving the view another body does not end it.
 
 Once a table has statistics its row count is known, so a commit that changes a large share of its rows may be reported without exact keys; see [`hits` semantics](#hits-semantics).
 
