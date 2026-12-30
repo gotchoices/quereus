@@ -1253,7 +1253,7 @@ negotiated behaviorally. A module handed an arm it cannot honor MUST throw
 leave the physical state unchanged. The engine relies on that throw to substitute a defined
 fallback — generic rebuild, schema-only rename, engine-side logical enforcement — or to surface
 a clean user error. A silent no-op stays invisible until a later read returns wrong rows. The
-same holds for the separate `alterTags` hook.
+separate `alterTags` hook must apply the edit or throw, too.
 
 ### SCH-005 — One table, one backing structure name
 

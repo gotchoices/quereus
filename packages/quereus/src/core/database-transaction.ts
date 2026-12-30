@@ -178,6 +178,11 @@ export class TransactionManager {
 	 */
 	private readonly retiredConnections = new Map<VirtualTableConnection, RetiredConnection>();
 	/**
+	 * The table renames of this transaction, in order, as lowercased `schema.table` names.
+	 * Kept across a rollback to a savepoint, because the catalog keeps the rename too.
+	 */
+	private readonly tableRenames: Array<{ from: string; to: string }> = [];
+	/**
 	 * Connections the engine has resolved as a maintained table's backing connection in
 	 * this transaction ({@link markBackingConnection}); they commit after every other
 	 * connection. Emptied when a transaction ends, as {@link openConnections} is: a
@@ -476,7 +481,8 @@ export class TransactionManager {
 	 * A change made after the replacement went to the new instance and does not count, except
 	 * while a statement is running: that one may go on writing through the old instance.
 	 *
-	 * @param connections Each with the `schema.table` keys of the tables it can belong to
+	 * @param connections Each with the change-log keys ({@link changeLogKeysOf}) of the tables
+	 *   it can belong to
 	 * @param statementRunning Whether the execution mutex is held
 	 */
 	retireConnections(
@@ -484,13 +490,14 @@ export class TransactionManager {
 		connections: ReadonlyMap<VirtualTableConnection, readonly string[]>,
 		statementRunning: boolean,
 	): void {
-		// The log keeps the name a table had when it was written, so changes under a name
-		// that is gone can be those of a table renamed since.
-		const renamedOrDropped = [...this.getChangedRowCounts().keys()].filter(key => !this.ctx.findTableByKey(key));
+		// The log does not say which module a table it names was in, so changes to one that is
+		// gone count. One renamed in this transaction is not gone: `connections` names it.
+		const dropped = [...this.getChangedRowCounts().keys()]
+			.filter(key => !this.ctx.findTableByKey(key) && !this.tableRenames.some(rename => rename.from === key));
 		for (const [connection, tables] of connections) {
 			if (!this.openConnections.delete(connection)) continue;
 			const written = statementRunning ? tables : tables.filter(key => this.hasChangeLogEntry(key));
-			this.retiredConnections.set(connection, { moduleName, writtenTables: [...written, ...renamedOrDropped] });
+			this.retiredConnections.set(connection, { moduleName, writtenTables: [...written, ...dropped] });
 		}
 	}
 
@@ -546,6 +553,7 @@ export class TransactionManager {
 		this.closingTransaction = false;
 		this.openConnections.clear();
 		this.retiredConnections.clear();
+		this.tableRenames.length = 0;
 		this.backingConnections.clear();
 		this.clearChangeLog();
 		this.undoLayers = [[]];
@@ -728,6 +736,7 @@ export class TransactionManager {
 			if (connection.commitEarly) await connection.commitEarly();
 			else await connection.commit();
 			this.openConnections.delete(connection);
+			this.retiredConnections.delete(connection);
 			onCommitted?.();
 			await this.joinConnection(connection);
 		} catch (error) {
@@ -1200,6 +1209,27 @@ export class TransactionManager {
 			}
 		}
 		return [...keys].flatMap(key => this.ctx.findTableByKey(key) ?? []);
+	}
+
+	/** Records that the open transaction renamed a table. The change log keeps the old name. */
+	noteTableRename(schemaName: string, oldName: string, newName: string): void {
+		if (!this.inTransaction) return;
+		this.tableRenames.push({
+			from: `${schemaName}.${oldName}`.toLowerCase(),
+			to: `${schemaName}.${newName}`.toLowerCase(),
+		});
+	}
+
+	/**
+	 * The keys the log can hold rows of the table now named `tableKey` under: that name, and
+	 * those it had before renames in this transaction.
+	 */
+	changeLogKeysOf(tableKey: string): string[] {
+		const keys = new Set([tableKey]);
+		for (const { from, to } of [...this.tableRenames].reverse()) {
+			if (keys.has(to)) keys.add(from);
+		}
+		return [...keys];
 	}
 
 	/**

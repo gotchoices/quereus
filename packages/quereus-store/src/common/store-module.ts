@@ -328,6 +328,11 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	 * has not been measured. If many small autocommit writes (foreign key checks above all) prove
 	 * slow on IndexedDB, keep the caches across transactions whenever storage can show that nobody
 	 * else has written since, for instance by a write counter kept in the database.
+	 *
+	 * NOTE: a module instance that is replaced (`Database.registerModule` over its name) leaves its
+	 * connection registered, because it names no table to be matched by. It then drops the caches of
+	 * a provider nobody reads. If hosts replace a module many times on one `Database`, or a closed
+	 * provider's `invalidateAllCaches` can throw, remove the connection when the module is closed.
 	 */
 	private dropReadCachesPerTransaction(db: Database): void {
 		const provider = this.provider;

@@ -1590,8 +1590,9 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/**
 	 * Takes the connections of a replaced instance's tables out of the registry and hands
 	 * them to the transaction manager, which ends those that are open. A connection carries
-	 * no module, only a table name, so it is matched by that: the qualified name, or the
-	 * bare one unless a table of another module has it too.
+	 * no module, only a table name, so it is matched by that: the qualified name, the bare
+	 * one unless a table of another module has it too, or the qualified name the table had
+	 * before a rename in the open transaction, which some modules' connections keep.
 	 */
 	private retireConnectionsOfModule(moduleName: string): void {
 		const served = new Set(this.schemaManager.tablesOfModule(moduleName));
@@ -1605,9 +1606,14 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		const tablesByConnectionName = new Map<string, string[]>();
 		for (const table of served) {
 			const bareName = table.name.toLowerCase();
-			const tableKey = `${table.schemaName}.${table.name}`.toLowerCase();
-			for (const connectionName of servedElsewhere.has(bareName) ? [tableKey] : [tableKey, bareName]) {
-				tablesByConnectionName.set(connectionName, [...tablesByConnectionName.get(connectionName) ?? [], tableKey]);
+			const tableKeys = this.transactionManager.changeLogKeysOf(`${table.schemaName}.${table.name}`.toLowerCase());
+			const connectionNames = tableKeys.filter(key => {
+				const holder = this.findTableByKey(key);
+				return !holder || served.has(holder);
+			});
+			if (!servedElsewhere.has(bareName)) connectionNames.push(bareName);
+			for (const connectionName of connectionNames) {
+				tablesByConnectionName.set(connectionName, [...tablesByConnectionName.get(connectionName) ?? [], ...tableKeys]);
 			}
 		}
 
@@ -2640,6 +2646,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/** @internal Check if we're in a coordinated commit (allows sibling layer validation) */
 	public _inCoordinatedCommit(): boolean {
 		return this.transactionManager.isInCoordinatedCommit();
+	}
+
+	/** @internal See `TransactionManager.noteTableRename`. */
+	public _noteTableRename(schemaName: string, oldName: string, newName: string): void {
+		this.transactionManager.noteTableRename(schemaName, oldName, newName);
 	}
 
 	/** Public API used by DML emitters to record changes. The full row plus

@@ -116,6 +116,20 @@ for (const [name, build] of variants) {
 			expect(await storedRows()).to.deep.equal([[1, 'a', 10, null], [2, 'a', 20, null], [3, 'b', 30, 'new']]);
 		});
 
+		it('runs a statement prepared before that is answered from a view of the module', async () => {
+			await db.exec('create table m (id integer primary key, g text, v integer)');
+			await db.exec(`insert into m values ${Array.from({ length: 50 }, (_, i) => `(${i}, 'a', ${i})`).join(', ')}`);
+			await db.exec('create materialized view agg using store as select g, min(v) as lo, count(*) as n from m group by g');
+			const sql = 'select g, min(v) as lo, count(*) as n from m group by g';
+			expect(JSON.stringify(await rows(`select detail from query_plan('${sql}')`)), 'reads the view').to.contain('main.agg');
+			const prepared = db.prepare(sql);
+			await prepared.get();
+			await reconnect();
+
+			expect(await prepared.get()).to.deep.equal({ g: 'a', lo: 0, n: 50 });
+			await prepared.finalize();
+		});
+
 		it('stores rows of a table created under a name another table had before', async () => {
 			await db.exec('alter table t rename to u');
 			await reconnect();
@@ -138,6 +152,22 @@ for (const [name, build] of variants) {
 			await db.exec(`insert into t values (5, 'b', 50)`);
 			expect(await storedRows()).to.deep.equal([[1, 'a', 10], [2, 'a', 20], [5, 'b', 50]]);
 		});
+
+		// The bare store writes the pending rows out when it renames, so nothing is left to lose.
+		if (name === 'isolated store') {
+			it('refuses to commit a transaction that wrote the table before renaming it', async () => {
+				await db.exec('begin');
+				await db.exec(`insert into t values (3, 'b', 30)`);
+				await db.exec('alter table t rename to u');
+				// The old store stays open: it could still save its half of the transaction.
+				db.registerModule('store', build(openHandle(shared)));
+
+				let failure: unknown;
+				await db.exec('commit').catch((e: unknown) => { failure = e; });
+				expect(String(failure)).to.match(/module 'store' was replaced/);
+				expect(await rows('select id from u')).to.deep.equal([[1], [2]]);
+			});
+		}
 
 		it('commits a transaction that only read the table before', async () => {
 			await db.exec('create table m (id integer primary key)');

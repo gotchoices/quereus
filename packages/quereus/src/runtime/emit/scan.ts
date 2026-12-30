@@ -99,7 +99,12 @@ export function emitSeqScan(
 	const observesAnything = observesLowerBound || rowsPerKeySpec !== undefined;
 
 	async function* run(runtimeCtx: RuntimeContext, ...dynamicArgs: SqlValue[]): AsyncIterable<Row> {
-		// Use the captured module info instead of doing a fresh lookup
+		// Use the captured module info instead of doing a fresh lookup: the plan's `idxStr` was
+		// chosen by that instance.
+		// NOTE: a check queued for the commit before its module was replaced
+		// therefore still reads through the old instance (docs/usage.md § Replacing a registered
+		// module). With the old one closed the commit fails and rolls back, losing nothing;
+		// revisit if hosts must be able to commit such a transaction.
 		const capturedModuleInfo = ctx.getCapturedSchemaObject<{ module: AnyVirtualTableModule, auxData?: unknown }>(moduleKey);
 		if (!capturedModuleInfo) {
 			throw new QuereusError(`Virtual table module '${schema.vtabModuleName}' was not captured during emission`, StatusCode.INTERNAL);

@@ -344,6 +344,7 @@ async function runRenameTable(
 	// the queue so it re-points those entries and moves the bucket keyed by the table name.
 	// Same placement rationale as the event relabel above.
 	rctx.db.getDeferredConstraints().notifyTableRename(tableSchema.schemaName, oldName, newName);
+	rctx.db._noteTableRename(tableSchema.schemaName, oldName, newName);
 
 	// The renamed table's own definition can name itself: a self-referencing FK's
 	// `referencedTable`, a table-qualified CHECK expression, a table-qualified
