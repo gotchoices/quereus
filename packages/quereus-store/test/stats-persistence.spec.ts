@@ -474,3 +474,68 @@ describe('ANALYZE statistics survive a reopen through the isolation layer', () =
 		}
 	});
 });
+
+describe('a row count that cannot be saved', () => {
+	const refusal = new Error('no space left');
+	const refuse = async (): Promise<void> => { throw refusal; };
+
+	let db: Database;
+	let mod: StoreModule;
+	let provider: ReturnType<typeof createDurableProvider>;
+	let logged: string[];
+	const originalWarn = console.warn;
+
+	beforeEach(async () => {
+		provider = createDurableProvider();
+		(await provider.getStatsStore('main', 't')).put = refuse;
+		db = new Database();
+		mod = new StoreModule(provider);
+		db.registerModule('store', mod);
+		logged = [];
+		console.warn = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
+		await db.exec(`create table t (id integer primary key) using store`);
+	});
+
+	afterEach(async () => {
+		console.warn = originalWarn;
+		await db.close();
+	});
+
+	/** How many failed saves were logged since the last call. */
+	const failedSaves = (): number =>
+		logged.splice(0).filter(line => line.includes(`statistics for 'main.t'`) && line.includes(refusal.message)).length;
+
+	it('fails no insert, select or drop, and is logged each time', async () => {
+		// One transaction per hundred rows: a save is due at each commit.
+		for (const start of [0, 100]) {
+			await db.exec('begin');
+			for (let i = 0; i < 100; i++) await db.exec(`insert into t values (${start + i})`);
+			await db.exec('commit');
+			await new Promise(resolve => setTimeout(resolve, 0));
+			expect(failedSaves(), 'the background save').to.equal(1);
+		}
+
+		await db.exec(`insert into t values (200)`);
+		failedSaves();
+		await drain(db, `select * from t`);
+		expect(failedSaves(), 'the save after a scan').to.equal(1);
+
+		await db.exec(`insert into t values (201)`);
+		failedSaves();
+		await db.exec(`drop table t`);
+		expect(failedSaves(), 'the save before a drop').to.equal(1);
+		expect(db.schemaManager.findTable('t')).to.equal(undefined);
+	});
+
+	it('closes the provider when the last catalog writes fail, and reports the failure', async () => {
+		let closed = false;
+		provider.closeAll = async () => { closed = true; };
+		(await provider.getCatalogStore()).put = refuse;
+
+		let error: unknown;
+		try { await mod.closeAll(); } catch (e) { error = e; }
+
+		expect(error).to.equal(refusal);
+		expect(closed).to.equal(true);
+	});
+});

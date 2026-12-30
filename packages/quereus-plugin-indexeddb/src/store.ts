@@ -36,6 +36,35 @@ function toBytes(data: ArrayBuffer | ArrayBufferView): Uint8Array {
   return new Uint8Array(data).slice();
 }
 
+/**
+ * Settle with the outcome of a write transaction: resolve once it has committed, reject
+ * with the browser's error once it has aborted.
+ *
+ * `abort` is the only failure event to listen for. A failure at commit (storage quota used
+ * up, disk error) fires `abort` alone, because no request failed. A failed request fires
+ * `error` first, but `tx.error` is still null then; the `abort` that follows has it set.
+ */
+function transactionDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+  });
+}
+
+/**
+ * Queue a batch's requests on `tx`, all or none. A request can throw at once (a key or
+ * value the browser refuses); the ones queued before it would still be committed, so the
+ * transaction is aborted.
+ */
+function queueAllOrAbort(tx: IDBTransaction, queue: () => void): void {
+  try {
+    queue();
+  } catch (e) {
+    tx.abort();
+    throw e;
+  }
+}
+
 /** Max entries read per iterate batch — bounds memory to one batch, not the whole range. */
 const BATCH = 256;
 
@@ -319,26 +348,18 @@ export class IndexedDBStore implements KVStore {
   async put(key: Uint8Array, value: Uint8Array, options?: WriteOptions): Promise<void> {
     this.checkOpen();
     const db = await this.manager.ensureOpen();
-    await new Promise<void>((resolve, reject) => {
-      const tx = this.openWriteTx(db, options?.sync ?? false);
-      const store = tx.objectStore(this.storeName);
-      store.put(value, toKey(key));
-      tx.onerror = () => reject(tx.error);
-      tx.oncomplete = () => resolve();
-    });
+    const tx = this.openWriteTx(db, options?.sync ?? false);
+    tx.objectStore(this.storeName).put(value, toKey(key));
+    await transactionDone(tx);
     this.onWritten?.(this.storeName);
   }
 
   async delete(key: Uint8Array, options?: WriteOptions): Promise<void> {
     this.checkOpen();
     const db = await this.manager.ensureOpen();
-    await new Promise<void>((resolve, reject) => {
-      const tx = this.openWriteTx(db, options?.sync ?? false);
-      const store = tx.objectStore(this.storeName);
-      store.delete(toKey(key));
-      tx.onerror = () => reject(tx.error);
-      tx.oncomplete = () => resolve();
-    });
+    const tx = this.openWriteTx(db, options?.sync ?? false);
+    tx.objectStore(this.storeName).delete(toKey(key));
+    await transactionDone(tx);
     this.onWritten?.(this.storeName);
   }
 
@@ -526,8 +547,8 @@ class IndexedDBWriteBatch implements WriteBatch {
   async write(): Promise<void> {
     const db = await this.manager.ensureOpen();
 
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(this.storeName, 'readwrite');
+    const tx = db.transaction(this.storeName, 'readwrite');
+    queueAllOrAbort(tx, () => {
       const store = tx.objectStore(this.storeName);
       for (const op of this.ops) {
         if (op.type === 'put' && op.value) {
@@ -536,14 +557,11 @@ class IndexedDBWriteBatch implements WriteBatch {
           store.delete(toKey(op.key));
         }
       }
-      tx.onerror = () => reject(tx.error);
-      tx.oncomplete = () => {
-        // Clear only on success so a committed batch does not re-apply on reuse
-        // (matches LevelDB, which clears ops after a successful batch()).
-        this.ops = [];
-        resolve();
-      };
     });
+    await transactionDone(tx);
+    // Clear only on success so a committed batch does not re-apply on reuse
+    // (matches LevelDB, which clears ops after a successful batch()).
+    this.ops = [];
     this.onWritten?.(this.storeName);
   }
 
@@ -601,9 +619,8 @@ export class MultiStoreWriteBatch implements WriteBatch {
     const db = await this.manager.ensureOpen();
     const storeNames = Array.from(this.storeNames);
 
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(storeNames, 'readwrite');
-
+    const tx = db.transaction(storeNames, 'readwrite');
+    queueAllOrAbort(tx, () => {
       for (const op of this.ops) {
         const store = tx.objectStore(op.storeName);
         if (op.type === 'put' && op.value) {
@@ -612,15 +629,11 @@ export class MultiStoreWriteBatch implements WriteBatch {
           store.delete(toKey(op.key));
         }
       }
-
-      tx.onerror = () => reject(tx.error);
-      tx.oncomplete = () => {
-        // Clear only on success so a committed batch does not re-apply on reuse.
-        this.ops = [];
-        this.storeNames.clear();
-        resolve();
-      };
     });
+    await transactionDone(tx);
+    // Clear only on success so a committed batch does not re-apply on reuse.
+    this.ops = [];
+    this.storeNames.clear();
   }
 
   clear(): void {

@@ -836,15 +836,31 @@ export abstract class StoreTableBase extends VirtualTable {
 		this.mutationCount += Math.abs(this.pendingStatsDelta);
 		this.pendingStatsDelta = 0;
 
-		if (this.mutationCount >= STATS_FLUSH_INTERVAL && !this.statsFlushPending) {
-			this.statsFlushPending = true;
-			queueMicrotask(() => this.flushStats());
-		}
+		this.scheduleStatsFlush();
 	}
 
 	/** Discard pending stats on rollback. */
 	protected discardPendingStats(): void {
 		this.pendingStatsDelta = 0;
+	}
+
+	/** Save the statistics in the background once enough mutations have accumulated. */
+	private scheduleStatsFlush(): void {
+		if (this.mutationCount < STATS_FLUSH_INTERVAL || this.statsFlushPending) return;
+		this.statsFlushPending = true;
+		queueMicrotask(() => void this.flushStatsOrLog());
+	}
+
+	/**
+	 * {@link flushStats} for work that must not fail because the row count could not be saved
+	 * (a full disk, for instance). The count is an estimate, and a later flush writes it again.
+	 */
+	private async flushStatsOrLog(): Promise<void> {
+		try {
+			await this.flushStats();
+		} catch (e) {
+			console.warn(`[StoreModule] Failed to save statistics for '${this.schemaName}.${this.tableName}': ${e instanceof Error ? e.message : String(e)}`);
+		}
 	}
 
 	/** Flush statistics to the stats store. */
@@ -1265,7 +1281,7 @@ export abstract class StoreTableBase extends VirtualTable {
 		// Do NOT clear the store - it's shared across concurrent queries.
 		// Only flush pending stats if there are mutations.
 		if (this.mutationCount > 0 && this.store) {
-			await this.flushStats();
+			await this.flushStatsOrLog();
 		}
 		// Store remains available for subsequent queries.
 		// Use destroy() to fully clean up the table.
@@ -1291,7 +1307,7 @@ export abstract class StoreTableBase extends VirtualTable {
 	 */
 	async dispose(): Promise<void> {
 		if (this.mutationCount > 0 && this.store) {
-			await this.flushStats();
+			await this.flushStatsOrLog();
 		}
 		this.coordinatorDisposer?.();
 		this.coordinatorDisposer = null;
@@ -1410,10 +1426,6 @@ export abstract class StoreTableBase extends VirtualTable {
 		this.cachedStats.updatedAt = Date.now();
 		this.mutationCount++;
 
-		// Schedule lazy flush after threshold
-		if (this.mutationCount >= STATS_FLUSH_INTERVAL && !this.statsFlushPending) {
-			this.statsFlushPending = true;
-			queueMicrotask(() => this.flushStats());
-		}
+		this.scheduleStatsFlush();
 	}
 }

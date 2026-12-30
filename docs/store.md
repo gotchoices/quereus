@@ -625,6 +625,7 @@ The coordinator maintains a stack of pending operations, rolling back to the app
 - Tables can share a database via `database='shared_name'` option
 - Native IDB transaction provides atomicity within a single database
 - `transaction.abort()` for rollback
+- A write settles on the transaction's `complete` or `abort` event. When the browser refuses the commit (storage quota used up, disk error), only `abort` fires, and the statement fails with the browser's error, for example `QuotaExceededError`. The transaction is rolled back and the database stays usable, so data can be deleted to free space
 
 ### IndexedDB Architecture Gap
 
@@ -723,6 +724,7 @@ Row counts are maintained lazily for efficient query planning:
 - **Tracking**: Each insert increments count (+1), each delete decrements (-1)
 - **Persistence**: After ~100 mutations, stats are flushed to storage in a microtask
 - **Flush on close**: Stats are persisted when a table is disconnected
+- **A failed save does not fail other work**: the background save and the ones on disconnect and `DROP TABLE` log the failure, and a later save writes the count again. `saveStatistics()` rejects, which the engine logs: `ANALYZE` still succeeds, with its statistics in memory only
 - **Load on open**: The persisted count is read back the first time a table's storage is opened, before any mutation can be tracked against it — otherwise the first write after a reopen would restart the count from zero
 - **No database upgrades**: The `__stats__` store is created at database initialization, so stats persistence never triggers schema upgrades
 - **Lifecycle with the table**: the entry is keyed by name, not owned by a per-table store, so

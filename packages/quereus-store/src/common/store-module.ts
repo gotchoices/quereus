@@ -679,8 +679,8 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// swallow — is logged (AGENTS.md: don't eat exceptions silently).
 		//
 		// NOTE: `dispose()` flushes only a delta still buffered on the instance; it does
-		// NOT await a flush already IN FLIGHT from `trackMutation`'s fire-and-forget
-		// `queueMicrotask(flushStats)` (which zeroes `mutationCount` before its awaits, so
+		// NOT await a flush already IN FLIGHT from the fire-and-forget
+		// `StoreTableBase.scheduleStatsFlush` (which zeroes `mutationCount` before its awaits, so
 		// dispose sees nothing to do). On a provider whose `put` is genuinely async, that
 		// in-flight write can land after the delete below and resurrect the entry. Narrow
 		// and advisory-only; tracked as `debt-store-table-dispose-awaits-inflight-stats-flush`.
@@ -788,9 +788,20 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	}
 
 	/**
-	 * Close all stores.
+	 * Close all stores. The provider is closed even when the session's last writes fail (a full
+	 * disk, for instance); that failure still reaches the caller.
 	 */
 	async closeAll(): Promise<void> {
+		try {
+			await this.finishSession();
+		} finally {
+			await this.provider.closeAll();
+			this.stores.clear();
+		}
+	}
+
+	/** Everything {@link closeAll} has to write before the provider closes. */
+	private async finishSession(): Promise<void> {
 		// Both writes at the end replace what the last session left, so its names have to be in
 		// the record even if this session saw no event, or was never registered on a `Database`.
 		await this.ensureStaleMvRecordSeeded();
@@ -837,13 +848,10 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// domain this — not the crash-losable marker — is the adopt fast path's
 		// logical-staleness exclusion basis, so a clean close (a) corrects any rename-restore
 		// drift (the one staleness CLEAR transition that fires no event) and (b) guarantees
-		// the entry exists even in a session with no staleness events. `provider.closeAll()`
-		// below flushes it.
+		// the entry exists even in a session with no staleness events. The
+		// `provider.closeAll()` that follows flushes it.
 		if (this.atomicProvider) {
 			await this.writeStaleMvEntry(STALE_MVS_META_NAME, staleAtClose);
 		}
-
-		await this.provider.closeAll();
-		this.stores.clear();
 	}
 }
