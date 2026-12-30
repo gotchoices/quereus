@@ -795,9 +795,19 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		try {
 			await this.finishSession();
 		} finally {
-			await this.provider.closeAll();
+			this.stopListening();
+			this.tables.clear();
+			this.moduleCoordinator = undefined;
 			this.stores.clear();
+			await this.provider.closeAll();
 		}
+	}
+
+	/** Stop hearing the schema changes of the `Database` this module is registered on. */
+	private stopListening(): void {
+		this.schemaListenerUnsub?.();
+		this.schemaListenerUnsub = undefined;
+		this.subscribedDb = undefined;
 	}
 
 	/** Everything {@link closeAll} has to write before the provider closes. */
@@ -808,7 +818,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// A task queued by an earlier event may still be adding a name.
 		await this.persistQueue;
 
-		// Capture the stale-at-close MV names BEFORE the unsubscribe block clears
+		// Capture the stale-at-close MV names BEFORE `stopListening` clears
 		// `subscribedDb`: this last update catches a flag that cleared without an event.
 		// Nothing between here and the marker write can change the flags (closeAll only
 		// drains the persist queue and disconnects tables). They are in-memory-only runtime
@@ -819,18 +829,12 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 
 		// Stop listening first so no new persist work is enqueued mid-close, then drain
 		// the queued catalog writes (tag swaps) before the provider closes.
-		if (this.schemaListenerUnsub) {
-			this.schemaListenerUnsub();
-			this.schemaListenerUnsub = undefined;
-			this.subscribedDb = undefined;
-		}
+		this.stopListening();
 		await this.persistQueue;
 
 		for (const table of this.tables.values()) {
 			await table.disconnect();
 		}
-		this.tables.clear();
-		this.moduleCoordinator = undefined;
 
 		// Every batch has flushed (persist queue drained, tables disconnected):
 		// attest the clean shutdown so the next open may take the materialized-view
