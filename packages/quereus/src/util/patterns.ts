@@ -5,12 +5,12 @@ const errorLog = log.extend('error');
 
 /**
  * A compiled pattern matcher: given some text, returns whether it matches the
- * pattern the matcher was compiled from. Compilation (pattern → RegExp) happens
- * once; the returned closure is cheap to call per row.
+ * pattern the matcher was compiled from. Parsing the pattern happens once; the
+ * returned closure is cheap to call per row.
  */
 export type PatternMatcher = (text: string) => boolean;
 
-/** Matcher used when a pattern fails to compile — matches nothing (as before). */
+/** Matcher for an invalid GLOB pattern — matches nothing. */
 const NEVER_MATCH: PatternMatcher = () => false;
 
 /**
@@ -56,6 +56,239 @@ function memoizeCompile(compile: (pattern: string) => PatternMatcher): (pattern:
 	};
 }
 
+/** `%` in LIKE, `*` in GLOB: any number of characters. Everything else in a pattern matches exactly one. */
+const RUN_WILDCARD = { kind: 'run' } as const;
+
+/** `_` in LIKE, `?` in GLOB. */
+const ANY_CHARACTER = { kind: 'any' } as const;
+
+type LiteralElement = { readonly kind: 'literal'; readonly codePoint: number };
+
+/** Inclusive at both ends; a single member has `low === high`. */
+type CodePointRange = { readonly low: number; readonly high: number };
+
+type CharacterClass = { readonly kind: 'class'; readonly negated: boolean; readonly ranges: readonly CodePointRange[] };
+
+/** A pattern element that matches exactly one character (code point). */
+type CharacterElement = typeof ANY_CHARACTER | LiteralElement | CharacterClass;
+
+type PatternElement = typeof RUN_WILDCARD | CharacterElement;
+
+const NOT_FOUND = -1;
+
+/**
+ * The elements between two run wildcards, or between one and an end of the
+ * pattern: a fixed number of code points. Positions are UTF-16 offsets on a code
+ * point boundary.
+ */
+interface Segment {
+	/** End of the match that begins exactly at `start`, or `NOT_FOUND`. */
+	matchAt(text: string, start: number): number;
+	/** End of the first match that begins at or after `from`, or `NOT_FOUND`. */
+	findFrom(text: string, from: number): number;
+	/** Whether the segment matches the end of the text without beginning before `from`. */
+	matchesEnd(text: string, from: number): boolean;
+}
+
+function literalElement(char: string): LiteralElement {
+	return { kind: 'literal', codePoint: char.codePointAt(0)! };
+}
+
+function parseLike(pattern: string): PatternElement[] {
+	return Array.from(pattern, char => {
+		switch (char) {
+			case '%': return RUN_WILDCARD;
+			case '_': return ANY_CHARACTER;
+			default: return literalElement(char);
+		}
+	});
+}
+
+/** Returns undefined if a character class holds a reversed range such as `[z-a]`. */
+function parseGlob(pattern: string): PatternElement[] | undefined {
+	const chars = [...pattern];
+	const lastBracket = chars.lastIndexOf(']');
+	const elements: PatternElement[] = [];
+	let i = 0;
+	while (i < chars.length) {
+		const char = chars[i++];
+		if (char === '*') {
+			elements.push(RUN_WILDCARD);
+		} else if (char === '?') {
+			elements.push(ANY_CHARACTER);
+		} else if (char === '[') {
+			const negated = chars[i] === '^';
+			const firstMember = negated ? i + 1 : i;
+			// A `]` in the first member's place is a member, so the closing one comes later.
+			if (lastBracket <= firstMember) {
+				elements.push(literalElement(char)); // unclosed: an ordinary `[`
+				continue;
+			}
+			const close = chars.indexOf(']', firstMember + 1);
+			const ranges = parseClassMembers(chars.slice(firstMember, close));
+			if (ranges === undefined) return undefined;
+			elements.push({ kind: 'class', negated, ranges });
+			i = close + 1;
+		} else {
+			elements.push(literalElement(char));
+		}
+	}
+	return elements;
+}
+
+/**
+ * Reads class members left to right. A `-` between two members makes a range; a
+ * `-` anywhere else is a member itself. Returns undefined for a reversed range.
+ */
+function parseClassMembers(members: readonly string[]): CodePointRange[] | undefined {
+	const ranges: CodePointRange[] = [];
+	let i = 0;
+	while (i < members.length) {
+		const isRange = i + 2 < members.length && members[i + 1] === '-';
+		const low = members[i].codePointAt(0)!;
+		const high = isRange ? members[i + 2].codePointAt(0)! : low;
+		if (low > high) return undefined;
+		ranges.push({ low, high });
+		i += isRange ? 3 : 1;
+	}
+	return ranges;
+}
+
+/** Always returns one more list than there are run wildcards; any of them may be empty. */
+function splitAtRunWildcards(elements: readonly PatternElement[]): CharacterElement[][] {
+	let current: CharacterElement[] = [];
+	const parts = [current];
+	for (const element of elements) {
+		if (element.kind === 'run') {
+			current = [];
+			parts.push(current);
+		} else {
+			current.push(element);
+		}
+	}
+	return parts;
+}
+
+function createSegment(elements: readonly CharacterElement[]): Segment {
+	const word = literalWord(elements);
+	return word === undefined ? characterSegment(elements) : wordSegment(word);
+}
+
+/** The text a segment spells, or undefined if string searches cannot stand in for matching by code point. */
+function literalWord(elements: readonly CharacterElement[]): string | undefined {
+	let word = '';
+	for (const element of elements) {
+		if (element.kind !== 'literal') return undefined;
+		word += String.fromCodePoint(element.codePoint);
+	}
+	// String searches compare UTF-16 units, so an unpaired surrogate would match half of a character.
+	return /[\ud800-\udfff]/u.test(word) ? undefined : word;
+}
+
+function wordSegment(word: string): Segment {
+	return {
+		matchAt: (text, start) => text.startsWith(word, start) ? start + word.length : NOT_FOUND,
+		findFrom: (text, from) => {
+			const start = text.indexOf(word, from);
+			return start < 0 ? NOT_FOUND : start + word.length;
+		},
+		matchesEnd: (text, from) => text.length - word.length >= from && text.endsWith(word),
+	};
+}
+
+function characterSegment(elements: readonly CharacterElement[]): Segment {
+	const matchAt = (text: string, start: number): number => matchCharacters(elements, text, start);
+	return {
+		matchAt,
+		findFrom: (text, from) => {
+			// NOTE: accepted tradeoff — tries every character as a start, which is slower than a regular
+			// expression for a pattern such as `%zz_%` over a long text; kept for simplicity. If such patterns
+			// show up in profiles, jump between candidates with `indexOf` on the segment's literal beginning.
+			let start = from;
+			while (start < text.length) {
+				const codePoint = text.codePointAt(start)!;
+				// Most starts fail on the first element; testing it here saves them the call.
+				if (matchesCharacter(elements[0], codePoint)) {
+					const end = matchAt(text, start);
+					if (end !== NOT_FOUND) return end;
+				}
+				start += codePointLength(codePoint);
+			}
+			return NOT_FOUND;
+		},
+		matchesEnd: (text, from) => {
+			const start = stepBack(text, elements.length);
+			return start >= from && matchAt(text, start) !== NOT_FOUND;
+		},
+	};
+}
+
+function matchCharacters(elements: readonly CharacterElement[], text: string, start: number): number {
+	let position = start;
+	for (const element of elements) {
+		if (position >= text.length) return NOT_FOUND;
+		const codePoint = text.codePointAt(position)!;
+		if (!matchesCharacter(element, codePoint)) return NOT_FOUND;
+		position += codePointLength(codePoint);
+	}
+	return position;
+}
+
+function matchesCharacter(element: CharacterElement, codePoint: number): boolean {
+	switch (element.kind) {
+		case 'any': return true;
+		case 'literal': return element.codePoint === codePoint;
+		case 'class': return isInRanges(element.ranges, codePoint) !== element.negated;
+	}
+}
+
+function isInRanges(ranges: readonly CodePointRange[], codePoint: number): boolean {
+	for (const { low, high } of ranges) {
+		if (codePoint >= low && codePoint <= high) return true;
+	}
+	return false;
+}
+
+/** UTF-16 units a code point takes in a string. */
+function codePointLength(codePoint: number): number {
+	return codePoint > 0xffff ? 2 : 1;
+}
+
+/** Offset of the last `count` code points of the text, or `NOT_FOUND` if it has fewer. */
+function stepBack(text: string, count: number): number {
+	let position = text.length;
+	for (let i = 0; i < count; i++) {
+		if (position === 0) return NOT_FOUND;
+		const endsInPair = position > 1 && text.codePointAt(position - 2)! > 0xffff;
+		position -= endsInPair ? 2 : 1;
+	}
+	return position;
+}
+
+/**
+ * Builds the matcher both pattern languages share. Each middle segment takes the
+ * first place it is found, which never has to be reconsidered: the run wildcard
+ * after it can absorb whatever a later place would have skipped. So the time is
+ * at most proportional to text length times pattern length, where a backtracking
+ * regular expression takes exponential time in the number of wildcards.
+ */
+function createMatcher(elements: readonly PatternElement[]): PatternMatcher {
+	const parts = splitAtRunWildcards(elements);
+	const first = createSegment(parts[0]);
+	if (parts.length === 1) return text => first.matchAt(text, 0) === text.length;
+
+	const last = createSegment(parts[parts.length - 1]);
+	const middle = parts.slice(1, -1).filter(part => part.length > 0).map(createSegment);
+	return text => {
+		let position = first.matchAt(text, 0);
+		for (const segment of middle) {
+			if (position === NOT_FOUND) return false;
+			position = segment.findFrom(text, position);
+		}
+		return position !== NOT_FOUND && last.matchesEnd(text, position);
+	};
+}
+
 /**
  * Compile a SQL LIKE pattern into a matcher.
  * Supports SQL LIKE patterns:
@@ -64,20 +297,7 @@ function memoizeCompile(compile: (pattern: string) => PatternMatcher): (pattern:
  * Every other character matches itself.
  */
 function compileLike(pattern: string): PatternMatcher {
-	// Escape regex special characters except % and _
-	const escapedPattern = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	// Convert SQL LIKE wildcards to regex equivalents
-	const regexPattern = escapedPattern.replace(/%/g, '.*').replace(/_/g, '.');
-
-	try {
-		// 'u' flag: match by Unicode code point so `_` matches one code point (incl. non-BMP).
-		// 's' flag: without it `.` skips line terminators, so `%` and `_` would not cross a line break.
-		const regex = new RegExp(`^${regexPattern}$`, 'su');
-		return (text: string): boolean => regex.test(text);
-	} catch (e) {
-		errorLog('Invalid LIKE pattern converted to regex: ^%s$, %O', regexPattern, e);
-		return NEVER_MATCH;
-	}
+	return createMatcher(parseLike(pattern));
 }
 
 /**
@@ -85,53 +305,15 @@ function compileLike(pattern: string): PatternMatcher {
  * Supports SQL GLOB patterns:
  * - * matches any sequence of characters (including empty sequence)
  * - ? matches any single character
+ * - [abc], [a-c], [^abc] match one character in, or not in, a class
  */
 function compileGlob(pattern: string): PatternMatcher {
-	const chars = [...pattern]; // iterate by Unicode code point so non-BMP chars survive intact
-	const regexMeta = '\\^$.|?*+()[]{}';
-	let regex = '';
-	let i = 0;
-
-	while (i < chars.length) {
-		const c = chars[i];
-
-		if (c === '*') { regex += '.*'; i++; continue; }
-		if (c === '?') { regex += '.'; i++; continue; }
-
-		if (c === '[') {
-			// Try to consume a character class. SQLite/glob: `]` immediately after `[` or `[^`
-			// is a literal class member (handled here by emitting an escaped `]`).
-			let j = i + 1;
-			let cls = '[';
-			if (j < chars.length && chars[j] === '^') { cls += '^'; j++; }
-			let first = true;
-			let closed = false;
-			while (j < chars.length) {
-				const cc = chars[j];
-				if (cc === ']' && !first) { closed = true; break; }
-				if (cc === '\\' || cc === ']') cls += '\\' + cc;
-				else cls += cc;
-				first = false;
-				j++;
-			}
-			if (closed) { regex += cls + ']'; i = j + 1; continue; }
-			// Unclosed `[` — fall through and treat as a literal `[`.
-		}
-
-		if (regexMeta.includes(c)) regex += '\\' + c;
-		else regex += c;
-		i++;
-	}
-
-	try {
-		// 'u' flag: code-point ranges like `[😀-😎]` and `?`/`.` matching by code point.
-		// 's' flag: without it `.` skips line terminators, so `*` and `?` would not cross a line break.
-		const compiled = new RegExp(`^${regex}$`, 'su');
-		return (text: string): boolean => compiled.test(text);
-	} catch (e) {
-		errorLog('Invalid GLOB pattern compiled to regex: ^%s$, %O', regex, e);
+	const elements = parseGlob(pattern);
+	if (elements === undefined) {
+		errorLog('Invalid GLOB pattern, a character class holds a reversed range: %s', pattern);
 		return NEVER_MATCH;
 	}
+	return createMatcher(elements);
 }
 
 /**

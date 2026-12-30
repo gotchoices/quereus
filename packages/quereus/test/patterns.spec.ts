@@ -32,6 +32,19 @@ describe('pattern matching (util/patterns)', () => {
 			['what?', 'what?', true],
 			['what?', 'wha', false],
 			['?abc%', '?abc', true],
+			['a%a', 'a', false],          // first and last part must not overlap
+			['a%a', 'aa', true],
+			['%ab%ab', 'ab', false],      // nor a middle and the last part
+			['%a_', 'xa😀', true],        // the last part is counted back in code points
+			['%_a', '😀a', true],
+			['%__', '😀', false],
+			['a%%b', 'ab', true],         // adjacent wildcards
+			['a%_%b', 'ab', false],
+			['%b_d%', 'abxbcd', true],    // a later place, after a partial match
+			['%\ude00', '😀', false],     // half a surrogate pair is not half a character
+			['\ud83d%', '😀', false],
+			['%\ud83d%', '😀', false],
+			['%\ude00', 'a\ude00', true],
 		];
 		for (const [pattern, text, expected] of cases) {
 			it(`like(${JSON.stringify(pattern)}, ${JSON.stringify(text)}) === ${expected}`, () => {
@@ -66,6 +79,25 @@ describe('pattern matching (util/patterns)', () => {
 			['a?b', 'a\nb', true],
 			['a??b', 'a\r\nb', true],     // CRLF is two characters
 			['a?b', 'a\u2028b', true],
+			['a*a', 'a', false],          // first and last part must not overlap
+			['*[a-c]?', 'xb😀', true],    // the last part is counted back in code points
+			['*[😀-😎]*', 'a😃b', true],
+			['*\ude00', '😀', false],     // half a surrogate pair is not half a character
+			['[a', '[a', true],           // an unclosed `[` is a literal
+			['[a', 'a', false],
+			['[^?', '[^x', true],         // and what follows it is ordinary pattern text
+			['[]', '[]', true],
+			['[]a]', ']', true],          // `]` in the first place is a member
+			['[]a]', 'a', true],
+			['[^]a]', ']', false],
+			['[^]a]', 'b', true],
+			['[a-]', '-', true],          // `-` in the last place is a member
+			['[a-]', 'b', false],
+			['[a-c-e]', '-', true],       // and so is one directly after a range
+			['[a-c-e]', 'd', false],
+			['[--a]', 'A', true],         // a range from `-`
+			['[\\a]', '\\', true],        // a backslash is an ordinary member
+			['*[z-a]*', 'z', false],      // a reversed range: the pattern matches nothing
 		];
 		for (const [pattern, text, expected] of cases) {
 			it(`glob(${JSON.stringify(pattern)}, ${JSON.stringify(text)}) === ${expected}`, () => {
@@ -78,11 +110,28 @@ describe('pattern matching (util/patterns)', () => {
 		});
 	});
 
+	// --- Matching time does not explode with the number of wildcards ---
+	describe('many wildcards on a text that does not match', () => {
+		// A backtracking matcher does not finish these at all; four wildcards on 300 characters took it seconds.
+		const text = 'a'.repeat(10_000);
+		const cases: Array<[string, (pattern: string, text: string) => boolean, string]> = [
+			['like', simpleLike, '%a'.repeat(11) + '%b'],
+			['glob', simpleGlob, '*a'.repeat(11) + '*b'],
+		];
+		for (const [name, matches, pattern] of cases) {
+			it(`${name} with twelve wildcards takes under 50 ms`, () => {
+				const start = performance.now();
+				expect(matches(pattern, text)).to.equal(false);
+				expect(performance.now() - start).to.be.below(50);
+			});
+		}
+	});
+
 	// --- Memoization: compile happens once per pattern ---
 	describe('compile memoization', () => {
 		it('returns the same matcher instance for repeated identical LIKE patterns', () => {
 			// Reference identity proves the pattern was compiled once and reused —
-			// the per-row scan does not rebuild the RegExp.
+			// the per-row scan does not parse it again.
 			const m1 = compileLikeMatcher('unique-like-%-pattern');
 			const m2 = compileLikeMatcher('unique-like-%-pattern');
 			expect(m1).to.equal(m2);
