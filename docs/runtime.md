@@ -545,7 +545,11 @@ output** attribute and resolves through the projection's source-attr context, wh
 `emitProject` keeps live while it yields. A window query's sort key on a source column the
 SELECT list lacks (`select id, row_number() over (…) … order by created`) resolves the same
 way: the WindowNode passes its input columns through, so the projection's source row has the
-column. Unlike the accident above this is a reviewed,
+column. A query without grouping or windows normally sorts *below* its projection when a key
+reads an unselected column (`buildFinalProjections`), so it does not depend on this. The
+exception is a query with a key that names a non-deterministic or writing output column
+(`select random() as r from t order by r, id`): it sorts above, and `id` resolves this way.
+Unlike the accident above this is a reviewed,
 deliberate dependency, and it is sound only while every node between the final
 `ProjectNode` and the `SortNode` is *streaming* — today that is at most the `DistinctNode`
 of a `DISTINCT` query, which yields each surviving row straight through. It is **not** an

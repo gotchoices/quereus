@@ -83,3 +83,5 @@ select id from v;
 -- today: 3 before the rename, 1 after it
 -- expected: 3 both times
 ```
+
+The same happens when another key is a column that is not selected, and when the name stands inside an expression: `select -a as a from t order by a, c` is saved as `order by b, c` after `rename column a to b` (added 2026-12-29 by `bug-sorting-by-an-alias-and-an-unselected-column-fails-or-sorts-wrongly`, which made such a name mean the output column; run on the working tree of that day). Site: the `orderBy` visit for a `select` in `visitColumnRename` (`packages/quereus/src/schema/rename/column-rename.ts`) treats a bare name as a source column without asking whether the select list has an output column of that name. The rule to follow is in `docs/sql-select.md` § 3.5.

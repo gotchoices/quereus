@@ -495,8 +495,8 @@ describe('Plan shape: scalar-aggregate subquery decorrelation (sort site)', () =
 
 	it('rewrites an ORDER BY subquery into a grouped aggregate under a physical LEFT join', async () => {
 		// o.k (the correlation column) is selected, so it is present in the Sort's
-		// own source — the rewrite's precondition. See the stripping-projection
-		// test below for the case where it is projected away.
+		// own source — the rewrite's precondition. See below for the case where it
+		// is not selected.
 		const q = "SELECT o.id, o.k FROM o ORDER BY (SELECT count(*) FROM c WHERE c.fk = o.k), o.id";
 		const types = await planNodeTypes(db, q);
 		expect(types, 'sort-key subquery must be dissolved').to.not.include('ScalarSubquery');
@@ -549,15 +549,12 @@ describe('Plan shape: scalar-aggregate subquery decorrelation (sort site)', () =
 		expect(types).to.include('ScalarSubquery');
 	});
 
-	it('leaves the subquery correlated when the correlation column is projected away (stripping Project), but still correct', async () => {
-		// o.k is NOT selected, so the Sort sits above a Project that stripped it —
-		// the correlation column is absent from the Sort's source, so decorrelateOne
-		// bails. The result is still correct: the runtime reads o.k from the live
-		// base-scan context below the Project. Tracked for a future rewrite in
-		// backlog/feat-decorrelate-order-by-subquery-nonselected-column.
+	it('rewrites the subquery when the correlation column is not selected', async () => {
+		// The builder puts the Sort below the projection because the key reads o.k,
+		// so the correlation column is in the Sort's source.
 		const q = "SELECT o.id FROM o ORDER BY (SELECT count(*) FROM c WHERE c.fk = o.k), o.id";
 		const types = await planNodeTypes(db, q);
-		expect(types, 'stripping projection keeps the correlated path').to.include('ScalarSubquery');
+		expect(types, 'sort-key subquery must be dissolved').to.not.include('ScalarSubquery');
 		const rows = await allRows(db, q);
 		const baseline = await allRows(baselineDb, q);
 		expect(baseline).to.deep.equal([{ id: 3 }, { id: 2 }, { id: 1 }, { id: 4 }]);

@@ -103,17 +103,13 @@
  *     that projection — and everything above — resolves unchanged.
  *
  *     SCOPE: like every site, `decorrelateOne` requires the correlation columns
- *     to be attributes of the Sort's OWN source. That holds for identity
- *     projections (`select o.* … order by (select … where c.fk = o.k)`) and
- *     for any query that also selects the correlation column. When the SELECT
- *     list projects the correlation column AWAY (`select o.id from o order by
- *     (select … where c.fk = o.k)`), the Sort sits above a stripping Project
- *     whose output no longer carries `o.k`, so the rule BAILS and the subquery
- *     stays correlated — still correct, because the runtime resolves `o.k` from
- *     the still-live base-scan row context below the Project; it is merely not
- *     decorrelated. Threading the grouped value column up through a stripping
- *     Project is tracked in
- *     `backlog/feat-decorrelate-order-by-subquery-nonselected-column`.
+ *     to be attributes of the Sort's OWN source. They are, also when the SELECT
+ *     list leaves the column out (`select o.id from o order by (select … where
+ *     c.fk = o.k)`): `buildFinalProjections` puts the Sort below the projection
+ *     then. In a query with a window function, or with a key that names a
+ *     non-deterministic output column, the Sort stays above it, so the rule BAILS
+ *     and the subquery stays correlated — still correct, because the runtime
+ *     resolves `o.k` from the projection's live source row.
  *
  * NESTED subqueries converge level by level: the Structural pass is top-down
  * with rules firing BEFORE descent, so the grouped aggregate built by one
@@ -280,12 +276,8 @@ export function ruleScalarAggDecorrelationSort(node: PlanNode, _context: OptCont
 	const candidates = collectCandidates(node.sortKeys.map(k => k.expression));
 	if (candidates.length === 0) return null;
 
-	// NOTE: decorrelateAll requires the correlation columns to be in this Sort's
-	// OWN source. A `select o.id from o order by (select … where c.fk = o.k)`
-	// puts the Sort above a Project that stripped o.k, so decorrelateOne bails and
-	// the subquery stays correlated (still correct — the runtime reads o.k from the
-	// live base-scan context below the Project). Pushing the join through a
-	// stripping Project is backlog/feat-decorrelate-order-by-subquery-nonselected-column.
+	// decorrelateAll bails when a correlation column is not in this Sort's own source
+	// (SCOPE in the module header); the subquery then stays correlated.
 	// Original Sort attributes (= its source's) — the signature the cap restores.
 	const sortAttrs = node.getAttributes();
 

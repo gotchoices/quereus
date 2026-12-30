@@ -114,9 +114,20 @@ export function buildOrdinalAwareExpression(
 		return buildExpression(context, expr, allowAggregates);
 	}
 	const { entry, collate } = resolved;
-	const target = buildSourceAttributeReference(entry, context.scope)
+	return applyOrdinalCollate(context.scope, collate, buildSelectListEntry(context, entry, allowAggregates));
+}
+
+/**
+ * Builds the value of one SELECT-list item from the columns `context` sees, for a sort
+ * or grouping key that sits below the projection computing the item.
+ */
+export function buildSelectListEntry(
+	context: PlanningContext,
+	entry: SelectListEntry,
+	allowAggregates: boolean = false,
+): ScalarPlanNode {
+	return buildSourceAttributeReference(entry, context.scope)
 		?? buildExpression(context, entry.expr, allowAggregates);
-	return applyOrdinalCollate(context.scope, collate, target);
 }
 
 /**

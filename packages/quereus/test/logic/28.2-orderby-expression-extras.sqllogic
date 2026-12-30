@@ -722,3 +722,84 @@ select a, count(*) + 1 as c from sob group by a order by max(b), b;
 -- error: Column 'b' must appear in the GROUP BY clause or be used in an aggregate function
 
 drop table sob;
+
+
+-- =============================================================================
+-- A name in ORDER BY means the output column of that name, whatever the other
+-- keys are. A key on a column that is not selected puts the sort below the
+-- projection, where that output column does not exist yet.
+-- =============================================================================
+
+create table oc (id integer primary key, name text, a integer, c integer);
+insert into oc values (1, 'b', 1, 0), (2, 'a', 2, 0);
+create table ocj (id integer primary key, oc_id integer not null references oc(id), v integer, name text);
+insert into ocj values (1, 1, 30, 'q'), (2, 2, 10, 'p'), (3, 1, 20, 'r');
+
+-- used to fail with "Column not found: n"
+select name as n from oc order by n, id;
+→ [{"n":"a"},{"n":"b"}]
+
+-- the order of the keys does not matter to the lookup
+select a - a as z, name as n from oc order by z, id desc, n;
+→ [{"z":0,"n":"a"},{"z":0,"n":"b"}]
+
+-- an alias that hides a stored column used to sort by the stored column
+select -a as a from oc order by a, c;
+→ [{"a":-2},{"a":-1}]
+
+select -a as a from oc order by a, c limit 1;
+→ [{"a":-2}]
+
+-- a qualified name is the table's column
+select -a as a from oc order by oc.a, c;
+→ [{"a":-1},{"a":-2}]
+
+-- inside an expression, under collate, and in a correlated subquery
+select -a as a from oc order by a * 10, c;
+→ [{"a":-2},{"a":-1}]
+
+select case id when 1 then 'B' else 'a' end as name from oc order by name collate nocase, c;
+→ [{"name":"a"},{"name":"B"}]
+
+select -a as a from oc order by (select max(ocj.id) from ocj where ocj.oc_id = -a), c;
+→ [{"a":-2},{"a":-1}]
+
+-- a position means the item as written: the `a` in item 2 is the table's column
+select -a as a, a as z from oc order by 2, c;
+→ [{"a":-1,"z":1},{"a":-2,"z":2}]
+
+select distinct upper(name) as n from oc order by n, id;
+→ [{"n":"A"},{"n":"B"}]
+
+select * from (select name as n from oc order by n, id limit 1) d;
+→ [{"n":"a"}]
+
+-- an output column without an alias counts: `name` is not ambiguous here
+select ocj.name from ocj join oc on oc.id = ocj.oc_id order by name desc, oc.c;
+→ [{"name":"r"},{"name":"q"},{"name":"p"}]
+
+select -a as a from oc order by a, nosuch;
+-- error: Column not found: nosuch
+
+-- An unselected column inside an expression puts the sort below the projection
+-- too. Above it, the column was gone: projection pruning had removed it from the
+-- view, and "No row context found for column label" was the result.
+create view ocv as select id, name, name || '!' as label from oc;
+
+select name from ocv order by lower(label);
+→ [{"name":"a"},{"name":"b"}]
+
+select name from ocv order by (select max(ocj.v) from ocj where ocj.name > ocv.label), id desc;
+→ [{"name":"a"},{"name":"b"}]
+
+-- the same when join elimination removes the parent table, which only the sort key reads;
+-- the second key also has the bare name of an output column
+select ocj.v from ocj join oc on oc.id = ocj.oc_id order by lower(oc.name || oc.c), v;
+→ [{"v":10},{"v":20},{"v":30}]
+
+select ocj.id, ocj.name from ocj join oc on oc.id = ocj.oc_id order by oc.name, ocj.name desc;
+→ [{"id":2,"name":"p"},{"id":3,"name":"r"},{"id":1,"name":"q"}]
+
+drop view ocv;
+drop table ocj;
+drop table oc;

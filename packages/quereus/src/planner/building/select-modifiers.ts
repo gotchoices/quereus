@@ -1,5 +1,5 @@
 import type * as AST from '../../parser/ast.js';
-import type { RelationalPlanNode } from '../nodes/plan-node.js';
+import type { RelationalPlanNode, ScalarPlanNode } from '../nodes/plan-node.js';
 import type { PlanningContext } from '../planning-context.js';
 import type { Scope } from '../scopes/scope.js';
 import { ProjectNode, type Projection } from '../nodes/project-node.js';
@@ -10,12 +10,22 @@ import { ShadowScope } from '../scopes/shadow.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
 import { buildRowCountExpression } from './row-count-expression.js';
-import { CapabilityDetectors } from '../framework/characteristics.js';
-import { buildOrdinalAwareExpression, resolveOrdinalOutputColumn, type SelectListEntry } from './select-ordinal.js';
+import { CapabilityDetectors, PlanNodeCharacteristics } from '../framework/characteristics.js';
+import { referencesAnyAttr } from '../analysis/equi-correlation.js';
+import {
+	buildOrdinalAwareExpression, buildSelectListEntry, resolveOrdinalOutputColumn, resolveOrdinalReference,
+	type SelectListEntry,
+} from './select-ordinal.js';
 import { redirectPostAggregate, type GroupedRedirectContext } from './select-aggregates.js';
 
 /**
- * Creates final output projections and applies result column aliases
+ * Creates final output projections and applies result column aliases.
+ *
+ * Applies ORDER BY as well when a sort key reads an input column the projection does not
+ * put out (`preAggregateSort` is then true): the sort goes below the projection, which
+ * still has every input column. Above it, such a key would lean on the projection's live
+ * source row, and an optimizer rule that sees only the select list
+ * (`ruleProjectionPruning`, join elimination) may have removed the column from that row.
  */
 export function buildFinalProjections(
 	input: RelationalPlanNode,
@@ -23,8 +33,8 @@ export function buildFinalProjections(
 	selectScope: Scope,
 	stmt: AST.SelectStmt,
 	selectContext: PlanningContext,
-	preserveInputColumns: boolean = true,
-	selectList: readonly SelectListEntry[] = []
+	preserveInputColumns: boolean,
+	selectList: readonly SelectListEntry[]
 ): {
 	output: RelationalPlanNode;
 	finalContext: PlanningContext;
@@ -41,41 +51,84 @@ export function buildFinalProjections(
 		return { output: input, finalContext: selectContext, preAggregateSort: false };
 	}
 
-	// Check if ORDER BY should be applied before projection (using input scope only)
-	const needsPreProjectionSort = shouldApplyOrderByBeforeProjection(stmt, projections);
-	let preAggregateSort = false;
+	const project = (source: RelationalPlanNode) =>
+		new ProjectNode(selectScope, source, projections, undefined, undefined, preserveInputColumns);
 
-	let currentInput = input;
-
-	// Apply ORDER BY before projection if needed (compile expressions against input scope)
-	// This sort sits BELOW the projection, so there are no output attributes to bind a
-	// positional ORDER BY reference to — ordinals resolve through the select list instead.
-	if (needsPreProjectionSort && stmt.orderBy && stmt.orderBy.length > 0) {
-		const sortKeys: SortKey[] = stmt.orderBy.map(orderByClause => {
-			const expression = buildOrdinalAwareExpression(selectContext, orderByClause.expr, selectList, 'ORDER BY');
-			return {
-				expression,
-				direction: orderByClause.direction,
-				nulls: orderByClause.nulls
-			};
-		});
-		currentInput = new SortNode(selectScope, currentInput, sortKeys);
-		preAggregateSort = true;
-	}
-
-	// Create the ProjectNode only after all expressions are compiled against input scope
-	currentInput = new ProjectNode(selectScope, currentInput, projections, undefined, undefined, preserveInputColumns);
-
-	// Create projection output scope but DON'T merge it into finalContext yet
-	// Let the caller decide when to make these output attributes visible
-	const projectionOutputScope = createProjectionOutputScope(currentInput);
+	const orderBy = stmt.orderBy ?? [];
+	const unsorted = project(input);
+	const sortKeys = sortReadsUnselectedColumn(input, unsorted, orderBy, selectContext, selectList)
+		? buildPreProjectionSortKeys(unsorted, orderBy, selectContext, selectList)
+		: undefined;
+	const output = sortKeys ? project(new SortNode(selectScope, input, sortKeys)) : unsorted;
 
 	return {
-		output: currentInput,
-		finalContext: selectContext, // Keep unchanged - no premature scope pollution
-		projectionScope: projectionOutputScope,
-		preAggregateSort
+		output,
+		// The output columns are not merged into the context here: the caller decides
+		// where they become visible.
+		finalContext: selectContext,
+		projectionScope: createProjectionOutputScope(output),
+		preAggregateSort: sortKeys !== undefined
 	};
+}
+
+/**
+ * Whether a sort above `projection` would read a column of `input` that `projection` does
+ * not put out. Judged on the built keys, so that a column inside a function call or a
+ * subquery counts, and a column of an enclosing query does not.
+ */
+function sortReadsUnselectedColumn(
+	input: RelationalPlanNode,
+	projection: ProjectNode,
+	orderBy: readonly AST.OrderByClause[],
+	selectContext: PlanningContext,
+	selectList: readonly SelectListEntry[]
+): boolean {
+	const unselected = new Set(input.getAttributes().map(attr => attr.id));
+	for (const attr of projection.getAttributes()) unselected.delete(attr.id);
+
+	const { sortKeys } = buildPostProjectionSortKeys(orderBy, selectContext, {
+		projectionScope: createProjectionOutputScope(projection),
+		selectList,
+		outputRelation: projection,
+	});
+	return sortKeys.some(key => referencesAnyAttr(key.expression, unselected));
+}
+
+/**
+ * Builds the ORDER BY keys for a sort BELOW `projection`, where its output columns do not
+ * exist yet. A name of an output column therefore stands for the select-list item behind
+ * it, built again from the input columns; every other name is looked up in the input.
+ *
+ * Returns undefined when a key names an item that is non-deterministic or writes. Building
+ * that item again would sort by a value other than the one returned, or write twice, so
+ * the sort has to read it from the projection's output.
+ *
+ * NOTE: that sort reads the unselected columns from the projection's live source row, so it
+ * still fails with "No row context found" when `ruleProjectionPruning` removes one from the
+ * view or subquery below. To close that, compute the item in an extra projection under the
+ * sort and let the final projection read it.
+ */
+function buildPreProjectionSortKeys(
+	projection: ProjectNode,
+	orderBy: readonly AST.OrderByClause[],
+	inputContext: PlanningContext,
+	selectList: readonly SelectListEntry[]
+): SortKey[] | undefined {
+	const namedItems: ScalarPlanNode[] = [];
+	const outputNames = createOutputNameScope(projection, index => {
+		const item = buildSelectListEntry(inputContext, selectList[index]);
+		namedItems.push(item);
+		return item;
+	});
+	const namedContext = { ...inputContext, scope: new ShadowScope([outputNames, inputContext.scope]) };
+
+	const sortKeys = orderBy.map(({ expr, direction, nulls }): SortKey => {
+		// A position stands for the item as it is written, so the names inside it are the input's.
+		const isPosition = resolveOrdinalReference(expr, selectList, 'ORDER BY') !== null;
+		const context = isPosition ? inputContext : namedContext;
+		return { expression: buildOrdinalAwareExpression(context, expr, selectList, 'ORDER BY'), direction, nulls };
+	});
+	return namedItems.every(item => PlanNodeCharacteristics.isFunctional(item)) ? sortKeys : undefined;
 }
 
 /**
@@ -100,7 +153,7 @@ export function applyDistinct(
  * type-checked.
  */
 export interface OrderByOptions {
-	/** ORDER BY was already applied below the aggregate; skip it here. */
+	/** ORDER BY was already applied below the aggregate or the final projection; skip it here. */
 	preAggregateSort?: boolean;
 	/** Output scope of the final projection, so sort keys can name SELECT-list aliases. */
 	projectionScope?: RegisteredScope;
@@ -136,45 +189,50 @@ export function applyOrderBy(
 	selectContext: PlanningContext,
 	options: OrderByOptions = {}
 ): RelationalPlanNode {
-	const { preAggregateSort = false, projectionScope, allowAggregates = false, outputRelation, groupedRedirect } = options;
-	const selectList = options.selectList ?? [];
-	if (stmt.orderBy && stmt.orderBy.length > 0 && !preAggregateSort) {
-		// Merge projection scope if available so ORDER BY can reference output column aliases
-		let orderByContext = selectContext;
-		if (projectionScope) {
-			const combinedScope = new ShadowScope([projectionScope, selectContext.scope]);
-			orderByContext = { ...selectContext, scope: combinedScope };
-		}
+	if (!stmt.orderBy || stmt.orderBy.length === 0 || options.preAggregateSort) return input;
+	const { scope, sortKeys } = buildPostProjectionSortKeys(stmt.orderBy, selectContext, options);
+	return new SortNode(scope, input, sortKeys);
+}
 
-		// Alignment guard: bind by output position only when the relation really does
-		// publish one attribute per SELECT-list column. The grouped path may skip its
-		// final projection when the AggregateNode's own output already IS the select
-		// list, in which case the relation advertises every grouping key it computes —
-		// more columns than the select list names, so positional binding would hand
-		// back the wrong column. That shape keeps the select-list fallback below.
-		// (The window path DOES publish one attribute per select-list column, stars
-		// included, so it binds positionally.)
-		const alignedOutput = outputRelation && outputRelation.getAttributes().length === selectList.length
-			? outputRelation
-			: undefined;
+/** Builds the ORDER BY keys for a sort above the final projection, and the scope they are built in. */
+function buildPostProjectionSortKeys(
+	orderBy: readonly AST.OrderByClause[],
+	selectContext: PlanningContext,
+	options: OrderByOptions
+): { scope: Scope; sortKeys: SortKey[] } {
+	const { projectionScope, allowAggregates = false, selectList = [], outputRelation, groupedRedirect } = options;
 
-		const sortKeys: SortKey[] = stmt.orderBy.map(orderByClause => {
-			const positional = alignedOutput
-				? resolveOrdinalOutputColumn(orderByClause.expr, alignedOutput, orderByContext.scope)
-				: null;
-			const built = positional
-				?? buildOrdinalAwareExpression(orderByContext, orderByClause.expr, selectList, 'ORDER BY', allowAggregates);
-			const expression = redirectPostAggregate(built, groupedRedirect, orderByContext.scope);
-			return {
-				expression,
-				direction: orderByClause.direction,
-				nulls: orderByClause.nulls
-			};
-		});
+	// Merge projection scope if available so ORDER BY can reference output column aliases
+	const scope = projectionScope
+		? new ShadowScope([projectionScope, selectContext.scope])
+		: selectContext.scope;
+	const orderByContext = { ...selectContext, scope };
 
-		return new SortNode(orderByContext.scope, input, sortKeys);
-	}
-	return input;
+	// Alignment guard: bind by output position only when the relation really does
+	// publish one attribute per SELECT-list column. The grouped path may skip its
+	// final projection when the AggregateNode's own output already IS the select
+	// list, in which case the relation advertises every grouping key it computes —
+	// more columns than the select list names, so positional binding would hand
+	// back the wrong column. That shape keeps the select-list fallback below.
+	// (The window path DOES publish one attribute per select-list column, stars
+	// included, so it binds positionally.)
+	const alignedOutput = outputRelation && outputRelation.getAttributes().length === selectList.length
+		? outputRelation
+		: undefined;
+
+	const sortKeys = orderBy.map((orderByClause): SortKey => {
+		const positional = alignedOutput
+			? resolveOrdinalOutputColumn(orderByClause.expr, alignedOutput, scope)
+			: null;
+		const built = positional
+			?? buildOrdinalAwareExpression(orderByContext, orderByClause.expr, selectList, 'ORDER BY', allowAggregates);
+		return {
+			expression: redirectPostAggregate(built, groupedRedirect, scope),
+			direction: orderByClause.direction,
+			nulls: orderByClause.nulls
+		};
+	});
+	return { scope, sortKeys };
 }
 
 /**
@@ -202,48 +260,33 @@ export function applyLimitOffset(
 }
 
 /**
- * Determines if ORDER BY should be applied before projection
- */
-function shouldApplyOrderByBeforeProjection(
-	stmt: AST.SelectStmt,
-	projections: Projection[]
-): boolean {
-	if (!stmt.orderBy || stmt.orderBy.length === 0) {
-		return false;
-	}
-
-	// Check if any ORDER BY column is not in the projection aliases
-	for (const orderByClause of stmt.orderBy) {
-		if (orderByClause.expr.type === 'column') {
-			const orderColumn = orderByClause.expr.name.toLowerCase();
-			// Check if this column is in the projection aliases
-			const isInProjection = projections.some(proj =>
-				(proj.alias?.toLowerCase() === orderColumn) ||
-				(CapabilityDetectors.isColumnReference(proj.node) && proj.node.expression.name.toLowerCase() === orderColumn)
-			);
-			if (!isInProjection) {
-				return true;
-			}
-		}
-	}
-
-	return false;
-}
-
-/**
  * Creates a scope for projection output columns
  */
 export function createProjectionOutputScope(projectionNode: RelationalPlanNode): RegisteredScope {
-	const projectionOutputScope = new RegisteredScope();
-	const projectionAttributes = projectionNode.getAttributes();
+	const attributes = projectionNode.getAttributes();
+	const { columns } = projectionNode.getType();
+	return createOutputNameScope(projectionNode, (index, expression, scope) =>
+		new ColumnReferenceNode(scope, expression as AST.ColumnExpr, columns[index].type, attributes[index].id, index));
+}
 
-	projectionNode.getType().columns.forEach((col, index) => {
-		const attr = projectionAttributes[index];
-		projectionOutputScope.registerSymbol(col.name.toLowerCase(), (exp, s) =>
-			new ColumnReferenceNode(s, exp as AST.ColumnExpr, col.type, attr.id, index));
+/**
+ * A scope of the output column names of `relation`, each resolved by `build` from the
+ * column's index.
+ *
+ * An unaliased parameter in the select list is an output column named like the parameter
+ * (`?`, `:rate`). Those names are left out: parameters are looked up by the same key, so a
+ * `?` in the clause would find the column instead of its own value.
+ */
+function createOutputNameScope(
+	relation: RelationalPlanNode,
+	build: (index: number, expression: AST.Expression, scope: Scope) => ScalarPlanNode
+): RegisteredScope {
+	const names = new RegisteredScope();
+	relation.getType().columns.forEach(({ name }, index) => {
+		if (name === '?' || name.startsWith(':')) return;
+		names.registerSymbol(name.toLowerCase(), (expression, scope) => build(index, expression, scope));
 	});
-
-	return projectionOutputScope;
+	return names;
 }
 
 /**

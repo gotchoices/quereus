@@ -179,10 +179,9 @@ SELECT p.k, count(*) AS cnt FROM p GROUP BY p.k ORDER BY (SELECT count(*) FROM d
 SELECT p.k, count(*) AS cnt FROM p GROUP BY p.k ORDER BY (SELECT count(*) FROM d), p.k;
 → [{"k":null,"cnt":1},{"k":10,"cnt":2},{"k":20,"cnt":1}]
 
--- Stripping projection: p.k is not selected, so the correlation column is absent
--- from the Sort's source and the subquery stays correlated — still correct (the
--- runtime reads p.k from the live base scan below the Project). count(d.k=p.k):
--- p1/p4→2, p2→1, p3(null)→0. Ascending, id tiebreak.
+-- The correlation column p.k is not selected: the Sort goes below the projection
+-- and the subquery is decorrelated. count(d.k=p.k): p1/p4→2, p2→1, p3(null)→0.
+-- Ascending, id tiebreak.
 SELECT p.id FROM p ORDER BY (SELECT count(*) FROM d WHERE d.k = p.k), p.id;
 → [{"id":3},{"id":2},{"id":1},{"id":4}]
 

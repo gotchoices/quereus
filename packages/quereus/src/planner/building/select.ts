@@ -263,17 +263,8 @@ export function buildSelectStmt(
 		// attributes are this query's result columns.
 		orderByOutputRelation = input;
 
-		// Update context to include window output columns
-		const windowOutputScope = new RegisteredScope(selectContext.scope);
-		const windowAttributes = input.getAttributes();
-		input.getType().columns.forEach((col, index) => {
-			const attr = windowAttributes[index];
-			windowOutputScope.registerSymbol(col.name.toLowerCase(), (exp, s) =>
-				new ColumnReferenceNode(s, exp as AST.ColumnExpr, col.type, attr.id, index));
-		});
-
-		// Create combined scope that includes both original columns and window output
-		const combinedScope = new ShadowScope([windowOutputScope, selectScope]);
+		// Output columns first, then the columns the select list was built from
+		const combinedScope = new ShadowScope([createProjectionOutputScope(input), selectContext.scope, selectScope]);
 		selectContext = { ...selectContext, scope: combinedScope };
 	}
 
