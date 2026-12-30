@@ -619,7 +619,7 @@ const allDeterministic = () => true;
 // and check-derived-fds.spec.ts.
 const checkColMeta = Array.from(
 	{ length: checkColMap.size },
-	() => ({ collation: 'BINARY', logicalType: TEXT_TYPE }),
+	() => ({ collation: 'BINARY', logicalType: TEXT_TYPE, neverNull: true }),
 );
 
 describe('extractCheckConstraints (implication form)', () => {
@@ -753,7 +753,7 @@ describe('extractCheckConstraints (implication form)', () => {
 			bin('=', colExpr('assigned'), colExpr('region')),
 		);
 		const nocaseRegion = checkColMeta.slice();
-		nocaseRegion[2] = { collation: 'NOCASE', logicalType: TEXT_TYPE };
+		nocaseRegion[2] = { collation: 'NOCASE', logicalType: TEXT_TYPE, neverNull: true };
 		const result = extractCheckConstraints([check(expr)], checkColMap, allDeterministic, nocaseRegion);
 		expect(result.fds).to.have.length(0);
 	});

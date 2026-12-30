@@ -239,7 +239,7 @@ function clauseEntails(a: GuardClause, b: GuardClause): boolean {
 }
 
 /** True when clause `a` guarantees `column` is non-NULL on every matching row. */
-function clauseForcesColumnNonNull(a: GuardClause, column: number): boolean {
+export function clauseForcesColumnNonNull(a: GuardClause, column: number): boolean {
 	switch (a.kind) {
 		case 'is-null': return a.negated === true && a.column === column;
 		case 'eq-literal': return a.column === column && a.value !== null;

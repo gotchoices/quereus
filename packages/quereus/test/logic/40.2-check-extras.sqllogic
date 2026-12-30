@@ -785,7 +785,7 @@ drop table rd_sib;
 
 -- === A column read only in a CASE arm still counts toward a CHECK's dependency ===
 -- `c` chooses the arm, so `b` alone does not determine `a` and these rows stay two groups.
-create table case_fd (id integer primary key, a integer, b integer, c integer, check (a = case when c > 0 then b else b + 1 end));
+create table case_fd (id integer primary key, a integer not null, b integer not null, c integer not null, check (a = case when c > 0 then b else b + 1 end));
 
 insert into case_fd values (1, 1, 1, 1), (2, 2, 1, -1);
 
@@ -793,3 +793,84 @@ select b, a, count(*) as cnt from case_fd group by b, a order by a;
 → [{"b":1,"a":1,"cnt":1},{"b":1,"a":2,"cnt":1}]
 
 drop table case_fd;
+
+-- ===================================
+-- A CHECK refuses a row only when it is false, so a row for which it is NULL is stored. The
+-- planner takes an equality from a CHECK as a fact only when it can never be NULL. A filter
+-- above a join, or a group by, shows a wrong fact; a filter the scan takes does not.
+-- ===================================
+
+create table eq_marks (task integer primary key);
+insert into eq_marks values (1), (2);
+
+create table eq_null (id integer primary key, a integer null, b integer null, kind text null, check (a = b), check (kind = 'x'));
+insert into eq_null values (1, 1, 1, 'x'), (2, 1, null, null);
+
+select t.id from eq_null t join eq_marks m on m.task = t.id where t.a = 1 order by t.id;
+→ [{"id":1},{"id":2}]
+select b, a, count(*) as cnt from eq_null group by b, a order by b;
+→ [{"b":null,"a":1,"cnt":1},{"b":1,"a":1,"cnt":1}]
+select kind, count(*) as cnt from eq_null group by kind order by kind;
+→ [{"kind":null,"cnt":1},{"kind":"x","cnt":1}]
+
+drop table eq_null;
+
+-- A condition that rules NULL out for one column says nothing about the other.
+create table eq_guard (id integer primary key, a integer null, b integer null, check (a is null or a = b));
+insert into eq_guard values (1, 1, 1), (2, 1, null), (3, null, 3);
+select b, a, count(*) as cnt from eq_guard where a is not null group by b, a order by b;
+→ [{"b":null,"a":1,"cnt":1},{"b":1,"a":1,"cnt":1}]
+drop table eq_guard;
+
+-- An assertion admits a NULL in the same way: its `exists` does not find the row.
+create table eq_assert (id integer primary key, a integer null, b integer null);
+create assertion eq_assert_same check (not exists (select 1 from eq_assert where a <> b));
+insert into eq_assert values (1, 1, 1), (2, 1, null);
+select t.id from eq_assert t join eq_marks m on m.task = t.id where t.a = 1 order by t.id;
+→ [{"id":1},{"id":2}]
+drop assertion eq_assert_same;
+drop table eq_assert;
+
+-- NOT NULL columns do not make the equality never NULL: `10 / 0` is NULL, so any b is stored.
+create table eq_div (id integer primary key, a integer not null, b integer not null, check (b = 10 / a));
+insert into eq_div values (1, 0, 5), (2, 0, 6);
+select a, b, count(*) as cnt from eq_div group by a, b order by b;
+→ [{"a":0,"b":5,"cnt":1},{"a":0,"b":6,"cnt":1}]
+drop table eq_div;
+
+-- The text converts to a number: '' becomes NULL, and '6' and '6.0' are the same number.
+create table eq_text (id integer primary key, t text not null, check (t = 5));
+insert into eq_text values (1, ''), (2, '5');
+select t.id from eq_text t join eq_marks m on m.task = t.id where t.t = '' or t.id = 2 order by t.id;
+→ [{"id":1},{"id":2}]
+drop table eq_text;
+
+create table eq_text_sum (id integer primary key, k integer not null, a integer not null, t text not null, check (t = a + 1), check (k <> 1 or t = a + 1));
+insert into eq_text_sum values (1, 1, 5, '6'), (2, 1, 5, '6.0');
+select a, t, count(*) as cnt from eq_text_sum group by a, t order by t;
+→ [{"a":5,"t":"6","cnt":1},{"a":5,"t":"6.0","cnt":1}]
+select a, t, count(*) as cnt from eq_text_sum where k = 1 group by a, t order by t;
+→ [{"a":5,"t":"6","cnt":1},{"a":5,"t":"6.0","cnt":1}]
+drop table eq_text_sum;
+
+-- A comparison with NULL is never true, so these store the value they do not name
+-- (15.1.6 has the same for `in (1, null)`).
+create table eq_literal (id integer primary key, m integer null, a integer null, check (m between 1 and null), check (a = null));
+insert into eq_literal values (1, 8, 9);
+select id from eq_literal where m = 8 and a = 9;
+→ [{"id":1}]
+drop table eq_literal;
+
+-- Limits that exclude each other still store a NULL, so the table is not empty. A filter that
+-- rejects NULL keeps no row, and the planner knows it.
+create table eq_range (id integer primary key, n integer null, a integer null, check (n > 5), check (n < 3), check (a between 5 and 1));
+insert into eq_range values (1, null, null);
+select id from eq_range where id + 0 > 0;
+→ [{"id":1}]
+select id from eq_range where id + 0 > 0 and n is null and a is null;
+→ [{"id":1}]
+select op from query_plan('select id from eq_range where n is not null') where op = 'EMPTYRELATION';
+→ [{"op":"EMPTYRELATION"}]
+drop table eq_range;
+
+drop table eq_marks;

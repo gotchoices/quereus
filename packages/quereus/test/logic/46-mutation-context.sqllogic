@@ -630,14 +630,14 @@ select op from query_plan('select * from FactSelf where who <= 0') where op = 'E
 
 -- A variable sharing no column's name is screened too: `b` does not determine `a` when
 -- the rest of the sum varies per statement, so these two rows stay two groups.
-create table FactFree (id integer primary key, a integer, b integer, check (a = b + who)) with context (who integer null);
+create table FactFree (id integer primary key, a integer not null, b integer not null, check (a = b + case when who > 1 then 2 else 1 end)) with context (who integer null);
 insert into FactFree with context who = 1 values (1, 2, 1);
 insert into FactFree with context who = 2 values (2, 3, 1);
 select b, a, count(*) as c from FactFree group by b, a order by a
 → [{"b":1,"a":2,"c":1},{"b":1,"a":3,"c":1}]
 
 -- The screen sees a read anywhere in the conjunct, including inside a CASE arm.
-create table FactCase (id integer primary key, a integer, b integer, check (a = case when who > 0 then b else b + 1 end)) with context (who integer null);
+create table FactCase (id integer primary key, a integer not null, b integer not null, check (a = case when who > 0 then b else b + 1 end)) with context (who integer null);
 insert into FactCase with context who = 1 values (1, 1, 1);
 insert into FactCase with context who = -1 values (2, 2, 1);
 select b, a, count(*) as c from FactCase group by b, a order by a

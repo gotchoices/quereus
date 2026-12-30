@@ -166,6 +166,25 @@ describe('checkSatisfiability (unit)', () => {
 		expect(checkSatisfiability(conjuncts, domains, [], identity)).to.equal('unsat');
 	});
 
+	it('domains that exclude each other leave a NULL possible until a fact rejects NULL', () => {
+		const x = intCol(0, 'x', 0);
+		const y = intCol(1, 'y', 1);
+		const disjoint: DomainConstraint[] = [
+			{ kind: 'range', column: 0, min: 5, minInclusive: false, maxInclusive: false },
+			{ kind: 'enum', column: 0, values: [1, 2] },
+		];
+		const isNotNull = new UnaryOpNode(scope, { type: 'unary', operator: 'IS NOT NULL', expr: x.expression }, x);
+		const verdict = (conjuncts: ScalarPlanNode[], bindings: ConstantBinding[] = []) =>
+			checkSatisfiability(conjuncts, disjoint, bindings, identity);
+
+		expect(verdict([])).to.equal('unknown');
+		expect(verdict([bin('=', y, lit(5))]), 'a conjunct on another column').to.equal('unknown');
+		expect(verdict([bin('<', x, lit(null))]), 'a comparison with NULL keeps no fact').to.equal('unknown');
+		expect(verdict([bin('<', x, lit(100))])).to.equal('unsat');
+		expect(verdict([isNotNull])).to.equal('unsat');
+		expect(verdict([], [{ attrs: [0], value: { kind: 'literal', value: 7 } }])).to.equal('unsat');
+	});
+
 	it('detects temporal contradiction across ISO date strings', () => {
 		const created = textCol(0, 'created_at', 0);
 		const conjuncts: ScalarPlanNode[] = [

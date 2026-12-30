@@ -27,7 +27,7 @@ import type { TableSchema, RowConstraintSchema } from '../../schema/table.js';
 import { DEFAULT_ROWOP_MASK } from '../../schema/table.js';
 import type { SchemaManager } from '../../schema/manager.js';
 import type { SchemaChangeEvent } from '../../schema/change-events.js';
-import { deterministicCallProbe, extractCheckConstraints } from './check-extraction.js';
+import { checkColumnInfo, deterministicCallProbe, extractCheckConstraints } from './check-extraction.js';
 import { classifyAssertionForHoisting, negateAst } from './assertion-classifier.js';
 
 const log = createLogger('planner:analysis:assertion-hoist');
@@ -135,7 +135,8 @@ export function getAssertionHoistedConstraints(
 		// invariant gate requires the mask to cover INSERT|UPDATE; an assertion
 		// holds for every stored row regardless of how it got there, so the
 		// default mask is the honest encoding (a 0 mask would be silently
-		// dropped by the gate).
+		// dropped by the gate). NULL needs no care here: a row for which P is NULL
+		// is not found by the `exists`, just as a CHECK admits a NULL `not P`.
 		synthChecks.push({
 			name: `__assertion_${candidate.assertionName}`,
 			expr: negateAst(candidate.innerPredicate),
@@ -156,6 +157,7 @@ export function getAssertionHoistedConstraints(
 		// assertion. (extractCheckConstraints iterates checks but does not
 		// surface which check produced which fact.)
 		const isDeterministic = deterministicCallProbe(schemaManager);
+		const columns = checkColumnInfo(table);
 		const fds: FunctionalDependency[] = [];
 		const equivPairs: Array<readonly [number, number]> = [];
 		const constantBindings: ConstantBinding[] = [];
@@ -167,7 +169,7 @@ export function getAssertionHoistedConstraints(
 				[synthChecks[i]],
 				table.columnIndexMap,
 				isDeterministic,
-				table.columns,
+				columns,
 			);
 			for (const fd of ext.fds) fds.push({ ...fd, source: prov });
 			for (const p of ext.equivPairs) equivPairs.push(p);

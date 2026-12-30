@@ -19,6 +19,10 @@
  * `sawUnknown`. The checker only ever returns `unsat` when an in-scope subset
  * proves a contradiction — false positives are never emitted.
  *
+ * NULL: a `DomainConstraint` bounds only the values that are not NULL, so domains
+ * that exclude each other leave a NULL possible. A column's contradiction counts only
+ * when a conjunct or a literal binding rejects NULL there.
+ *
  * Used by `rule-filter-contradiction` to recognize `Filter(child, false)` cases
  * that const-folding can then collapse to `EmptyRelationNode`.
  */
@@ -47,6 +51,7 @@ import {
 	normalizeCollationName,
 } from '../../util/comparison.js';
 import type { CollationFunction, CollationResolver, LogicalType } from '../../types/logical-type.js';
+import { nonNullAttributeOf } from './null-rejection.js';
 import { isNoOpCast } from './scalar-invertibility.js';
 import { flipComparison, literalValue } from './predicate-shape.js';
 import { createLogger } from '../../common/logger.js';
@@ -71,6 +76,8 @@ interface ColumnAccumulator {
 	allowedValues?: SqlValue[];
 	excluded: SqlValue[];
 	sawUnknown: boolean;
+	/** A conjunct or a literal binding holds only for a value that is not NULL. */
+	rejectsNull: boolean;
 }
 
 /** Cap on the number of conjuncts we attempt to absorb. Mirrors `MAX_FDS_PER_NODE`. */
@@ -157,7 +164,7 @@ export function checkSatisfiability(
 		const v = b.value.value;
 		if (v === null) continue;
 		for (const col of b.attrs) {
-			const acc = getOrCreate(accs, col);
+			const acc = getNullRejecting(accs, col);
 			tightenLower(acc, v, true, col, cmp);
 			tightenUpper(acc, v, true, col, cmp);
 			intersectAllowed(acc, [v], col, cmp);
@@ -167,43 +174,38 @@ export function checkSatisfiability(
 	// 3) Absorb each conjunct.
 	for (const conj of conjuncts) {
 		absorb(conj, accs, attrIndex, cmp);
+		const nonNullAttr = nonNullAttributeOf(conj);
+		const nonNullCol = nonNullAttr === undefined ? undefined : attrIndex(nonNullAttr);
+		if (nonNullCol !== undefined) getNullRejecting(accs, nonNullCol);
 	}
 
 	// 4) Decide per-column.
 	let anyUnknown = false;
 	for (const [col, acc] of accs) {
-		// Collapse allowedValues with the range.
-		if (acc.allowedValues !== undefined) {
-			const filtered: SqlValue[] = [];
-			for (const v of acc.allowedValues) {
-				if (!withinRange(acc, v, col, cmp)) continue;
-				if (containsValue(acc.excluded, v, col, cmp)) continue;
-				filtered.push(v);
-			}
-			if (filtered.length === 0) return 'unsat';
-			acc.allowedValues = filtered;
-		}
-
-		// Range emptiness.
-		if (acc.minValue !== undefined && acc.maxValue !== undefined) {
-			const c = cmp(acc.minValue, acc.maxValue, col);
-			if (c > 0) return 'unsat';
-			if (c === 0 && (!acc.minInclusive || !acc.maxInclusive)) return 'unsat';
-			// Point range pinched by an exclusion.
-			if (c === 0 && acc.minInclusive && acc.maxInclusive && containsValue(acc.excluded, acc.minValue, col, cmp)) {
-				return 'unsat';
-			}
-		}
-
-		// Singleton allowed value excluded.
-		if (acc.allowedValues && acc.allowedValues.length === 1) {
-			if (containsValue(acc.excluded, acc.allowedValues[0], col, cmp)) return 'unsat';
-		}
-
-		if (acc.sawUnknown) anyUnknown = true;
+		const excludesValues = excludesEveryValue(acc, col, cmp);
+		if (excludesValues && acc.rejectsNull) return 'unsat';
+		// Only NULL is left, and whether the column can hold it is not known here.
+		if (excludesValues || acc.sawUnknown) anyUnknown = true;
 	}
 
 	return anyUnknown ? 'unknown' : 'sat';
+}
+
+/** Whether no value other than NULL satisfies everything recorded for the column. */
+function excludesEveryValue(
+	acc: ColumnAccumulator,
+	col: number,
+	cmp: (a: SqlValue, b: SqlValue, col: number) => number,
+): boolean {
+	if (acc.allowedValues !== undefined
+		&& !acc.allowedValues.some(v => withinRange(acc, v, col, cmp) && !containsValue(acc.excluded, v, col, cmp))) {
+		return true;
+	}
+	if (acc.minValue === undefined || acc.maxValue === undefined) return false;
+	const c = cmp(acc.minValue, acc.maxValue, col);
+	if (c !== 0) return c > 0;
+	// The range is one point: empty when a side is open there or an exclusion removes it.
+	return !acc.minInclusive || !acc.maxInclusive || containsValue(acc.excluded, acc.minValue, col, cmp);
 }
 
 /**
@@ -337,9 +339,17 @@ function getOrCreate(accs: Map<number, ColumnAccumulator>, col: number): ColumnA
 			maxInclusive: false,
 			excluded: [],
 			sawUnknown: false,
+			rejectsNull: false,
 		};
 		accs.set(col, acc);
 	}
+	return acc;
+}
+
+/** {@link getOrCreate} for a fact that no NULL satisfies: a comparison, a membership, a binding. */
+function getNullRejecting(accs: Map<number, ColumnAccumulator>, col: number): ColumnAccumulator {
+	const acc = getOrCreate(accs, col);
+	acc.rejectsNull = true;
 	return acc;
 }
 
@@ -530,7 +540,7 @@ function absorb(
 			markUnknownForColumns(conj, accs, attrIndex);
 			return;
 		}
-		const acc = getOrCreate(accs, col);
+		const acc = getNullRejecting(accs, col);
 		tightenLower(acc, lo, true, col, cmp);
 		tightenUpper(acc, hi, true, col, cmp);
 		return;
@@ -549,9 +559,8 @@ function absorb(
 			return;
 		}
 		if (!conj.values || conj.values.length === 0) {
-			// `x IN ()` is always false → empty allowedValues forces the decision
-			// loop's `filtered.length === 0` step to return `unsat`.
-			intersectAllowed(getOrCreate(accs, col), [], col, cmp);
+			// `x IN ()` is always false, for a NULL `x` too → no value is allowed.
+			intersectAllowed(getNullRejecting(accs, col), [], col, cmp);
 			return;
 		}
 		const values: SqlValue[] = [];
@@ -563,7 +572,7 @@ function absorb(
 			}
 			values.push(lit);
 		}
-		intersectAllowed(getOrCreate(accs, col), values, col, cmp);
+		intersectAllowed(getNullRejecting(accs, col), values, col, cmp);
 		return;
 	}
 	if (conj instanceof UnaryOpNode) {
@@ -601,7 +610,7 @@ function absorbBinary(
 		markUnknownForColumns(conj, accs, attrIndex);
 		return;
 	}
-	const acc = getOrCreate(accs, col);
+	const acc = getNullRejecting(accs, col);
 	switch (normOp) {
 		case '=':
 		case '==':

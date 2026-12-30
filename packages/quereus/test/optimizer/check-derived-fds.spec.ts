@@ -3,13 +3,13 @@ import { Database } from '../../src/core/database.js';
 import {
 	extractCheckConstraints,
 	getTrustedCheckExtraction,
+	type CheckColumnInfo,
 } from '../../src/planner/analysis/check-extraction.js';
 import type { ConstantBinding, DomainConstraint } from '../../src/planner/nodes/plan-node.js';
 import type { RowConstraintSchema, RowOpMask } from '../../src/schema/table.js';
 import { DEFAULT_ROWOP_MASK, RowOpFlag } from '../../src/schema/table.js';
 import type * as AST from '../../src/parser/ast.js';
-import type { DeclaredColumnInfo } from '../../src/planner/analysis/comparison-collation.js';
-import { INTEGER_TYPE, TEXT_TYPE } from '../../src/types/builtin-types.js';
+import { INTEGER_TYPE, REAL_TYPE, TEXT_TYPE } from '../../src/types/builtin-types.js';
 import { TIMESPAN_TYPE, TIMESTAMP_TYPE } from '../../src/types/temporal-types.js';
 import { JSON_TYPE } from '../../src/types/json-type.js';
 
@@ -76,11 +76,18 @@ const allDeterministic = () => true;
 
 // BINARY-declared TEXT metadata for every column but `qty`, which is INTEGER — the
 // value-discrimination gate is a pass-through for these shapes and no comparison
-// converts; both have their own describe blocks below.
-const colMeta: DeclaredColumnInfo[] = Array.from(
+// converts; both have their own describe blocks below. None is nullable, for the same reason.
+const colMeta: CheckColumnInfo[] = Array.from(
 	colMap.keys(),
-	name => ({ collation: 'BINARY', logicalType: name === 'qty' ? INTEGER_TYPE : TEXT_TYPE }),
+	name => ({ collation: 'BINARY', logicalType: name === 'qty' ? INTEGER_TYPE : TEXT_TYPE, neverNull: true }),
 );
+
+/** `colMeta` with the columns at the given indices replaced. */
+function metaWith(overrides: Record<number, CheckColumnInfo>): CheckColumnInfo[] {
+	return colMeta.map((info, i) => overrides[i] ?? info);
+}
+
+const INT: CheckColumnInfo = { collation: 'BINARY', logicalType: INTEGER_TYPE, neverNull: true };
 
 // ---------------------------------------------------------------------------
 // Unit tests for extractCheckConstraints
@@ -212,7 +219,7 @@ describe('extractCheckConstraints (unit)', () => {
 			[check(bin('=', col('b'), bin('+', col('a'), lit(1))))],
 			colMap,
 			allDeterministic,
-			colMeta,
+			metaWith({ 0: INT, 1: INT }),
 		);
 		expect(result.fds).to.have.length(1);
 		expect(result.fds[0].determinants).to.deep.equal([0]);
@@ -227,7 +234,7 @@ describe('extractCheckConstraints (unit)', () => {
 			[check(bin('=', col('b'), bin('+', col('a'), col('c'))))],
 			colMap,
 			allDeterministic,
-			colMeta,
+			metaWith({ 0: INT, 1: INT, 2: INT }),
 		);
 		expect(result.fds).to.have.length(0);
 	});
@@ -435,14 +442,8 @@ describe('extractCheckConstraints collation gate', () => {
 		return { type: 'collate', expr, collation };
 	}
 
-	function metaWith(overrides: Record<number, DeclaredColumnInfo>): DeclaredColumnInfo[] {
-		const m = colMeta.slice();
-		for (const [idx, info] of Object.entries(overrides)) m[Number(idx)] = info;
-		return m;
-	}
-
-	const NOCASE_TEXT: DeclaredColumnInfo = { collation: 'NOCASE', logicalType: TEXT_TYPE };
-	const NOCASE_INT: DeclaredColumnInfo = { collation: 'NOCASE', logicalType: INTEGER_TYPE };
+	const NOCASE_TEXT: CheckColumnInfo = { collation: 'NOCASE', logicalType: TEXT_TYPE, neverNull: true };
+	const NOCASE_INT: CheckColumnInfo = { collation: 'NOCASE', logicalType: INTEGER_TYPE, neverNull: true };
 
 	it('col = col with a NOCASE-declared side mints no FDs, EC pair, or bindings', () => {
 		const result = extractCheckConstraints(
@@ -527,14 +528,10 @@ describe('extractCheckConstraints collation gate', () => {
 // ---------------------------------------------------------------------------
 
 describe('extractCheckConstraints semantic-ordering gate', () => {
-	function metaWith(overrides: Record<number, DeclaredColumnInfo>): DeclaredColumnInfo[] {
-		const m = colMeta.slice();
-		for (const [idx, info] of Object.entries(overrides)) m[Number(idx)] = info;
-		return m;
-	}
-
-	const TS: DeclaredColumnInfo = { collation: 'BINARY', logicalType: TIMESPAN_TYPE };
-	const JSONC: DeclaredColumnInfo = { collation: 'BINARY', logicalType: JSON_TYPE };
+	const TS: CheckColumnInfo = { collation: 'BINARY', logicalType: TIMESPAN_TYPE, neverNull: true };
+	const JSONC: CheckColumnInfo = { collation: 'BINARY', logicalType: JSON_TYPE, neverNull: true };
+	// An expression that is not a bare column but is read as one that is never NULL.
+	const collatedA: AST.CollateExpr = { type: 'collate', expr: col('a'), collation: 'binary' };
 
 	// `a` (0) semantic, `b` (1) plain text — the headline mixed pair.
 	const mixed = metaWith({ 0: TS });
@@ -594,21 +591,21 @@ describe('extractCheckConstraints semantic-ordering gate', () => {
 
 	// --- Arm 3: the one-way `col = expr` determination. -----------------------
 
-	it('check (text_col = trim(timespan_col)) mints no one-way FD across a mixed pair', () => {
+	it('check (text_col = timespan_col collate binary) mints no one-way FD across a mixed pair', () => {
 		expectNoCrossColumnFacts(
 			extractCheckConstraints(
-				[check(bin('=', col('b'), fn('trim', col('a'))))], colMap, allDeterministic, mixed),
-			'text = trim(timespan)');
+				[check(bin('=', col('b'), collatedA))], colMap, allDeterministic, mixed),
+			'text = timespan collate binary');
 		// Operand order reversed: the expression on the left.
 		expectNoCrossColumnFacts(
 			extractCheckConstraints(
-				[check(bin('=', fn('trim', col('a')), col('b')))], colMap, allDeterministic, mixed),
-			'trim(timespan) = text');
+				[check(bin('=', collatedA, col('b')))], colMap, allDeterministic, mixed),
+			'timespan collate binary = text');
 	});
 
-	it('check (timespan_col = trim(timespan_col)) keeps the one-way FD for a same-type pair', () => {
+	it('check (timespan_col = timespan_col collate binary) keeps the one-way FD for a same-type pair', () => {
 		const result = extractCheckConstraints(
-			[check(bin('=', col('b'), fn('trim', col('a'))))], colMap, allDeterministic, sameType);
+			[check(bin('=', col('b'), collatedA))], colMap, allDeterministic, sameType);
 		expect(result.fds).to.have.length(1);
 		expect(result.fds[0].determinants).to.deep.equal([0]);
 		expect(result.fds[0].dependents).to.deep.equal([1]);
@@ -640,15 +637,15 @@ describe('extractCheckConstraints semantic-ordering gate', () => {
 		expect(result.constantBindings).to.have.length(0);
 	});
 
-	it("implication-form one-way body (status <> 'x' or text_col = trim(timespan_col)) is declined", () => {
+	it("implication-form one-way body (status <> 'x' or text_col = timespan_col collate binary) is declined", () => {
 		expectNoCrossColumnFacts(
 			extractCheckConstraints(
-				[check(or(bin('<>', col('status'), lit('x')), bin('=', col('b'), fn('trim', col('a')))))],
+				[check(or(bin('<>', col('status'), lit('x')), bin('=', col('b'), collatedA)))],
 				colMap, allDeterministic, mixed),
-			'guarded text = trim(timespan)');
+			'guarded text = timespan collate binary');
 		// Same-type control keeps it.
 		const kept = extractCheckConstraints(
-			[check(or(bin('<>', col('status'), lit('x')), bin('=', col('b'), fn('trim', col('a')))))],
+			[check(or(bin('<>', col('status'), lit('x')), bin('=', col('b'), collatedA)))],
 			colMap, allDeterministic, sameType);
 		expect(kept.fds).to.have.length(1);
 		expect(kept.fds[0].determinants).to.deep.equal([0]);
@@ -663,7 +660,7 @@ describe('extractCheckConstraints semantic-ordering gate', () => {
 
 describe('extractCheckConstraints literal conversion', () => {
 	// `a` is a TIMESTAMP, `qty` an INTEGER, every other column TEXT.
-	const columns = colMeta.map((info, i) => (i === 0 ? { collation: 'BINARY', logicalType: TIMESTAMP_TYPE } : info));
+	const columns = metaWith({ 0: { collation: 'BINARY', logicalType: TIMESTAMP_TYPE, neverNull: true } });
 	const extract = (expr: AST.Expression) => extractCheckConstraints([check(expr)], colMap, allDeterministic, columns);
 	const JAN_2020 = Date.UTC(2020, 0, 1);
 
@@ -707,6 +704,86 @@ describe('extractCheckConstraints literal conversion', () => {
 		expect(result.fds).to.have.length(2);
 		expect(result.fds[0].guard).to.deep.equal(
 			{ clauses: [{ kind: 'range', column: 0, min: JAN_2020, minInclusive: true, maxInclusive: false }] });
+	});
+});
+
+// ---------------------------------------------------------------------------
+// NULL: a CHECK stores a row for which it is NULL, so an equality is a fact only
+// when no stored row can make it NULL. A bound stays, since it speaks of the values
+// that are not NULL.
+// ---------------------------------------------------------------------------
+
+describe('extractCheckConstraints NULL gate', () => {
+	const NULLABLE_INT: CheckColumnInfo = { ...INT, neverNull: false };
+	const REAL: CheckColumnInfo = { collation: 'BINARY', logicalType: REAL_TYPE, neverNull: true };
+	const ints = { 0: INT, 1: INT, 2: INT };
+	const nothing = { fds: [], equivPairs: [], constantBindings: [], domainConstraints: [] };
+	const isNull = (e: AST.Expression): AST.UnaryExpr => ({ type: 'unary', operator: 'IS NULL', expr: e });
+	const caseOf = (when: AST.Expression, then: AST.Expression, elseExpr?: AST.Expression): AST.CaseExpr =>
+		({ type: 'case', whenThenClauses: [{ when, then }], elseExpr });
+	const extract = (expr: AST.Expression, columns: Record<number, CheckColumnInfo>) =>
+		extractCheckConstraints([check(expr)], colMap, allDeterministic, metaWith(columns));
+
+	const noFact: Array<[string, AST.Expression, Record<number, CheckColumnInfo>]> = [
+		['nullable a = b', bin('=', col('a'), col('b')), { ...ints, 0: NULLABLE_INT }],
+		['a = nullable b', bin('=', col('a'), col('b')), { ...ints, 1: NULLABLE_INT }],
+		['nullable a = 5', bin('=', col('a'), lit(5)), { 0: NULLABLE_INT }],
+		['b = nullable a + 1', bin('=', col('b'), bin('+', col('a'), lit(1))), { ...ints, 0: NULLABLE_INT }],
+		['nullable b = a + 1', bin('=', col('b'), bin('+', col('a'), lit(1))), { ...ints, 1: NULLABLE_INT }],
+		['b = a + null', bin('=', col('b'), bin('+', col('a'), lit(null))), ints],
+		['b = 10 / a', bin('=', col('b'), bin('/', lit(10), col('a'))), ints],
+		['b = a % 10', bin('=', col('b'), bin('%', col('a'), lit(10))), ints],
+		['b = a * 2 over REAL', bin('=', col('b'), bin('*', col('a'), lit(2))), { 0: REAL, 1: REAL }],
+		['b = abs(a)', bin('=', col('b'), fn('abs', col('a'))), ints],
+		['b = case when 1 > 0 then a end', bin('=', col('b'), caseOf(bin('>', lit(1), lit(0)), col('a'))), ints],
+		['text t = a + 1', bin('=', col('x'), bin('+', col('a'), lit(1))), ints],
+		["status <> 'x' or nullable a = b", or(bin('<>', col('status'), lit('x')), bin('=', col('a'), col('b'))), { ...ints, 0: NULLABLE_INT }],
+		["status <> 'x' or text t = a + 1", or(bin('<>', col('status'), lit('x')), bin('=', col('x'), bin('+', col('a'), lit(1)))), ints],
+		['a is null or a = nullable b', or(isNull(col('a')), bin('=', col('a'), col('b'))), { 0: NULLABLE_INT, 1: NULLABLE_INT }],
+	];
+	for (const [label, expr, columns] of noFact) {
+		it(`check (${label}) records nothing`, () => {
+			expect(extract(expr, columns)).to.deep.equal(nothing);
+		});
+	}
+
+	it('reads a CASE with an ELSE as never NULL when no arm is', () => {
+		const arms = caseOf(bin('>', lit(1), lit(0)), col('a'), bin('-', col('a'), lit(1)));
+		expect(extract(bin('=', col('b'), arms), ints).fds).to.deep.equal(
+			[{ determinants: [0], dependents: [1], kind: 'determination' }]);
+		expect(extract(bin('=', col('b'), arms), { ...ints, 0: NULLABLE_INT })).to.deep.equal(nothing);
+	});
+
+	it('takes a column as never NULL under a guard that rules NULL out', () => {
+		const onlyBNeverNull = { 0: NULLABLE_INT, 1: INT };
+		for (const guardedOut of [isNull(col('a')), bin('<>', col('a'), lit(5)), bin('<', col('a'), lit(5))]) {
+			expect(extract(or(guardedOut, bin('=', col('a'), col('b'))), onlyBNeverNull).fds).to.have.length(2);
+		}
+	});
+
+	it('keeps a bound on a nullable column', () => {
+		const nullable = { 6: NULLABLE_INT };
+		expect(extract(bin('>', col('qty'), lit(0)), nullable).domainConstraints).to.have.length(1);
+		expect(extract(between(col('qty'), lit(0), lit(9)), nullable).domainConstraints).to.have.length(1);
+		expect(extract(inExpr(col('qty'), [lit(1), lit(2)]), nullable).domainConstraints).to.have.length(1);
+		expect(extract(between(col('qty'), lit(1), lit(null)), nullable)).to.deep.equal(nothing);
+	});
+
+	it('counts a declared NOT NULL only while it is verified', async () => {
+		const db = new Database();
+		try {
+			await db.exec('create table t (id integer primary key, a integer not null, b integer not null, n integer null, check (a = b), check (n = 5))');
+			const table = db.schemaManager.getTable('main', 't')!;
+			expect(getTrustedCheckExtraction(table, db.schemaManager).equivPairs).to.deep.equal([[1, 2]]);
+			expect(getTrustedCheckExtraction(table, db.schemaManager).constantBindings).to.deep.equal([]);
+			const unverified = {
+				...table,
+				columns: table.columns.map(c => c.name === 'b' ? { ...c, notNullUnverified: true } : c),
+			};
+			expect(getTrustedCheckExtraction(unverified, db.schemaManager)).to.deep.equal(nothing);
+		} finally {
+			await db.close();
+		}
 	});
 });
 
@@ -866,7 +943,7 @@ describe('CHECK-derived FDs/domains: end-to-end propagation', () => {
 // ---------------------------------------------------------------------------
 
 describe('getTrustedCheckExtraction determinism gate', () => {
-	// `check (a = b + f())` yields `b → a`. That is a fact only while `f` returns
+	// The CHECK yields `b → a`. That is a fact only while `f` returns
 	// the same value for every row: two stored rows admitted with different f()
 	// values both satisfy the CHECK yet disagree with the FD. Each arm gets its own
 	// Database and its own table because the extraction is cached per table record,
@@ -881,7 +958,7 @@ describe('getTrustedCheckExtraction determinism gate', () => {
 		try {
 			register(db);
 			if (opts.nondeterministicSchema) await db.exec('pragma nondeterministic_schema = true');
-			await db.exec('create table t (id integer primary key, a real, b real, check (a = b + f())) using memory');
+			await db.exec('create table t (id integer primary key, a integer, b integer, check (a = b + case when f() > 0 then 1 else 0 end)) using memory');
 			if (opts.unregisterAfterCreate) db.schemaManager.getMainSchema().removeFunction('f', 0);
 			const table = db.schemaManager.getTable('main', 't');
 			expect(table, 'table t should be registered').to.not.equal(undefined);
@@ -891,7 +968,7 @@ describe('getTrustedCheckExtraction determinism gate', () => {
 		}
 	}
 
-	it('draws "b determines a" from check (a = b + f()) only when f is registered deterministic', async () => {
+	it('draws "b determines a" from a check that calls f only when f is registered deterministic', async () => {
 		const deterministic = await fdsForCheckCallingF(
 			db => db.createScalarFunction('f', { numArgs: 0, deterministic: true }, () => 0));
 		expect(deterministic).to.deep.include(DETERMINATION_B_TO_A);

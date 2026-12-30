@@ -19,11 +19,31 @@ import type * as AST from '../../parser/ast.js';
 import type { SqlValue } from '../../common/types.js';
 import { columnIndexFromExpr, literalValue, collectColumnNames, flattenDisjunction, flipComparison, walkAstNodes } from './predicate-shape.js';
 import { isValueDiscriminatingAstComparison, type DeclaredColumnInfo } from './comparison-collation.js';
+import { clauseForcesColumnNonNull } from './partial-unique-extraction.js';
 import { semanticOrderingsAgree } from '../../util/comparison.js';
 import { inferLogicalTypeFromValue } from '../../common/type-inference.js';
+import { INTEGER_TYPE, numericPromotionClass } from '../../types/builtin-types.js';
 import { crossTypeCoercion } from '../../types/comparison-coercion.js';
 import { comparandConverter } from '../../types/cast-semantics.js';
 import type { LogicalType } from '../../types/logical-type.js';
+import { columnNeverNullOnRead } from '../../vtab/capabilities.js';
+
+/** What the extraction has to know of a column. Build it with {@link checkColumnInfo}. */
+export interface CheckColumnInfo extends DeclaredColumnInfo {
+	/**
+	 * No stored row holds NULL in the column. Required, so that raw table columns, whose
+	 * `notNull` may be unverified, are not accepted in its place.
+	 */
+	readonly neverNull: boolean;
+}
+
+export function checkColumnInfo(table: Pick<TableSchema, 'columns' | 'derivation'>): CheckColumnInfo[] {
+	return table.columns.map((column, index) => ({
+		collation: column.collation,
+		logicalType: column.logicalType,
+		neverNull: columnNeverNullOnRead(table, index),
+	}));
+}
 
 export interface CheckExtraction {
 	readonly fds: ReadonlyArray<FunctionalDependency>;
@@ -106,7 +126,7 @@ export function getTrustedCheckExtraction(tableSchema: TableSchema, schemaManage
 		tableSchema.checkConstraints.filter(check => checkTrusted(check, isDeterministic)),
 		tableSchema.columnIndexMap,
 		isDeterministic,
-		tableSchema.columns,
+		checkColumnInfo(tableSchema),
 		new Set((tableSchema.mutationContext ?? []).map(variable => variable.name.toLowerCase())),
 	);
 	if (schemaManager) cache.set(tableSchema, extraction);
@@ -120,12 +140,17 @@ export function getTrustedCheckExtraction(tableSchema: TableSchema, schemaManage
  * is registered as deterministic; a check invoking any function it rejects is
  * skipped wholesale, as is one reading a subquery.
  *
- * `columns` carries each column's declared collation + logical type (indexed
- * by column position; `ColumnSchema` is assignable) for the value-discrimination
- * gate: a value-level fact (FD / EC / binding / domain) is minted only when
- * the enforcement comparison it derives from is value-discriminating
- * ({@link isValueDiscriminatingAstComparison}) — non-BINARY collations over
- * textual operands pass value-different rows, so their facts would over-claim.
+ * `columns` carries what two gates read of each column, indexed by column position:
+ *
+ *  - Value discrimination (declared collation + logical type). A value-level fact
+ *    (FD / EC / binding / domain) is minted only when the enforcement comparison it
+ *    derives from is value-discriminating ({@link isValueDiscriminatingAstComparison}) —
+ *    non-BINARY collations over textual operands pass value-different rows, so their
+ *    facts would over-claim.
+ *  - NULL ({@link equalityClaim}). A CHECK refuses a row only when it is false, so a row
+ *    for which an equality is NULL is stored without satisfying it. An equality fact is
+ *    minted only when that cannot happen. A domain needs no such gate: it bounds the
+ *    values that are not NULL ({@link DomainConstraint}).
  *
  * `contextVariables` holds the lower-cased names of the table's declared
  * mutation-context variables ({@link containsContextVariableRef}). Omit it where no
@@ -135,7 +160,7 @@ export function extractCheckConstraints(
 	checks: ReadonlyArray<RowConstraintSchema>,
 	columnIndexMap: ReadonlyMap<string, number>,
 	isDeterministic: (fnName: string, argc: number) => boolean,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 	contextVariables: ReadonlySet<string> = new Set(),
 ): CheckExtraction {
 	const fds: FunctionalDependency[] = [];
@@ -285,7 +310,7 @@ function readsContextVariable(node: AST.AstNode, contextVariables: ReadonlySet<s
 function walkConjunction(
 	expr: AST.Expression,
 	columnIndexMap: ReadonlyMap<string, number>,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 	contextVariables: ReadonlySet<string>,
 	fds: FunctionalDependency[],
 	equivPairs: Array<readonly [number, number]>,
@@ -313,7 +338,7 @@ function walkConjunction(
 function recognize(
 	expr: AST.Expression,
 	columnIndexMap: ReadonlyMap<string, number>,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 	fds: FunctionalDependency[],
 	equivPairs: Array<readonly [number, number]>,
 	constantBindings: ConstantBinding[],
@@ -418,15 +443,18 @@ function comparedLiteral(
 /**
  * Whether comparing columns `a` and `b` converts one of them. If so, `check (a = b)` accepts
  * two different stored values (5 and `'05'`), so the pair holds no common value and neither
- * column determines the other. An unknown type counts as converting.
+ * column determines the other.
  */
 function columnPairConverts(
 	a: number,
 	b: number,
 	columns: ReadonlyArray<DeclaredColumnInfo>,
 ): boolean {
-	const left = columns[a]?.logicalType;
-	const right = columns[b]?.logicalType;
+	return typesConvert(columns[a]?.logicalType, columns[b]?.logicalType);
+}
+
+/** Whether a comparison of these types converts one side. An unknown type counts as converting. */
+function typesConvert(left: LogicalType | undefined, right: LogicalType | undefined): boolean {
 	return left === undefined || right === undefined || crossTypeCoercion(left, right) !== null;
 }
 
@@ -452,77 +480,154 @@ function columnPairSemanticsAgree(
 	return semanticOrderingsAgree(columns[a]?.logicalType, columns[b]?.logicalType);
 }
 
+/**
+ * What an equality between columns, literals and expressions says about every row it was
+ * enforced on. Each kind is a value claim, so every FD built from one is
+ * `kind: 'determination'`: a CHECK constrains values, never row counts.
+ */
+type EqualityClaim =
+	/** The two columns hold the same value. */
+	| { readonly kind: 'same'; readonly left: number; readonly right: number }
+	/** The column compares equal to `value` under its own comparison. */
+	| { readonly kind: 'pinned'; readonly column: number; readonly value: SqlValue }
+	/** The value of column `by` determines the value of `column`. */
+	| { readonly kind: 'determined'; readonly by: number; readonly column: number };
+
+/**
+ * The claim of `check (left = right)`, or `undefined` when the check supports none. The
+ * operands must compare by value, and the comparison must never be NULL for a stored row.
+ */
+function equalityClaim(
+	left: AST.Expression,
+	right: AST.Expression,
+	columnIndexMap: ReadonlyMap<string, number>,
+	columns: ReadonlyArray<CheckColumnInfo>,
+): EqualityClaim | undefined {
+	if (!isValueDiscriminatingAstComparison(left, right, columnIndexMap, columns)) return undefined;
+
+	const lIdx = columnIndexFromExpr(left, columnIndexMap);
+	const rIdx = columnIndexFromExpr(right, columnIndexMap);
+	if (lIdx !== undefined && rIdx !== undefined) return columnPairClaim(lIdx, rIdx, columns);
+	if (lIdx !== undefined) return columnOperandClaim(lIdx, right, columnIndexMap, columns);
+	if (rIdx !== undefined) return columnOperandClaim(rIdx, left, columnIndexMap, columns);
+	return undefined;
+}
+
+function columnPairClaim(
+	left: number,
+	right: number,
+	columns: ReadonlyArray<CheckColumnInfo>,
+): EqualityClaim | undefined {
+	if (left === right || !columns[left]?.neverNull || !columns[right]?.neverNull) return undefined;
+	if (columnPairConverts(left, right, columns)) return undefined;
+	// Cross-column fact — gated on semantic ordering (OPT-051). A mixed pair would pin the
+	// text column to a spelling no row stores once a binding is closed over the class.
+	if (!columnPairSemanticsAgree(left, right, columns)) return undefined;
+	return { kind: 'same', left, right };
+}
+
+/** {@link equalityClaim} of `column = operand`, where `operand` is not a bare column. */
+function columnOperandClaim(
+	column: number,
+	operand: AST.Expression,
+	columnIndexMap: ReadonlyMap<string, number>,
+	columns: ReadonlyArray<CheckColumnInfo>,
+): EqualityClaim | undefined {
+	if (!columns[column]?.neverNull) return undefined;
+	const value = comparedLiteral(operand, column, columns);
+	// Deliberately not gated on semantic ordering: a pin claims only that the column
+	// compares equal to the literal under its own comparison (OPT-051).
+	if (value !== undefined) return { kind: 'pinned', column, value };
+
+	const read = collectColumnNames(operand, columnIndexMap);
+	if (read.size !== 1) return undefined;
+	const [by] = read;
+	if (by === column || !columnPairSemanticsAgree(by, column, columns)) return undefined;
+	// A conversion of the column lets one operand value accept several stored ones:
+	// `check (t = a + 1)` stores both '6' and '6.0' in a text `t` for `a = 5`.
+	const operandType = neverNullType(operand, columnIndexMap, columns);
+	if (operandType === undefined || typesConvert(columns[column].logicalType, operandType)) return undefined;
+	return { kind: 'determined', by, column };
+}
+
+/** Arithmetic that is never NULL over two integers. `/` and `%` are NULL for a zero divisor. */
+const NULL_FREE_INTEGER_OPERATORS: ReadonlySet<string> = new Set(['+', '-', '*']);
+
+/**
+ * The type of the value `expr` gives for a stored row, when that value can never be NULL.
+ * `undefined` when it can be, or when `expr` is not one of the shapes read here: a column
+ * that is never NULL, a literal, integer `+ - *`, a CASE with an ELSE, and COLLATE around
+ * any of them. Arithmetic on REAL is not among them, since a result that is not finite is
+ * NULL (`BinaryOpNode.generateType` announces the same).
+ */
+function neverNullType(
+	expr: AST.Expression,
+	columnIndexMap: ReadonlyMap<string, number>,
+	columns: ReadonlyArray<CheckColumnInfo>,
+): LogicalType | undefined {
+	const typeOf = (operand: AST.Expression) => neverNullType(operand, columnIndexMap, columns);
+	const column = columnIndexFromExpr(expr, columnIndexMap);
+	if (column !== undefined) return columns[column]?.neverNull ? columns[column].logicalType : undefined;
+
+	switch (expr.type) {
+		case 'literal': {
+			const value = literalValue(expr);
+			return value === undefined || value === null ? undefined : inferLogicalTypeFromValue(value);
+		}
+		case 'collate':
+			return typeOf((expr as AST.CollateExpr).expr);
+		case 'binary': {
+			const { operator, left, right } = expr as AST.BinaryExpr;
+			if (!NULL_FREE_INTEGER_OPERATORS.has(operator)) return undefined;
+			return isIntegerClass(typeOf(left)) && isIntegerClass(typeOf(right)) ? INTEGER_TYPE : undefined;
+		}
+		case 'case': {
+			// The conditions may be NULL: such an arm is only not taken.
+			const { whenThenClauses, elseExpr } = expr as AST.CaseExpr;
+			if (!elseExpr) return undefined;
+			const type = typeOf(elseExpr);
+			return whenThenClauses.every(clause => typeOf(clause.then) === type) ? type : undefined;
+		}
+		default:
+			return undefined;
+	}
+}
+
+function isIntegerClass(type: LogicalType | undefined): boolean {
+	return type !== undefined && numericPromotionClass(type) === 'INTEGER';
+}
+
 function handleEquality(
 	left: AST.Expression,
 	right: AST.Expression,
 	columnIndexMap: ReadonlyMap<string, number>,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 	fds: FunctionalDependency[],
 	equivPairs: Array<readonly [number, number]>,
 	constantBindings: ConstantBinding[],
 ): void {
-	// Value-discrimination gate: all three recognized shapes (col=col mirror
-	// FDs + EC pair, col=lit pin + binding, single-column col=expr one-way FD)
-	// are value-level claims over the enforcement comparison.
-	if (!isValueDiscriminatingAstComparison(left, right, columnIndexMap, columns)) return;
-
-	const lIdx = columnIndexFromExpr(left, columnIndexMap);
-	const rIdx = columnIndexFromExpr(right, columnIndexMap);
-
-	// All CHECK-derived FDs are `kind: 'determination'` — a CHECK constrains
-	// values, never row counts, so it can never witness row-uniqueness.
-	if (lIdx !== undefined && rIdx !== undefined) {
-		if (lIdx === rIdx) return;
-		if (columnPairConverts(lIdx, rIdx, columns)) return;
-		// Cross-column fact — gated on semantic ordering (OPT-051).
-		if (!columnPairSemanticsAgree(lIdx, rIdx, columns)) return;
-		fds.push({ determinants: [lIdx], dependents: [rIdx], kind: 'determination' });
-		fds.push({ determinants: [rIdx], dependents: [lIdx], kind: 'determination' });
-		equivPairs.push([lIdx, rIdx]);
-		return;
-	}
-
-	if (lIdx !== undefined) {
-		const lit = comparedLiteral(right, lIdx, columns);
-		if (lit !== undefined) {
-			// Constant pin — deliberately UNGATED: it claims only that the column
-			// compares equal to the literal under its own comparison (OPT-051).
-			fds.push({ determinants: [], dependents: [lIdx], kind: 'determination' });
-			constantBindings.push({ attrs: [lIdx], value: { kind: 'literal', value: lit } });
+	const claim = equalityClaim(left, right, columnIndexMap, columns);
+	if (!claim) return;
+	switch (claim.kind) {
+		case 'same':
+			fds.push({ determinants: [claim.left], dependents: [claim.right], kind: 'determination' });
+			fds.push({ determinants: [claim.right], dependents: [claim.left], kind: 'determination' });
+			equivPairs.push([claim.left, claim.right]);
 			return;
-		}
-		const cols = collectColumnNames(right, columnIndexMap);
-		if (cols.size === 1) {
-			const [singleCol] = cols;
-			// Cross-column determination — same gate (OPT-051).
-			if (singleCol !== lIdx && columnPairSemanticsAgree(singleCol, lIdx, columns)) {
-				fds.push({ determinants: [singleCol], dependents: [lIdx], kind: 'determination' });
-			}
-		}
-		return;
-	}
-
-	if (rIdx !== undefined) {
-		const lit = comparedLiteral(left, rIdx, columns);
-		if (lit !== undefined) {
-			fds.push({ determinants: [], dependents: [rIdx], kind: 'determination' });
-			constantBindings.push({ attrs: [rIdx], value: { kind: 'literal', value: lit } });
+		case 'pinned':
+			fds.push({ determinants: [], dependents: [claim.column], kind: 'determination' });
+			constantBindings.push({ attrs: [claim.column], value: { kind: 'literal', value: claim.value } });
 			return;
-		}
-		const cols = collectColumnNames(left, columnIndexMap);
-		if (cols.size === 1) {
-			const [singleCol] = cols;
-			if (singleCol !== rIdx && columnPairSemanticsAgree(singleCol, rIdx, columns)) {
-				fds.push({ determinants: [singleCol], dependents: [rIdx], kind: 'determination' });
-			}
-		}
+		case 'determined':
+			fds.push({ determinants: [claim.by], dependents: [claim.column], kind: 'determination' });
+			return;
 	}
 }
 
 function handleInequality(
 	b: AST.BinaryExpr,
 	columnIndexMap: ReadonlyMap<string, number>,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 	domainConstraints: DomainConstraint[],
 ): void {
 	// A text-typed range under a non-BINARY enforcement collation over-claims
@@ -582,7 +687,7 @@ function handleInequality(
 function handleImplication(
 	root: AST.BinaryExpr,
 	columnIndexMap: ReadonlyMap<string, number>,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 	fds: FunctionalDependency[],
 ): void {
 	const disjuncts = flattenDisjunction(root);
@@ -625,7 +730,7 @@ function handleImplication(
 function recognizeNegatedGuard(
 	expr: AST.Expression,
 	columnIndexMap: ReadonlyMap<string, number>,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 ): GuardClause | undefined {
 	if (expr.type === 'unary') {
 		const u = expr as AST.UnaryExpr;
@@ -703,83 +808,49 @@ function recognizeNegatedGuard(
  * resulting FDs with the supplied `guard` attached and do NOT contribute
  * equivalence pairs or constant bindings — equivalences/bindings are
  * unconditional facts.
+ *
+ * Guard *scopes* (recognizeNegatedGuard) are deliberately not gated on value
+ * discrimination: enforcement evaluates them under declared collations, and the
+ * discharge gate in `buildPredicateFacts` keeps filter rows within that scope.
  */
 function recognizeGuardedBody(
 	body: AST.Expression,
 	guard: GuardPredicate,
 	columnIndexMap: ReadonlyMap<string, number>,
-	columns: ReadonlyArray<DeclaredColumnInfo>,
+	columns: ReadonlyArray<CheckColumnInfo>,
 	fds: FunctionalDependency[],
 ): void {
 	if (body.type !== 'binary') return;
 	const b = body as AST.BinaryExpr;
 	if (b.operator !== '=' && b.operator !== '==') return;
 
-	// Same value-discrimination gate as unconditional equalities — especially
-	// load-bearing for the `valueEquality: true` mirror tags, which the Filter
-	// guard-activation path lifts into ECs. Guard *scopes* (recognizeNegatedGuard)
-	// are deliberately ungated: enforcement evaluates them under declared
-	// collations (Part A of ticket check-extraction-collation-blind-fds), and
-	// the discharge gate in `buildPredicateFacts` keeps filter rows within the
-	// declared-collation guard scope.
-	if (!isValueDiscriminatingAstComparison(b.left, b.right, columnIndexMap, columns)) return;
-
-	const lIdx = columnIndexFromExpr(b.left, columnIndexMap);
-	const rIdx = columnIndexFromExpr(b.right, columnIndexMap);
-
-	// Guarded CHECK-derived FDs are `kind: 'determination'` like their
-	// unconditional twins — an implication-form CHECK still constrains values
-	// only, never row counts.
-	if (lIdx !== undefined && rIdx !== undefined) {
-		if (lIdx === rIdx) return;
-		if (columnPairConverts(lIdx, rIdx, columns)) return;
-		// Cross-column fact — gated on semantic ordering (OPT-051). Load-bearing
-		// for the `valueEquality` tag below: `FilterNode.computePhysical` lifts a
-		// tagged mirror pair into an equivalence class once the guard discharges,
-		// and re-closes constant bindings over it, so a mixed pair would pin the
-		// text column to a spelling no row stores.
-		if (!columnPairSemanticsAgree(lIdx, rIdx, columns)) return;
-		// Tag the mirror pair as a genuine column value-equality so a downstream
-		// guard-activation (FilterNode) can soundly lift it as an EC — a one-way
-		// `col = expr` body (below) or an index-derived guarded mirror is NOT
-		// tagged and is never lifted (ticket fd-guarded-activation-key-bag-overclaim).
-		fds.push({ determinants: [lIdx], dependents: [rIdx], guard, valueEquality: true, kind: 'determination' });
-		fds.push({ determinants: [rIdx], dependents: [lIdx], guard, valueEquality: true, kind: 'determination' });
-		return;
-	}
-
-	if (lIdx !== undefined) {
-		const lit = comparedLiteral(b.right, lIdx, columns);
-		if (lit !== undefined) {
-			// Guarded constant pin — ungated, same reason as its unconditional twin.
-			fds.push({ determinants: [], dependents: [lIdx], guard, kind: 'determination' });
+	const claim = equalityClaim(b.left, b.right, columnIndexMap, columnsUnderGuard(guard, columns));
+	if (!claim) return;
+	switch (claim.kind) {
+		case 'same':
+			// Tag the mirror pair as a genuine column value-equality so a downstream
+			// guard-activation (FilterNode) can soundly lift it as an EC — a one-way
+			// `col = expr` body (below) or an index-derived guarded mirror is NOT
+			// tagged and is never lifted (ticket fd-guarded-activation-key-bag-overclaim).
+			fds.push({ determinants: [claim.left], dependents: [claim.right], guard, valueEquality: true, kind: 'determination' });
+			fds.push({ determinants: [claim.right], dependents: [claim.left], guard, valueEquality: true, kind: 'determination' });
 			return;
-		}
-		const cols = collectColumnNames(b.right, columnIndexMap);
-		if (cols.size === 1) {
-			const [singleCol] = cols;
-			// Cross-column determination — same gate (OPT-051).
-			if (singleCol !== lIdx && columnPairSemanticsAgree(singleCol, lIdx, columns)) {
-				fds.push({ determinants: [singleCol], dependents: [lIdx], guard, kind: 'determination' });
-			}
-		}
-		return;
-	}
-
-	if (rIdx !== undefined) {
-		const lit = comparedLiteral(b.left, rIdx, columns);
-		if (lit !== undefined) {
-			fds.push({ determinants: [], dependents: [rIdx], guard, kind: 'determination' });
+		case 'pinned':
+			fds.push({ determinants: [], dependents: [claim.column], guard, kind: 'determination' });
 			return;
-		}
-		const cols = collectColumnNames(b.left, columnIndexMap);
-		if (cols.size === 1) {
-			const [singleCol] = cols;
-			if (singleCol !== rIdx && columnPairSemanticsAgree(singleCol, rIdx, columns)) {
-				fds.push({ determinants: [singleCol], dependents: [rIdx], guard, kind: 'determination' });
-			}
-		}
+		case 'determined':
+			fds.push({ determinants: [claim.by], dependents: [claim.column], guard, kind: 'determination' });
+			return;
 	}
+}
+
+/**
+ * `columns` as they are in the rows `guard` selects: a clause that no NULL satisfies makes its
+ * column never NULL there, so `check (a is null or a = b)` needs only `b` to be so by itself.
+ */
+function columnsUnderGuard(guard: GuardPredicate, columns: ReadonlyArray<CheckColumnInfo>): CheckColumnInfo[] {
+	return columns.map((info, column) =>
+		guard.clauses.some(clause => clauseForcesColumnNonNull(clause, column)) ? { ...info, neverNull: true } : info);
 }
 
 /**

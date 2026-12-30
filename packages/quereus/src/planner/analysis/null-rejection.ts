@@ -4,7 +4,9 @@
  * One recognizer, read by every planner site that needs the answer: `FilterNode`
  * narrows the announced type of each column it proves non-NULL, and guard discharge
  * (`buildPredicateFacts` in `planner/util/fd-utils.ts`) records the same columns as
- * `isNotNullCols`. Backlog tickets that widen the set of recognized predicates
+ * `isNotNullCols`. `checkSatisfiability` (`sat-checker.ts`) asks it whether a filter leaves
+ * a NULL possible in a column whose CHECK bounds exclude every other value; the
+ * comparisons with a literal that it reads itself reject NULL as well. Backlog tickets that widen the set of recognized predicates
  * (`feat-filter-narrows-on-null-rejecting-comparisons`) or consume it
  * (`feat-outer-join-to-inner-on-null-rejecting-filter`) extend this module rather
  * than adding their own definition. The counterpart for constraints pushed to a
