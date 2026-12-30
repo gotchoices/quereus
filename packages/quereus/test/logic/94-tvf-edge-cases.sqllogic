@@ -109,50 +109,18 @@ select e.value from path_docs d cross join lateral json_each(d.doc, '$.""') e wh
 select t.value from path_docs d cross join lateral json_tree(d.doc, '$.""') t where d.id = 1 order by t.id;
 → [{"value":"[5]"},{"value":5}]
 
--- A path to a scalar or to a JSON null gives one row
-select value, type from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s');
-→ [{"value":7,"type":"integer"}]
-select value, type from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s');
-→ [{"value":7,"type":"integer"}]
-select value, type from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n');
-→ [{"value":null,"type":"null"}]
-select value, type from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n');
-→ [{"value":null,"type":"null"}]
-select value, type from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[0][1]');
-→ [{"value":2,"type":"integer"}]
-select value, type from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[0][1]');
-→ [{"value":2,"type":"integer"}]
-
--- A path that leads nowhere gives no rows: a missing key, an index past the end, a step into
--- the wrong kind of container or into a scalar, and a property that is only inherited
-select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.zz');
-→ []
-select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.zz');
-→ []
-select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[9]');
-→ []
-select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[9]');
-→ []
-select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$[0]');
-→ []
-select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$[0]');
-→ []
-select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a.b');
-→ []
-select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a.b');
-→ []
-select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s.b');
-→ []
-select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s.b');
-→ []
-select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n[0]');
-→ []
-select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n[0]');
-→ []
-select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.toString');
-→ []
-select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.toString');
-→ []
+-- A path to a scalar or to a JSON null gives one row. A path that leads nowhere gives none: a missing
+-- key, an index past the end, a step into the wrong kind of container, into a scalar or into null,
+-- and a property that is only inherited
+create table paths (path text primary key);
+insert into paths values
+	('$.s'), ('$.n'), ('$.a[0][1]'),
+	('$.zz'), ('$.a[9]'), ('$[0]'), ('$.a.b'), ('$.s.b'), ('$.n[0]'), ('$.toString');
+select p.path, e.value, e.type from path_docs d cross join paths p cross join lateral json_each(d.doc, p.path) e where d.id = 1 order by p.path;
+→ [{"path":"$.a[0][1]","value":2,"type":"integer"},{"path":"$.n","value":null,"type":"null"},{"path":"$.s","value":7,"type":"integer"}]
+select p.path, t.value, t.type from path_docs d cross join paths p cross join lateral json_tree(d.doc, p.path) t where d.id = 1 order by p.path;
+→ [{"path":"$.a[0][1]","value":2,"type":"integer"},{"path":"$.n","value":null,"type":"null"},{"path":"$.s","value":7,"type":"integer"}]
+drop table paths;
 
 -- NULL and an empty text mean the whole document, as no path does
 select value from json_each('[1,2]', null);

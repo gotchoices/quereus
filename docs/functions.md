@@ -356,7 +356,7 @@ select timespan_total_days(timespan('1 week'));           -- 7
 
 JSON values are stored natively as JS objects/arrays in memory (`PhysicalType.OBJECT`). All `json_*` functions accept both native JSON objects and JSON strings as input. Functions that produce JSON results return native objects (not JSON strings).
 
-JSON paths use `$` as root, `.key` for object members, and `[N]` for array indices, in any order (e.g., `$.phones[0].type`, `$[0][1]`). Put a key in double quotes when it is empty or holds a space, a dot or a `[`: `$."first name"`, `$."x[0]"`, `$.""`. A key that itself holds a double quote cannot be written. Invalid JSON input typically returns `NULL`.
+JSON paths use `$` as root, `.key` for object members, and `[N]` for array indices, in any order (e.g., `$.phones[0].type`, `$[0][1]`). Put a key in double quotes when it is empty or holds a space, a dot or a `[`: `$."first name"`, `$."x[0]"`, `$.""`. Inside the quotes there is no escape for a double quote, so a key that starts with one, or that needs the quotes and also holds one, cannot be written. Invalid JSON input typically returns `NULL`.
 
 ### Text and JSON values
 

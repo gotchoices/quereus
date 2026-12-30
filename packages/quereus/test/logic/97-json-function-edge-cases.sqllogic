@@ -4,7 +4,7 @@
 -- json_quote special types, json_object odd args, json_array_length non-string path,
 -- json_patch error paths, json_insert/replace/set/remove edge cases,
 -- json_group_array/object aggregation, coerceToJsonValue, prepareJsonValue,
--- resolveJsonPathForModify createParents, deepCopyJson, getJsonType, evaluateJsonPathBasic
+-- resolveJsonPathForModify createParents, deepCopyJson, getJsonType, readJsonSteps
 
 -- ============================================================
 -- json_valid: additional edge cases
