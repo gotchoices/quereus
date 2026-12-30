@@ -145,8 +145,8 @@ export function emitAsofScan(plan: AsofScanNode, ctx: EmissionContext): Instruct
  *
  * Algorithm:
  * 1. Bucket the right input by partition key (single bucket if no partition).
- *    Within each bucket, rows arrive in monotonicOn(matchAttr, asc) order from
- *    the right access plan. Right rows with NULL match values are dropped.
+ *    The right input arrives ascending on matchAttr (`rule-lateral-top1-asof`
+ *    orders it), so each bucket does too. Right rows with NULL match values are dropped.
  * 2. For each left row:
  *    - Look up its partition's bucket. If absent, emit NULL-padded (outer) or
  *      drop (inner).

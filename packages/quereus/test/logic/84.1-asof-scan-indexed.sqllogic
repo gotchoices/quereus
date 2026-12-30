@@ -1,0 +1,33 @@
+-- 84.1-asof-scan-indexed.sqllogic — asof lookups whose right table is keyed by something other than time.
+--
+-- requires-capability: standalone-index-ddl
+--
+-- The time order comes from a secondary index, and the rows were inserted out of time order,
+-- so a scan in key order gives wrong answers.
+
+create table trades (id integer primary key, symbol text, ts integer);
+insert into trades values (1, 'A', 40), (2, 'B', 75), (3, 'A', 200);
+create table quotes (id integer primary key, symbol text, ts integer null, bid real);
+create index quotes_ts on quotes (ts);
+insert into quotes values (1, 'A', 150, 1.5), (2, 'B', 50, 1.0), (3, 'A', 250, 2.5), (4, 'A', 45, 0.5), (5, 'B', null, 9.0);
+
+-- Latest at or before.
+select t.id, q.bid from (select id, ts from trades order by ts) t left join lateral (
+  select bid from quotes q where q.ts <= t.ts order by q.ts desc limit 1
+) q on true order by t.id;
+→ [{"id":1,"bid":null},{"id":2,"bid":1},{"id":3,"bid":1.5}]
+
+-- Earliest at or after.
+select t.id, q.bid from (select id, ts from trades order by ts) t left join lateral (
+  select bid from quotes q where q.ts >= t.ts order by q.ts limit 1
+) q on true order by t.id;
+→ [{"id":1,"bid":0.5},{"id":2,"bid":1.5},{"id":3,"bid":2.5}]
+
+-- Per symbol.
+select t.id, q.bid from (select id, symbol, ts from trades order by ts) t left join lateral (
+  select bid from quotes q where q.symbol = t.symbol and q.ts <= t.ts order by q.ts desc limit 1
+) q on true order by t.id;
+→ [{"id":1,"bid":null},{"id":2,"bid":1},{"id":3,"bid":1.5}]
+
+drop table trades;
+drop table quotes;

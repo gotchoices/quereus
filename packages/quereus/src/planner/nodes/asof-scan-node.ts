@@ -26,8 +26,8 @@ export interface AsofAttrPair {
  *   - `direction = 'desc'`: latest right ≤ left.match (or strict <).
  *   - `direction = 'asc'`:  earliest right ≥ left.match (or strict >).
  *
- * Requires the right input to advertise `MonotonicOn(matchAttr)` (ascending)
- * and `accessCapabilities.asofRight`.
+ * Requires both inputs to arrive ascending on their match attribute, whatever the
+ * `direction`: both emitters walk forward only and do not check.
  *
  * Output attributes: left attributes followed by the projected right output
  * attributes (NULL-padded when `outer` and no match exists). The optional
@@ -53,9 +53,9 @@ export class AsofScanNode extends PlanNode implements BinaryRelationalNode {
 
 	constructor(
 		scope: Scope,
-		/** Left (driving) input. */
+		/** Left (driving) input. Must arrive ascending on matchAttr.left. */
 		public readonly left: RelationalPlanNode,
-		/** Right input. Must advertise MonotonicOn(matchAttr.right) and accessCapabilities.asofRight. */
+		/** Right input. Must arrive ascending on matchAttr.right and read no column of `left`. */
 		public readonly right: RelationalPlanNode,
 		/** Asof match attribute pair. */
 		public readonly matchAttr: AsofAttrPair,

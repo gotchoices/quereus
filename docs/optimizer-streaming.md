@@ -53,8 +53,8 @@ finalized:
 
 - **`'hash'`** (default): bucket the right by partition key into
   `Map<string, Row[]>`; stream the left with per-bucket cursors. Memory `O(R)`,
-  latency = first emit after R fully arrives. The right's monotonic
-  matchAttr advertisement is the only ordering required.
+  latency = first emit after R fully arrives. Needs both inputs ascending on
+  the match attribute and nothing more.
 - **`'merge'`**: co-stream both inputs in lockstep when both already arrive in
   `[partition cols..., matchAttr]` order. Memory `O(1)` (one in-flight
   partition's saved match), emits as left rows arrive.
@@ -79,12 +79,20 @@ must advertise `monotonicOn(K)` and `supportsAsofRight: true` for an ordered
 scan on the asof match column. The `memory` module advertises this for the
 leading column of the primary key.
 
-**Required left ordering**: the left input must expose
+That capability only decides whether the rule fires. The order itself is required
+by the plan: the rule puts an ascending `SortNode` on the match column over the
+right input, and `grow-retrieve` normally absorbs it into the ordered index
+walk, so the usual plan has no sort. Where it cannot be absorbed — over a
+subquery with its own `limit`, for instance — the sort stays and runs.
+
+**Required left ordering**: the left input must expose an **ascending**
 `physical.monotonicOn(matchAttr)` — typically by wrapping the left in
 `ORDER BY matchAttr` (or by relying on a PK that orders by the match column).
 Without this, the per-bucket cursor would regress and produce wrong rows for
 out-of-order left input. When the precondition is unmet the rule does not fire
-and the existing nested-loop lateral path executes unchanged.
+and the existing nested-loop lateral path executes unchanged. That includes a
+left side that runs newest first: to get the streaming scan, sort the left side
+ascending and put the `desc` on the outer query.
 
 **Bail conditions**: the rule does not fire when
 
@@ -94,7 +102,11 @@ and the existing nested-loop lateral path executes unchanged.
 - `LIMIT n` for `n ≠ 1` or `OFFSET ≠ 0`,
 - the sort is on a computed expression (not a trivial column reference),
 - the sort direction disagrees with the predicate (e.g. `q.K <= t.K` with `order by q.K asc`),
-- the left is not monotonic on the match attribute.
+- the left is not ascending on the match attribute,
+- the two match columns have different collations (each side is sorted under its own),
+- the right input reads a column of the left below the filter (e.g.
+  `from (select ts, bid from quotes where symbol = t.symbol) q`): it is read once,
+  before there is a left row.
 
 The rule runs in the Structural pass — before
 `predicate-pushdown` — so the lateral's `FilterNode` carrying

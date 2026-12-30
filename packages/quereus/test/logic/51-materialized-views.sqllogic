@@ -390,3 +390,23 @@ select id, r from grp_mv order by id;
 
 drop materialized view grp_mv;
 drop table grp_src;
+
+-- ===================================
+-- A body that looks up the latest value at a time, over a table keyed newest first
+-- ===================================
+
+create table asof_mv_trades (id integer primary key, ts integer);
+insert into asof_mv_trades values (1, 40), (2, 75), (3, 200);
+create table asof_mv_quotes (ts integer primary key desc, bid real);
+insert into asof_mv_quotes values (150, 1.5), (50, 1.0);
+create materialized view asof_mv as
+  select t.id, max(q.bid) as bid from (select id, ts from asof_mv_trades order by ts) t left join lateral (
+    select bid from asof_mv_quotes q where q.ts <= t.ts order by q.ts desc limit 1
+  ) q on true group by t.id;
+
+select id, bid from asof_mv order by id;
+→ [{"id":1,"bid":null},{"id":2,"bid":1},{"id":3,"bid":1.5}]
+
+drop materialized view asof_mv;
+drop table asof_mv_quotes;
+drop table asof_mv_trades;

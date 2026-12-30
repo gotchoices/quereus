@@ -233,6 +233,39 @@ SELECT t.id, q.bid FROM (SELECT id, symbol, ts FROM asof_trades_mix ORDER BY ts)
 DROP TABLE asof_trades_mix;
 DROP TABLE asof_quotes_mix;
 
+-- A left side that runs newest first: every row still gets its own answer.
+select t.id, q.bid from (select id, ts from asof_trades order by ts desc) t left join lateral (
+  select bid from asof_quotes q where q.ts <= t.ts order by q.ts desc limit 1
+) q on true order by t.id;
+→ [{"id":1,"bid":1},{"id":2,"bid":1},{"id":3,"bid":2},{"id":4,"bid":1.5},{"id":5,"bid":2.5}]
+
+select t.id, q.bid from (select id, ts from asof_trades order by ts desc limit 2) t left join lateral (
+  select bid from asof_quotes q where q.ts >= t.ts order by q.ts limit 1
+) q on true order by t.id;
+→ [{"id":3,"bid":2.5},{"id":5,"bid":null}]
+
+-- The right side reads the left row inside its own subquery, below the asof filter.
+select t.id, q.bid from (select id, symbol, ts from asof_trades order by ts) t left join lateral (
+  select bid from (select ts, bid from asof_quotes where symbol = t.symbol) q where q.ts <= t.ts order by q.ts desc limit 1
+) q on true order by t.id;
+→ [{"id":1,"bid":1},{"id":2,"bid":1},{"id":3,"bid":1.5},{"id":4,"bid":null},{"id":5,"bid":null}]
+
+-- A right table keyed newest first.
+create table asof_quotes_desc (ts integer primary key desc, bid real);
+insert into asof_quotes_desc select ts, bid from asof_quotes;
+
+select t.id, q.bid from (select id, ts from asof_trades order by ts) t left join lateral (
+  select bid from asof_quotes_desc q where q.ts <= t.ts order by q.ts desc limit 1
+) q on true order by t.id;
+→ [{"id":1,"bid":1},{"id":2,"bid":1},{"id":3,"bid":2},{"id":4,"bid":1.5},{"id":5,"bid":2.5}]
+
+select t.id, q.bid from (select id, ts from asof_trades order by ts) t left join lateral (
+  select bid from asof_quotes_desc q where q.ts >= t.ts order by q.ts limit 1
+) q on true order by t.id;
+→ [{"id":1,"bid":1.5},{"id":2,"bid":1.5},{"id":3,"bid":2.5},{"id":4,"bid":1.5},{"id":5,"bid":null}]
+
+drop table asof_quotes_desc;
+
 -- Cleanup
 DROP TABLE asof_trades;
 DROP TABLE asof_quotes;

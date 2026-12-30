@@ -376,4 +376,88 @@ describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
 		const { hash, merge } = await rowsUnderBothStrategies(db, sql);
 		expect(merge).to.deep.equal(hash);
 	});
+
+	// --- Input order -----------------------------------------------------------
+
+	describe('input order', () => {
+		/** Lateral over `body` with the left side sorted by `leftOrder`. */
+		const lateral = (body: string, leftOrder = 'ts'): string =>
+			`select t.id, q.bid from (select id, symbol, ts from trades order by ${leftOrder}) t left join lateral (${body}) q on true`;
+
+		const LATEST = 'select bid from ticks q where q.ts <= t.ts order by q.ts desc limit 1';
+		const EARLIEST = 'select bid from ticks q where q.ts >= t.ts order by q.ts limit 1';
+		const LATEST_PER_SYMBOL = 'select bid from ticks q where q.symbol = t.symbol and q.ts <= t.ts order by q.ts desc limit 1';
+		const LATEST_OF_LIMITED = `select bid from (select ts, bid from ticks order by bid desc limit 3) q
+			where q.ts <= t.ts order by q.ts desc limit 1`;
+
+		beforeEach(async () => {
+			// Keyed by id, inserted out of time order: only the index is in time order.
+			await db.exec('create table ticks (id integer primary key, symbol text, ts integer, bid real) using memory');
+			await db.exec('create index ticks_ts on ticks (ts)');
+			await db.exec("insert into ticks values (1,'A',190,1.9),(2,'B',50,0.5),(3,'A',250,2.5),(4,'A',90,0.9),(5,'B',140,1.4)");
+		});
+
+		async function rowsWithoutRule(sql: string): Promise<IdBid[]> {
+			db.optimizer.updateTuning({ ...DEFAULT_TUNING, disabledRules: new Set(['lateral-top1-asof']) });
+			const rows = await collectRows(db, sql);
+			db.optimizer.updateTuning(DEFAULT_TUNING);
+			return rows;
+		}
+
+		const countOp = (rows: PlanRow[], op: string): number => rows.filter(r => r.op === op).length;
+
+		it('reads the right side through its time index, with no sort there', async () => {
+			const rows = await getPlanRows(db, lateral(LATEST));
+			expect(findOp(rows, 'ASOFSCAN'), 'asof scan present').to.not.equal(undefined);
+			expect(rows.some(r => r.detail.includes('ticks_ts')), 'right side walks ticks_ts').to.equal(true);
+			expect(countOp(rows, 'SORT'), 'only the left side sorts').to.equal(1);
+		});
+
+		it('keeps the sort over a right subquery with its own order by … limit', async () => {
+			const rows = await getPlanRows(db, lateral(LATEST_OF_LIMITED));
+			expect(findOp(rows, 'ASOFSCAN'), 'asof scan present').to.not.equal(undefined);
+			expect(countOp(rows, 'SORT'), 'left sort, subquery sort, and the match-column sort').to.equal(3);
+		});
+
+		it('does not fire for a descending left side', async () => {
+			const rows = await getPlanRows(db, lateral(LATEST, 'ts desc'));
+			expect(findOp(rows, 'ASOFSCAN')).to.equal(undefined);
+		});
+
+		for (const [name, body] of Object.entries({ LATEST, EARLIEST, LATEST_PER_SYMBOL, LATEST_OF_LIMITED })) {
+			it(`gives the rows of the plain lateral join: ${name}`, async () => {
+				const sql = lateral(body);
+				const plain = await rowsWithoutRule(sql);
+				expect(asofPropsOf(await getPlanRows(db, sql)), 'asof scan present').to.not.equal(undefined);
+				expect(await collectRows(db, sql), 'hash').to.deep.equal(plain);
+				// A per-symbol lookup never merges: the left has no symbol prefix in its order.
+				if (body !== LATEST_PER_SYMBOL) {
+					expect((await rowsUnderBothStrategies(db, sql)).merge, 'merge').to.deep.equal(plain);
+				}
+			});
+		}
+
+		it('does not fire when the match columns have different collations', async () => {
+			// The comparison is NOCASE and the right side sorts BINARY ('B' < 'C' < 'a' < 'd'),
+			// so the last qualifying row for 'b' is 'a', not 'B'.
+			await db.exec('create table words (id integer primary key, k text collate nocase) using memory');
+			await db.exec('create table marks (k text primary key, bid real) using memory');
+			await db.exec("insert into words values (1,'b'),(2,'c'),(3,'D')");
+			await db.exec("insert into marks values ('a',1),('B',2),('C',3),('d',4)");
+			const sql = `select w.id, q.bid from (select id, k from words order by k) w left join lateral (
+				select bid from marks q where q.k <= w.k order by q.k desc limit 1
+			) q on true`;
+			expect(findOp(await getPlanRows(db, sql), 'ASOFSCAN')).to.equal(undefined);
+			expect(await collectRows(db, sql)).to.deep.equal([{ id: 1, bid: 1 }, { id: 2, bid: 1 }, { id: 3, bid: 4 }]);
+		});
+
+		it('still fires when the right side reads a row from outside the join', async () => {
+			const sql = `select o.id, (select sum(q.bid) from (select id, ts from trades order by ts) t cross join lateral (
+				select bid from (select ts, bid from ticks where symbol = o.symbol) q where q.ts <= t.ts order by q.ts desc limit 1
+			) q) as bid from trades o order by o.id`;
+			const plain = await rowsWithoutRule(sql);
+			expect(asofPropsOf(await getPlanRows(db, sql)), 'asof scan present').to.not.equal(undefined);
+			expect(await collectRows(db, sql)).to.deep.equal(plain);
+		});
+	});
 });

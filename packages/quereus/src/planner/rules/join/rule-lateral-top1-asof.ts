@@ -8,10 +8,17 @@
  *       right: AliasNode? | ProjectNode | LimitOffsetNode(LIMIT 1, no OFFSET) | SortNode
  *                 ...peeled in any nesting order...
  *                 └─ FilterNode (ANDed: q.K op left.K  AND  q.P_i = left.P_i ...)
- *                       └─ <physical right> with monotonicOn(K) and accessCapabilities.asofRight
+ *                       └─ <right source> over a table whose module can scan in K order
  *
- * The right side must be correlated against the left (uses outer columns). On
- * a successful match we emit an AsofScanNode preserving the JoinNode's output
+ * The right side must be correlated against the left (uses outer columns), but
+ * only through that Filter: the asof scan reads the right source once, before
+ * there is a left row.
+ *
+ * The scan walks both inputs forward only, so both must arrive ascending on K:
+ * the left must already claim it, and the right gets a SortNode here, which
+ * `grow-retrieve` normally absorbs into an ordered index walk.
+ *
+ * On a successful match we emit an AsofScanNode preserving the JoinNode's output
  * attribute IDs; otherwise we return null and the existing physical-join
  * selection takes over.
  */
@@ -30,7 +37,8 @@ import { AliasNode } from '../../nodes/alias-node.js';
 import { BinaryOpNode, LiteralNode } from '../../nodes/scalar.js';
 import { ColumnReferenceNode, TableReferenceNode } from '../../nodes/reference.js';
 import { RetrieveNode } from '../../nodes/retrieve-node.js';
-import { isCorrelatedSubquery } from '../../cache/correlation-detector.js';
+import { isCorrelatedSubquery, readsColumnsOf } from '../../cache/correlation-detector.js';
+import { collationContribution } from '../../analysis/comparison-collation.js';
 import type { ColumnMeta, BestAccessPlanRequest } from '../../../vtab/best-access-plan.js';
 
 const log = createLogger('optimizer:rule:lateral-top1-asof');
@@ -270,6 +278,23 @@ function tableAdvertisesAsof(
 	}
 }
 
+/** Order `source` ascending on its attribute `attrId`. */
+function sortAscendingOn(source: RelationalPlanNode, attrId: number): SortNode {
+	const index = source.getAttributeIndex().get(attrId)!;
+	const attr = source.getAttributes()[index];
+	const key = new ColumnReferenceNode(source.scope, { type: 'column', name: attr.name }, attr.type, attr.id, index);
+	return new SortNode(source.scope, source, [{ expression: key, direction: 'asc' }]);
+}
+
+/**
+ * Do both match columns sort under one collation? Each input is ordered under its
+ * own column's collation, while the asof scan compares under the pair's resolved one.
+ */
+function sortCollationsAgree(left: Attribute, right: Attribute): boolean {
+	const nameOf = (attr: Attribute): string => collationContribution(attr.type)?.name ?? 'BINARY';
+	return nameOf(left) === nameOf(right);
+}
+
 function isTriviallyTrue(condition: ScalarPlanNode): boolean {
 	if (condition instanceof LiteralNode) {
 		const v = condition.expression.value;
@@ -363,6 +388,13 @@ export function ruleLateralTop1Asof(node: PlanNode, context: OptContext): PlanNo
 	// Sort direction must match the asof direction (desc → latest-le, asc → earliest-ge).
 	if (sortInfo.direction !== classified.asof.direction) return null;
 
+	// The right source is read before there is a left row, so nothing below the
+	// Filter may read one.
+	if (readsColumnsOf(peeled.filter.source, node.left)) {
+		log('Right source reads left columns below the asof filter; skipping');
+		return null;
+	}
+
 	// Locate the underlying table reference at the bottom of the lateral.
 	const tableRef = findTableReference(peeled.filter.source);
 	if (!tableRef) {
@@ -383,17 +415,24 @@ export function ruleLateralTop1Asof(node: PlanNode, context: OptContext): PlanNo
 		return null;
 	}
 
-	// Left must be monotonic on the match attribute (its cursor cannot regress
-	// per partition). Without this, the streaming scan would produce wrong rows
+	// Left must ascend on the match attribute (its cursor cannot regress per
+	// partition). Without this, the streaming scan would produce wrong rows
 	// for left rows whose match value decreases. We require global
 	// monotonicOn(left.matchAttr) — stronger than "monotonic within partition"
 	// but the only check we can make uniformly. The user can wrap the left in
 	// `ORDER BY matchAttr` to satisfy this.
 	const leftMonotonic = node.left.physical?.monotonicOn?.find(
-		m => m.attrId === classified.asof.leftAttrId,
+		m => m.attrId === classified.asof.leftAttrId && m.direction === 'asc',
 	);
 	if (!leftMonotonic) {
-		log('Left input is not monotonicOn(left.matchAttr=%d); skipping asof rewrite', classified.asof.leftAttrId);
+		log('Left input does not ascend on left.matchAttr=%d; skipping asof rewrite', classified.asof.leftAttrId);
+		return null;
+	}
+
+	const leftMatchAttr = node.left.getAttributes().find(a => a.id === classified.asof.leftAttrId);
+	const rightMatchAttr = filterSourceAttrs.find(a => a.id === classified.asof.rightAttrId);
+	if (!leftMatchAttr || !rightMatchAttr || !sortCollationsAgree(leftMatchAttr, rightMatchAttr)) {
+		log('Match columns do not sort under one collation; skipping asof rewrite');
 		return null;
 	}
 
@@ -410,7 +449,7 @@ export function ruleLateralTop1Asof(node: PlanNode, context: OptContext): PlanNo
 	const asof = new AsofScanNode(
 		node.scope,
 		node.left,
-		peeled.filter.source,
+		sortAscendingOn(peeled.filter.source, classified.asof.rightAttrId),
 		{ leftAttrId: classified.asof.leftAttrId, rightAttrId: classified.asof.rightAttrId },
 		classified.partition,
 		classified.asof.strict,
