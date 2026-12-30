@@ -12,6 +12,7 @@
 import { createLogger } from '../common/logger.js';
 import type { Row, SqlValue } from '../common/types.js';
 import { encodeKeyTuple, decodeKeyTuple } from '../util/key-tuple-codec.js';
+import { appendAll } from '../util/append-all.js';
 import { QuereusError, TransactionActiveError } from '../common/errors.js';
 import { StatusCode } from '../common/types.js';
 import type { VirtualTableConnection } from '../vtab/connection.js';
@@ -853,6 +854,45 @@ export class TransactionManager {
 		tableMap.set(pkKey, incoming);
 	}
 
+	/**
+	 * Merge a savepoint layer into its parent: all of it or, when it throws, none of it.
+	 * Going through {@link mergeRecordInto} keeps this consistent with the record path — in
+	 * particular, an UPDATE-after-UPDATE preserves the parent layer's `oldProjection`, so
+	 * per-group dispatch still sees the row's pre-savepoint state.
+	 *
+	 * Only adding a key can throw: V8 limits the entries of one Map (8,388,608 on Node 24).
+	 * So the keys `target` lacks go in first, and come out again on a failure. A record for a
+	 * key `target` holds may drop it, and {@link changeLogRowExists} would then report the
+	 * row gone and lose the enclosing savepoint's check, so those wait until the rest is in.
+	 */
+	private mergeLayerInto(target: ChangeLogLayer, source: ChangeLogLayer): void {
+		const held: Array<[table: string, pkKey: string, record: CapturedRow]> = [];
+		try {
+			for (const [table, rowMap] of source) {
+				const targetRows = target.get(table);
+				for (const [pkKey, record] of rowMap) {
+					if (targetRows?.has(pkKey)) held.push([table, pkKey, record]);
+					else this.mergeRecordInto(target, table, pkKey, record);
+				}
+			}
+		} catch (e) {
+			this.removeRecordsOf(source, target);
+			throw e;
+		}
+		for (const [table, pkKey, record] of held) this.mergeRecordInto(target, table, pkKey, record);
+	}
+
+	/** Take out of `target` the record objects it shares with `source`. */
+	private removeRecordsOf(source: ChangeLogLayer, target: ChangeLogLayer): void {
+		for (const [table, rowMap] of source) {
+			const targetRows = target.get(table);
+			if (!targetRows) continue;
+			for (const [pkKey, record] of rowMap) {
+				if (targetRows.get(pkKey) === record) targetRows.delete(pkKey);
+			}
+		}
+	}
+
 	/** Record an INSERT operation, capturing the new row's projected columns. */
 	recordInsert(baseTable: string, newRow: Row, pkIndices: readonly number[]): void {
 		const lower = baseTable.toLowerCase();
@@ -1108,16 +1148,16 @@ export class TransactionManager {
 	 * Per SQL semantics, RELEASE removes the named savepoint and all savepoints
 	 * created after it.
 	 * Returns the target depth index for connection coordination.
+	 *
+	 * Each name goes with its layer, so when a merge throws the savepoints already released
+	 * stay released and {@link getActiveSavepointDepth} still counts the layers that are left.
 	 */
 	releaseSavepoint(name: string): number {
 		const index = this.findSavepoint(name);
-		const layersToRelease = this.savepointStack.length - index;
-
-		// Release layers from top down to the target, merging each into its parent
-		for (let i = 0; i < layersToRelease; i++) {
+		while (this.savepointStack.length > index) {
 			this.releaseSavepointLayer();
+			this.savepointStack.pop();
 		}
-		this.savepointStack.length = index;
 		return index;
 	}
 
@@ -1169,29 +1209,24 @@ export class TransactionManager {
 	}
 
 	/**
-	 * Release the current savepoint layer, merging into the parent through
-	 * the same `mergeRecordInto` state machine the record path uses. This
-	 * keeps the two paths consistent — in particular, an UPDATE-after-UPDATE
-	 * preserves the parent layer's `oldProjection` so per-group dispatch
-	 * still sees the row's pre-savepoint state.
+	 * Release the current savepoint layer of each kind, merging it into its parent.
+	 *
+	 * The change-log merge is the one step that can throw, so it runs while every layer is
+	 * still in place. The caller answers a failed release with a rollback to the savepoint,
+	 * which takes one layer of each kind; a layer already gone by then would make it take
+	 * the enclosing savepoint's instead.
 	 */
 	private releaseSavepointLayer(): void {
-		const top = this.changeLogLayers.pop();
-		if (!top) return;
+		const depth = this.changeLogLayers.length;
+		if (depth === 0) return;
 
-		const target = this.changeLogLayers.length > 0
-			? this.changeLogLayers[this.changeLogLayers.length - 1]
-			: this.changeLog;
-
-		for (const [table, rowMap] of top) {
-			for (const [pkKey, rec] of rowMap) {
-				this.mergeRecordInto(target, table, pkKey, rec);
-			}
-		}
+		const target = depth > 1 ? this.changeLogLayers[depth - 2] : this.changeLog;
+		this.mergeLayerInto(target, this.changeLogLayers[depth - 1]);
+		this.changeLogLayers.pop();
 
 		if (this.undoLayers.length > 1) {
 			const released = this.undoLayers.pop()!;
-			this.undoLayers[this.undoLayers.length - 1].push(...released);
+			appendAll(this.undoLayers[this.undoLayers.length - 1], released);
 		}
 
 		this.ctx.getDeferredConstraints().releaseLayer();

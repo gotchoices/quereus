@@ -1,5 +1,6 @@
 import { expect } from 'chai';
-import { Database } from '../../src/index.js';
+import { Database, type SqlValue } from '../../src/index.js';
+import { encodeKeyTuple } from '../../src/util/key-tuple-codec.js';
 
 /**
  * Regression test for the savepoint-merge state machine in
@@ -88,5 +89,93 @@ describe('TransactionManager: savepoint merge preserves earliest oldProjection',
 		} finally {
 			dispose();
 		}
+	});
+});
+
+/**
+ * V8 limits the entries of one Map, so merging a released layer into its parent can throw
+ * once a transaction has written millions of rows. The failed release must cost the
+ * enclosing savepoint nothing.
+ */
+describe('TransactionManager: a savepoint release that throws', () => {
+	let db: Database;
+	beforeEach(async () => {
+		db = new Database();
+		await db.exec(`
+			create table parent (id integer primary key);
+			insert into parent values (1);
+			create table child (id integer primary key, pid integer not null, foreign key (pid) references parent(id));
+		`);
+	});
+	afterEach(async () => { await db.close(); });
+
+	/** Runs `sql` with every savepoint release failing to add `fullAtKey` to a Map that lacks it. */
+	async function execWithFullMap(sql: string, fullAtKey: SqlValue[], failFrom = 1): Promise<unknown> {
+		const key = encodeKeyTuple(fullAtKey);
+		const manager = (db as unknown as { transactionManager: { releaseSavepoint(name: string): number } }).transactionManager;
+		const release = manager.releaseSavepoint;
+		const set = Map.prototype.set;
+		let attempts = 0;
+		manager.releaseSavepoint = function (name) {
+			Map.prototype.set = function (k, v) {
+				if (k === key && !this.has(k) && ++attempts >= failFrom) throw new RangeError('Map maximum size exceeded');
+				return set.call(this, k, v);
+			};
+			try {
+				return release.call(this, name);
+			} finally {
+				Map.prototype.set = set;
+			}
+		};
+		try {
+			await db.exec(sql);
+			return undefined;
+		} catch (e) {
+			return e;
+		} finally {
+			manager.releaseSavepoint = release;
+		}
+	}
+
+	async function childIds(): Promise<SqlValue[]> {
+		const ids: SqlValue[] = [];
+		for await (const row of db.eval('select id from child order by id')) ids.push(row.id);
+		return ids;
+	}
+
+	// The failed statement moves the bad row's key, so its layer holds a delete of the bad
+	// row beside the insert that cannot be added.
+	for (const [where, setup] of [
+		['in the enclosing savepoint', 'begin; savepoint s1; insert into child values (-1, 999)'],
+		['before the enclosing savepoint', 'begin; insert into child values (-1, 999); savepoint s1'],
+	]) {
+		it(`keeps the check of a row written ${where}`, async () => {
+			await db.exec(setup);
+			const failure = await execWithFullMap('update child set id = 2 where id = -1', [2]);
+			expect(String(failure)).to.contain('Map maximum size exceeded');
+			expect(await childIds()).to.deep.equal([-1]);
+
+			await db.exec('release s1');
+			let refusal: unknown;
+			try {
+				await db.exec('commit');
+			} catch (e) {
+				refusal = e;
+			}
+			expect(String(refusal)).to.match(/constraint failed/i);
+			expect(await childIds()).to.deep.equal([]);
+		});
+	}
+
+	it('leaves connections and engine at the same depth when only the upper savepoints were released', async () => {
+		await db.exec('begin; savepoint a; savepoint b; insert into child values (1, 1)');
+		// The first merge, of b into a, succeeds; the second, of a into the base, does not.
+		const failure = await execWithFullMap('release a', [1], 2);
+		expect(String(failure)).to.contain('Map maximum size exceeded');
+
+		await db.exec('savepoint c; insert into child values (2, 1); rollback to c');
+		expect(await childIds()).to.deep.equal([1]);
+		await db.exec('release a; commit');
+		expect(await childIds()).to.deep.equal([1]);
 	});
 });

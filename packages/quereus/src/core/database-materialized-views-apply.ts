@@ -26,6 +26,7 @@ import type { BTreeKeyForPrimary } from '../vtab/memory/types.js';
 import type { BackingHost, BackingRowChange, MaintenanceOp } from '../vtab/backing-host.js';
 import type { VirtualTableConnection } from '../vtab/connection.js';
 import { compareSqlValuesFast, rowsValueIdentical } from '../util/comparison.js';
+import { appendAll } from '../util/append-all.js';
 import type { TableSchema } from '../schema/table.js';
 import type { Database } from './database.js';
 import { canonKeyValues } from './database-materialized-views-analysis.js';
@@ -615,7 +616,7 @@ export async function computeLookupResidualOps(
 	for (const keyTuple of keys) {
 		const recomputed = await runResidual(ctx, plan.lookupResidualScheduler, plan.lookupBindParamPrefix, keyTuple);
 		if (plan.lookupCandidateScheduler) {
-			ops.push(...await staleCandidateDeletes(ctx, plan, plan.lookupCandidateScheduler, keyTuple, recomputed));
+			appendAll(ops, await staleCandidateDeletes(ctx, plan, plan.lookupCandidateScheduler, keyTuple, recomputed));
 		}
 		for (const row of recomputed) ops.push({ kind: 'upsert', row });
 	}
@@ -873,7 +874,7 @@ export async function computeResidualBatchOps(
 	}
 	const ops = await computeForwardResidualOps(ctx, plan, entry.forward.values());
 	if (plan.kind === 'join-residual' && entry.lookup.size > 0) {
-		ops.push(...await computeLookupResidualOps(ctx, plan, entry.lookup.values()));
+		appendAll(ops, await computeLookupResidualOps(ctx, plan, entry.lookup.values()));
 	}
 	return ops;
 }
@@ -1048,7 +1049,7 @@ export async function computeDeltaAggregateOps(
 		ops.push({ kind: 'upsert', row });
 	}
 	if (residualFallbackKeys.length > 0) {
-		ops.push(...await computeForwardResidualOps(ctx, plan, residualFallbackKeys));
+		appendAll(ops, await computeForwardResidualOps(ctx, plan, residualFallbackKeys));
 	}
 	return ops;
 }

@@ -417,6 +417,12 @@ collapses to no entry, insert-then-update keeps INSERT semantics with the refres
 projection, etc.). So changes rolled back via a savepoint are never visible to
 COMMIT-time evaluation.
 
+A RELEASE merges a layer completely or, when the merge throws, not at all
+(`TransactionManager.mergeLayerInto`). It can throw because a JavaScript engine limits the
+entries of one `Map` (8,388,608 on Node 24, so that many rows written to one table in one
+transaction). The merge runs before any layer is removed, so the rollback that follows a
+failed release takes the released savepoint's layers and not the enclosing one's.
+
 **Realized maintenance writes are recorded too.** User DML is not the only writer:
 row-time materialized-view maintenance writes a backing table through the privileged
 `BackingHost` surface, which bypasses the change log. `MaterializedViewManager.postApplyBackingChanges`

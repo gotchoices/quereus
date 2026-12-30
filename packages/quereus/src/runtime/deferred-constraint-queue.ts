@@ -10,6 +10,7 @@ import type { VirtualTableConnection } from '../vtab/connection.js';
 import { composeCombinedDescriptor } from './descriptor-helpers.js';
 import { isTruthy } from '../util/comparison.js';
 import { encodeKeyTuple } from '../util/key-tuple-codec.js';
+import { appendAll } from '../util/append-all.js';
 
 /**
  * The row an INSERT- or UPDATE-time check is about, in the terms the transaction
@@ -374,7 +375,7 @@ export class DeferredConstraintQueue {
 		}
 		for (const [constraintName, rows] of bucket) {
 			if (!dest.has(constraintName)) dest.set(constraintName, []);
-			dest.get(constraintName)!.push(...rows);
+			appendAll(dest.get(constraintName)!, rows);
 		}
 	}
 
@@ -488,7 +489,7 @@ export class DeferredConstraintQueue {
 				const targetConstraints = clone.get(lowerTable)!;
 				for (const [constraintName, rows] of constraints) {
 					if (!targetConstraints.has(constraintName)) targetConstraints.set(constraintName, []);
-					targetConstraints.get(constraintName)!.push(...rows.map(entry => ({
+					appendAll(targetConstraints.get(constraintName)!, rows.map(entry => ({
 						row: entry.row.slice() as Row,
 						descriptor: entry.descriptor,
 						evaluator: entry.evaluator,
@@ -516,7 +517,7 @@ export class DeferredConstraintQueue {
 			const destConstraints = target.get(lowerTable)!;
 			for (const [constraintName, rows] of constraints) {
 				if (!destConstraints.has(constraintName)) destConstraints.set(constraintName, []);
-				destConstraints.get(constraintName)!.push(...rows);
+				appendAll(destConstraints.get(constraintName)!, rows);
 			}
 		}
 	}

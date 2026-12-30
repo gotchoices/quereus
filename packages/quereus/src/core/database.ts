@@ -2609,12 +2609,21 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/**
 	 * Release a named savepoint AND broadcast the release to every active
 	 * connection. See `_createSavepointBroadcast` for the rationale.
+	 *
+	 * A release of several savepoints that throws on the way has still released the upper
+	 * ones, so the connections are told the depth that was reached, not the one asked for.
 	 * @internal
 	 */
 	public async _releaseSavepointBroadcast(name: string): Promise<number> {
-		const depth = this.transactionManager.releaseSavepoint(name);
-		await this.broadcastToConnections(connection => connection.releaseSavepoint(depth));
-		return depth;
+		const depthBefore = this.transactionManager.getActiveSavepointDepth();
+		try {
+			return this.transactionManager.releaseSavepoint(name);
+		} finally {
+			const depth = this.transactionManager.getActiveSavepointDepth();
+			if (depth < depthBefore) {
+				await this.broadcastToConnections(connection => connection.releaseSavepoint(depth));
+			}
+		}
 	}
 
 	/**

@@ -137,6 +137,81 @@ describe('Stress tests', function () {
 		});
 	});
 
+	// ------------------------------------------------- Rows per write
+	// Above about 120,000 elements, spreading an array into a call overflows the stack.
+	describe('Writes of 150K rows', () => {
+		const ROWS = 150_000;
+		let db: Database;
+
+		beforeEach(async () => {
+			db = new Database();
+			await db.exec(`
+				create table parent (id integer primary key);
+				insert into parent values (1);
+				create table child (id integer primary key, pid integer not null, foreign key (pid) references parent(id));
+				create table plain (id integer primary key, pid integer not null);
+			`);
+		});
+
+		afterEach(async () => {
+			await db.close();
+		});
+
+		const insertRows = (table: string, from = 1, to = ROWS): Promise<void> =>
+			db.exec(`insert into ${table} select value, 1 from generate_series(${from}, ${to})`);
+
+		const countOf = async (table: string): Promise<unknown> =>
+			(await db.get(`select count(*) as cnt from ${table}`))!.cnt;
+
+		it('many inserts into a table with a foreign key, in one transaction', async () => {
+			const step = 10_000;
+			await db.exec('begin');
+			for (let from = 1; from <= ROWS; from += step) await insertRows('child', from, from + step - 1);
+			await db.exec('commit');
+			expect(await countOf('child')).to.equal(ROWS);
+		});
+
+		it('a row that breaks a foreign key is refused at commit after a large insert in its savepoint', async () => {
+			await db.exec('begin; savepoint s1; insert into child values (-1, 999)');
+			await insertRows('child');
+			await db.exec('release s1');
+
+			let refusal: unknown;
+			try {
+				await db.exec('commit');
+			} catch (e) {
+				refusal = e;
+			}
+			expect(String(refusal)).to.match(/constraint failed/i);
+			expect(await countOf('child')).to.equal(0);
+		});
+
+		for (const openSavepoint of [false, true]) {
+			it(`listeners receive every row${openSavepoint ? ' when commit finds a savepoint open' : ''}`, async () => {
+				let dataEvents = 0;
+				let committedEvents = 0;
+				db.onDataChange(() => { dataEvents++; });
+				db.onTransactionCommit(batch => { committedEvents += batch.dataEvents.length; });
+
+				if (openSavepoint) await db.exec('begin; savepoint s1');
+				await insertRows('plain');
+				if (openSavepoint) await db.exec('commit');
+
+				expect(await countOf('plain')).to.equal(ROWS);
+				expect([dataEvents, committedEvents]).to.deep.equal([ROWS, ROWS]);
+			});
+		}
+
+		it('a delete that empties a materialized join', async () => {
+			await insertRows('plain');
+			await db.exec('create materialized view joined as select c.id, p.id as parent_id from plain c join parent p on p.id = c.pid');
+			expect(await countOf('joined')).to.equal(ROWS);
+
+			await db.exec('delete from parent where id = 1');
+			expect(await countOf('joined')).to.equal(0);
+		});
+	});
+
 	// --------------------------------------------------- Deep/Complex Queries
 	describe('Deep/complex queries', () => {
 		let db: Database;

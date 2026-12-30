@@ -13,6 +13,7 @@
 import { createLogger } from '../common/logger.js';
 import type { Row, SqlValue } from '../common/types.js';
 import { sqlValueIdentical } from '../util/comparison.js';
+import { appendAll } from '../util/append-all.js';
 import type { VTableDataChangeEvent, VTableSchemaChangeEvent, VTableEventEmitter } from '../vtab/events.js';
 
 const log = createLogger('core:database-events');
@@ -989,17 +990,17 @@ export class DatabaseEventEmitter {
 		// Collect all events from base and all layers
 		const allDataEvents: PendingDataEvent[] = [...this.batchedDataEvents];
 		for (const layer of this.dataEventLayers) {
-			allDataEvents.push(...layer);
+			appendAll(allDataEvents, layer);
 		}
 
 		const allSchemaEvents: PendingSchemaEvent[] = [...this.batchedSchemaEvents];
 		for (const layer of this.schemaEventLayers) {
-			allSchemaEvents.push(...layer);
+			appendAll(allSchemaEvents, layer);
 		}
 
 		const allCollisionEvents: MaintenanceCollisionEvent[] = [...this.batchedCollisionEvents];
 		for (const layer of this.collisionEventLayers) {
-			allCollisionEvents.push(...layer);
+			appendAll(allCollisionEvents, layer);
 		}
 
 		// Clear all
@@ -1319,14 +1320,14 @@ export class DatabaseEventEmitter {
 			const targetData = this.dataEventLayers.length > 0
 				? this.dataEventLayers[this.dataEventLayers.length - 1]
 				: this.batchedDataEvents;
-			targetData.push(...topData);
+			appendAll(targetData, topData);
 		}
 
 		if (topSchema && topSchema.length > 0) {
 			const targetSchema = this.schemaEventLayers.length > 0
 				? this.schemaEventLayers[this.schemaEventLayers.length - 1]
 				: this.batchedSchemaEvents;
-			targetSchema.push(...topSchema);
+			appendAll(targetSchema, topSchema);
 		}
 
 		const topCollision = this.collisionEventLayers.pop();
@@ -1334,7 +1335,7 @@ export class DatabaseEventEmitter {
 			const targetCollision = this.collisionEventLayers.length > 0
 				? this.collisionEventLayers[this.collisionEventLayers.length - 1]
 				: this.batchedCollisionEvents;
-			targetCollision.push(...topCollision);
+			appendAll(targetCollision, topCollision);
 		}
 
 		log('Released savepoint event layer, merged %d data, %d schema, and %d collision events',
