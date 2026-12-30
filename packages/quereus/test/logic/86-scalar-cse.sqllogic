@@ -104,4 +104,14 @@ select length(v) as l from items where length(v) < 3 and integer(v) > 10;
 select length(v) as l from items where not (length(v) >= 3 or integer(v) < (select max(id) + 5 from items));
 → [{"l":2}]
 
+-- The guard is the filter of a derived table: it still runs before the outer condition
+select length(v) as l from (select * from items where length(v) < 3) q where integer(v) > 10;
+→ [{"l":2}]
+
+-- The same when the guard reads a shared column, with a sort between the two conditions
+select l, m
+from (select length(v) as l, length(v) * 2 as m, v from items where length(v) < 3 order by length(v)) q
+where integer(v) > 10;
+→ [{"l":2,"m":4}]
+
 drop table items;

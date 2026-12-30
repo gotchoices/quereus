@@ -22,7 +22,7 @@
  *   comparison of a column with a literal or parameter, or an AND / OR of those (cheap,
  *   and seek keys)
  * - Require at least 2 occurrences of the same fingerprint
- * - Do not share below a filter whose conditions predicate pushdown would then reorder
+ * - Do not share below filters whose conditions predicate pushdown would then reorder
  *   (see `pushdownBypassesGuard`)
  *
  * Pass: Structural (top-down)
@@ -260,9 +260,13 @@ function readShared(
 }
 
 /**
- * Would sharing below this filter let predicate pushdown run one of its conditions ahead of
- * the one that guards it? Pushdown carries a condition below the injected Project unless it
- * reads one of the Project's own columns (`canPushBelowProject`), so a condition that reads
+ * Would sharing below these conditions let predicate pushdown run one of them ahead of the
+ * one that guards it? `conditions` are those of every filter of the chain, in evaluation
+ * order: pushdown crosses a Sort, and filter-merge joins the filters it then finds adjacent,
+ * so a condition of a higher filter can overtake one of a lower filter too.
+ *
+ * Pushdown carries a condition below the injected Project unless it reads one of the
+ * Project's own columns (`canPushBelowProject`), so a condition that reads
  * no shared column overtakes every earlier one that does. That is harmless only for a
  * condition that cannot raise an error.
  *
@@ -310,7 +314,8 @@ function shareBelow(
 	}));
 
 	const sharedIds = new Set([...references.values()].map(reference => reference.attributeId));
-	if (rewritten.some(({ node, expressions }) => node instanceof FilterNode && pushdownBypassesGuard(expressions, sharedIds))) {
+	const conditions = rewritten.flatMap(({ node, expressions }) => node instanceof FilterNode ? expressions : []);
+	if (pushdownBypassesGuard(conditions, sharedIds)) {
 		log('Not sharing below %s: pushdown would run a condition ahead of its guard', operators[0].node.nodeType);
 		return null;
 	}

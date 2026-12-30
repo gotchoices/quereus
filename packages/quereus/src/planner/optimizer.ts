@@ -344,9 +344,7 @@ export const RULE_MANIFEST: readonly RuleManifestEntry[] = [
 		phase: 'rewrite',
 		fn: ruleFilterMerge,
 		// Merges two adjacent Filters into AND; the source subtree is untouched
-		// and only the order of predicate-clause evaluation changes (predicates
-		// are pure today; the audit gate that DML-in-expression-position needs
-		// is on rules that move or drop SUBTREES, not predicate ASTs).
+		// and the inner predicate still runs before the outer one.
 		sideEffectMode: 'safe',
 	},
 

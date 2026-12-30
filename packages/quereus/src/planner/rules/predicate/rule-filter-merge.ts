@@ -5,9 +5,11 @@
  *
  * Filter(pred_outer) → Filter(pred_inner) → source
  * becomes:
- * Filter(pred_outer AND pred_inner) → source
+ * Filter(pred_inner AND pred_outer) → source
  *
- * Always safe: the conjunction is semantically identical.
+ * The inner predicate goes first because it ran first: a filter stops at the first
+ * condition that rejects, so the outer one may raise an error (`integer('abc')`) on a
+ * row that only the inner one keeps away from it.
  */
 
 import { createLogger } from '../../../common/logger.js';
@@ -33,10 +35,10 @@ export function ruleFilterMerge(node: PlanNode, _context: OptContext): PlanNode 
 		const ast: AST.BinaryExpr = {
 			type: 'binary',
 			operator: 'AND',
-			left: predicate.expression,
-			right: inner.predicate.expression,
+			left: inner.predicate.expression,
+			right: predicate.expression,
 		};
-		predicate = new BinaryOpNode(current.scope, ast, predicate, inner.predicate);
+		predicate = new BinaryOpNode(current.scope, ast, inner.predicate, predicate);
 		current = inner;
 	}
 
