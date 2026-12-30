@@ -15,7 +15,7 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 | Sorting by a joined column that is not selected can fail with an internal message. Selecting the column avoids it. | Sorting by a parent's name, for example. | medium |
 | A query with two table functions over one table can fail with an internal message. | Two `json_each` calls without aliases. | small |
 | A valid counting subquery over a join can fail with an internal message. | Using the outer row's column twice inside the subquery. | small |
-| `select *` over `(…) as s(x, y)` shows the inner column names. | Renaming columns this way. | small |
+| `select *` over `(…) as s(x, y)` shows the inner column names. | Renaming columns this way. With `using` such a join fails or returns wrong rows. | small |
 
 **Where to look:** packages/quereus/src/planner/building (select, order by, from), src/planner/nodes (attribute ids of a table function call). This names the area; the cause was not traced here.
 
@@ -73,3 +73,18 @@ select * from (values (1, 'p')) as v(a, b);
 -- today: columns id, name; then column_0, column_1
 -- expected: columns x, y; then a, b
 ```
+
+The same cause makes `using` look for the inner names (added 2026-12-29 by the review of `bug-a-reordered-join-drops-on-conditions`, run on the working tree of that day). It fails, or it joins on the wrong column without a message:
+
+```sql
+create table t (id integer primary key, a integer);
+insert into t values (1, 1), (2, 10);
+select t.id from t join (select a as q from t) r(id) using (id);
+-- today: USING column not found on right side of join: id
+-- expected: 1, as with `on t.id = r.id`
+select t.id, r.id as rid, r.z from t join (select a as id, id as q from t) r(z, id) using (id);
+-- today: one row (1, 1, 1), because it compares with the inner `id`, which is `r.z` outside
+-- expected: (1, 1, 1), (2, 2, 10), as with `on t.id = r.id`
+```
+
+Site: the subquery branch of `buildFrom` (`packages/quereus/src/planner/building/select.ts`) gives the listed names to the scope only. The node's attributes keep the inner names, and both the star and `buildUsingOperand` read those. A view with a column list does not have the fault: `renameViewColumns` renames the attributes themselves. A `with r(id) as (…)` does not have it either.

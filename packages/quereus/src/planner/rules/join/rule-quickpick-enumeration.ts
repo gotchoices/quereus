@@ -134,6 +134,8 @@ function reorderHazard({ relations, conjuncts }: JoinGraph): string | undefined 
     return 'a relation has side effects';
   }
   // Another order evaluates a condition another number of times, over other rows.
+  // A non-deterministic RELATION is no hazard: the written order re-runs one on the right
+  // side of a join for each left row too (`rule-nested-loop-right-cache` never caches it).
   if (conjuncts.some(({ condition }) => !PlanNodeCharacteristics.isDeterministic(condition)
     || PlanNodeCharacteristics.subtreeHasSideEffects(condition))) {
     return 'a condition is non-deterministic or has side effects';

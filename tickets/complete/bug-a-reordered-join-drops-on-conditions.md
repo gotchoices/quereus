@@ -26,7 +26,7 @@ The rule now also declines (`reorderHazard`) when a condition is non-determinist
 
 `BUILTIN_SEMANTICS_EDITION` was already raised to 2 since v6.4.0, so only this ticket's name was added to its history line.
 
-# Decisions to check
+# Decisions, all kept by the review
 
 - **"Connected" is narrower than the ticket's text.** The ticket has the connected test use `isDueAt`. It does, but only for parts that read more than one relation. A part such as `v.x > 5` is applied at the join that takes `v` in, and that join is still a cross product, so it keeps the 10× penalty. The penalty only steers the greedy tour; the final cost comparison does not contain it.
 - **Conditions are split as written, not through `normalizePredicate`** as before. The normalizer rewrites `(not not a) = 1` to `a = 1`, which is another result. That is a separate defect, filed as `bug-a-double-not-inside-a-comparison-is-dropped` (backlog). The cost: `not (a.x <> b.x or b.y <> c.y)` is now one part that waits for all three relations, where it used to be two. Key detection is not affected, because `JoinNode` and the physical join rules normalize for themselves.
@@ -51,3 +51,23 @@ All in `join-quickpick.spec.ts`, block "a reordered spine keeps every ON conditi
 # Related
 
 `bug-join-order-depends-on-wall-clock` (backlog) owns the tour loop of the same file. Its last section already points here.
+
+## Review findings
+
+**Checked**
+
+- The implement diff, before this summary, and the helpers it relies on: `splitConjuncts`, `combineConjuncts`, `collectPredicateAttributeIds`, `isCorrelatedSubquery`, `readsColumnsOf`.
+- `isDueAt` by cases. Several relations: only the join where they first meet answers yes. One relation: only the join that takes it in bare. No relation: the same as relation 0. The two builders and `areConnected` share it, so they cannot disagree.
+- The three decisions above. All are sound. The narrower "connected" test changes only which candidate a tour prefers, never the rows.
+- The gap the implementer named (text columns, collations, `using`). A second throwaway generator (not kept) ran 12,000 random joins of three to five sources with the rule on and off, and compared rows and errors. Sources: tables, views, constant lists, grouped subqueries, subqueries with a left join, some left joins in the spine. Conditions: mixed collations, `like`, `in`, `exists`, `case`, `not (… or …)`, `between`, concatenation. A third of the runs had collected statistics. 1,084 queries got another plan, 390 of those return rows, 9 have a bushy shape. No result differed.
+- Docs: `optimizer-joins.md`, `quickpick-design.md`, and the other places that name the rule (`optimizer.md`, `optimizer-rules.md`, `runtime-work-counters.md`, comments in `rule-semi-join-pushdown.ts` and `optimizer.ts`). They match the code.
+- Tests: the eleven new ones are the reproduction or pin one placement rule each, and each positive case also proves that the order changed. None cut, none added.
+
+**Found**
+
+- Minor, fixed here: `reorderHazard` declines for a non-deterministic condition and says nothing about a non-deterministic relation, which looks like an omission. It is not one: the written order already runs such a relation again for each left row, and `rule-nested-loop-right-cache` keeps it that way on purpose. A comment at the site now says so.
+- Outside this diff: `using` looks for the inner column names of a renamed subquery, `(select a as q from t) r(id)`. It fails, or it joins on the wrong column without a message. Same cause as the last row of `bug-valid-queries-fail-with-an-internal-message-over-column-names` (backlog), so it was added there with a reproduction. No new ticket.
+- Major: none. No defect was found in the changed code.
+- Tripwires: none new. The `NOTE:` about orders lost to the lateral guard, written by the implementer, is the right place for that one.
+
+**Run after the review's edits:** engine tests 11,655 passing, 23 pending; engine lint, `docs:check` and `bench:gate` pass. Not run again: `test:store` and the other packages, because the only source edit after the implementer's run is a comment.
