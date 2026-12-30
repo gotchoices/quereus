@@ -169,6 +169,8 @@ Sessions are created on WebSocket handshake and destroyed on disconnect. HTTP re
 
 ## Cloud Storage and Local Copies
 
+The stock server (`npx sync-coordinator`, `createCoordinatorServer`) has no cloud storage: it does not read the `S3_*` variables, and its data is only on the local disk. This section applies to a host that constructs `CoordinatorService` with `s3Config`; see the [README](../packages/sync-coordinator/README.md#s3-durable-storage-optional) for an example.
+
 With S3 configured, the bucket is the durable store and each local LevelDB folder is a cache of it. The bucket holds snapshots (a whole database) and batches (the changes of one apply). A restore loads the newest snapshot and replays the batches uploaded after it. Two rules follow:
 
 - **A local copy is deleted only if the bucket holds everything in it.** The upload of a batch runs after the client has its confirmation and can fail.

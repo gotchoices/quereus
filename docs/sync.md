@@ -457,7 +457,8 @@ coordinator's S3 store (`s3-snapshot-store.ts`) persists serialized chunk arrays
 rest, and an old stored snapshot deserialized by newer code would otherwise silently
 mis-parse entry shapes. Recovery is to regenerate the snapshot from a live peer.
 
-Operator note for the coordinator's S3 restore path: the refusal throws out of
+Operator note for the coordinator's S3 restore path (only a host that passes `s3Config` has
+one; the stock server does not use S3): the refusal throws out of
 `onStoreCreated`, so the restore counts as unfinished and is repeated from nothing on every
 open. A coordinator whose newest S3 snapshot has a stale format therefore **cannot open that
 database at all**; clients get the temporary error `STORE_UNAVAILABLE`, and the log names

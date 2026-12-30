@@ -86,21 +86,73 @@ full snapshot instead; `sync_delta_refused_total` counts those refusals — a st
 
 ### S3 Durable Storage (Optional)
 
-Enable S3 batch storage for durability and disaster recovery:
+> **The stock server does not back up to S3.** `npx sync-coordinator` and `createCoordinatorServer` ignore every variable in this section, without a warning. They keep all data only on the local disk, in `SYNC_DATA_DIR`, so make your own backups: stop the server, then copy that directory. Clients do not refill a server restored from an older copy with changes it had already confirmed.
+
+S3 storage is available only to a program of your own that constructs `CoordinatorService` and passes it `s3Config`. Before you use it, know two open faults in restoring from S3:
+
+- If the newest snapshot of a database cannot be read, for example after an upgrade that changed its format, a database without a local copy does not open until you move that snapshot away. See [Snapshot wire-format version](../../docs/sync.md#snapshot-wire-format-version).
+- After a restore, a device that was offline for longer than `SYNC_RETENTION_HORIZON_MS` is not told to take a full snapshot. Rows that others deleted can stay on it, or come back for everyone.
+
+`DISK_EVICTION_ENABLED=false` keeps the local copies, so that a restore happens only when one is missing.
+
+#### A Host with S3
+
+Save as `sync-host.mjs`. It serves the same routes as the stock server:
+
+```javascript
+import Fastify from 'fastify';
+import fastifyCors from '@fastify/cors';
+import fastifyWebsocket from '@fastify/websocket';
+import {
+  CoordinatorService,
+  loadConfig,
+  parseS3ConfigFromEnv,
+  registerRoutes,
+  registerWebSocket,
+} from '@quereus/sync-coordinator';
+
+const s3Config = parseS3ConfigFromEnv();
+if (!s3Config) throw new Error('S3_BUCKET is not set');
+
+const config = loadConfig();
+const service = new CoordinatorService({ config, s3Config });
+await service.initialize();
+
+const app = Fastify();
+await app.register(fastifyCors, config.cors);
+await app.register(fastifyWebsocket);
+registerRoutes(app, service, config.basePath);
+registerWebSocket(app, service, config.basePath);
+await app.listen({ host: config.host, port: config.port });
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, async () => {
+    await app.close();
+    await service.shutdown();
+  });
+}
+```
+
+```bash
+npm install @quereus/sync-coordinator fastify @fastify/cors @fastify/websocket
+S3_BUCKET=sync-batches node sync-host.mjs
+```
+
+`parseS3ConfigFromEnv()` reads the `S3_*` variables; a host can also build the `s3Config` object itself. `CoordinatorService` reads the `DISK_EVICTION_*` variables, and deletes local copies only if it has an `s3Config`.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `S3_BUCKET` | S3 bucket name (required to enable) | — |
+| `S3_BUCKET` | S3 bucket name; without it `parseS3ConfigFromEnv()` returns `undefined` | — |
 | `S3_REGION` | AWS region | `us-east-1` |
 | `S3_ENDPOINT` | Custom endpoint for MinIO/compatible | — |
-| `S3_ACCESS_KEY_ID` | AWS access key | — |
+| `S3_ACCESS_KEY_ID` | AWS access key; without both keys, the AWS SDK's default credentials are used | — |
 | `S3_SECRET_ACCESS_KEY` | AWS secret key | — |
 | `S3_FORCE_PATH_STYLE` | Use path-style URLs (for MinIO) | `false` |
 | `S3_KEY_PREFIX` | Key prefix for all objects | — |
-| `DISK_EVICTION_ENABLED` | Enable disk eviction for idle stores backed by S3 (auto-enabled with `S3_BUCKET`) | `true` if S3 set |
+| `DISK_EVICTION_ENABLED` | Delete the local directories of idle stores; `false` turns it off | `true` with `s3Config` |
 | `DISK_EVICTION_IDLE_MS` | Idle time (ms) before a closed store's local directory is deleted | `3600000` (1 hr) |
 
-When S3 is configured, local LevelDB directories act as a write-back cache. After a store is closed (idle 5 min) and remains unused for `DISK_EVICTION_IDLE_MS`, its local directory is deleted — provided everything in it can be restored from S3. On next access, the store is automatically restored from S3.
+The rest of this section describes such a host; "the server" means a server with `s3Config`. Its local LevelDB directories act as a write-back cache. After a store is closed (idle 5 min) and remains unused for `DISK_EVICTION_IDLE_MS`, its local directory is deleted — provided everything in it can be restored from S3. On next access, the store is automatically restored from S3.
 
 **When a local copy is deleted.** The server confirms a client's changes before their upload to S3 has finished, so an upload can fail after the confirmation. It then uploads a snapshot instead of deleting the local copy, and deletes the copy after the next idle period. While S3 cannot be reached, nothing is deleted and the disk can fill; the log (`DEBUG=sync-coordinator:service`) names each database that is kept. Losing the disk before a failed upload has been made up for still loses those changes.
 
@@ -111,7 +163,7 @@ Change data only through `CoordinatorService.applyChanges`: a change applied dir
 **Restore.** A database without a complete local copy is filled from its newest snapshot and the batches uploaded after it, or from all of its batches if it has no snapshot yet. While that runs, its folder holds an empty file `RESTORE_PENDING`. If the download fails or the process stops, the file stays, and the next open empties the store and restores again. An unfinished copy is never served:
 
 - While S3 cannot be reached, WebSocket clients get the temporary error `STORE_UNAVAILABLE` and reconnect by themselves, and the HTTP `changes` routes answer `503` with the same code. The cause is in the log (`DEBUG=sync-coordinator:service`), with the key of the S3 object if a snapshot or batch could not be read.
-- A folder that still holds `RESTORE_PENDING` is also refused when the server runs without S3. Configure S3 again, or remove the folder to start with an empty database.
+- A folder that still holds `RESTORE_PENDING` is also refused by a server without S3, the stock one included. Run it with `s3Config` again, or remove the folder to start with an empty database.
 
 **Copies damaged by 6.4.0 and earlier.** Those versions served a copy whose restore had failed, and could upload it as the newest snapshot. Such a copy looks like a complete one, so the server cannot detect it. What S3 still holds is added to it before its next snapshot, but not while the copy is only being read, and not if a bad snapshot is already the newest. If a database lost data after a failed restore: stop the server, keep a copy of the database's local folder, remove the bad snapshot from the bucket if one was uploaded, remove the folder, and start the server.
 
@@ -126,13 +178,13 @@ docker run -p 9000:9000 -p 9001:9001 \
 
 # Create bucket via MinIO Console at http://localhost:9001
 
-# Run coordinator with MinIO
+# Run the host from "A Host with S3" with MinIO (the stock server would ignore these variables)
 S3_BUCKET=sync-batches \
 S3_ENDPOINT=http://localhost:9000 \
 S3_ACCESS_KEY_ID=minioadmin \
 S3_SECRET_ACCESS_KEY=minioadmin \
 S3_FORCE_PATH_STYLE=true \
-npx sync-coordinator
+node sync-host.mjs
 ```
 
 ### CLI Options

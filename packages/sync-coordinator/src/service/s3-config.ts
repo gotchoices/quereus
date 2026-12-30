@@ -138,6 +138,12 @@ export function buildSnapshotKey(
  * - S3_SECRET_ACCESS_KEY: Secret key (optional)
  * - S3_FORCE_PATH_STYLE: Set to 'true' for MinIO
  * - S3_KEY_PREFIX: Key prefix for all objects
+ *
+ * NOTE: deliberately not called by the stock server (`createCoordinatorServer`, the CLI); only
+ * a host that passes the result to `CoordinatorService` as `s3Config` uses S3. Connecting it
+ * would expose every operator who sets S3_BUCKET to two open restore bugs. Revisit when both
+ * are fixed: `bug-coordinator-stale-snapshot-blocks-store-open` and
+ * `bug-restored-sync-server-skips-the-too-old-check`.
  */
 export function parseS3ConfigFromEnv(): S3StorageConfig | undefined {
   const bucket = process.env.S3_BUCKET;
