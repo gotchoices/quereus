@@ -299,7 +299,7 @@ turn streaming off for the ones already there.
 
 ### The query's final ORDER BY
 
-The query's own `order by` is always a `SortNode` above the projection that ends the window phase (`applyOrderBy` in `planner/building/select-modifiers.ts`), never below a `WindowNode`: a window sorts and partitions its input again, so an order given to it from below does not survive. A sort key may name a source column the select list lacks. The `WindowNode` passes its input columns through, and the key reads them from the row the projection is working on — see `docs/runtime.md` § "Corollary: a published source row reaches only the adjacent consumer". A streaming window that reads ahead (`lead`, frames with following rows) sets its own row context before each row it emits, so the key belongs to the emitted row.
+The query's own `order by` is always a `SortNode` above the projection that ends the window phase (`applyOrderBy` in `planner/building/select-modifiers.ts`), never below a `WindowNode`: a window sorts and partitions its input again, so an order given to it from below does not survive. A sort key may name a source column the select list lacks. The `WindowNode` passes its input columns through, and the key reads them from the row the projection is working on — see `docs/runtime.md` § "The one binding that does depend on a source-attr context". A streaming window that reads ahead (`lead`, frames with following rows) sets its own row context before each row it emits, so the key belongs to the emitted row.
 
 ### Efficient Execution
 

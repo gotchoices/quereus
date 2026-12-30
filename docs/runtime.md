@@ -518,14 +518,6 @@ This is enforced, in two halves, both in `planner/building`:
   aggregation — the pre-aggregate input sort of `select group_concat(b) from t order by
   a` — is outside the walk by construction.)
 
-**A sort above the final projection relies on that adjacency.** The `order by` of a grouped
-or windowed query may read a column the select list lacks: a sort-only aggregate, or a
-source column of a window query (`select id, row_number() over (…) … order by created`).
-The key resolves through the projection's *source* row, which `emitProject` keeps live while
-it yields. Only a `DistinctNode` can sit between the two, and it streams. The comment at
-`applyOrderBy`'s call in `buildSelectStmt` says what to do if a buffering node is ever put
-there.
-
   "Aggregate query" there includes one whose only trigger is a `having`: a `having`
   with neither aggregates nor a `group by` still builds an AggregateNode (empty
   grouping keys, empty aggregate list), so its implicit group carries no columns at
@@ -550,7 +542,10 @@ An aggregate `ORDER BY` naming an aggregate the SELECT list lacks (`select a fro
 group by a order by max(b)`) sorts *above* the final `ProjectNode`, and `max(b)` is not
 one of that projection's output columns. The sort key binds to the **AggregateNode's own
 output** attribute and resolves through the projection's source-attr context, which
-`emitProject` keeps live while it yields. Unlike the accident above this is a reviewed,
+`emitProject` keeps live while it yields. A window query's sort key on a source column the
+SELECT list lacks (`select id, row_number() over (…) … order by created`) resolves the same
+way: the WindowNode passes its input columns through, so the projection's source row has the
+column. Unlike the accident above this is a reviewed,
 deliberate dependency, and it is sound only while every node between the final
 `ProjectNode` and the `SortNode` is *streaming* — today that is at most the `DistinctNode`
 of a `DISTINCT` query, which yields each surviving row straight through. It is **not** an
