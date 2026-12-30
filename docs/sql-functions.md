@@ -169,9 +169,9 @@ A text value given to a construction, modification or aggregate function goes in
 - `json_quote(value)`: Converts a SQL value to a JSON-quoted string
 
 **JSON Modification Functions:**
-- `json_insert(json, path, value, ...)`: Inserts values into JSON (does not overwrite existing)
+- `json_insert(json, path, value, ...)`: Inserts values into JSON (does not overwrite existing, does not create missing parent levels)
 - `json_replace(json, path, value, ...)`: Replaces existing values in JSON
-- `json_set(json, path, value, ...)`: Sets values in JSON (inserts or replaces)
+- `json_set(json, path, value, ...)`: Sets values in JSON (inserts or replaces, creates missing parent levels)
 - `json_remove(json, path, ...)`: Removes values from JSON
 - `json_patch(json, patch)`: Applies a JSON Patch (RFC 6902) to a JSON document
 

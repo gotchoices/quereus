@@ -1,7 +1,4 @@
-import { createLogger } from '../../common/logger.js';
 import type { SqlValue, JSONValue } from '../../common/types.js';
-
-const log = createLogger('func:builtins:json-helpers');
 
 /**
  * Safely parses a JSON string into a JavaScript value
@@ -39,106 +36,126 @@ export function coerceToJsonValue(input: SqlValue): JSONValue | undefined {
 	return undefined;
 }
 
+/** One step of a JSON path: a string is an object key, a number is an array index. */
+export type JsonPathStep = string | number;
+
+/** The place a JSON path leads to. `parent` is null, and `key` empty, only for the root. */
+export interface JsonPathTarget {
+	parent: JSONValue | null;
+	key: JsonPathStep;
+	value: JSONValue | undefined;
+	exists: boolean;
+}
+
 /**
- * Parses a JSON path and returns information needed for modification
+ * Splits a JSON path (`$.key`, `$."quoted key"`, `$[0]`, in any order) into its steps.
+ * The leading `$` is optional.
  *
- * Handles standard JSON path syntax ($, $.key, $[0], etc.) and optionally
- * creates intermediate objects/arrays for operations like json_set.
- *
- * @param data The JSON data structure to traverse
  * @param path The JSON path string
- * @param createParents Whether to create missing intermediate objects/arrays
- * @returns Path resolution information or null if the path is invalid
+ * @returns The steps, empty for the root, or null if any part of the path cannot be read
+ */
+export function parseJsonPath(path: string): JsonPathStep[] | null {
+	if (!path) return null;
+
+	const steps: JsonPathStep[] = [];
+	let position = path.startsWith('$') ? 1 : 0;
+	while (position < path.length) {
+		const parsed = path[position] === '.' ? parseKeyStep(path, position + 1)
+			: path[position] === '[' ? parseIndexStep(path, position + 1)
+			: null;
+		if (parsed === null) return null;
+		steps.push(parsed.step);
+		position = parsed.end;
+	}
+	return steps;
+}
+
+/** Reads the key that starts at `start`, just after its dot. */
+function parseKeyStep(path: string, start: number): { step: string; end: number } | null {
+	if (path[start] === '"') {
+		const endQuote = path.indexOf('"', start + 1);
+		return endQuote === -1 ? null : { step: path.substring(start + 1, endQuote), end: endQuote + 1 };
+	}
+	const match = path.substring(start).match(/^[^[.\s]+/);
+	return match && { step: match[0], end: start + match[0].length };
+}
+
+/** Reads the index that starts at `start`, just after its opening bracket. */
+function parseIndexStep(path: string, start: number): { step: number; end: number } | null {
+	const endBracket = path.indexOf(']', start);
+	if (endBracket === -1) return null;
+	const index = parseInt(path.substring(start, endBracket).trim(), 10);
+	return Number.isInteger(index) && index >= 0 ? { step: index, end: endBracket + 1 } : null;
+}
+
+/** Whether `container` is of the kind `step` goes into: an array for an index, an object for a key. */
+function acceptsStep(container: JSONValue, step: JsonPathStep): boolean {
+	return typeof container === 'object' && container !== null && Array.isArray(container) === (typeof step === 'number');
+}
+
+/** The member of `container` at `step`, or undefined when it has none. Inherited properties are not members. */
+function readJsonMember(container: JSONValue, step: JsonPathStep): JSONValue | undefined {
+	return Object.prototype.hasOwnProperty.call(container, step)
+		? (container as Record<JsonPathStep, JSONValue>)[step]
+		: undefined;
+}
+
+/**
+ * Sets the member of `container` at `step`. An index past the end of an array fills the gap with nulls.
+ *
+ * @param container An array when `step` is an index, an object when it is a key
+ */
+export function writeJsonMember(container: JSONValue, step: JsonPathStep, value: JSONValue): void {
+	if (Array.isArray(container)) {
+		const index = step as number;
+		while (container.length < index) container.push(null);
+		container[index] = value;
+	} else if (step === '__proto__') {
+		// A plain assignment would set the prototype and lose the key
+		Object.defineProperty(container, step, { value, writable: true, enumerable: true, configurable: true });
+	} else {
+		(container as Record<string, JSONValue>)[step] = value;
+	}
+}
+
+/**
+ * Finds the place a JSON path leads to, for reading or for modification.
+ *
+ * A value that is present is never replaced on the way: a step that meets a scalar, a JSON
+ * null or a container of the other kind ends the search.
+ *
+ * @param data The JSON data structure to traverse; written into only with `createParents`
+ * @param path The JSON path string
+ * @param createParents Whether to create the missing levels before the last step
+ * @returns The place, or null if the path cannot be read or its parent cannot be reached.
+ *   `data` is then unchanged.
  */
 export function resolveJsonPathForModify(
 	data: JSONValue,
 	path: string,
 	createParents: boolean = false
-): { parent: JSONValue | null; key: string | number; value: JSONValue | undefined; exists: boolean } | null {
-	if (!path || typeof path !== 'string') return null;
+): JsonPathTarget | null {
+	const steps = parseJsonPath(path);
+	if (steps === null) return null;
+	if (steps.length === 0) return { parent: null, key: '', value: data, exists: true };
 
-	let current: JSONValue | undefined = data;
-	let parent: JSONValue | null = null;
-	let finalKey: string | number | null = null;
-	let remainingPath = path.startsWith('$') ? path.substring(1) : path;
-
-	if (remainingPath === '') {
-		return { parent: null, key: '', value: data, exists: true };
-	}
-
-	while (remainingPath.length > 0) {
-		parent = current as JSONValue;
-		finalKey = null;
-
-		if (current === undefined || current === null) return null;
-
-		if (remainingPath.startsWith('.')) {
-			remainingPath = remainingPath.substring(1);
-			let keyStr: string;
-			if (remainingPath.startsWith('"')) {
-				const endQuote = remainingPath.indexOf('"', 1);
-				if (endQuote === -1) return null;
-				keyStr = remainingPath.substring(1, endQuote);
-				remainingPath = remainingPath.substring(endQuote + 1);
-			} else {
-				const match = remainingPath.match(/^([^[.\s]+)/);
-				if (!match) return null;
-				keyStr = match[1];
-				remainingPath = remainingPath.substring(keyStr.length);
-			}
-			if (typeof current !== 'object' || current === null || Array.isArray(current)) {
-				if (!createParents || typeof parent !== 'object' || parent === null || Array.isArray(parent) || typeof finalKey !== 'string') {
-					return { parent, key: keyStr, value: undefined, exists: false };
-				}
-				log(`JSON Path: Creating intermediate object for key "%s"`, finalKey);
-				(parent as Record<string, JSONValue>)[finalKey] = {};
-				current = (parent as Record<string, JSONValue>)[finalKey];
-				parent = current;
-				finalKey = keyStr;
-				current = (current as Record<string, JSONValue>)[keyStr];
-			} else {
-				finalKey = keyStr;
-				current = (current as Record<string, JSONValue>)[keyStr];
-			}
-
-		} else if (remainingPath.startsWith('[')) {
-			const endBracket = remainingPath.indexOf(']');
-			if (endBracket === -1) return null;
-			const indexStr = remainingPath.substring(1, endBracket).trim();
-			const index = parseInt(indexStr, 10);
-			remainingPath = remainingPath.substring(endBracket + 1);
-
-			if (!Number.isInteger(index) || index < 0) return null;
-
-			if (!Array.isArray(current)) {
-				if (!createParents || parent === null || finalKey === null) {
-					return { parent, key: index, value: undefined, exists: false };
-				}
-				const newParentArray: JSONValue[] = [];
-				if (Array.isArray(parent) && typeof finalKey === 'number') {
-					log(`JSON Path: Creating intermediate array for index %d`, finalKey);
-					parent[finalKey] = newParentArray;
-				} else if (typeof parent === 'object' && parent !== null && !Array.isArray(parent) && typeof finalKey === 'string') {
-					log(`JSON Path: Creating intermediate array for key "%s"`, finalKey);
-					(parent as Record<string, JSONValue>)[finalKey] = newParentArray;
-				} else {
-					return { parent, key: index, value: undefined, exists: false };
-				}
-				current = newParentArray;
-				parent = current;
-				finalKey = index;
-				current = index < current.length ? current[index] : undefined;
-			} else {
-				finalKey = index;
-				current = index < current.length ? current[index] : undefined;
-			}
-		} else {
-			return null;
+	const lastIndex = steps.length - 1;
+	let parent = data;
+	for (let i = 0; i < lastIndex; i++) {
+		if (!acceptsStep(parent, steps[i])) return null;
+		let child = readJsonMember(parent, steps[i]);
+		if (child === undefined) {
+			if (!createParents) return null;
+			child = typeof steps[i + 1] === 'number' ? [] : {};
+			writeJsonMember(parent, steps[i], child);
 		}
+		parent = child;
 	}
 
-	if (finalKey === null) return null;
-	return { parent, key: finalKey, value: current, exists: current !== undefined };
+	const key = steps[lastIndex];
+	if (!acceptsStep(parent, key)) return null;
+	const value = readJsonMember(parent, key);
+	return { parent, key, value, exists: value !== undefined };
 }
 
 /**

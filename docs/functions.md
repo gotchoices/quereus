@@ -414,7 +414,7 @@ All mutation functions operate on a copy and return the modified native JSON obj
 |---|---|
 | `json_insert(json, path, value, ...)` | Insert only where path **does not exist** |
 | `json_replace(json, path, value, ...)` | Replace only where path **already exists** |
-| `json_set(json, path, value, ...)` | Insert or replace (creates intermediate nodes, pads arrays with `null`) |
+| `json_set(json, path, value, ...)` | Insert or replace (creates missing levels, pads arrays with `null`) |
 | `json_remove(json, path, ...)` | Remove elements at paths. Non-existent paths ignored |
 
 ```sql
@@ -423,8 +423,12 @@ select json_insert('{"a":1}', '$.a', 99);        -- '{"a":1}' (no overwrite)
 select json_replace('{"a":1,"b":2}', '$.a', 10); -- '{"a":10,"b":2}'
 select json_set('{"a":1}', '$.a', 10, '$.b', 20);-- '{"a":10,"b":20}'
 select json_set('[1]', '$[2]', 3);                -- '[1,null,3]'
+select json_set('{}', '$.list[0].name', 'x');     -- '{"list":[{"name":"x"}]}'
+select json_set('{"a":5}', '$.a.b', 1);           -- '{"a":5}' (a value is in the way)
 select json_remove('{"a":1,"b":2}', '$.b');       -- '{"a":1}'
 ```
+
+`json_set` creates each level of the path that is missing: an array where the next step is an index, an object where it is a key. It never replaces a value to make room for a level. A path that meets a scalar, a JSON `null`, an array where it has a key or an object where it has an index changes nothing, and neither does a path that cannot be read. `json_insert` and `json_replace` do not create levels, so a path with a missing level before the last changes nothing. This differs from SQLite, whose `json_insert` creates them.
 
 ### JSON Patch (RFC 6902)
 

@@ -9,7 +9,7 @@ import { validator } from 'moat-maker';
 import { createLogger } from '../../common/logger.js';
 import type { SqlValue, JSONValue } from '../../common/types.js';
 import { createScalarFunction, createAggregateFunction } from '../registration.js';
-import { coerceToJsonValue, resolveJsonPathForModify, prepareJsonValue, deepCopyJson, getJsonType } from './json-helpers.js';
+import { coerceToJsonValue, resolveJsonPathForModify, prepareJsonValue, deepCopyJson, getJsonType, writeJsonMember } from './json-helpers.js';
 import { ANY_RETURN, BOOLEAN_RETURN_NOT_NULL, INTEGER_RETURN, JSON_RETURN, TEXT_RETURN } from './return-types.js';
 import type { ScalarFunctionCallNode } from '../../planner/nodes/function.js';
 import type { EmissionContext } from '../../runtime/emission-context.js';
@@ -307,7 +307,7 @@ export const jsonInsertFunc = createScalarFunction(
 						parent.splice(key, 0, preparedValue);
 					}
 				} else if (typeof parent === 'object' && parent !== null && !Array.isArray(parent) && typeof key === 'string') {
-					(parent as Record<string, JSONValue>)[key] = preparedValue;
+					writeJsonMember(parent, key, preparedValue);
 				}
 			}
 		}
@@ -342,12 +342,8 @@ export const jsonReplaceFunc = createScalarFunction(
 			if (exists) {
 				if (parent === null && key === '') {
 					currentData = preparedValue;
-				} else if (parent !== null && typeof key === 'string' && typeof parent === 'object' && !Array.isArray(parent)) {
-					parent[key] = preparedValue;
-				} else if (parent !== null && typeof key === 'number' && Array.isArray(parent)) {
-					if (key >= 0 && key < parent.length) {
-						parent[key] = preparedValue;
-					}
+				} else if (parent !== null) {
+					writeJsonMember(parent, key, preparedValue);
 				}
 			}
 		}
@@ -382,20 +378,7 @@ export const jsonSetFunc = createScalarFunction(
 			if (parent === null && key === '') {
 				currentData = preparedValue;
 			} else if (parent !== null) {
-				if (typeof parent === 'object' && !Array.isArray(parent) && typeof key === 'string') {
-					parent[key] = preparedValue;
-				} else if (Array.isArray(parent) && typeof key === 'number') {
-					if (key >= 0 && key < parent.length) {
-						parent[key] = preparedValue;
-					} else if (key === parent.length) {
-						parent.push(preparedValue);
-					} else if (key > parent.length) {
-						while (parent.length < key) {
-							parent.push(null);
-						}
-						parent.push(preparedValue);
-					}
-				}
+				writeJsonMember(parent, key, preparedValue);
 			}
 		}
 

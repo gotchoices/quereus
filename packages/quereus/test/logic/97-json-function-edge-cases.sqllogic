@@ -426,9 +426,9 @@ SELECT json_set('[10,20]', '$[2]', 30) as result;
 SELECT json_set('[1]', '$[4]', 'x') as result;
 → [{"result":[1,null,null,null,"x"]}]
 
--- Set on deeply nested missing path: pathInfo null means continue (no-op)
+-- A missing level before the last is created
 SELECT json_set('{}', '$.a.b', 42) as result;
-→ [{"result":{}}]
+→ [{"result":{"a":{"b":42}}}]
 
 -- Invalid JSON
 SELECT json_set('not-json', '$.a', 1) as result;
@@ -575,9 +575,39 @@ SELECT json_insert('{"a":[1,2]}', '$.a[2]', 3) as result;
 -- json_set with createParents on deep paths
 -- ============================================================
 
--- Deep path where intermediate doesn't exist: returns unchanged
+-- An index as the next step creates an array
 SELECT json_set('{"a":{}}', '$.a.b[0]', 'first') as result;
-→ [{"result":{"a":{}}}]
+→ [{"result":{"a":{"b":["first"]}}}]
+
+select json_set('{}', '$.list[0].name', 'x') as a, json_set('{}', '$.a[1].b."c.d"', 1) as b, json_set('[1]', '$[2].a', 'x') as c;
+→ [{"a":{"list":[{"name":"x"}]},"b":{"a":[null,{"b":{"c.d":1}}]},"c":[1,null,{"a":"x"}]}]
+
+-- The second path uses the level the first one created
+select json_set('{}', '$.a.b', 1, '$.a.c[0]', 2) as result;
+→ [{"result":{"a":{"b":1,"c":[2]}}}]
+
+-- A value in the way is never replaced: scalar, JSON null, array under a key, object under an index
+select json_set('{"a":5}', '$.a.b.c', 1) as s, json_set('{"a":null}', '$.a.b.c', 1) as n, json_set('{"a":[1]}', '$.a.b.c', 1) as a, json_set('{"a":{"b":1}}', '$.a[0].c', 1) as o;
+→ [{"s":{"a":5},"n":{"a":null},"a":{"a":[1]},"o":{"a":{"b":1}}}]
+
+-- A path that breaks off creates none of its levels
+select json_set('{}', '$.a.b[', 1) as a, json_set('{}', '$.a."b', 1) as b, json_set('{}', '$.a.b.', 1) as c;
+→ [{"a":{},"b":{},"c":{}}]
+
+-- json_insert and json_replace do not create levels
+select json_insert('{}', '$.a.b', 1) as i, json_insert('[]', '$[0].a', 1) as ia, json_replace('{}', '$.a.b', 1) as r;
+→ [{"i":{},"ia":[],"r":{}}]
+
+-- Only the document's own keys count: `__proto__` is an ordinary key, and inherited names are missing
+select json_quote(json_set('{}', '$.__proto__.x', 1)) as p, json_set('{}', '$.toString.x', 1) as t, json_extract('{}', '$.x') as x, json_type('{}', '$.constructor') as c;
+→ [{"p":"{\"__proto__\":{\"x\":1}}","t":{"toString":{"x":1}},"x":null,"c":null}]
+
+create table json_orders (id integer primary key, doc json);
+insert into json_orders values (1, json('{}'));
+update json_orders set doc = json_set(doc, '$.address.city', 'Provo');
+select doc from json_orders;
+→ [{"doc":{"address":{"city":"Provo"}}}]
+drop table json_orders;
 
 -- createParents: set new key on existing object
 SELECT json_set('{"a":{"b":1}}', '$.a.c', 2) as result;
@@ -698,6 +728,10 @@ select json_set('{}', '$.m', other, '$.m.v', 2) as s, json_insert('{}', '$.m', o
 -- An object put at the root and written into by a later path
 select json_set('{}', '$', other, '$.v', 2) as s, json_replace('{}', '$', other, '$.v', 2) as r from json_args where id = 1;
 → [{"s":{"v":2},"r":{"v":2}}]
+
+-- A later path creates levels below an inserted column value
+select json_set('{}', '$.m', other, '$.m.a.b', 2) as result from json_args where id = 1;
+→ [{"result":{"m":{"v":1,"a":{"b":2}}}}]
 
 select json_patch(doc, patch) as result from json_args where id = 1;
 → [{"result":{"m":{"v":2}}}]
