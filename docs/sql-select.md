@@ -177,6 +177,13 @@ as the unparenthesized `select 1 union select 2`.
 > `A except (B union C)`, not `(A except B) union C`. Parentheses are the escape hatch — use
 > them (or CTEs/subqueries) to force a specific left-to-right evaluation order.
 
+**Trailing clauses.** The last `order by`, `limit` and `offset` of a set operation apply to the combined result. They may name:
+- the output columns, without a table name (`order by` also accepts a position). An output column wins over a column of an enclosing query with the same name;
+- parameters, positional or named;
+- a column of an enclosing query, written with its table name: `(select amount from orders union all select amount from returns order by abs(amount - c.target) limit 1)` inside a query over `c`. Without the table name it is an error, because `order by target` would sort by a constant.
+
+A column of an operand's own table that is not an output column is not visible there.
+
 ### Set-operation membership columns
 
 Between a set-operation keyword (`union [all]` / `intersect` / `except`) and its right

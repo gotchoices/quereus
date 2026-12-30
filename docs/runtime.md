@@ -1396,7 +1396,9 @@ scalar subquery). Two consequences worth pinning:
   fallback to the enclosing query is composed *once* by the consumer — `buildSelectStmt`'s
   `ShadowScope([...sourceScopes, outerScope])`, `buildJoin`'s ON-condition
   `ShadowScope([MultiScope([leftScope, rightScope]), outerScope])`, `buildJoin`'s
-  LATERAL `ShadowScope([leftOutputScope, outerScope])`, and, for a write through a
+  LATERAL `ShadowScope([leftOutputScope, outerScope])`, a set operation's trailing
+  clauses (`createSetOperationScope`, through `CompoundTailScope`, which refuses a
+  column without a table name), and, for a write through a
   multi-table view, `bodyThenStatementScope` (`planner/mutation/backward-body.ts`) —
   never by chaining each source scope to its parent. Every consumer owes that fallback:
   without it an ON condition, or a view write's row capture, cannot name a bind

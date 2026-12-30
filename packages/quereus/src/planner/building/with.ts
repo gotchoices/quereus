@@ -13,8 +13,6 @@ import { splitRecursiveCte, type RecursiveCteShape } from '../analysis/recursive
 import { PlanNode, type Attribute, type RelationalPlanNode, type ScalarPlanNode } from '../nodes/plan-node.js';
 import { QuereusError, quereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
-import { RegisteredScope } from '../scopes/registered.js';
-import { ColumnReferenceNode } from '../nodes/reference.js';
 import { mergeNullability, withNullability, type ScalarType } from '../../common/datatype.js';
 
 /**
@@ -116,23 +114,9 @@ export function buildCommonTableExpr(
 	// this member is built, and a member must not retain a map that grows behind it.
 	const visibleCTEs = new Map<string, CTEScopeNode>([...(ctx.cteNodes ?? []), ...existingCTEs]);
 
-	// Create a context that includes previously defined CTEs in scope
-	// This allows later CTEs to reference earlier ones
+	// Earlier members are visible as definitions only. Their columns are not scope symbols:
+	// `buildFrom` publishes those for a member that a `from` names (see `buildWithContext`).
 	const cteContext = { ...ctx, cteNodes: visibleCTEs };
-
-	// Add existing CTEs to the scope for forward references
-	const cteScope = new RegisteredScope(ctx.scope);
-	for (const [cteName, cteNode] of existingCTEs) {
-		const attributes = cteNode.getAttributes();
-		cteNode.getType().columns.forEach((col, i) => {
-			const attr = attributes[i];
-			// Register CTE columns with qualified names only to avoid conflicts with table columns
-			const qualifiedColumnName = `${cteName}.${col.name.toLowerCase()}`;
-			cteScope.registerSymbol(qualifiedColumnName, (exp, s) =>
-				new ColumnReferenceNode(s, exp as AST.ColumnExpr, col.type, attr.id, i));
-		});
-	}
-	cteContext.scope = cteScope;
 
 	const recursion = splitRecursiveCte(isRecursive, cte);
 	if (recursion) {

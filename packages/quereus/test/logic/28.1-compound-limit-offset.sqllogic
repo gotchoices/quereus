@@ -141,3 +141,88 @@ order by k;
 
 drop table dt_b;
 drop table dt_a;
+
+
+-- =============================================================================
+-- What the trailing ORDER BY / LIMIT / OFFSET of a compound may name
+-- =============================================================================
+
+create table orders (id integer primary key, amount integer);
+create table returns (id integer primary key, amount integer);
+create table c (id integer primary key, target integer, skip integer, amount integer);
+insert into orders values (1, 10), (2, 20), (3, 30);
+insert into returns values (3, 30), (4, 40), (5, 50);
+insert into c values (1, 12, 0, 50), (2, 38, 1, 10), (3, 50, 2, 30);
+
+-- Parameters, on each operator
+-- params: [3, 1]
+select id from orders union all select id from returns order by id limit ? offset ?;
+→ [{"id":2},{"id":3},{"id":3}]
+
+-- params: [2, 2]
+select id from orders union select id from returns order by id limit ? offset ?;
+→ [{"id":3},{"id":4}]
+
+-- params: [1, 0]
+select id from orders intersect select id from returns order by id limit ? offset ?;
+→ [{"id":3}]
+
+-- params: [1, 1]
+select id from orders except select id from returns order by id limit ? offset ?;
+→ [{"id":2}]
+
+-- params: [2, 1]
+select id from orders diff select id from returns order by id limit ? offset ?;
+→ [{"id":2},{"id":4}]
+
+-- params: {"n": 2, "skip": 1}
+select id from orders union select id from returns order by id limit :n offset :skip;
+→ [{"id":2},{"id":3}]
+
+-- Positional parameters number in text order across the operands and the trailing clauses
+-- params: [1, 5, 2, 1]
+select id from orders where id > ? union all select id from returns where id < ? order by id limit ? offset ?;
+→ [{"id":3},{"id":3}]
+
+-- params: [38, 2]
+select amount from orders union select amount from returns order by abs(amount - ?) limit ?;
+→ [{"amount":40},{"amount":30}]
+
+-- A column of the enclosing query, written with its table name
+select id, (select amount from orders union all select amount from returns order by abs(amount - c.target) limit 1) as near from c order by id;
+→ [{"id":1,"near":10},{"id":2,"near":40},{"id":3,"near":50}]
+
+select id, (select amount from orders union all select amount from returns order by amount limit 1 offset c.skip) as nth from c order by id;
+→ [{"id":1,"nth":10},{"id":2,"nth":20},{"id":3,"nth":30}]
+
+-- An output column wins over the enclosing query's column of the same name
+select id, (select amount from orders union all select amount from returns order by amount desc limit 1) as top from c order by id;
+→ [{"id":1,"top":50},{"id":2,"top":50},{"id":3,"top":50}]
+
+-- Without its table name the enclosing query's column is refused, also from a subquery in the clause
+select (select amount from orders union all select amount from returns order by target limit 1) from c;
+-- error: write a column of an enclosing query with its table name
+
+select (select amount from orders union all select amount from returns order by (select max(o.id) from orders o where o.id < target) limit 1) from c;
+-- error: write a column of an enclosing query with its table name
+
+select id from orders union select id from returns order by nosuch;
+-- error: Column not found: nosuch
+
+-- A column of an operand's own table is not visible, with or without the table name
+select id from orders union select id from returns order by amount;
+-- error: Column not found: amount
+
+select id from orders union select id from returns order by orders.amount;
+-- error: orders.amount isn't a column
+
+-- A column of an earlier WITH member needs a FROM that names the member
+with e as (select id as x from orders), u as (select x from e union select id from returns order by e.x limit 1) select * from u;
+-- error: e.x isn't a column
+
+with e as (select id as x from orders), u as (select id from returns order by e.x) select * from u;
+-- error: e.x isn't a column
+
+drop table c;
+drop table returns;
+drop table orders;

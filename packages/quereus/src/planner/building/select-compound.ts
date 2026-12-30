@@ -8,6 +8,7 @@ import { SetOperationNode, alignSetOpOperands, type SetOpMembershipSpec } from '
 import { SortNode, type SortKey } from '../nodes/sort.js';
 import { LimitOffsetNode } from '../nodes/limit-offset.js';
 import { RegisteredScope } from '../scopes/registered.js';
+import { CompoundTailScope } from '../scopes/compound-tail.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
 import { buildExpression } from './expression.js';
 import { buildRowCountExpression } from './row-count-expression.js';
@@ -110,7 +111,7 @@ export function buildCompoundSelect(
 	let input: RelationalPlanNode = setNode;
 
 	// Build scope for output columns
-	const setScope = createSetOperationScope(input);
+	const setScope = createSetOperationScope(input, contextWithCTEs.scope);
 	const selectContext: PlanningContext = { ...contextWithCTEs, scope: setScope };
 
 	// Apply outer modifiers
@@ -134,10 +135,11 @@ function unwrapToSelect(sel: AST.SelectStmt): AST.SelectStmt {
 }
 
 /**
- * Creates a scope for set operation output columns
+ * Creates the scope of the compound's trailing clauses: its output columns first, then
+ * whatever {@link CompoundTailScope} lets through of the statement's scope.
  */
-function createSetOperationScope(setNode: RelationalPlanNode): RegisteredScope {
-	const setScope = new RegisteredScope();
+function createSetOperationScope(setNode: RelationalPlanNode, statementScope: Scope): RegisteredScope {
+	const setScope = new RegisteredScope(new CompoundTailScope(statementScope));
 	const attrs = setNode.getAttributes();
 
 	setNode.getType().columns.forEach((c, i: number) => {
