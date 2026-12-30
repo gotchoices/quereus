@@ -56,3 +56,141 @@ SELECT key, value, type FROM json_each('[true, false]');
 -- json_each with mixed types
 SELECT key, type FROM json_each('[1, "hello", true, null, 3.14]');
 → [{"key":0,"type":"integer"},{"key":1,"type":"text"},{"key":2,"type":"true"},{"key":3,"type":"null"},{"key":4,"type":"real"}]
+
+-- ============================================================
+-- Root paths: json_each and json_tree read them as json_extract does.
+-- json_tree gives a row for the start node first, so its rows are one more.
+-- ============================================================
+
+create table path_docs (id integer primary key, doc json);
+insert into path_docs values
+	(1, json('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}')),
+	(2, json('[[10,[20,30]]]'));
+
+select json_extract(doc, '$.a[0]') as x from path_docs where id = 1;
+→ [{"x":[1,2]}]
+select e.value from path_docs d cross join lateral json_each(d.doc, '$.a[0]') e where d.id = 1 order by e.id;
+→ [{"value":1},{"value":2}]
+select t.value from path_docs d cross join lateral json_tree(d.doc, '$.a[0]') t where d.id = 1 order by t.id;
+→ [{"value":"[1,2]"},{"value":1},{"value":2}]
+
+select json_extract(doc, '$[0][1]') as x from path_docs where id = 2;
+→ [{"x":[20,30]}]
+select e.value from path_docs d cross join lateral json_each(d.doc, '$[0][1]') e where d.id = 2 order by e.id;
+→ [{"value":20},{"value":30}]
+select t.value from path_docs d cross join lateral json_tree(d.doc, '$[0][1]') t where d.id = 2 order by t.id;
+→ [{"value":"[20,30]"},{"value":20},{"value":30}]
+
+select json_extract(doc, '$.items[0].parts') as x from path_docs where id = 1;
+→ [{"x":["bolt","nut"]}]
+select e.value from path_docs d cross join lateral json_each(d.doc, '$.items[0].parts') e where d.id = 1 order by e.id;
+→ [{"value":"bolt"},{"value":"nut"}]
+select t.value from path_docs d cross join lateral json_tree(d.doc, '$.items[0].parts') t where d.id = 1 order by t.id;
+→ [{"value":"[\"bolt\",\"nut\"]"},{"value":"bolt"},{"value":"nut"}]
+
+select json_extract(doc, '$."a b"') as x from path_docs where id = 1;
+→ [{"x":[3]}]
+select e.value from path_docs d cross join lateral json_each(d.doc, '$."a b"') e where d.id = 1 order by e.id;
+→ [{"value":3}]
+select t.value from path_docs d cross join lateral json_tree(d.doc, '$."a b"') t where d.id = 1 order by t.id;
+→ [{"value":"[3]"},{"value":3}]
+
+select json_extract(doc, '$."x[0]"') as x from path_docs where id = 1;
+→ [{"x":[4]}]
+select e.value from path_docs d cross join lateral json_each(d.doc, '$."x[0]"') e where d.id = 1 order by e.id;
+→ [{"value":4}]
+select t.value from path_docs d cross join lateral json_tree(d.doc, '$."x[0]"') t where d.id = 1 order by t.id;
+→ [{"value":"[4]"},{"value":4}]
+
+select json_extract(doc, '$.""') as x from path_docs where id = 1;
+→ [{"x":[5]}]
+select e.value from path_docs d cross join lateral json_each(d.doc, '$.""') e where d.id = 1 order by e.id;
+→ [{"value":5}]
+select t.value from path_docs d cross join lateral json_tree(d.doc, '$.""') t where d.id = 1 order by t.id;
+→ [{"value":"[5]"},{"value":5}]
+
+-- A path to a scalar or to a JSON null gives one row
+select value, type from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s');
+→ [{"value":7,"type":"integer"}]
+select value, type from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s');
+→ [{"value":7,"type":"integer"}]
+select value, type from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n');
+→ [{"value":null,"type":"null"}]
+select value, type from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n');
+→ [{"value":null,"type":"null"}]
+select value, type from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[0][1]');
+→ [{"value":2,"type":"integer"}]
+select value, type from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[0][1]');
+→ [{"value":2,"type":"integer"}]
+
+-- A path that leads nowhere gives no rows: a missing key, an index past the end, a step into
+-- the wrong kind of container or into a scalar, and a property that is only inherited
+select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.zz');
+→ []
+select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.zz');
+→ []
+select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[9]');
+→ []
+select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a[9]');
+→ []
+select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$[0]');
+→ []
+select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$[0]');
+→ []
+select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a.b');
+→ []
+select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.a.b');
+→ []
+select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s.b');
+→ []
+select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.s.b');
+→ []
+select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n[0]');
+→ []
+select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.n[0]');
+→ []
+select value from json_each('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.toString');
+→ []
+select value from json_tree('{"a":[[1,2]],"items":[{"parts":["bolt","nut"]}],"a b":[3],"x[0]":[4],"":[5],"n":null,"s":7}', '$.toString');
+→ []
+
+-- NULL and an empty text mean the whole document, as no path does
+select value from json_each('[1,2]', null);
+→ [{"value":1},{"value":2}]
+select value from json_tree('[1,2]', null);
+→ [{"value":"[1,2]"},{"value":1},{"value":2}]
+select value from json_each('[1,2]', '');
+→ [{"value":1},{"value":2}]
+select value from json_tree('[1,2]', '');
+→ [{"value":"[1,2]"},{"value":1},{"value":2}]
+select value from json_each('[1,2]', '$');
+→ [{"value":1},{"value":2}]
+select value from json_tree('[1,2]', '$');
+→ [{"value":"[1,2]"},{"value":1},{"value":2}]
+
+-- A path that cannot be read is an error, not an empty result
+select value from json_each('{"a":{"b":1}}', 'a.b');
+-- error: Invalid JSON path provided to json_each: a.b
+select value from json_tree('{"a":{"b":1}}', 'a.b');
+-- error: Invalid JSON path provided to json_tree: a.b
+select value from json_each('{"a":{"b":1}}', '$.a[');
+-- error: Invalid JSON path provided to json_each: $.a[
+select value from json_tree('{"a":{"b":1}}', '$.a[');
+-- error: Invalid JSON path provided to json_tree: $.a[
+select value from json_each('{"a":{"b":1}}', '$."a');
+-- error: Invalid JSON path provided to json_each: $."a
+select value from json_tree('{"a":{"b":1}}', '$."a');
+-- error: Invalid JSON path provided to json_tree: $."a
+select value from json_each('{"a":{"b":1}}', 5);
+-- error: Invalid JSON path provided to json_each: 5
+select value from json_tree('{"a":{"b":1}}', 5);
+-- error: Invalid JSON path provided to json_tree: 5
+
+drop table path_docs;
+
+-- A lateral join keeps the outer rows
+create table orders (id integer primary key, doc json);
+insert into orders values (1, json('{"shipments":[{"parts":["bolt","nut"]}]}'));
+select o.id, p.value from orders o cross join lateral json_each(o.doc, '$.shipments[0].parts') p order by p.id;
+→ [{"id":1,"value":"bolt"},{"id":1,"value":"nut"}]
+drop table orders;

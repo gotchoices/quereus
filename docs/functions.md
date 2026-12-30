@@ -356,7 +356,7 @@ select timespan_total_days(timespan('1 week'));           -- 7
 
 JSON values are stored natively as JS objects/arrays in memory (`PhysicalType.OBJECT`). All `json_*` functions accept both native JSON objects and JSON strings as input. Functions that produce JSON results return native objects (not JSON strings).
 
-JSON paths use `$` as root, `.key` for object members, and `[N]` for array indices (e.g., `$.phones[0].type`). Invalid JSON input typically returns `NULL`.
+JSON paths use `$` as root, `.key` for object members, and `[N]` for array indices, in any order (e.g., `$.phones[0].type`, `$[0][1]`). Put a key in double quotes when it is empty or holds a space, a dot or a `[`: `$."first name"`, `$."x[0]"`, `$.""`. A key that itself holds a double quote cannot be written. Invalid JSON input typically returns `NULL`.
 
 ### Text and JSON values
 
@@ -470,6 +470,8 @@ create table events (
 
 **`json_tree(json, path?)`** -- Like `json_each`, but recursively walks the tree (parent before children).
 
+Both take the same paths as the other JSON functions, but raise an error for one they cannot read, such as `a.b` or `$.a[`. A path that leads nowhere gives no rows; an absent, `NULL` or empty path means the whole document. `fullkey` and `path` start at the node the path leads to and do not include the path itself.
+
 Both return the same columns:
 
 | Column | Type | Description |
@@ -486,6 +488,7 @@ Both return the same columns:
 ```sql
 select key, value from json_each('[10, 20, 30]');
 select fullkey, type from json_tree('{"a": [1, 2]}');
+select value from json_each('{"a": [[1, 2]]}', '$.a[0]');  -- 1 and 2
 
 -- `value` holds a nested container as text; json() restores its structure when collecting
 select json_group_array(case when type in ('object', 'array') then json(value) else value end)

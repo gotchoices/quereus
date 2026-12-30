@@ -2,7 +2,7 @@ import type { Row, SqlValue, JSONValue } from "../../common/types.js";
 import { createTableValuedFunction } from "../registration.js";
 import { QuereusError } from "../../common/errors.js";
 import { StatusCode } from "../../common/types.js";
-import { coerceToJsonValue, evaluateJsonPathBasic, getJsonType } from "./json-helpers.js";
+import { coerceToJsonValue, getJsonType, parseJsonPath, readJsonSteps } from "./json-helpers.js";
 import { jsonStringify } from "../../util/serialization.js";
 import { ANY_TYPE, INTEGER_TYPE, TEXT_TYPE } from "../../types/builtin-types.js";
 
@@ -13,6 +13,24 @@ import { ANY_TYPE, INTEGER_TYPE, TEXT_TYPE } from "../../types/builtin-types.js"
 // TEXT declaration would announce a value space the rows do not inhabit; ANY
 // imposes no representation constraint and every consumer converts.
 const JSON_MEMBER_COLUMN = { typeClass: 'scalar', logicalType: ANY_TYPE, nullable: true, isReadOnly: true } as const;
+
+/**
+ * The node the rows of `functionName` start at: the whole document when the path is absent, NULL
+ * or empty, and undefined when the path leads nowhere. Throws if the document or the path cannot be read.
+ */
+function resolveStartNode(functionName: string, jsonInput: SqlValue, rootPath: SqlValue | undefined): JSONValue | undefined {
+	const document = coerceToJsonValue(jsonInput);
+	if (document === undefined) {
+		throw new QuereusError(`Error: Invalid JSON provided to ${functionName}`, StatusCode.ERROR);
+	}
+	if (rootPath === undefined || rootPath === null || rootPath === '') return document;
+
+	const steps = typeof rootPath === 'string' ? parseJsonPath(rootPath) : null;
+	if (steps === null) {
+		throw new QuereusError(`Invalid JSON path provided to ${functionName}: ${String(rootPath)}`, StatusCode.ERROR);
+	}
+	return readJsonSteps(document, steps);
+}
 
 // JSON Each table-valued function
 export const jsonEachFunc = createTableValuedFunction(
@@ -47,17 +65,7 @@ export const jsonEachFunc = createTableValuedFunction(
 		},
 	},
 	async function* (jsonInput: SqlValue, rootPath?: SqlValue): AsyncIterable<Row> {
-		const parsedJson = coerceToJsonValue(jsonInput);
-		if (parsedJson === undefined) {
-			throw new QuereusError('Error: Invalid JSON provided to json_each', StatusCode.ERROR);
-		}
-
-		const rootPathStr = (typeof rootPath === 'string' && rootPath) ? rootPath : null;
-		let startNode: JSONValue | undefined = parsedJson;
-
-		if (rootPathStr) {
-			startNode = evaluateJsonPathBasic(startNode, rootPathStr);
-		}
+		const startNode = resolveStartNode('json_each', jsonInput, rootPath);
 
 		if (startNode === undefined) {
 			return;
@@ -157,17 +165,7 @@ export const jsonTreeFunc = createTableValuedFunction(
 		},
 	},
 	async function* (jsonInput: SqlValue, rootPath?: SqlValue): AsyncIterable<Row> {
-		const parsedJson = coerceToJsonValue(jsonInput);
-		if (parsedJson === undefined) {
-			throw new QuereusError('Error: Invalid JSON provided to json_tree', StatusCode.ERROR);
-		}
-
-		const rootPathStr = (typeof rootPath === 'string' && rootPath) ? rootPath : null;
-		let startNode: JSONValue | undefined = parsedJson;
-
-		if (rootPathStr) {
-			startNode = evaluateJsonPathBasic(startNode, rootPathStr);
-		}
+		const startNode = resolveStartNode('json_tree', jsonInput, rootPath);
 
 		const localStack: { value: JSONValue; parentPath: string; parentKey: string | number | null; parentId: number; childrenPushed: boolean; }[] = [];
 		let localElementIdCounter = 0;

@@ -101,6 +101,20 @@ function readJsonMember(container: JSONValue, step: JsonPathStep): JSONValue | u
 }
 
 /**
+ * Walks `steps` (from `parseJsonPath`) down from `data`.
+ *
+ * @returns The value they lead to, or undefined if they lead nowhere
+ */
+export function readJsonSteps(data: JSONValue, steps: readonly JsonPathStep[]): JSONValue | undefined {
+	let current: JSONValue | undefined = data;
+	for (const step of steps) {
+		if (current === undefined || !acceptsStep(current, step)) return undefined;
+		current = readJsonMember(current, step);
+	}
+	return current;
+}
+
+/**
  * Sets the member of `container` at `step`. An index past the end of an array fills the gap with nulls.
  *
  * @param container An array when `step` is an index, an object when it is a key
@@ -227,42 +241,4 @@ export function getJsonType(value: JSONValue): string {
 			return 'object';
 		default: return 'null';
 	}
-}
-
-/**
- * Evaluates a simple JSON path against data
- *
- * A simplified version of path evaluation that handles basic paths
- * but doesn't support all features of resolveJsonPathForModify.
- *
- * @param data The JSON data to query
- * @param path The path to evaluate
- * @returns The value at the path or undefined if not found
- */
-export function evaluateJsonPathBasic(data: JSONValue, path: string): JSONValue | undefined {
-	if (!path || path === '$') return data;
-
-	const parts = path.startsWith('$.') ? path.substring(2).split('.') :
-					path.startsWith('$') ? path.substring(1).split('.') :
-					path.split('.');
-
-	let current = data;
-	for (const part of parts) {
-		if (current === null || current === undefined) return undefined;
-
-		const arrayMatch = part.match(/^\s*\[(\d+)\]\s*$/);
-		if (arrayMatch) {
-			const index = parseInt(arrayMatch[1], 10);
-			if (Array.isArray(current) && index >= 0 && index < current.length) {
-				current = current[index];
-			} else {
-				return undefined;
-			}
-		} else if (typeof current === 'object' && current !== null && !Array.isArray(current) && Object.prototype.hasOwnProperty.call(current, part)) {
-			current = (current as Record<string, JSONValue>)[part];
-		} else {
-			return undefined;
-		}
-	}
-	return current;
 }
