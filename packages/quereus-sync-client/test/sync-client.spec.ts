@@ -1243,7 +1243,11 @@ describe('SyncClient', () => {
         .filter(n => n !== undefined)
         .at(-1);
       const nextSocket = async (count: number) => {
-        while (MockWebSocket.instances.length < count) await new Promise(r => setTimeout(r, 10));
+        const deadline = Date.now() + 5000;
+        while (MockWebSocket.instances.length < count) {
+          if (Date.now() > deadline) throw new Error(`socket ${count} was never opened`);
+          await new Promise(r => setTimeout(r, 10));
+        }
         return MockWebSocket.lastInstance!;
       };
       const refuse = (ws: MockWebSocket) => {

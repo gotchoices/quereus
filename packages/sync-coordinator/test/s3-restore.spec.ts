@@ -12,6 +12,7 @@ import type { ChangeSet } from '@quereus/sync';
 import { CoordinatorService } from '../src/service/coordinator-service.js';
 import { StoreUnavailableError } from '../src/service/store-manager.js';
 import { DEFAULT_CONFIG } from '../src/config/index.js';
+import { waitFor } from './_e2e-harness.js';
 import { FakeBucket } from './_fake-bucket.js';
 
 const DATABASE_ID = 'db1';
@@ -61,10 +62,11 @@ describe('S3 restore', () => {
       })),
     };
     await service.applyChanges(DATABASE_ID, WRITER, [changeSet]);
-    // Uploads run in the background; the mocha timeout bounds this wait.
-    while (bucket.keys('/batches/').length < uploaded.batches || bucket.keys('/snapshots/').length < uploaded.snapshots) {
-      await new Promise(resolve => setTimeout(resolve, 5));
-    }
+    // Uploads run in the background.
+    await waitFor(
+      async () => bucket.keys('/batches/').length >= uploaded.batches && bucket.keys('/snapshots/').length >= uploaded.snapshots,
+      { intervalMs: 5, label: 'the uploads' },
+    );
   }
 
   async function servedRows(service: CoordinatorService): Promise<unknown[]> {

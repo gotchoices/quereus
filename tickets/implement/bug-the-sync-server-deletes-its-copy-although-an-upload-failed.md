@@ -87,6 +87,8 @@ Nothing changes in the store, in the objects in the bucket or in messages. No qu
 
 # Tests
 
+`packages/sync-coordinator/test/_fake-bucket.ts` holds an in-memory bucket already. It returns every key in one page, so paging has to be added to it.
+
 `disk-eviction.spec.ts`, with a fake bucket that returns one key per page:
 
 - One batch upload fails, then the removal pass runs, then the store opens again: every edit is there. It fails today.

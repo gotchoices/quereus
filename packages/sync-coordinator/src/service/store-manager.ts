@@ -31,9 +31,12 @@ const LEVELDB_CURRENT = 'CURRENT';
 /**
  * The store could not be opened or restored, for a reason that may pass (cloud
  * storage unreachable, folder locked, server stopping). The message and `cause`
- * carry internal details: log them, do not send them to a client.
+ * carry internal details: log them, and send `CLIENT_CODE` and `CLIENT_MESSAGE` to a client.
  */
 export class StoreUnavailableError extends Error {
+  static readonly CLIENT_CODE = 'STORE_UNAVAILABLE';
+  static readonly CLIENT_MESSAGE = 'The database is temporarily unavailable. Please try again later.';
+
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = 'StoreUnavailableError';
@@ -452,6 +455,8 @@ export class StoreManager {
         // Clear through the handle instead of deleting the folder: holding the handle
         // proves that no other process is using the store. This has to precede
         // createEntry, which writes the site identity.
+        // NOTE: an unfinished copy too damaged for LevelDB to open stays refused until its
+        // folder is removed by hand. If that happens in practice, use ClassicLevel.destroy.
         await store.clear();
       }
       const entry = await this.createEntry(databaseId, store, isNew);
@@ -485,20 +490,18 @@ export class StoreManager {
   }
 
   /**
-   * Declare a restored store complete by removing its marker.
+   * Declare a restored store complete by removing its marker. If that fails, so does
+   * the open: the next one would empty the store, with any change it had accepted by
+   * then and not uploaded.
    */
   private async finishRestore(store: LevelDBStore, markerPath: string): Promise<void> {
-    // LevelDB leaves its writes in the OS cache. A synced write flushes its log, so a
-    // power loss cannot drop restored data after the marker is gone. The key does not exist.
+    // LevelDB leaves its writes in the OS cache. A synced write flushes its current log,
+    // so that a power loss does not drop restored data after the marker is gone. The key
+    // does not exist.
+    // NOTE: a log that LevelDB replaced just before is flushed only when its background
+    // compaction ends. If a power loss in that moment ever matters, compact the store here.
     await store.delete(new TextEncoder().encode(RESTORE_PENDING), { sync: true });
-
-    try {
-      await rm(markerPath, { force: true });
-    } catch (err) {
-      // The data is complete, so serve it. The next open restores again, which loses
-      // only changes that were never uploaded.
-      serviceLog('Cannot remove %s; the next open will restore this store again: %O', markerPath, err);
-    }
+    await rm(markerPath, { force: true });
   }
 
   /** Close the handle so that a retry in this process is not locked out. */

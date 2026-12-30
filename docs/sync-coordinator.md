@@ -199,6 +199,10 @@ All responses are JSON with consistent structure:
 { "ok": false, "error": { "code": "...", "message": "..." } }
 ```
 
+When the database cannot be opened or restored from cloud storage, both `/changes` routes
+answer `503 STORE_UNAVAILABLE`; try again later. `GET /snapshot` has already started its
+NDJSON stream by then and ends it with an `{ "error": "..." }` line, as for any other failure.
+
 ## WebSocket Protocol
 
 WebSocket connections provide real-time bidirectional sync.

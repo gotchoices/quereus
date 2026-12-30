@@ -5,6 +5,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { siteIdFromBase64, deserializeHLC, serializeHLCForTransport, type HLC, type ChangeSet, type SerializedChangeSet } from '@quereus/sync';
 import type { CoordinatorService } from '../service/coordinator-service.js';
+import { StoreUnavailableError } from '../service/store-manager.js';
 import type { AuthContext, ClientIdentity } from '../service/types.js';
 import { httpLog } from '../common/logger.js';
 import { serializeChangeSet, deserializeChangeSet, serializeSnapshotChunk } from '../common/index.js';
@@ -41,6 +42,13 @@ export function registerRoutes(
       ok: false,
       error: { code, message },
     });
+  };
+
+  // Reply to a request that threw. The caller logs the error itself.
+  const failureResponse = (reply: FastifyReply, err: unknown, code: string, message: string) => {
+    return err instanceof StoreUnavailableError
+      ? errorResponse(reply, StoreUnavailableError.CLIENT_CODE, StoreUnavailableError.CLIENT_MESSAGE, 503)
+      : errorResponse(reply, code, message, 500);
   };
 
   // Validate database ID from path parameter
@@ -124,7 +132,7 @@ export function registerRoutes(
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to get changes';
       httpLog('GET /%s/changes error: %s', databaseId, message);
-      return errorResponse(reply, 'GET_CHANGES_FAILED', message, 500);
+      return failureResponse(reply, err, 'GET_CHANGES_FAILED', message);
     }
   });
 
@@ -159,7 +167,7 @@ export function registerRoutes(
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to apply changes';
       httpLog('POST /%s/changes error: %s', databaseId, message);
-      return errorResponse(reply, 'APPLY_CHANGES_FAILED', message, 500);
+      return failureResponse(reply, err, 'APPLY_CHANGES_FAILED', message);
     }
   });
 
@@ -188,7 +196,8 @@ export function registerRoutes(
       const message = err instanceof Error ? err.message : 'Failed to get snapshot';
       httpLog('GET /%s/snapshot error: %s', databaseId, message);
       // Write an error chunk so NDJSON clients can detect the failure
-      reply.raw.write(JSON.stringify({ error: message }) + '\n');
+      const error = err instanceof StoreUnavailableError ? StoreUnavailableError.CLIENT_MESSAGE : message;
+      reply.raw.write(JSON.stringify({ error }) + '\n');
       reply.raw.end();
     }
   });

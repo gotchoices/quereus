@@ -189,7 +189,7 @@ export function registerWebSocket(
 
       if (err instanceof StoreUnavailableError) {
         // Not fatal: the client reconnects by itself once the socket closes.
-        sendError('STORE_UNAVAILABLE', 'The database is temporarily unavailable. Please try again later.');
+        sendError(StoreUnavailableError.CLIENT_CODE, StoreUnavailableError.CLIENT_MESSAGE);
         socket.close(1013, 'Store unavailable');
         return;
       }

@@ -6,7 +6,7 @@ import { expect } from 'chai';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import {
   createCoordinatorServer,
   loadConfig,
@@ -164,6 +164,29 @@ describe('HTTP Routes', () => {
       });
       expect(response.ok).to.be.true;
       expect(response.headers.get('content-type')).to.include('application/x-ndjson');
+    });
+  });
+
+  describe('A store that cannot open', () => {
+    it('gives a temporary error without internal details on every route', async () => {
+      // A file where the store folder belongs.
+      const brokenPath = join(testDataDir, 'broken-db');
+      await writeFile(brokenPath, '');
+      const url = `${baseUrl}/broken-db`;
+      const headers = { 'X-Site-Id': TEST_SITE_ID, 'Content-Type': 'application/json' };
+      const message = 'The database is temporarily unavailable. Please try again later.';
+
+      const answers = await Promise.all([
+        fetch(`${url}/changes`, { headers: { 'X-Site-Id': TEST_SITE_ID } }),
+        fetch(`${url}/changes`, { method: 'POST', headers, body: JSON.stringify({ changes: [] }) }),
+      ]);
+      for (const answer of answers) {
+        expect(answer.status).to.equal(503);
+        expect(await answer.json()).to.deep.equal({ ok: false, error: { code: 'STORE_UNAVAILABLE', message } });
+      }
+
+      const snapshot = await fetch(`${url}/snapshot`, { headers: { 'X-Site-Id': TEST_SITE_ID } });
+      expect(JSON.parse(await snapshot.text())).to.deep.equal({ error: message });
     });
   });
 
