@@ -108,4 +108,126 @@ describe('QuickPick Join Enumeration', () => {
       expect(planText(sql), 'the filtered table survives in the plan').to.match(/entry/);
     });
   });
+
+  describe('a reordered spine keeps every ON condition', () => {
+    // Regression: the join graph recorded only `column = column` between two relations, so
+    // the plan built from it had lost every other part of the ON conditions. Constant lists
+    // have a known, small row count; that is what makes another order win here.
+
+    async function setup() {
+      await db.exec('create table t (id integer primary key, a integer, b integer, j text)');
+      await db.exec(`insert into t values (1, 0, 7, '[1,2]'), (2, 10, 7, '[3]')`);
+    }
+
+    const rowsOf = async (sql: string, params?: SqlValue[]): Promise<SqlValue[][]> => {
+      const out: SqlValue[][] = [];
+      for await (const r of db.eval(sql, params)) out.push(Object.values(r));
+      return out.sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y)));
+    };
+
+    /** The plan's shape. Attribute ids (`on [18=21]`) are left out: every planning mints new ones. */
+    const planShape = (sql: string): string => {
+      const walk = (n: PlanNode): string => `${n.toString()}(${n.getChildren().map(walk).join(' ')})`;
+      return walk(db.getPlan(sql)).replace(/\d+=\d+/g, '');
+    };
+
+    /** Whether the rule replaces the join, i.e. the plan differs from the one without the rule. */
+    const isReordered = (sql: string): boolean => {
+      const chosen = planShape(sql);
+      const tuning = db.optimizer.tuning;
+      db.optimizer.updateTuning({ ...tuning, disabledRules: new Set(['quickpick-join-enumeration']) });
+      try {
+        return planShape(sql) !== chosen;
+      } finally {
+        db.optimizer.updateTuning(tuning);
+      }
+    };
+
+    const reordered: { reads: string; sql: string; params?: SqlValue[]; expected: SqlValue[][] }[] = [
+      {
+        reads: 'two relations, in an inequality',
+        sql: `select t.id from t join (values (5), (6)) v(x) on t.a > v.x
+          join (values (7), (8)) w(y) on t.b = w.y`,
+        expected: [[2], [2]],
+      },
+      {
+        reads: 'two relations, in an equality over an expression',
+        sql: `select t.id, v.x from t join (values (5), (6)) v(x) on t.a = v.x + 4
+          join (values (7), (8)) w(y) on t.b = w.y`,
+        expected: [[2, 6]],
+      },
+      {
+        reads: 'three relations',
+        sql: `select t.id, v.x, w.y from t cross join (values (5), (6)) v(x)
+          join (values (7), (8)) w(y) on t.a + v.x + w.y = 13`,
+        expected: [[1, 5, 8], [1, 6, 7]],
+      },
+      {
+        reads: 'one relation',
+        sql: `select t.id, v.x from t join (values (5), (6)) v(x) on v.x > 5
+          join (values (7), (8)) w(y) on t.b = w.y`,
+        expected: [[1, 6], [2, 6]],
+      },
+      {
+        reads: 'no relation',
+        sql: `select t.id from t join (values (5), (6)) v(x) on ? > 0
+          join (values (7), (8)) w(y) on t.b = w.y`,
+        params: [0],
+        expected: [],
+      },
+      {
+        reads: 'the joined relations only through the correlation of an exists',
+        sql: `select t.id, v.x from t join (values (5), (6)) v(x) on exists (select 1 from t i where i.a = t.a + v.x + 5)
+          join (values (7), (8)) w(y) on t.b = w.y`,
+        expected: [[1, 5]],
+      },
+      {
+        reads: 'an enclosing query',
+        sql: `select o.id, (select count(*) from t join (values (5), (6)) v(x) on t.a > v.x + o.a
+          join (values (7), (8)) w(y) on t.b = w.y) from t o`,
+        expected: [[1, 2], [2, 0]],
+      },
+      {
+        reads: 'one table and three lists',
+        sql: `select t.id, v.x, z.q from t join (values (5), (6)) v(x) on t.a > v.x
+          join (values (7), (8)) w(y) on t.b = w.y join (values (1), (2)) z(q) on z.q + 4 >= v.x`,
+        expected: [[2, 5, 1], [2, 5, 2], [2, 6, 2]],
+      },
+    ];
+
+    for (const { reads, sql, params, expected } of reordered) {
+      it(`applies a condition that reads ${reads}`, async () => {
+        await setup();
+        expect(isReordered(sql), 'the order changed').to.equal(true);
+        expect(await rowsOf(sql, params)).to.deep.equal(expected);
+      });
+    }
+
+    it('keeps a condition with a costly subquery over three ordinary tables', async () => {
+      await setup();
+      await db.exec('create table p (id integer primary key, n integer)');
+      await db.exec('create table q (id integer primary key, n integer)');
+      await db.exec('insert into p values (1, 1), (2, 2)');
+      await db.exec('insert into q values (1, 1), (2, 2)');
+      // Losing the subquery loses its cost, so the order without it looked cheaper.
+      const sql = `select t.id from t join p on p.id = t.id
+          and (select count(*) from q i join q k on k.id = i.n join q l on l.n = k.n where i.n * 5 = t.a) > 0
+        join q on q.id = p.id`;
+      expect(await rowsOf(sql)).to.deep.equal([[2]]);
+    });
+
+    it('leaves a join with a non-deterministic condition alone', async () => {
+      await setup();
+      expect(isReordered(`select t.id from t join (values (5), (6)) v(x) on random() > v.x
+        join (values (7), (8)) w(y) on t.b = w.y`)).to.equal(false);
+    });
+
+    it('leaves a join with a lateral source alone', async () => {
+      await setup();
+      // Another order opened `json_each` before the row of `t` it reads.
+      const sql = `select t.id, e.value from (values (7), (8)) w(y) cross join t cross join lateral json_each(t.j) e`;
+      expect(isReordered(sql)).to.equal(false);
+      expect(await rowsOf(sql)).to.deep.equal([[1, 1], [1, 1], [1, 2], [1, 2], [2, 3], [2, 3]]);
+    });
+  });
 });

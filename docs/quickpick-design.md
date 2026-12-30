@@ -14,8 +14,12 @@ QuickPick treats join order optimization as a Traveling Salesman Problem (TSP) w
 ```typescript
 interface JoinGraph {
   relations: RelationalPlanNode[];
-  predicates: JoinPredicate[];
-  crossProducts: Set<[number, number]>; // Pairs without predicates
+  conjuncts: JoinConjunct[];     // Every part of every ON condition
+}
+
+interface JoinConjunct {
+  condition: ScalarPlanNode;
+  relations: ReadonlySet<number>; // The relations it reads
 }
 
 interface Tour {
@@ -153,8 +157,26 @@ which republishes the written order for the consumers that bind by position.
 
 ### 1. **Join Graph Extraction**
 - Walk the plan tree to find all joins and base relations
-- Identify join predicates and their referenced relations
-- Mark cross products (joins without predicates)
+- **The graph holds every part of every ON condition.** Each condition is split at its
+  `and`s, and each part is kept with the set of relations it reads, a correlated
+  subquery's outside reads included. A part the graph left out would be missing from
+  the re-ordered plan, which then returns rows that do not match
+- **Each part runs at the first join that has all it reads** (`isDueAt`), in the
+  left-deep and the bushy builder alike:
+  - several relations: the join that brings in the last of them;
+  - one relation: the first join that takes it in;
+  - none (`on ? > 0`): tied to the first relation, so exactly one join applies it;
+  - a column of an enclosing query is in scope everywhere and does not decide the place
+- A candidate counts as connected when such a part relates it to the relations already
+  chosen. A part that reads one relation does not connect: the join is still a cross
+  product
+- **The rule declines when another order is not safe** (`reorderHazard`):
+  - a relation carries a write, or a condition does;
+  - a condition is non-deterministic, because another order evaluates it another
+    number of times;
+  - a relation reads a column of another one, as `cross join lateral json_each(t.j)`
+    does. It has to stay to the right of what it reads. Orders that respect that are
+    lost too
 - **Enumeration covers INNER/CROSS spines only.** A join of any other type
   anywhere in the subtree abandons the whole graph and the rule declines, rather
   than enumerating over the relations that happen to sit above it. Since
@@ -162,8 +184,7 @@ which republishes the written order for the consumers that bind by position.
   whenever an `IN (SELECT …)` filters one arm of a multi-table join, that abandon
   now fires on ordinary queries — a 3+-relation join under such a filter gets no
   enumeration. Admitting a non-inner join as a single opaque leaf relation would
-  restore it, but needs its own correlation guard (a LATERAL leaf must not be
-  reordered below the relation it reads).
+  restore it.
 
 ### 2. **Tour Representation**
 - Use relation indices for efficient manipulation

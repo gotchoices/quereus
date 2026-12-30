@@ -1,0 +1,53 @@
+---
+description: When the planner changed the order of a join of three or more sources, it kept only `on` conditions of the form `column = column` and dropped every other one, so queries returned rows that do not match. It now keeps every condition, and leaves the order alone where another order would not be safe.
+architecture: docs/optimizer-joins.md
+files:
+  - packages/quereus/src/planner/rules/join/rule-quickpick-enumeration.ts   # `extractJoinGraph`, `relationsReadBy`, `reorderHazard`, `isDueAt`, `joinConditionFor`, `areConnected`, the two builders
+  - packages/quereus/test/optimizer/join-quickpick.spec.ts   # block "a reordered spine keeps every ON condition"
+  - packages/quereus/src/schema/derivation-stamp.ts   # history line of edition 2
+  - packages/quereus/src/planner/optimizer.ts   # comment at the rule's registration only
+  - docs/quickpick-design.md, docs/optimizer-joins.md
+repro: verified
+severity: wrong-result
+likelihood: normal-use
+difficulty: medium
+---
+
+# What changed
+
+`JoinGraph.conjuncts` replaces `predicates`. It holds every `and`-part of every ON condition with the set of relations it reads, including what a subquery reads through its correlation. `isDueAt` says whether a join of two sets of relations is the first place where a part can run. Exactly one join of any join tree answers yes, so a part is neither lost nor applied twice. The left-deep builder, the bushy builder and the "is this candidate connected" test all use it.
+
+- One relation read: applied at the first join that takes the relation in.
+- No relation read (`on ? > 0`): tied to the first relation.
+- Three or more read: applied when the last one joins.
+- A column of an enclosing query does not decide the place.
+
+The rule now also declines (`reorderHazard`) when a condition is non-deterministic or writes, and when a relation reads a column of another one, as `cross join lateral json_each(t.j)` does. The old check for a relation that writes moved into the same function.
+
+`BUILTIN_SEMANTICS_EDITION` was already raised to 2 since v6.4.0, so only this ticket's name was added to its history line.
+
+# Decisions to check
+
+- **"Connected" is narrower than the ticket's text.** The ticket has the connected test use `isDueAt`. It does, but only for parts that read more than one relation. A part such as `v.x > 5` is applied at the join that takes `v` in, and that join is still a cross product, so it keeps the 10× penalty. The penalty only steers the greedy tour; the final cost comparison does not contain it.
+- **Conditions are split as written, not through `normalizePredicate`** as before. The normalizer rewrites `(not not a) = 1` to `a = 1`, which is another result. That is a separate defect, filed as `bug-a-double-not-inside-a-comparison-is-dropped` (backlog). The cost: `not (a.x <> b.x or b.y <> c.y)` is now one part that waits for all three relations, where it used to be two. Key detection is not affected, because `JoinNode` and the physical join rules normalize for themselves.
+- **The guard for lateral sources does cost some plans.** The ticket assumed that such a join was never reordered successfully. That is not so: at HEAD, `select t.id, e.value from t cross join lateral json_each(t.j) e join (values (7), (8)) w(y) on t.b = w.y` was reordered and gave the right rows, because `t` happened to stay on the left. It now keeps the written order. A `NOTE:` at the guard says how to get such orders back (the tours skip a relation until the ones it reads are placed). No slower query was measured, and none was looked for beyond the bench gate.
+
+# Tests
+
+All in `join-quickpick.spec.ts`, block "a reordered spine keeps every ON condition". Each of the eleven fails with the rule as it was at HEAD.
+
+- Eight cases from one table: a condition that reads two relations in an inequality (the reported query), two in an equality over an expression, three, one, none, the joined relations only through an `exists`, an enclosing query, and one table with three lists. Each checks the rows, and that the plan differs from the one planned without the rule.
+- A costly subquery in a condition over three ordinary tables: checks the rows only. With the condition kept, the order no longer looks cheaper.
+- `random() > v.x` in a condition: the plan is the one planned without the rule.
+- A lateral source among three relations: the same, and the rows are right. At HEAD this order failed with "No row context found".
+
+# Validation
+
+- `yarn workspace @quereus/quereus run test`: 11,655 passing. `test:store`: 11,648 passing.
+- Tests of store, isolation, sync, sync-coordinator, plugin-leveldb, quoomb-cli and bundle: all pass. Not run: plugin-loader, quoomb-web, shared-ui, the IndexedDB, React Native and NativeScript plugins, and the strict variants (`test:fork-strict` and the others).
+- Lint, `docs:check` and `bench:gate` pass. No gated work counter moved.
+- A throwaway generator (not kept) ran 6,000 random joins of three to five sources with the rule on and off: tables, constant lists, CTEs and lateral subqueries, with the condition kinds above, and some inside a correlated subquery. 1,883 got another plan from the rule, 1,115 of those return rows, and no result differed. It did not cover text columns, collations or `using`.
+
+# Related
+
+`bug-join-order-depends-on-wall-clock` (backlog) owns the tour loop of the same file. Its last section already points here.

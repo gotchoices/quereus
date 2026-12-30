@@ -931,7 +931,8 @@ export const RULE_MANIFEST: readonly RuleManifestEntry[] = [
 		phase: 'impl',
 		fn: ruleQuickPickJoinEnumeration,
 		// Reorders inner-join trees by cost — would change side-effect
-		// execution order. Refuses when any leaf relation has side effects.
+		// execution order. Refuses when any leaf relation or ON condition
+		// has side effects.
 		sideEffectMode: 'aware',
 	},
 

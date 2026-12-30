@@ -3,9 +3,9 @@ import type { PlanNode, RelationalPlanNode, ScalarPlanNode } from '../../nodes/p
 import { isRelationalNode } from '../../nodes/plan-node.js';
 import type { OptContext } from '../../framework/context.js';
 import { JoinNode } from '../../nodes/join-node.js';
-import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
-import { BinaryOpNode } from '../../nodes/scalar.js';
-import { ColumnReferenceNode } from '../../nodes/reference.js';
+import { combineConjuncts, splitConjuncts } from '../../analysis/predicate-conjuncts.js';
+import { collectPredicateAttributeIds } from '../../analysis/predicate-dependencies.js';
+import { isCorrelatedSubquery, readsColumnsOf } from '../../cache/correlation-detector.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
 import { MAX_ROW_ESTIMATE, physicalSourceRows } from '../../util/row-estimates.js';
 import { restoreOutputOrder } from '../../util/attr-order.js';
@@ -25,37 +25,38 @@ const log = createLogger('optimizer:rule:quickpick');
  */
 const UNKNOWN_RELATION_ROWS = MAX_ROW_ESTIMATE;
 
-interface JoinPredicate {
-  leftIndex: number;
-  rightIndex: number;
-  condition: ScalarPlanNode; // equi-predicate (or AND of equis) connecting the pair
+/** One `and`-part of an ON condition. */
+interface JoinConjunct {
+  condition: ScalarPlanNode;
+  /**
+   * The relations it reads, as indices into `JoinGraph.relations`; they decide which
+   * join applies it ({@link isDueAt}). Never empty, see {@link relationsReadBy}.
+   */
+  relations: ReadonlySet<number>;
 }
 
 interface JoinGraph {
   relations: RelationalPlanNode[];
-  predicates: JoinPredicate[];
+  /** Every part of every ON condition of the spine, in written order. */
+  conjuncts: JoinConjunct[];
 }
 
+/**
+ * Flatten an INNER/CROSS join subtree into its leaves (relations) and the parts of its
+ * ON conditions. Null when the subtree cannot be enumerated, or when it holds fewer
+ * than three relations: `rule-join-greedy-commute` orders two.
+ */
 function extractJoinGraph(node: PlanNode): JoinGraph | null {
-  // Flatten INNER/CROSS join subtree into leaves (relations) and equi-predicates between them
   const relations: RelationalPlanNode[] = [];
   const attrIdToRel = new Map<number, number>();
-  const pairToConds = new Map<string, ScalarPlanNode[]>();
+  const conditions: ScalarPlanNode[] = [];
 
-  function addRelation(rel: RelationalPlanNode): number {
+  function addRelation(rel: RelationalPlanNode): void {
     const idx = relations.length;
     relations.push(rel);
     for (const attr of rel.getAttributes()) {
       attrIdToRel.set(attr.id, idx);
     }
-    return idx;
-  }
-
-  function addPairCond(aIdx: number, bIdx: number, cond: ScalarPlanNode): void {
-    const [x, y] = aIdx < bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
-    const key = `${x}:${y}`;
-    if (!pairToConds.has(key)) pairToConds.set(key, []);
-    pairToConds.get(key)!.push(cond);
   }
 
   // Enumeration covers INNER/CROSS spines only. A non-inner join anywhere in the
@@ -72,8 +73,8 @@ function extractJoinGraph(node: PlanNode): JoinGraph | null {
   // `rule-semi-join-pushdown` now routinely parks a semi join at the bottom of an
   // inner spine, so `a join b join c where a.x in (select …)` loses enumeration it
   // used to get. Revisit if a 3+-relation join under an `IN (SELECT …)` filter shows
-  // up with a bad join order; the opaque-leaf variant needs its own correlation
-  // guard first (a LATERAL leaf must not be reordered below its provider).
+  // up with a bad join order; `reorderHazard` already declines when such a leaf reads
+  // a column of another relation.
   let bailed = false;
 
   function visit(n: PlanNode): void {
@@ -85,28 +86,8 @@ function extractJoinGraph(node: PlanNode): JoinGraph | null {
       }
       visit(n.getLeftSource());
       visit(n.getRightSource());
-      if (bailed) return;
-
-      // Analyze equi-join predicates
       const cond = n.getJoinCondition();
-      if (cond) {
-        const norm = normalizePredicate(cond);
-        const stack: ScalarPlanNode[] = [norm];
-        while (stack.length) {
-          const expr = stack.pop()!;
-          if (expr instanceof BinaryOpNode && expr.expression.operator === 'AND') {
-            stack.push(expr.left, expr.right);
-          } else if (expr instanceof BinaryOpNode && expr.expression.operator === '=') {
-            if (expr.left instanceof ColumnReferenceNode && expr.right instanceof ColumnReferenceNode) {
-              const lRel = attrIdToRel.get((expr.left as ColumnReferenceNode).attributeId);
-              const rRel = attrIdToRel.get((expr.right as ColumnReferenceNode).attributeId);
-              if (lRel !== undefined && rRel !== undefined && lRel !== rRel) {
-                addPairCond(lRel, rRel, expr);
-              }
-            }
-          }
-        }
-      }
+      if (cond) conditions.push(cond);
       return;
     }
     if (isRelationalNode(n)) {
@@ -118,26 +99,86 @@ function extractJoinGraph(node: PlanNode): JoinGraph | null {
   }
 
   visit(node);
-  if (bailed || relations.length === 0) return null; // non-inner join encountered, or non-join
+  if (bailed || relations.length < 3) return null;
 
-  // Build predicates array (AND-combine multiple per pair later during plan build)
-  const predicates: JoinPredicate[] = [];
-  for (const [key, conds] of pairToConds) {
-    const [aStr, bStr] = key.split(':');
-    const a = parseInt(aStr, 10);
-    const b = parseInt(bStr, 10);
-    // Leave multiple conditions to be AND-combined when consumed
-    const combined = conds.length === 1 ? conds[0] : conds.reduce((acc, cur) =>
-      new BinaryOpNode(
-        relations[a].scope,
-        { type: 'binary', operator: 'AND', left: acc.expression, right: cur.expression },
-        acc,
-        cur
-      )
-    );
-    predicates.push({ leftIndex: a, rightIndex: b, condition: combined });
+  // Split as written, not through `normalizePredicate`: that rewrites for truth value
+  // only, and also inside operands, where the value counts (`(not not a) = 1` becomes
+  // `a = 1`). The rebuilt joins normalize for themselves where they look for equi-pairs.
+  const conjuncts = conditions.flatMap(splitConjuncts).map(condition => ({
+    condition,
+    relations: relationsReadBy(condition, attrIdToRel),
+  }));
+  return { relations, conjuncts };
+}
+
+/**
+ * The relations `condition` reads, directly or through a subquery's correlation. A column
+ * of an enclosing query belongs to none of them and is in scope at every join. A condition
+ * that reads no relation at all is tied to the first one, so that one join applies it.
+ */
+function relationsReadBy(condition: ScalarPlanNode, attrIdToRel: ReadonlyMap<number, number>): ReadonlySet<number> {
+  const read = new Set<number>();
+  for (const attrId of collectPredicateAttributeIds(condition)) {
+    const rel = attrIdToRel.get(attrId);
+    if (rel !== undefined) read.add(rel);
   }
-  return { relations, predicates };
+  return read.size > 0 ? read : new Set([0]);
+}
+
+/**
+ * Why no order but the written one is safe for this graph, or undefined when any is.
+ */
+function reorderHazard({ relations, conjuncts }: JoinGraph): string | undefined {
+  // Another order runs the writes in another order the user can see.
+  if (relations.some(rel => PlanNodeCharacteristics.subtreeHasSideEffects(rel))) {
+    return 'a relation has side effects';
+  }
+  // Another order evaluates a condition another number of times, over other rows.
+  if (conjuncts.some(({ condition }) => !PlanNodeCharacteristics.isDeterministic(condition)
+    || PlanNodeCharacteristics.subtreeHasSideEffects(condition))) {
+    return 'a condition is non-deterministic or has side effects';
+  }
+  // A lateral source has to stay to the right of the relation it reads.
+  // NOTE: orders that respect that are lost too. If a join with a lateral source shows up
+  // with a bad order, have the tours skip a relation until the ones it reads are placed.
+  if (relations.some(reader => isCorrelatedSubquery(reader)
+    && relations.some(other => other !== reader && readsColumnsOf(reader, other)))) {
+    return 'a relation reads a column of another one';
+  }
+  return undefined;
+}
+
+/**
+ * True when the join of `left` and `right` (sets of relation indices) is the first place
+ * in the plan where the conjunct can run. Exactly one join of any join tree over the
+ * graph answers true, which is what keeps a condition from being lost or run twice.
+ */
+function isDueAt({ relations }: JoinConjunct, left: ReadonlySet<number>, right: ReadonlySet<number>): boolean {
+  let inLeft = 0;
+  let inRight = 0;
+  for (const rel of relations) {
+    if (left.has(rel)) inLeft++;
+    else if (right.has(rel)) inRight++;
+    else return false;
+  }
+  // All on one side: a join in there applied it, unless that side is a bare relation.
+  if (inRight === 0) return left.size === 1;
+  if (inLeft === 0) return right.size === 1;
+  return true;
+}
+
+/** Everything the join of `left` and `right` has to apply, or undefined for a cross product. */
+function joinConditionFor(graph: JoinGraph, left: ReadonlySet<number>, right: ReadonlySet<number>): ScalarPlanNode | undefined {
+  const due = graph.conjuncts.filter(c => isDueAt(c, left, right)).map(c => c.condition);
+  return combineConjuncts(due) ?? undefined;
+}
+
+/**
+ * True when some condition relates `left` to `right`. One that reads a single relation is
+ * applied at their join too, but leaves it a cross product of what passes.
+ */
+function areConnected(graph: JoinGraph, left: ReadonlySet<number>, right: ReadonlySet<number>): boolean {
+  return graph.conjuncts.some(c => c.relations.size > 1 && isDueAt(c, left, right));
 }
 
 /**
@@ -178,65 +219,20 @@ function estimatePlanCost(plan: RelationalPlanNode): number {
 }
 
 function buildLeftDeepPlan(order: number[], graph: JoinGraph): RelationalPlanNode {
-  let current: RelationalPlanNode | null = null;
-  const chosen = new Set<number>();
-  for (let i = 0; i < order.length; i++) {
-    const idx = order[i];
-    if (current === null) {
-      current = graph.relations[idx];
-      chosen.add(idx);
-      continue;
-    }
-    const next = graph.relations[idx];
-    // Gather all predicates that connect next to the chosen set
-    const connectors: ScalarPlanNode[] = [];
-    for (const p of graph.predicates) {
-      const connects = (chosen.has(p.leftIndex) && p.rightIndex === idx) || (chosen.has(p.rightIndex) && p.leftIndex === idx);
-      if (connects) connectors.push(p.condition);
-    }
-    const cond = connectors.length === 0 ? undefined : connectors.reduce((acc, cur) =>
-      acc
-        ? new BinaryOpNode(
-            current!.scope,
-            { type: 'binary', operator: 'AND', left: acc.expression, right: cur.expression },
-            acc,
-            cur
-          )
-        : cur
-    , undefined as ScalarPlanNode | undefined);
-    current = new JoinNode(current.scope, current, next, 'inner', cond);
+  let current = graph.relations[order[0]];
+  const chosen = new Set([order[0]]);
+  for (const idx of order.slice(1)) {
+    const cond = joinConditionFor(graph, chosen, new Set([idx]));
+    current = new JoinNode(current.scope, current, graph.relations[idx], 'inner', cond);
     chosen.add(idx);
   }
-  return current!;
+  return current;
 }
 
 // Greedy bushy: repeatedly merge the pair of components with minimal estimated join cost
 function buildBushyPlan(graph: JoinGraph): RelationalPlanNode {
   type Component = { members: Set<number>; plan: RelationalPlanNode };
   const components: Component[] = graph.relations.map((r, i) => ({ members: new Set([i]), plan: r }));
-
-  function predicatesBetween(a: Component, b: Component): ScalarPlanNode | undefined {
-    const conns: ScalarPlanNode[] = [];
-    for (const p of graph.predicates) {
-      const lInA = a.members.has(p.leftIndex);
-      const rInA = a.members.has(p.rightIndex);
-      const lInB = b.members.has(p.leftIndex);
-      const rInB = b.members.has(p.rightIndex);
-      const crosses = (lInA && rInB) || (rInA && lInB);
-      if (crosses) conns.push(p.condition);
-    }
-    if (conns.length === 0) return undefined;
-    return conns.reduce((acc, cur) =>
-      acc
-        ? new BinaryOpNode(
-            graph.relations[0].scope,
-            { type: 'binary', operator: 'AND', left: acc.expression, right: cur.expression },
-            acc,
-            cur
-          )
-        : cur,
-      undefined as ScalarPlanNode | undefined);
-  }
 
   while (components.length > 1) {
     let bestI = -1, bestJ = -1;
@@ -247,7 +243,7 @@ function buildBushyPlan(graph: JoinGraph): RelationalPlanNode {
       for (let j = i + 1; j < components.length; j++) {
         const a = components[i];
         const b = components[j];
-        const cond = predicatesBetween(a, b);
+        const cond = joinConditionFor(graph, a.members, b.members);
         const joined = new JoinNode(a.plan.scope, a.plan, b.plan, 'inner', cond);
         const cost = estimatePlanCost(joined);
         if (cost < bestCost) {
@@ -279,16 +275,11 @@ export function ruleQuickPickJoinEnumeration(node: PlanNode, context: OptContext
 
   const graph = extractJoinGraph(node);
   if (!graph) return null;
-  if (graph.relations.length < 3) return null; // Only helpful for 3+ relations
 
-  // Refuse to reorder when any participating relation carries a write —
-  // QuickPick enumerates arbitrary join orderings, which would change the
-  // user-visible execution order of side-effect subtrees.
-  for (const rel of graph.relations) {
-    if (PlanNodeCharacteristics.subtreeHasSideEffects(rel)) {
-      log('quickpick skipped: a relation has side effects');
-      return null;
-    }
+  const hazard = reorderHazard(graph);
+  if (hazard) {
+    log('quickpick skipped: %s', hazard);
+    return null;
   }
 
   const baselineCost = estimatePlanCost(node as unknown as RelationalPlanNode);
@@ -309,17 +300,15 @@ export function ruleQuickPickJoinEnumeration(node: PlanNode, context: OptContext
     const remaining = new Set<number>(graph.relations.keys());
     remaining.delete(startIdx);
     const order: number[] = [startIdx];
+    const chosen = new Set(order);
 
     while (remaining.size > 0) {
       let bestNext: number | null = null;
       let bestIncCost = Number.POSITIVE_INFINITY;
 
       for (const cand of remaining) {
-        // Prefer connected joins (has predicate to chosen set); penalize cross-products
-        const connected = graph.predicates.some(p =>
-          (order.some(o => o === p.leftIndex) && p.rightIndex === cand) ||
-          (order.some(o => o === p.rightIndex) && p.leftIndex === cand)
-        );
+        // Prefer connected joins; penalize cross-products
+        const connected = areConnected(graph, chosen, new Set([cand]));
         const plan = buildLeftDeepPlan([...order, cand], graph);
         let cost = estimatePlanCost(plan);
         if (!connected) cost *= 10; // strong penalty for cross product
@@ -329,6 +318,7 @@ export function ruleQuickPickJoinEnumeration(node: PlanNode, context: OptContext
         }
       }
       order.push(bestNext!);
+      chosen.add(bestNext!);
       remaining.delete(bestNext!);
     }
 

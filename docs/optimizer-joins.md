@@ -37,17 +37,24 @@ Quereus uses the **QuickPick** algorithm (Neumann & Kemper, VLDB 2020) for join 
 — that fires on a `JoinNode`. It proceeds in four steps:
 
 1. **Extract the join graph.** `extractJoinGraph` walks the contiguous inner-join region
-   below the node, collecting leaf relations and the equi-predicates that connect pairs of
-   them. It bails out (returns `null`, so the rule declines) on anything it cannot model,
-   and the rule declines outright on fewer than three relations, where enumeration cannot
-   beat the plan the builder already produced.
-2. **Refuse on side effects.** If any participating relation's subtree carries a write
-   (`PlanNodeCharacteristics.subtreeHasSideEffects`), the rule declines: reordering would
-   change the user-visible order in which the writes run. See
-   [Audit discipline](optimizer.md#audit-discipline-sideeffectmode).
+   below the node, collecting leaf relations and every `and`-part of every ON condition,
+   each with the set of relations it reads. A candidate plan applies each part exactly once,
+   at the first join that has all it reads; see
+   [QuickPick Design](quickpick-design.md#1-join-graph-extraction) for the placement rules.
+   It bails out (returns `null`, so the rule declines) on a non-inner join, and on fewer
+   than three relations, where enumeration cannot beat the plan the builder already produced.
+2. **Decline when another order is not safe** (`reorderHazard`):
+   - a relation or a condition carries a write
+     (`PlanNodeCharacteristics.subtreeHasSideEffects`), because reordering would change the
+     user-visible order in which the writes run. See
+     [Audit discipline](optimizer.md#audit-discipline-sideeffectmode);
+   - a condition is non-deterministic, because another order evaluates it another number of
+     times;
+   - a relation reads a column of another one, as `cross join lateral json_each(t.j)` does,
+     and so has to stay to the right of it.
 3. **Run greedy tours.** Each tour picks a start relation, then repeatedly appends the
    remaining relation whose resulting left-deep plan costs least, penalizing a candidate
-   with no predicate connecting it to the already-chosen set by 10× so cross products lose
+   with no condition connecting it to the already-chosen set by 10× so cross products lose
    to any connected alternative. Tours run until `maxTours` or `timeLimitMs` is exhausted,
    varying only the start relation (alternating between the two smallest in
    `quickPickBaseOrder`). One greedy **bushy** plan — repeatedly merge the cheapest pair of
