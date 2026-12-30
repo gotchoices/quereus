@@ -44,7 +44,8 @@ export class InternalRecursiveCTERefNode extends ZeroAryRelationalBase implement
 			id: attr.id,
 			name: attr.name,
 			type: attr.type,
-			sourceRelation: `recursive_ref:${this.cteName}`
+			sourceRelation: `recursive_ref:${this.cteName}`,
+			relationName: this.cteName
 		}));
 	}
 

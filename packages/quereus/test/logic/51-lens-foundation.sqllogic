@@ -142,6 +142,10 @@ apply schema appcar;
 select * from appcar.Car order by id;
 → [{"id": 1, "make": "Honda", "maxSpeed": 180}, {"id": 2, "make": "Mazda", "maxSpeed": null}]
 
+-- A qualified star names the logical table, without an alias
+select Car.* from appcar.Car order by id;
+→ [{"id": 1, "make": "Honda", "maxSpeed": 180}, {"id": 2, "make": "Mazda", "maxSpeed": null}]
+
 -- The maxSpeed column attributes to the Car_perf member in the effective lens.
 select logical_column, advertised_member from quereus_effective_lens('appcar', 'Car') order by logical_column;
 → [{"logical_column": "id", "advertised_member": "Car_core"}, {"logical_column": "make", "advertised_member": "Car_core"}, {"logical_column": "maxSpeed", "advertised_member": "Car_perf"}]

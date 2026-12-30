@@ -229,3 +229,24 @@ order by v;
 
 drop table sink;
 drop table src;
+
+-- Two group keys of one name: a view or subquery over them numbers the second, as
+-- the bare query does, with and without an alias.
+create table gl (id integer primary key, a integer);
+create table gr (id integer primary key, a integer);
+insert into gl values (1, 7);
+insert into gr values (1, 5);
+create view gv as select gl.a, gr.a, count(*) as c from gl join gr on gl.id = gr.id group by gl.a, gr.a;
+
+select * from gv;
+→ [{"a":7,"a:1":5,"c":1}]
+select gv.* from gv;
+→ [{"a":7,"a:1":5,"c":1}]
+select x.* from gv x;
+→ [{"a":7,"a:1":5,"c":1}]
+select x."a:1" as second from gv x;
+→ [{"second":5}]
+
+drop view gv;
+drop table gr;
+drop table gl;

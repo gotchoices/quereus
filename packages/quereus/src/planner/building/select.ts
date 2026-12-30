@@ -647,13 +647,17 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 					viewSelectNode = renameViewColumns(parentContext, viewSelectNode, viewSchema.columns, viewSchema.name);
 				}
 
+				if (!fromClause.alias && viewSelectNode instanceof ProjectNode) {
+					viewSelectNode = viewSelectNode.withRelationName(viewSchema.name);
+				}
+
 				// Lens boundary: contribute the declared logical key(s) the lens proves
 				// or actively enforces as FDs the compiled body alone may not surface
 				// (docs/lens-constraints.md § FD contribution to the optimizer; docs/optimizer-fd.md). Only a
 				// logical schema's lens slot yields any — a plain view / MV has none,
 				// so this never affects ordinary views. The
 				// node wraps the view's ProjectNode (whose output indices == the lens
-				// prover's output-index space), inside the AliasNode.
+				// prover's output-index space), inside the AliasNode when there is one.
 				const lensSlot = parentContext.db.schemaManager.getSchema(viewSchema.schemaName)?.getLensSlot(viewSchema.name);
 				if (lensSlot) {
 					const assertedFds = computeLensAssertedKeyFds(lensSlot, parentContext.db);
@@ -674,19 +678,15 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 					}
 				}
 
-				fromTable = viewSelectNode;
+				fromTable = nameViewColumns(parentContext.scope, viewSelectNode, fromClause.alias?.toLowerCase(), viewSchema.name);
 			} else if (maintainedTable) {
 				fromTable = buildMaintainedTableSource(fromClause, maintainedTable, parentContext);
 			} else {
 				fromTable = buildTableSource(fromClause, parentContext);
 			}
 
-			// `t.*` matches on the attributes' relationName. A table's attributes already carry
-			// its name, but a view body's carry whatever the body left on them — for a
-			// `select *` body, the inner table's name — so a view is always renamed.
-			const exposedName = fromClause.alias?.toLowerCase() ?? viewSchema?.name;
-			if (exposedName) {
-				fromTable = new AliasNode(parentContext.scope, fromTable, exposedName);
+			if (fromClause.alias && !viewSchema) {
+				fromTable = new AliasNode(parentContext.scope, fromTable, fromClause.alias.toLowerCase());
 			}
 			columnScope = registerColumnScope(fromTable, tableName, fromClause.alias?.toLowerCase() ?? tableName);
 		}
@@ -768,6 +768,23 @@ export function buildFrom(fromClause: AST.FromClause, parentContext: PlanningCon
 
 	parentContext.outputScopes.set(fromTable, columnScope);
 	return fromTable;
+}
+
+/**
+ * Gives a view's columns the name `t.*` matches them by: the query's alias, else the view's own
+ * name. A table's columns already carry its name; a view body's carry whatever the body left on
+ * them, which for a `select *` body is the inner table's name.
+ *
+ * Without an alias, a body whose columns all carry the view's name already is returned as it is,
+ * because an AliasNode stops join reordering and `supports()` growth. That is a body ending in a
+ * projection, which `buildFrom` has renamed in place, or one passing through the rows of a table
+ * of the same name in another schema.
+ */
+function nameViewColumns(scope: Scope, body: RelationalPlanNode, alias: string | undefined, viewName: string): RelationalPlanNode {
+	if (alias) return new AliasNode(scope, body, alias);
+	const lowerName = viewName.toLowerCase();
+	const alreadyNamed = body.getAttributes().every(attr => attr.relationName?.toLowerCase() === lowerName);
+	return alreadyNamed ? body : new AliasNode(scope, body, viewName);
 }
 
 /**

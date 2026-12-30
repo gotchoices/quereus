@@ -97,7 +97,7 @@ describe('Plan shape decisions', () => {
 				expect(row.val).to.be.greaterThan(10);
 			}
 
-			// Plan shape: the ALIAS carrying the view's name stays, and the filter is pushed
+			// Plan shape: the body passes a table's rows through, so an ALIAS names the view, and the filter is pushed
 			// below it. This plan is a single chain listed root first, so a later row is deeper.
 			const details = await queryPlanDetails(q);
 			const aliasIdx = details.findIndex(r => r.op === 'ALIAS');
@@ -106,6 +106,16 @@ describe('Plan shape decisions', () => {
 			expect(filterIdx).to.be.greaterThan(aliasIdx, 'FILTER should be pushed below the ALIAS');
 
 			await db.exec("DROP VIEW va");
+		});
+
+		it('a view ending in a projection takes its name without an ALIAS', async () => {
+			await setupJoinTables();
+			await db.exec("create view computed as select id, val + 1 as next from a");
+			await db.exec("declare logical schema app { table a { id integer primary key, val integer, name text } }");
+			await db.exec("apply schema app");
+
+			expect(await queryPlanOps("select computed.* from computed")).to.not.include('ALIAS');
+			expect(await queryPlanOps("select a.* from app.a")).to.not.include('ALIAS');
 		});
 	});
 

@@ -4,6 +4,7 @@ import { PlanNodeType } from './plan-node-type.js';
 import type { Scope } from '../scopes/scope.js';
 import { Cached } from '../../util/cached.js';
 import { physicalSourceRows } from '../util/row-estimates.js';
+import { disambiguateColumnNames } from '../util/output-names.js';
 
 /**
  * Plan node that wraps a relational node and updates the relationName on its attributes.
@@ -37,11 +38,14 @@ export class AliasNode extends PlanNode implements UnaryRelationalNode {
 	}
 
 	private buildType(): RelationType {
-		const sourceType = this.source.getType();
+		const attributes = this.getAttributes();
+		// An aggregate repeats a name in its attributes (`group by l.a, r.a`) and numbers it
+		// only in its type, so the names taken from the attributes are numbered again here.
+		const columnNames = disambiguateColumnNames(attributes.map(attr => attr.name));
 		return {
-			...sourceType,
-			columns: this.getAttributes().map(attr => ({
-				name: attr.name,
+			...this.source.getType(),
+			columns: attributes.map((attr, i) => ({
+				name: columnNames[i],
 				type: attr.type
 			}))
 		};

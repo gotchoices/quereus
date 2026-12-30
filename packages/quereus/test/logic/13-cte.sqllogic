@@ -133,5 +133,14 @@ WITH cte(x, y) AS (SELECT 1 AS a, 'hello' AS b)
 SELECT typeof(x), typeof(y) FROM cte;
 → [{"typeof(x)":"integer","typeof(y)":"text"}]
 
+-- A qualified star over the recursive reference, in the recursive step itself
+with recursive c(n, m) as (
+  select 1, 5
+  union all
+  select z.n + 1, z.m from (select c.* from c) z where z.n < 3
+)
+select * from c order by n;
+→ [{"n":1,"m":5},{"n":2,"m":5},{"n":3,"m":5}]
+
 DROP TABLE base_t;
 DROP TABLE hierarchy;

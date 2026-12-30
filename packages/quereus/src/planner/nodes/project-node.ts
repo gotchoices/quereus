@@ -412,6 +412,19 @@ export class ProjectNode extends PlanNode implements UnaryRelationalNode, Projec
 		);
 	}
 
+	/** This projection with `relationName` on every output column; ids, names and types unchanged. */
+	withRelationName(relationName: string): ProjectNode {
+		const attributes = this.getAttributes().map(attr => ({ ...attr, relationName }));
+		return new ProjectNode(
+			this.scope,
+			this.source,
+			this.projections.map((proj, i) => ({ ...proj, attributeId: attributes[i].id })),
+			undefined, // estimatedCostOverride
+			attributes,
+			this.preserveInputColumns
+		);
+	}
+
 	// ProjectionCapable interface implementation
 	getProjections(): readonly { node: ScalarPlanNode; alias: string; attributeId: number }[] {
 		const attributes = this.getAttributes();

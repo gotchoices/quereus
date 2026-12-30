@@ -147,6 +147,46 @@ select qs_t.* from qs_star join qs_t on qs_t.id = qs_star.id;
 select generate_series.* from generate_series(1, 2);
 → [{"value":1},{"value":2}]
 
+-- The qualifier in another letter case, and an ordinal over the star's columns
+select QS_W.* from qs_w order by 1 desc;
+→ [{"id":2,"v":20},{"id":1,"v":10}]
+
+-- A view over a view exposes the outer name only
+create view qs_outer as select * from qs_star;
+select qs_outer.* from qs_outer;
+→ [{"id":1,"v":10},{"id":2,"v":20}]
+select qs_star.* from qs_outer;
+-- error: Table 'qs_star' not found in FROM clause
+drop view qs_outer;
+
+-- Every kind of body, whatever node it ends in
+create view qs_agg as select v, count(*) as n from qs_t group by v;
+select qs_agg.* from qs_agg order by v;
+→ [{"v":10,"n":1},{"v":20,"n":1}]
+drop view qs_agg;
+
+create view qs_union as select id from qs_t union select v from qs_t;
+select qs_union.* from qs_union order by id;
+→ [{"id":1},{"id":2},{"id":10},{"id":20}]
+drop view qs_union;
+
+create view qs_values as values (1, 2);
+select qs_values.* from qs_values;
+→ [{"column_0":1,"column_1":2}]
+drop view qs_values;
+
+create view qs_limit as select * from qs_t order by id desc limit 1;
+select qs_limit.* from qs_limit;
+→ [{"id":2,"v":20}]
+select qs_t.* from qs_limit;
+-- error: Table 'qs_t' not found in FROM clause
+drop view qs_limit;
+
+create view qs_named (a, b) as select id, v from qs_t;
+select qs_named.* from qs_named order by a;
+→ [{"a":1,"b":10},{"a":2,"b":20}]
+drop view qs_named;
+
 drop view qs_star;
 drop view qs_w;
 drop table qs_t;

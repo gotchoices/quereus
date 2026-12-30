@@ -189,9 +189,8 @@ describe('Property-Based Planner/Optimizer Tests', function () {
 			/**
 			 * Optional extra DDL run after the tables are created and loaded, before
 			 * the query is planned — e.g. a CREATE VIEW the query references. Used by
-			 * projection-pruning, whose Project-on-Project firing shape only forms
-			 * through view expansion (a FROM-subquery interposes an AliasNode that
-			 * blocks the rule).
+			 * projection-pruning, whose Project-on-Project firing shape comes
+			 * from view expansion.
 			 */
 			setup?: (db: Database, specs: TableSpec[]) => Promise<void>;
 		}
@@ -228,15 +227,12 @@ describe('Property-Based Planner/Optimizer Tests', function () {
 				id: 'projection-pruning',
 				specArb: singleTableSpec.map(s => [s]),
 				// The rule fires only when a ProjectNode's source is also a ProjectNode
-				// and the outer references a strict subset of the inner's outputs. Two
-				// obstacles: (1) a pass-through `SELECT a, b` inner projection gets
-				// absorbed into the Retrieve during building, leaving no inner
-				// ProjectNode — defeated by a *computed* column (`id + 1`), which cannot
-				// be absorbed into a scan; (2) a FROM-subquery interposes an AliasNode
-				// between the two projections (Project→Alias→Project), which the rule
-				// does not look through — defeated by using a VIEW, whose expansion
-				// yields Project→Project directly. So: view v = {a, e=id+1}; the outer
-				// selects only `a`, so the computed `e` is pruned from the inner Project.
+				// (AliasNodes between them aside) and the outer references a strict subset of
+				// the inner's outputs. A pass-through `SELECT a, b` inner projection gets
+				// absorbed into the Retrieve during building, leaving no inner ProjectNode, so
+				// the view has a *computed* column (`id + 1`), which cannot be absorbed into a
+				// scan: view v = {a, e=id+1}. The outer selects only `a`, so the computed `e`
+				// is pruned from the inner Project.
 				// Use `id` (always INTEGER) so the computed column never depends on a
 				// randomly-typed extra column.
 				setup: async (db) => { await db.exec(`CREATE VIEW v AS SELECT a, id + 1 AS e FROM t1`); },
