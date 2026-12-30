@@ -41,6 +41,7 @@ export {
   type CoordinatorServiceOptions,
   type GetChangesOutcome,
   StoreManager,
+  StoreUnavailableError,
   type StoreEntry,
   type StoreManagerConfig,
   type StoreManagerHooks,
@@ -58,6 +59,7 @@ export {
   type SyncBatch,
   S3SnapshotStore,
   createS3SnapshotStore,
+  type DownloadedSnapshot,
   type SnapshotMetadata,
   type SnapshotScheduleConfig,
 } from './service/index.js';

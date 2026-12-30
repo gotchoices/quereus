@@ -283,7 +283,6 @@ export class SyncClient {
         this.ws = new WebSocket(url);
 
         this.ws.onopen = () => {
-          this.reconnectAttempts = 0;
           this.sendHandshake(databaseId, token);
           this.setStatus({ status: 'syncing', progress: 0 });
           this.emitSyncEvent('state-change', 'Connected to sync server, handshake sent');
@@ -511,6 +510,10 @@ export class SyncClient {
       this.stopWithError(new Error(`Sync protocol version mismatch: client speaks v${PROTOCOL_VERSION}, ${serverPart}`));
       return;
     }
+
+    // Here and not in onopen: a server that accepts the socket but refuses the
+    // handshake as temporary would otherwise be retried at the shortest delay for ever.
+    this.reconnectAttempts = 0;
 
     if (message.serverSiteId) {
       this.serverSiteId = siteIdFromBase64(message.serverSiteId);

@@ -10,8 +10,7 @@
  */
 
 import { join } from 'node:path';
-import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { StoreEventEmitter } from '@quereus/store';
 import { LevelDBStore } from '@quereus/plugin-leveldb';
 import {
@@ -20,6 +19,27 @@ import {
 } from '@quereus/sync';
 import { serviceLog } from '../common/logger.js';
 
+/**
+ * Empty file in the folder of a store whose restore has not finished. LevelDB
+ * ignores files it does not know.
+ */
+const RESTORE_PENDING = 'RESTORE_PENDING';
+
+/** LevelDB's pointer to its live manifest. A folder without it holds no usable store. */
+const LEVELDB_CURRENT = 'CURRENT';
+
+/**
+ * The store could not be opened or restored, for a reason that may pass (cloud
+ * storage unreachable, folder locked, server stopping). The message and `cause`
+ * carry internal details: log them, do not send them to a client.
+ */
+export class StoreUnavailableError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'StoreUnavailableError';
+  }
+}
+
 export interface StoreEntry {
   databaseId: string;
   store: LevelDBStore;
@@ -27,7 +47,7 @@ export interface StoreEntry {
   storeEvents: StoreEventEmitter;
   refCount: number;
   lastAccess: number;
-  /** True if no local data existed before this store was opened. */
+  /** True if no complete local copy existed before this store was opened. */
   isNew?: boolean;
 }
 
@@ -83,7 +103,11 @@ export interface StoreManagerConfig {
   };
   /** Hooks for customizing behavior */
   hooks?: StoreManagerHooks;
-  /** Called when a new store is created (no pre-existing local data). Used for S3 restore. */
+  /**
+   * Fills a store that has no complete local copy. Used for S3 restore. The store
+   * is empty when this is called. If it throws, or the process stops before it
+   * returns, the next open empties the store and calls it again.
+   */
   onStoreCreated?: (entry: StoreEntry) => Promise<void>;
   /** Idle time (ms) before a closed store's local directory is eligible for disk eviction. 0 = disabled. */
   diskEvictionIdleMs?: number;
@@ -122,6 +146,20 @@ function defaultIsValidDatabaseId(databaseId: string, _context?: StoreContext): 
   }
   // Accept alphanumeric with common separators
   return /^[a-zA-Z0-9_:.-]+$/.test(databaseId);
+}
+
+/**
+ * Unlike `existsSync`, reports a failed check as an error. "Missing" makes the
+ * caller empty the store, so it must not be the answer when the disk did not reply.
+ */
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
 }
 
 const DEFAULT_CONFIG: StoreManagerConfig = {
@@ -186,7 +224,7 @@ export class StoreManager {
     // started. Harmless today: no caller acquires concurrently with shutdown. If that
     // ever changes, re-check _shuttingDown after each await and back out the open.
     if (this._shuttingDown) {
-      throw new Error(`Cannot acquire store ${databaseId}: StoreManager is shutting down`);
+      throw new StoreUnavailableError(`Cannot acquire store ${databaseId}: StoreManager is shutting down`);
     }
 
     // Remove from eviction candidates — store is being (re-)opened
@@ -368,47 +406,67 @@ export class StoreManager {
   }
 
   /**
-   * Open a store and run the onStoreCreated callback if the store is new.
-   * On callback failure, closes the store and rethrows.
+   * Open a store, restoring it first if there is no complete local copy.
+   * @throws StoreUnavailableError if opening or restoring fails
    */
   private async openAndRestore(databaseId: string, context?: StoreContext): Promise<StoreEntry> {
-    const entry = await this.openStore(databaseId, context);
-
-    if (entry.isNew && this.onStoreCreated) {
-      try {
-        await this.onStoreCreated(entry);
-      } catch (err) {
-        await entry.store.close();
-        throw err;
-      }
-    }
-
-    return entry;
-  }
-
-  private async openStore(databaseId: string, context?: StoreContext): Promise<StoreEntry> {
-    // Validate database ID
     if (!this.isValidDatabaseId(databaseId, context)) {
       throw new Error(`Invalid database ID: ${databaseId}`);
     }
+    const fullPath = join(this.config.dataDir, this.resolveStoragePath(databaseId, context));
 
-    const storagePath = this.resolveStoragePath(databaseId, context);
-    const fullPath = join(this.config.dataDir, storagePath);
+    try {
+      return await this.openStore(databaseId, fullPath);
+    } catch (err) {
+      serviceLog('Cannot open store %s at %s: %O', databaseId, fullPath, err);
+      throw new StoreUnavailableError(err instanceof Error ? err.message : String(err), { cause: err });
+    }
+  }
 
-    // Detect whether local data already exists before creating directories
-    const isNew = !existsSync(fullPath);
+  private async openStore(databaseId: string, fullPath: string): Promise<StoreEntry> {
+    const markerPath = join(fullPath, RESTORE_PENDING);
+    const restorePending = await fileExists(markerPath);
+    if (restorePending && !this.onStoreCreated) {
+      throw new Error(`The restore of ${fullPath} did not finish, and no storage is configured to repeat it. `
+        + 'Configure the storage again, or remove the folder to start with an empty database.');
+    }
 
-    // Ensure parent directories exist (org folder for new org-based format)
-    const parentPath = join(this.config.dataDir, storagePath.split('/')[0]);
-    await mkdir(parentPath, { recursive: true });
+    const isNew = restorePending || !await fileExists(join(fullPath, LEVELDB_CURRENT));
+    const restore = isNew ? this.onStoreCreated : undefined;
 
-    serviceLog('Opening store at: %s (isNew=%s)', fullPath, isNew);
+    await mkdir(fullPath, { recursive: true });
+    if (restore) {
+      // Before LevelDB creates its files, which would make the folder look complete.
+      await writeFile(markerPath, '');
+    }
+
+    serviceLog('Opening store at: %s (isNew=%s, restorePending=%s)', fullPath, isNew, restorePending);
 
     const store = await LevelDBStore.open({
       path: fullPath,
       createIfMissing: true,
     });
 
+    try {
+      if (restore) {
+        // Clear through the handle instead of deleting the folder: holding the handle
+        // proves that no other process is using the store. This has to precede
+        // createEntry, which writes the site identity.
+        await store.clear();
+      }
+      const entry = await this.createEntry(databaseId, store, isNew);
+      if (restore) {
+        await restore(entry);
+        await this.finishRestore(store, markerPath);
+      }
+      return entry;
+    } catch (err) {
+      await this.closeAfterFailedOpen(databaseId, store);
+      throw err;
+    }
+  }
+
+  private async createEntry(databaseId: string, store: LevelDBStore, isNew: boolean): Promise<StoreEntry> {
     const storeEvents = new StoreEventEmitter();
     // Relay-only: the coordinator has no local engine and produces no local DML,
     // so no transactionSource is wired — it only applies remote changes and serves
@@ -424,6 +482,32 @@ export class StoreManager {
       lastAccess: Date.now(),
       isNew,
     };
+  }
+
+  /**
+   * Declare a restored store complete by removing its marker.
+   */
+  private async finishRestore(store: LevelDBStore, markerPath: string): Promise<void> {
+    // LevelDB leaves its writes in the OS cache. A synced write flushes its log, so a
+    // power loss cannot drop restored data after the marker is gone. The key does not exist.
+    await store.delete(new TextEncoder().encode(RESTORE_PENDING), { sync: true });
+
+    try {
+      await rm(markerPath, { force: true });
+    } catch (err) {
+      // The data is complete, so serve it. The next open restores again, which loses
+      // only changes that were never uploaded.
+      serviceLog('Cannot remove %s; the next open will restore this store again: %O', markerPath, err);
+    }
+  }
+
+  /** Close the handle so that a retry in this process is not locked out. */
+  private async closeAfterFailedOpen(databaseId: string, store: LevelDBStore): Promise<void> {
+    try {
+      await store.close();
+    } catch (err) {
+      serviceLog('Error closing store %s after a failed open: %O', databaseId, err);
+    }
   }
 
   /**
@@ -480,6 +564,8 @@ export class StoreManager {
         if (!canEvict) continue;
 
         const fullPath = join(this.config.dataDir, info.storagePath);
+        // CURRENT goes first: if the process stops during the removal, what is left counts as new.
+        await rm(join(fullPath, LEVELDB_CURRENT), { force: true });
         await rm(fullPath, { recursive: true, force: true });
         this.closedStores.delete(databaseId);
         serviceLog('Disk eviction: deleted local directory for %s', databaseId);

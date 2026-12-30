@@ -213,7 +213,11 @@ WebSocket connections provide real-time bidirectional sync.
    the socket with code `4003` — the store is never touched. Otherwise it
    authenticates and responds
    `{ type: "handshake_ack", serverSiteId: "...", protocolVersion: <int> }`.
-4. Connection is established; client is added to session registry
+4. If the database cannot be opened or restored from cloud storage, the server replies
+   `{ type: "error", code: "STORE_UNAVAILABLE", fatal: false }` and closes the socket with
+   code `1013`; the client reconnects by itself. A failed authentication, an invalid
+   database ID or a rejected connection gets `AUTH_FAILED` with `fatal: true` and code `4001`.
+5. Connection is established; client is added to session registry
 
 The version check is **strict integer equality**: a peer that predates versioning
 (sends no `protocolVersion`) is treated as incompatible, not silently accepted.

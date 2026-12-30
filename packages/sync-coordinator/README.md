@@ -102,6 +102,13 @@ Enable S3 batch storage for durability and disaster recovery:
 
 When S3 is configured, local LevelDB directories act as a write-back cache. After a store is closed (idle 5 min) and remains unused for `DISK_EVICTION_IDLE_MS`, its local directory is deleted — provided an S3 snapshot exists. On next access, the store is automatically restored from S3.
 
+**Restore.** A database without a complete local copy is filled from its newest snapshot and the batches uploaded after it, or from all of its batches if it has no snapshot yet. While that runs, its folder holds an empty file `RESTORE_PENDING`. If the download fails or the process stops, the file stays, and the next open empties the store and restores again. An unfinished copy is never served:
+
+- While S3 cannot be reached, WebSocket clients get the temporary error `STORE_UNAVAILABLE` and reconnect by themselves. The cause is in the log (`DEBUG=sync-coordinator:service,sync-coordinator:ws`), with the key of the S3 object if a snapshot or batch could not be read.
+- A folder that still holds `RESTORE_PENDING` is also refused when the server runs without S3. Configure S3 again, or remove the folder to start with an empty database.
+
+**Copies damaged by 6.4.0 and earlier.** Those versions served a copy whose restore had failed, and could upload it as the newest snapshot. Such a copy looks like a complete one, so the server cannot detect it. If a database lost data after a failed restore: stop the server, keep a copy of the database's local folder, remove the bad snapshot from the bucket if one was uploaded, remove the folder, and start the server.
+
 #### Local Testing with MinIO
 
 ```bash

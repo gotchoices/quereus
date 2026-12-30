@@ -24,6 +24,7 @@ export {
 
 export {
   StoreManager,
+  StoreUnavailableError,
   type StoreEntry,
   type StoreManagerConfig,
   type StoreManagerHooks,
@@ -57,6 +58,7 @@ export {
 export {
   S3SnapshotStore,
   createS3SnapshotStore,
+  type DownloadedSnapshot,
   type SnapshotMetadata,
   type SnapshotScheduleConfig,
 } from './s3-snapshot-store.js';

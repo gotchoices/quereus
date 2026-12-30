@@ -568,7 +568,8 @@ acknowledged writes, and nothing relied on it.
 
 When the WebSocket connection drops unexpectedly, the client schedules a reconnect with
 `delay = min(1s × 2^attempt, 60s)`, reusing the original connection's URL and token, and
-resets the attempt counter to 0 on success. A manual `disconnectSync()` sets
+resets the attempt counter to 0 once the server accepts the handshake — an open socket alone
+does not, so a server that refuses each handshake as temporary is retried ever less often. A manual `disconnectSync()` sets
 `intentionalDisconnect = true`, preventing auto-reconnect.
 
 ### Server Errors: Fatal vs Transient
@@ -587,6 +588,10 @@ tags each `error` with a `fatal` boolean:
   `UNKNOWN_MESSAGE`, `MESSAGE_ERROR`. The client surfaces it (`error` sync event +
   `onError`) but keeps the connection **and its auto-reconnect** intact and does not enter
   a lasting `error` status.
+- **Transient, socket closed** — `STORE_UNAVAILABLE`, sent in reply to a handshake when the
+  coordinator cannot open the database or restore it from cloud storage. It then closes the
+  socket with code 1013, and the client reconnects with backoff. The message holds no
+  details; those are in the coordinator's log.
 
 For coordinators predating the `fatal` flag, the client falls back to a built-in
 known-fatal set (the three codes above); every other code is treated as transient.

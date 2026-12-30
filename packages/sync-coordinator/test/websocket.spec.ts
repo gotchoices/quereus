@@ -6,7 +6,7 @@ import { expect } from 'chai';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import WebSocket from 'ws';
 import {
   PROTOCOL_VERSION,
@@ -68,9 +68,9 @@ describe('WebSocket Handler', () => {
   /**
    * Helper to create a WebSocket and wait for connection.
    */
-  function connectWs(): Promise<WebSocket> {
+  function connectWs(url = wsUrl): Promise<WebSocket> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(url);
       ws.on('open', () => resolve(ws));
       ws.on('error', reject);
     });
@@ -182,6 +182,76 @@ describe('WebSocket Handler', () => {
       } finally {
         ws.close();
       }
+    });
+  });
+
+  describe('Refused handshake', () => {
+    const BROKEN_DATABASE_ID = 'broken-db';
+    let guarded: CoordinatorServer;
+    let guardedUrl: string;
+    let guardedDataDir: string;
+    let brokenPath: string;
+
+    before(async () => {
+      guardedDataDir = join(tmpdir(), `sync-ws-refused-${randomUUID()}`);
+      brokenPath = join(guardedDataDir, BROKEN_DATABASE_ID);
+      await mkdir(guardedDataDir, { recursive: true });
+      guarded = await createCoordinatorServer({
+        config: loadConfig({
+          overrides: {
+            port: 0,
+            dataDir: guardedDataDir,
+            basePath: '/sync',
+            auth: { mode: 'token-whitelist', tokens: ['good'] },
+          },
+        }),
+      });
+      await guarded.start();
+      const address = guarded.app.server.address();
+      guardedUrl = `ws://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/sync/ws`;
+    });
+
+    after(async () => {
+      await guarded.stop();
+      await rm(guardedDataDir, { recursive: true, force: true });
+    });
+
+    async function handshake(token: string): Promise<{ response: Record<string, unknown>; closeCode: Promise<number>; ws: WebSocket }> {
+      const ws = await connectWs(guardedUrl);
+      const closeCode = new Promise<number>(resolve => ws.on('close', resolve));
+      const response = await sendAndReceive(ws, {
+        type: 'handshake',
+        databaseId: BROKEN_DATABASE_ID,
+        siteId: TEST_SITE_ID_1,
+        token,
+        protocolVersion: PROTOCOL_VERSION,
+      }) as Record<string, unknown>;
+      return { response, closeCode, ws };
+    }
+
+    it('answers a store that cannot open with a temporary error, without details', async () => {
+      // A file where the store folder belongs.
+      await writeFile(brokenPath, '');
+      const refused = await handshake('good');
+      expect(refused.response).to.deep.equal({
+        type: 'error',
+        code: 'STORE_UNAVAILABLE',
+        message: 'The database is temporarily unavailable. Please try again later.',
+        fatal: false,
+      });
+      expect(await refused.closeCode).to.equal(1013);
+
+      await rm(brokenPath);
+      const accepted = await handshake('good');
+      expect(accepted.response.type).to.equal('handshake_ack');
+      accepted.ws.close();
+      await accepted.closeCode;
+    });
+
+    it('answers a bad token with a fatal error', async () => {
+      const { response, closeCode } = await handshake('bad');
+      expect(response).to.include({ type: 'error', code: 'AUTH_FAILED', fatal: true });
+      expect(await closeCode).to.equal(4001);
     });
   });
 

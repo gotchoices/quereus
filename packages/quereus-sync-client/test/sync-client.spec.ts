@@ -1236,6 +1236,35 @@ describe('SyncClient', () => {
       expect(MockWebSocket.instances.length).to.be.greaterThan(instanceCount);
     });
 
+    it('backs off while the server refuses each handshake, and starts over once one is accepted', async () => {
+      const { client, syncEventsLog } = createClient({ autoReconnect: true });
+      const lastAttempt = () => syncEventsLog
+        .map(e => /\(attempt (\d+)\)/.exec(e.message)?.[1])
+        .filter(n => n !== undefined)
+        .at(-1);
+      const nextSocket = async (count: number) => {
+        while (MockWebSocket.instances.length < count) await new Promise(r => setTimeout(r, 10));
+        return MockWebSocket.lastInstance!;
+      };
+      const refuse = (ws: MockWebSocket) => {
+        ws.simulateOpen();
+        ws.simulateMessage({ type: 'error', code: 'STORE_UNAVAILABLE', message: 'try later', fatal: false });
+        ws.simulateClose();
+      };
+
+      client.connect('ws://localhost:8080/sync', 'test-db').catch(() => { /* refused below */ });
+      refuse(await nextSocket(1));
+      expect(lastAttempt()).to.equal('1');
+      refuse(await nextSocket(2));
+      expect(lastAttempt()).to.equal('2');
+
+      const accepted = await nextSocket(3);
+      accepted.simulateOpen();
+      simulateHandshakeAck(accepted);
+      accepted.simulateClose();
+      expect(lastAttempt()).to.equal('1');
+    });
+
     it('should stop reconnect after a fatal server error', async () => {
       const { client } = createClient({ autoReconnect: true });
       const ws = await connectAndHandshake(client);

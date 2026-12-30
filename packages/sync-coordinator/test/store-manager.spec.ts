@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
-import { StoreManager } from '../src/service/store-manager.js';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { LevelDBStore } from '@quereus/plugin-leveldb';
+import { StoreManager, StoreUnavailableError, type StoreManagerConfig } from '../src/service/store-manager.js';
 
 const TEST_DATABASE_ID = 'test-db-1';
 const TEST_DATABASE_ID_2 = 'test-db-2';
@@ -468,6 +469,124 @@ describe('StoreManager', () => {
 
       // Store should not remain open after failure
       expect(callbackManager.isOpen(TEST_DATABASE_ID)).to.be.false;
+    });
+  });
+
+  describe('unfinished restore', () => {
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    const managers: StoreManager[] = [];
+    let folder: string;
+    let marker: string;
+
+    /** A manager of its own stands for a separate server process on the same data directory. */
+    function startServer(onStoreCreated?: StoreManagerConfig['onStoreCreated']): StoreManager {
+      const server = new StoreManager({ dataDir: testDataDir, maxOpenStores: 3, onStoreCreated });
+      managers.push(server);
+      return server;
+    }
+
+    /** Leave a closed store behind that holds one key. */
+    async function leaveStoreWith(key: string): Promise<void> {
+      const server = startServer();
+      const { store } = await server.acquire(TEST_DATABASE_ID);
+      await store.put(bytes(key), bytes('x'));
+      await server.shutdown();
+    }
+
+    async function openError(server: StoreManager): Promise<unknown> {
+      return server.acquire(TEST_DATABASE_ID).then(() => undefined, (err: unknown) => err);
+    }
+
+    beforeEach(() => {
+      folder = join(testDataDir, TEST_DATABASE_ID);
+      marker = join(folder, 'RESTORE_PENDING');
+    });
+
+    afterEach(async () => {
+      await Promise.all(managers.splice(0).map(server => server.shutdown()));
+    });
+
+    it('restores again, into an empty store, after a restore failed halfway', async () => {
+      let restores = 0;
+      const server = startServer(async ({ store }) => {
+        if (++restores === 1) {
+          await store.put(bytes('half'), bytes('x'));
+          throw new Error('storage cannot be reached');
+        }
+        await store.put(bytes('full'), bytes('x'));
+      });
+
+      const err = await openError(server);
+      expect(err).to.be.instanceOf(StoreUnavailableError);
+      expect((err as Error).message).to.equal('storage cannot be reached');
+
+      const { store, isNew } = await server.acquire(TEST_DATABASE_ID);
+      expect(restores).to.equal(2);
+      expect(isNew).to.be.true;
+      expect(await store.has(bytes('full'))).to.be.true;
+      expect(await store.has(bytes('half'))).to.be.false;
+    });
+
+    it('restores a store that a stopped process left unfinished', async () => {
+      await leaveStoreWith('half');
+      await writeFile(marker, '');
+
+      const { store } = await startServer(({ store }) => store.put(bytes('full'), bytes('x')))
+        .acquire(TEST_DATABASE_ID);
+      expect(await store.has(bytes('full'))).to.be.true;
+      expect(await store.has(bytes('half'))).to.be.false;
+    });
+
+    it('does not restore again once a restore has finished', async () => {
+      let restores = 0;
+      const first = startServer(async () => { restores++; });
+      await first.acquire(TEST_DATABASE_ID);
+      expect(existsSync(marker)).to.be.false;
+      await first.shutdown();
+
+      const { isNew } = await startServer(async () => { restores++; }).acquire(TEST_DATABASE_ID);
+      expect(restores).to.equal(1);
+      expect(isNew).to.be.false;
+    });
+
+    it('restores a folder without CURRENT, which is what a cut-short removal leaves', async () => {
+      await leaveStoreWith('leftover');
+      await rm(join(folder, 'CURRENT'));
+
+      let restores = 0;
+      const { store } = await startServer(async () => { restores++; }).acquire(TEST_DATABASE_ID);
+      expect(restores).to.equal(1);
+      expect(await store.has(bytes('leftover'))).to.be.false;
+    });
+
+    it('clears nothing when no restore is configured', async () => {
+      await leaveStoreWith('kept');
+      await rm(join(folder, 'CURRENT'));
+
+      const server = startServer();
+      const { store } = await server.acquire(TEST_DATABASE_ID);
+      expect(await store.has(bytes('kept'))).to.be.true;
+      await server.shutdown();
+
+      // An unfinished copy is refused instead, because nothing can complete it.
+      await writeFile(marker, '');
+      expect(await openError(startServer())).to.be.instanceOf(StoreUnavailableError);
+      await rm(marker);
+      const reopened = await startServer().acquire(TEST_DATABASE_ID);
+      expect(await reopened.store.has(bytes('kept'))).to.be.true;
+    });
+
+    it('releases the LevelDB lock when a step after the open fails', async () => {
+      // An unknown metadata format makes createSyncModule throw.
+      await mkdir(folder, { recursive: true });
+      const raw = await LevelDBStore.open({ path: folder });
+      await raw.put(bytes('fv:'), bytes('999'));
+      await raw.close();
+
+      expect(await openError(startServer())).to.be.instanceOf(StoreUnavailableError);
+
+      const reopened = await LevelDBStore.open({ path: folder });
+      await reopened.close();
     });
   });
 

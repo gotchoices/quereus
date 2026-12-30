@@ -49,6 +49,16 @@ export interface SnapshotMetadata {
 }
 
 /**
+ * A snapshot read back from the bucket.
+ */
+export interface DownloadedSnapshot {
+  /** Object key, for telling an operator which object is at fault */
+  key: string;
+  chunks: SnapshotChunk[];
+  metadata: Pick<SnapshotMetadata, 'snapshotId' | 'timestamp'>;
+}
+
+/**
  * Configuration for periodic snapshots.
  */
 export interface SnapshotScheduleConfig {
@@ -286,10 +296,7 @@ export class S3SnapshotStore {
    * Download and deserialize the latest snapshot for a database.
    * Returns null if no snapshots exist.
    */
-  async downloadLatestSnapshot(databaseId: string): Promise<{
-    chunks: SnapshotChunk[];
-    metadata: { snapshotId: string; timestamp: string };
-  } | null> {
+  async downloadLatestSnapshot(databaseId: string): Promise<DownloadedSnapshot | null> {
     const storagePath = this.resolveStoragePath(databaseId);
     const prefix = this.config.keyPrefix ?? '';
     const listPrefix = `${prefix}${storagePath}/snapshots/`;
@@ -309,9 +316,18 @@ export class S3SnapshotStore {
 
     serviceLog('Downloading snapshot for %s: %s', databaseId, latestKey);
 
+    try {
+      return await this.downloadSnapshot(databaseId, latestKey);
+    } catch (err) {
+      serviceLog('Cannot read snapshot object %s: %O', latestKey, err);
+      throw err;
+    }
+  }
+
+  private async downloadSnapshot(databaseId: string, key: string): Promise<DownloadedSnapshot> {
     const getResponse = await this.client.send(new GetObjectCommand({
       Bucket: this.config.bucket,
-      Key: latestKey,
+      Key: key,
     }));
 
     const compressed = await getResponse.Body!.transformToByteArray();
@@ -324,6 +340,7 @@ export class S3SnapshotStore {
       databaseId, data.snapshotId, chunks.length);
 
     return {
+      key,
       chunks,
       metadata: { snapshotId: data.snapshotId, timestamp: data.timestamp },
     };

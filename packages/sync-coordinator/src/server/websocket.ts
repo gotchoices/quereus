@@ -20,6 +20,7 @@ import {
   type ResumeSnapshotMessage,
 } from '@quereus/sync';
 import type { CoordinatorService } from '../service/coordinator-service.js';
+import { StoreUnavailableError } from '../service/store-manager.js';
 import type { ClientIdentity, ClientSession } from '../service/types.js';
 import { wsLog, serializeChangeSet, deserializeChangeSet, serializeSnapshotChunk, deserializeSnapshotCheckpoint } from '../common/index.js';
 
@@ -178,10 +179,23 @@ export function registerWebSocket(
           service.unregisterSession(session.connectionId);
           session = null;
         }
-        const errMsg = err instanceof Error ? err.message : 'Authentication failed';
-        sendError('AUTH_FAILED', errMsg, true);
-        socket.close(4001, 'Authentication failed');
+        rejectHandshake(msg.databaseId, err);
       }
+    }
+
+    function rejectHandshake(databaseId: string, err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Authentication failed';
+      wsLog('Handshake failed (db: %s): %s', databaseId, errMsg);
+
+      if (err instanceof StoreUnavailableError) {
+        // Not fatal: the client reconnects by itself once the socket closes.
+        sendError('STORE_UNAVAILABLE', 'The database is temporarily unavailable. Please try again later.');
+        socket.close(1013, 'Store unavailable');
+        return;
+      }
+
+      sendError('AUTH_FAILED', errMsg, true);
+      socket.close(4001, 'Authentication failed');
     }
 
     async function handleGetChanges(msg: GetChangesMessage) {

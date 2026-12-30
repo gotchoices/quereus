@@ -455,14 +455,20 @@ rest, and an old stored snapshot deserialized by newer code would otherwise sile
 mis-parse entry shapes. Recovery is to regenerate the snapshot from a live peer.
 
 Operator note for the coordinator's S3 restore path: the refusal throws out of
-`onStoreCreated`, and `StoreManager.openAndRestore` closes the store and rethrows — so a
-coordinator holding a stale-format S3 snapshot **cannot open that database at all** until
-the stale snapshot objects are removed from the bucket. Delete (or move aside) the
-`…/snapshots/` objects for that database; the coordinator then opens empty and
-re-accumulates from the clients that reconnect, and the next snapshot it writes carries
-the current stamp. Whether an unreadable stored snapshot should instead be logged and
-skipped (starting empty, as a missing snapshot already does) is open — see
-`tickets/backlog/bug-coordinator-stale-snapshot-blocks-store-open.md`.
+`onStoreCreated`, so the restore counts as unfinished and is repeated from nothing on every
+open. A coordinator whose newest S3 snapshot has a stale format therefore **cannot open that
+database at all**; clients get the temporary error `STORE_UNAVAILABLE`, and the log names
+the object key of the snapshot. Move that object out of `…/snapshots/`. The coordinator then
+restores from the next older snapshot and the batches since it, or, when no snapshot is
+left, from every batch in the bucket. Data that only the removed snapshot held (a batch
+whose upload failed, or changes from before S3 was configured) is missing until a client
+that has it sends it again. The next snapshot written carries the current stamp. Whether the
+coordinator should do this by itself is open — see
+`tickets/blocked/bug-coordinator-stale-snapshot-blocks-store-open.md`.
+
+Copies that an earlier version left incomplete after a failed restore cannot be recognized;
+see the [coordinator README](../packages/sync-coordinator/README.md#s3-durable-storage-optional)
+for how to replace one.
 
 ## Sync Protocol
 

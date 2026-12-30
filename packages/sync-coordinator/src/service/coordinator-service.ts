@@ -39,7 +39,7 @@ import { StoreManager, type StoreEntry, type StoreManagerHooks, type StoreContex
 import { CoordinatorMaintenanceLoop } from './maintenance.js';
 import { type S3StorageConfig, createS3Client } from './s3-config.js';
 import { S3BatchStore } from './s3-batch-store.js';
-import { S3SnapshotStore, type SnapshotScheduleConfig } from './s3-snapshot-store.js';
+import { S3SnapshotStore, type DownloadedSnapshot, type SnapshotScheduleConfig } from './s3-snapshot-store.js';
 
 /**
  * Outcome of a `getChangesSince` request. `snapshot-required` means the
@@ -733,51 +733,66 @@ export class CoordinatorService {
 
   /**
    * Restore a database from S3 snapshot + batches.
-   * Called by StoreManager's onStoreCreated when a new store is opened with no local data.
+   * Called by StoreManager's onStoreCreated when there is no complete local copy.
    */
   private async restoreFromS3(entry: StoreEntry): Promise<void> {
-    const { databaseId, syncManager } = entry;
+    const { databaseId } = entry;
 
     if (!this.s3SnapshotStore) return;
 
     serviceLog('Attempting S3 restore for %s', databaseId);
 
     const snapshot = await this.s3SnapshotStore.downloadLatestSnapshot(databaseId);
-
-    if (!snapshot) {
-      serviceLog('No S3 snapshot found for %s, starting with empty store', databaseId);
-      return;
+    if (snapshot) {
+      await this.loadSnapshot(entry, snapshot);
+    } else {
+      serviceLog('No S3 snapshot found for %s, replaying all of its batches', databaseId);
     }
 
-    // Apply snapshot chunks via async iterable
-    const { chunks } = snapshot;
-    async function* chunkIterable() {
-      for (const chunk of chunks) {
-        yield chunk;
-      }
-    }
-    await syncManager.applySnapshotStream(chunkIterable());
-    serviceLog('Restored snapshot for %s: %s (%d chunks)',
-      databaseId, snapshot.metadata.snapshotId, snapshot.chunks.length);
-
-    // Replay batches created after the snapshot
-    if (this.s3BatchStore) {
-      const batchKeys = await this.s3BatchStore.listBatchesSince(
-        databaseId, snapshot.metadata.timestamp
-      );
-
-      for (const key of batchKeys) {
-        const batch = await this.s3BatchStore.downloadBatch(key);
-        const changes = (batch.changes as SerializedChangeSet[]).map(c => deserializeChangeSet(c));
-        await syncManager.applyChanges(changes);
-      }
-
-      if (batchKeys.length > 0) {
-        serviceLog('Replayed %d batches for %s', batchKeys.length, databaseId);
-      }
-    }
+    // A database younger than its first snapshot exists only as batches.
+    await this.replayBatches(entry, snapshot?.metadata.timestamp ?? '');
 
     serviceLog('S3 restore complete for %s', databaseId);
+  }
+
+  private async loadSnapshot(entry: StoreEntry, snapshot: DownloadedSnapshot): Promise<void> {
+    const { chunks, key, metadata } = snapshot;
+    async function* chunkIterable() {
+      yield* chunks;
+    }
+
+    try {
+      await entry.syncManager.applySnapshotStream(chunkIterable());
+    } catch (err) {
+      serviceLog('Cannot load snapshot object %s; %s stays closed while it is the newest: %O',
+        key, entry.databaseId, err);
+      throw err;
+    }
+    serviceLog('Restored snapshot for %s: %s (%d chunks)',
+      entry.databaseId, metadata.snapshotId, chunks.length);
+  }
+
+  /**
+   * Apply the batches uploaded after `sinceTimestamp`, or all of them if it is empty.
+   */
+  private async replayBatches(entry: StoreEntry, sinceTimestamp: string): Promise<void> {
+    if (!this.s3BatchStore) return;
+
+    const batchKeys = await this.s3BatchStore.listBatchesSince(entry.databaseId, sinceTimestamp);
+    for (const key of batchKeys) {
+      try {
+        const batch = await this.s3BatchStore.downloadBatch(key);
+        const changes = (batch.changes as SerializedChangeSet[]).map(c => deserializeChangeSet(c));
+        await entry.syncManager.applyChanges(changes);
+      } catch (err) {
+        serviceLog('Cannot replay batch object %s for %s: %O', key, entry.databaseId, err);
+        throw err;
+      }
+    }
+
+    if (batchKeys.length > 0) {
+      serviceLog('Replayed %d batches for %s', batchKeys.length, entry.databaseId);
+    }
   }
 
   // ============================================================================
