@@ -50,3 +50,8 @@ Only an object that was downloaded and cannot be read counts. A failed download 
 ## Rejected
 
 Log it and continue with an empty database. The next snapshot would then replace the unreadable one with an almost empty copy, which is the fault that was just fixed.
+
+
+## When this is fixed
+
+The README of `packages/sync-coordinator` lists this fault under "S3 Durable Storage (Optional)"; remove or correct that entry. The `NOTE:` at `parseS3ConfigFromEnv` (`packages/sync-coordinator/src/service/s3-config.ts`) names this ticket as one of two reasons why the stock server does not read the `S3_*` variables. If the other one is fixed too, decide whether to connect them.

@@ -32,3 +32,8 @@ A device that already holds synced data and has no position for this server gets
 ## Related
 
 `bug-sync-resent-insert-returns-pruned-row` also ends with a deleted row coming back, but through a lost acknowledgement. The remedy it suggests, remembering what each device has sent, does not cover the device that merely keeps the row.
+
+
+## When this is fixed
+
+The README of `packages/sync-coordinator` lists this fault under "S3 Durable Storage (Optional)"; remove or correct that entry. The `NOTE:` at `parseS3ConfigFromEnv` (`packages/sync-coordinator/src/service/s3-config.ts`) names this ticket as one of two reasons why the stock server does not read the `S3_*` variables. If the other one is fixed too, decide whether to connect them.
