@@ -133,7 +133,7 @@ export interface CreateSyncModuleOptions extends Partial<SyncConfig> {
  *
  * @example
  * ```typescript
- * import { LevelDBStore } from '@quereus/store';
+ * import { LevelDBStore } from '@quereus/plugin-leveldb';
  * import { Database } from '@quereus/quereus';
  * import { createSyncModule } from '@quereus/sync';
  *
@@ -142,6 +142,8 @@ export interface CreateSyncModuleOptions extends Partial<SyncConfig> {
  *
  * const { syncManager, syncEvents } = await createSyncModule(kv, {
  *   transactionSource: db,
+ *   // Also required for a commit to survive a process that stops right after it.
+ *   getTableSchema: (schema, table) => db.schemaManager.getTable(schema, table),
  * });
  *
  * // Subscribe to sync events for UI

@@ -175,6 +175,9 @@ What a recovered change cannot know, and what is not recovered:
 - **A changed primary key.** The table's records are still filed under the old key, and re-filing them needs the rows as they were. Recovery leaves the table alone, drops the rows noted for it and logs an error.
 - **An `alter table` that stops before its commit.** Its rows can be written before the transaction ends, and the note comes with the commit.
 - **Rows that filled a replicated materialized view when it was created.** The engine does not list them as changed rows.
+- **A rename whose new name is already in use.** If changes have been recorded under the new name since, the rename cannot be recovered. That is logged as an error.
+
+A note left by a failed commit can also lead to a row that commit did not store: if the row was in the table before and sync had never recorded it, recovery records it as it stands, as an insert. And a commit still running when the host closes the metadata store fails, because its note cannot be written.
 
 A manager without `transactionSource` or `getTableSchema`, or whose source is not a `Database`, writes no notes.
 

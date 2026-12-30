@@ -111,7 +111,9 @@ const resolver: ConflictResolver = (ctx) => {
   if (ctx.column === 'counter') return 'remote';  // max-wins simulation
   return 'local';                                  // default: keep local
 };
-const { syncManager } = await createSyncModule(kv, storeEvents, {
+const { syncManager } = await createSyncModule(kv, {
+  transactionSource: db,
+  getTableSchema,
   conflictResolver: resolver,
 });
 ```
@@ -707,29 +709,35 @@ See § Usage Example for how the config is passed to `createSyncModule`.
 
 ```typescript
 import { Database } from '@quereus/quereus';
-import { LevelDBModule, LevelDBStore, StoreEventEmitter } from 'quereus-store';
-import { createSyncModule } from '@quereus/sync';
+import { LevelDBProvider, LevelDBStore } from '@quereus/plugin-leveldb';
+import { StoreEventEmitter, StoreModule } from '@quereus/store';
+import { createStoreAdapter, createSyncModule } from '@quereus/sync';
 
-// 1. Store + event emitter
+// 1. Database + store module
+const db = new Database();
 const storeEvents = new StoreEventEmitter();
-const store = new LevelDBModule(storeEvents);
+const storeModule = new StoreModule(new LevelDBProvider({ basePath: './data' }), storeEvents);
+db.registerModule('store', storeModule);
 
-// 2. KV store for sync metadata
+// 2. Load the stored tables, before the sync module (see § Opening and Closing)
+await storeModule.rehydrateCatalog(db);
+
+// 3. KV store for sync metadata
 const kvStore = await LevelDBStore.open({ path: './sync-meta' });
 
-// 3. Sync module
-const { syncManager, syncEvents } = await createSyncModule(kvStore, storeEvents, {
+// 4. Sync module
+const { syncManager, syncEvents } = await createSyncModule(kvStore, {
+  transactionSource: db,
+  applyToStore: createStoreAdapter({ db, storeModule, events: storeEvents }),
+  getTableSchema: (schema, table) => db.schemaManager.getTable(schema, table),
+  keyNormalizerResolver: db.getKeyNormalizerResolver(),
   retentionHorizonMs: 30 * 24 * 60 * 60 * 1000,
 });
 
-// 4. Register the store module with the database
-const db = new Database();
-db.registerModule('store', store);
-
-// 5. Create tables (sync tracks changes automatically via storeEvents)
+// 5. Create tables (sync tracks changes automatically via transactionSource)
 await db.exec(`
-  create table users (id integer primary key, name text, email text)
-  using store(path='./data')
+  create table if not exists users (id integer primary key, name text, email text)
+  using store
 `);
 
 // 6. Subscribe to sync events for UI (update UI, invalidate caches, …)

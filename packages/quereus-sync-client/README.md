@@ -27,8 +27,12 @@ npm install @quereus/sync-client
 import { SyncClient } from '@quereus/sync-client';
 import { createSyncModule } from '@quereus/sync';
 
-// Assuming you have a SyncManager from sync
-const { syncManager, syncEvents } = await createSyncModule(kvStore, storeEvents);
+// See the @quereus/sync README for the full setup and the order to close in
+const { syncManager, syncEvents } = await createSyncModule(kvStore, {
+  transactionSource: db,
+  applyToStore,
+  getTableSchema: (schema, table) => db.schemaManager.getTable(schema, table),
+});
 
 // Create the sync client
 const client = new SyncClient({

@@ -407,8 +407,12 @@ async function changedRows(ctx: SyncContext, db: Database, table: TableSchema, n
 	const keying = ctx.getPkKeying(table.schemaName, table.name);
 	const rows = new Map<string, { pk: SqlValue[]; deleted: boolean }>();
 	for (const pk of noted.deleted) rows.set(encodePkIdentity(pk, keying), { pk, deleted: true });
-	// After the deleted keys: one row can be noted under two spellings of its key.
-	for (const pk of noted.written) rows.set(encodePkIdentity(pk, keying), { pk, deleted: false });
+	// One row can be noted as both: under two spellings of its key, or written under the
+	// table's old name and deleted under its new one. The delete counts if the row is gone.
+	for (const pk of noted.written) {
+		const identity = encodePkIdentity(pk, keying);
+		rows.set(identity, { pk, deleted: rows.has(identity) });
+	}
 
 	const keys = [...rows.values()];
 	const live = await readLiveRows(db, table, keys.map(({ pk }) => pk));

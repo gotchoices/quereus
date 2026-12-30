@@ -12,12 +12,15 @@
  *
  * Usage:
  *   import { createSyncModule } from '@quereus/sync';
- *   import { LevelDBStore } from '@quereus/store';
+ *   import { LevelDBStore } from '@quereus/plugin-leveldb';
  *
  *   const kv = await LevelDBStore.open({ path: './sync-metadata' });
  *   // `db` is the engine Database; it captures local changes at the
  *   // transaction boundary. Omit transactionSource for a relay-only deployment.
- *   const { syncManager, syncEvents } = await createSyncModule(kv, { transactionSource: db });
+ *   const { syncManager, syncEvents } = await createSyncModule(kv, {
+ *     transactionSource: db,
+ *     getTableSchema: (schema, table) => db.schemaManager.getTable(schema, table),
+ *   });
  */
 
 // Clock module

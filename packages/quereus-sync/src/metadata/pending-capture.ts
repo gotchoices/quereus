@@ -73,6 +73,12 @@ interface StoredPart {
 	tables: StoredTable[];
 }
 
+/**
+ * NOTE: assumes one running manager per metadata store, as the clock and the change log do.
+ * A second one (another browser tab) would take the first one's notes for those of a stopped
+ * run, and could reuse their numbers. If sync ever supports several at once, scope notes to
+ * the run that wrote them.
+ */
 export class PendingCaptureStore {
 	private nextSequence = 1;
 

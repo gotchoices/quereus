@@ -189,6 +189,17 @@ describe('a commit the app stops right after', () => {
 		});
 	}
 
+	it('is recorded as a delete when the row predates sync and was edited before its table was renamed', async () => {
+		const db = new Database();
+		db.registerModule('store', new StoreModule(device.data, new StoreEventEmitter()));
+		await db.exec(`create table tasks (id integer primary key, title text) using store; insert into tasks values (1, 'old')`);
+		await db.close();
+		await interrupted(`begin; update tasks set title = 'new' where id = 1; alter table tasks rename to jobs; delete from jobs where id = 1; commit`);
+
+		const { manager } = await open();
+		expect(facts(await manager.getChangesSince(READER))).to.include('delete jobs 1');
+	});
+
 	it('is recorded when the database closes with the recording still queued', async () => {
 		const read = await prepare();
 		const { db, manager } = await open();
