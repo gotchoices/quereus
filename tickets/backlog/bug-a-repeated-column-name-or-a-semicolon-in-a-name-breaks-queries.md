@@ -13,7 +13,8 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 | What goes wrong | Who meets it | Size of the fix |
 |---|---|---|
 | `select *` over a view or subquery with two columns `id`, joined to a third table with an `id`, fails. In `group by` and `returning`, one value is lost without an error. | The engine itself names the second column `id:1`, so a view with `select * from a join b` is enough. | small |
-| `select *` over a subquery that selects the same total twice without aliases fails. | A generated query, mostly; an alias avoids it. | not traced |
+| ~~`select *` over a subquery that selects the same total twice without aliases fails.~~ Fixed by `bug-a-star-on-a-view-without-an-alias-fails-or-returns-too-many-columns`. | A generated query, mostly; an alias avoids it. | not traced |
+| A query whose result has two column names that differ only in letter case fails, and so does creating a view on it. | Joining two tables that spell a column `id` and `Id`, with `select *`. | small |
 | When the name of an index or unique rule has a semicolon, a filter on its column is ignored: `select`, `update` and `delete` hit every row. | In-memory tables. A unique column whose own name has a semicolon does it too. | small |
 
 # Reproduction
@@ -39,11 +40,25 @@ select * from ab s join c on c.a_id = s.id;
 create table t (id integer primary key, a integer);
 insert into t values (1, 1), (2, 2);
 select * from (select sum(a), sum(a) from t);
--- today: Symbol 'sum(a)' already exists in the same scope.
+-- before: Symbol 'sum(a)' already exists in the same scope; no longer fails
 -- expected: one row, with the columns sum(a) and sum(a):1, as the subquery gives when run alone
 ```
 
-`sum(a * ?)` twice fails the same way. A repeated `a + 1` in place of the total works.
+`sum(a * ?)` twice failed the same way (not run again). A repeated `a + 1` in place of the total works.
+
+**Two names that differ only in letter case** (added in the review of `bug-a-star-on-a-view-without-an-alias-fails-or-returns-too-many-columns`; run on 2026-12-30)
+
+```sql
+create table l (id integer primary key, a integer);
+create table r (Id integer primary key, A integer);
+insert into l values (1, 7);
+insert into r values (1, 5);
+select * from l join r on l.id = r.Id;   -- today: Symbol 'id' already exists in the same scope.
+select a as x, a as X from l;            -- today: Symbol 'x' already exists in the same scope.
+-- expected: one row each; the second name numbered (`Id:1`, `X:1`) or kept as written
+```
+
+`disambiguateColumnNames` compares names with their case, and the scopes that register its result compare without it. `isIdentityProjection` (select-modifiers.ts) already compares without case.
 
 **A semicolon in the name of an index**
 
