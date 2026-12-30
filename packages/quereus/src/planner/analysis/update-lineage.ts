@@ -231,6 +231,13 @@ function deriveAuthoredSite(
 /** Build a symbolic default expression from a forward `ConstantBinding` value. */
 function constantValueToExpr(value: ConstantValue): AST.Expression {
 	if (value.kind === 'literal') return { type: 'literal', value: value.value };
+	if (value.kind === 'cast') {
+		// NOTE: an AST cast is always a written one, so `synthetic` is lost and text the type
+		// cannot read gives NULL or 0 here instead of staying as it is. Only the keys of the
+		// defaults map are read today (`func/builtins/schema.ts`); if a write ever evaluates
+		// this expression, handle a synthetic cast first, or bad text is stored without an error.
+		return { type: 'cast', expr: constantValueToExpr(value.operand), targetType: value.targetType };
+	}
 	return typeof value.paramRef === 'number'
 		? { type: 'parameter', index: value.paramRef }
 		: { type: 'parameter', name: value.paramRef };

@@ -29,7 +29,12 @@ export type GuardClause =
 
 export type ConstantValue =
   | { readonly kind: 'literal'; readonly value: SqlValue }
-  | { readonly kind: 'parameter'; readonly paramRef: string | number };
+  | ParameterConstant;
+
+export type ParameterConstant =
+  | { readonly kind: 'parameter'; readonly paramRef: string | number }
+  | { readonly kind: 'cast'; readonly operand: ParameterConstant;
+      readonly targetType: string; readonly synthetic: boolean };
 
 export interface ConstantBinding {
   readonly attrs: readonly number[];
@@ -172,11 +177,13 @@ An **equivalence class** (EC) is a set of output column indices known to hold eq
 
 ## Constant bindings
 
-A **constant binding** (`ConstantBinding`) is a companion to a `∅ → col` FD: that FD says "this column is constant under this scope," while a binding additionally records **what value** it is pinned to. Bindings let consumers (predicate inference, ordering pruning) read off the value without re-walking the predicate AST.
+A **constant binding** (`ConstantBinding`) accompanies a `∅ → col` FD: the FD says that a column is constant, the binding says **what value** it holds, so consumers need not re-walk the predicate.
 
-Parameters are constants here. A `ParameterReferenceNode` is bound once before iteration and the same value is observed by every row — that matches the per-execution scope `computePhysical` describes, so `WHERE col = ?` produces both a `∅ → col` FD and a `ConstantBinding { attrs: [col], value: { kind: 'parameter', paramRef: ... } }`. Literal equality produces the same shape with `value.kind === 'literal'`.
+A parameter counts as constant, because it is bound once per execution. `where col = ?` produces a `∅ → col` FD and `{ attrs: [col], value: { kind: 'parameter', paramRef: … } }`; a literal produces `value.kind === 'literal'`.
 
-Bindings are closed over equivalence classes: at every node that contributes bindings (Filter, inner join), if a binding pins column `c` to value `v` and there's an EC `{c, c2, ...}`, the binding's `attrs` are extended to cover every EC member. So `WHERE t.k = u.k AND t.k = 5` lands as a single binding `{ attrs: [t.k, u.k], value: literal 5 }` on the join's output — exactly the input the predicate-inference rule will read.
+A cast is part of the value: `cast('5' as integer)` binds the literal 5, and a parameter under a cast, written or added by the planner, binds the `cast` form. A consumer that moves the value to another column repeats the cast there, as `rulePredicateInferenceEquivalence` does. Bindings merge only when parameter, target type and `synthetic` (which selects the conversion) agree. `COLLATE` is ignored.
+
+Filter and inner join close bindings over equivalence classes: `where t.k = u.k and t.k = 5` gives one binding `{ attrs: [t.k, u.k], value: literal 5 }` on the join's output.
 
 ## Per-operator propagation
 

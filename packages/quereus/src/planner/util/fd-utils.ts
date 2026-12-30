@@ -5,7 +5,7 @@
  */
 
 import { createLogger } from '../../common/logger.js';
-import type { ConstantBinding, ConstantValue, DomainConstraint, FunctionalDependency, GuardClause, GuardPredicate, InclusionDependency, IndTarget, PhysicalProperties, ScalarPlanNode } from '../nodes/plan-node.js';
+import type { ConstantBinding, ConstantValue, DomainConstraint, FunctionalDependency, GuardClause, GuardPredicate, InclusionDependency, IndTarget, ParameterConstant, PhysicalProperties, ScalarPlanNode } from '../nodes/plan-node.js';
 import type { RelationType } from '../../common/datatype.js';
 import { ColumnReferenceNode, ParameterReferenceNode } from '../nodes/reference.js';
 import { BetweenNode, BinaryOpNode, CastNode, CollateNode, UnaryOpNode } from '../nodes/scalar.js';
@@ -998,7 +998,8 @@ export interface EqualityFds {
  *
  * Recognized shapes (per AND-conjunct):
  *   - `col = literal`  ⇒ FD `∅ → col`  +  binding `{col} → literal value`.
- *   - `col = ?`        ⇒ FD `∅ → col`  +  binding `{col} → parameter ref`.
+ *   - `col = ?`        ⇒ FD `∅ → col`  +  binding `{col} → parameter ref`,
+ *     including the casts around it.
  *   - `col1 = col2`    ⇒ FDs `{col1} → {col2}` and `{col2} → {col1}` plus an
  *     equivalence pair `[col1, col2]`.
  *
@@ -1529,7 +1530,7 @@ function clauseEntailed(
 			// Direct conjunct match.
 			const leftPeers = facts.columnEqs.get(left);
 			if (leftPeers && leftPeers.has(right)) return true;
-			// Bound to the same ConstantValue (literal or parameter) on both sides.
+			// Bound to the same ConstantValue on both sides.
 			const lBind = bindingForColumn(left, bindings);
 			const rBind = bindingForColumn(right, bindings);
 			if (lBind && rBind && constantValueEquals(lBind.value, rBind.value)) return true;
@@ -1681,22 +1682,29 @@ function candidateColumns(
  * so the EC layer treats parameters and literals uniformly. Subqueries /
  * correlated expressions remain rejected — they can vary per-row.
  *
- * `CastNode` and `CollateNode` are peeled through: they don't change row-wise
- * behaviour (constant-after-cast is still constant). A literal is reported as
- * the value its casts give ({@link literalSqlValueOf}); a parameter is reported
- * without them — downstream consumers needing the post-cast value of a
- * parameter must apply the cast themselves.
+ * A cast of either is still constant, and it is part of the value: a literal is
+ * reported as what its casts give ({@link literalSqlValueOf}), a parameter with
+ * its casts around it ({@link parameterConstantOf}). `COLLATE` does not change a
+ * value and is ignored.
  */
 function constantValueOf(n: ScalarPlanNode): ConstantValue | undefined {
 	const literal = literalSqlValueOf(n);
-	if (literal !== undefined) return { kind: 'literal', value: literal };
-	while (n instanceof CastNode || n instanceof CollateNode) {
-		n = n.operand;
+	return literal !== undefined ? { kind: 'literal', value: literal } : parameterConstantOf(n);
+}
+
+/** The parameter half of {@link constantValueOf}. */
+function parameterConstantOf(n: ScalarPlanNode): ParameterConstant | undefined {
+	if (n instanceof CollateNode) return parameterConstantOf(n.operand);
+	if (n instanceof CastNode) {
+		const operand = parameterConstantOf(n.operand);
+		return operand && {
+			kind: 'cast',
+			operand,
+			targetType: n.getType().logicalType.name,
+			synthetic: n.synthetic,
+		};
 	}
-	if (n instanceof ParameterReferenceNode) {
-		return { kind: 'parameter', paramRef: n.nameOrIndex };
-	}
-	return undefined;
+	return n instanceof ParameterReferenceNode ? { kind: 'parameter', paramRef: n.nameOrIndex } : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,6 +1730,11 @@ function constantValueEquals(a: ConstantValue, b: ConstantValue): boolean {
 	}
 	if (a.kind === 'parameter' && b.kind === 'parameter') {
 		return a.paramRef === b.paramRef;
+	}
+	if (a.kind === 'cast' && b.kind === 'cast') {
+		return a.targetType === b.targetType
+			&& a.synthetic === b.synthetic
+			&& constantValueEquals(a.operand, b.operand);
 	}
 	return false;
 }

@@ -84,6 +84,13 @@ describe('analyzeChangeScope', () => {
 			expect(scope.unboundParameters).to.deep.equal([]);
 		});
 
+		it('a table joined on the filtered key is watched by the converted value', async () => {
+			await db.exec('create table a (d date primary key, av text) using memory');
+			await db.exec('create table b (d date primary key, bv text) using memory');
+			const scope = scopeFor(db, 'select a.av, b.bv from a join b on a.d = b.d where a.d = ?', ['2024-01-02T00:00:00Z']);
+			expect(findWatch(scope, 'main', 'b').scope).to.deep.equal({ kind: 'rows', key: ['d'], values: [['2024-01-02']] });
+		});
+
 		it('literal equality on PK produces literal value', async () => {
 			await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT) USING memory');
 			const scope = scopeFor(db, 'select * from t where id = 42');

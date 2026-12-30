@@ -9,7 +9,8 @@
  *
  * Simple form (always run):
  *   Filter(predicate, source)
- *   - Extract `predBindings` from the predicate (col-index → constant value).
+ *   - Extract `predBindings` from the predicate (col-index → constant value,
+ *     including the casts around a parameter).
  *   - Cross with `source.physical.equivClasses`: for every EC member of a
  *     bound column that is not itself bound by the predicate, emit a new
  *     `col = value` conjunct.
@@ -46,13 +47,17 @@
 
 import { createLogger } from '../../../common/logger.js';
 import type { OptContext as _OptContext } from '../../framework/context.js';
-import type { Attribute, ConstantValue, ScalarPlanNode } from '../../nodes/plan-node.js';
+import type { Attribute, ConstantValue, ParameterConstant, ScalarPlanNode } from '../../nodes/plan-node.js';
 import { FilterNode } from '../../nodes/filter.js';
 import { BinaryOpNode, LiteralNode } from '../../nodes/scalar.js';
 import { ColumnReferenceNode, ParameterReferenceNode } from '../../nodes/reference.js';
 import { extractEqualityFds } from '../../util/fd-utils.js';
+import { wrapInCast } from '../../building/coercion.js';
+import { DEFAULT_PARAMETER_TYPE } from '../../scopes/param.js';
+import type { ScalarType } from '../../../common/datatype.js';
 import type { Scope } from '../../scopes/scope.js';
 import type * as AST from '../../../parser/ast.js';
+import type { SqlValue } from '../../../common/types.js';
 
 const log = createLogger('optimizer:rule:predicate-inference-equivalence');
 
@@ -118,24 +123,9 @@ function synthesizeEquality(scope: Scope, attr: Attribute, columnIndex: number, 
 		? { type: 'column', name: attr.name, table: attr.relationName }
 		: { type: 'column', name: attr.name };
 	const colRef = new ColumnReferenceNode(scope, colExpr, attr.type, attr.id, columnIndex);
-
-	let valueNode: ScalarPlanNode;
-	if (value.kind === 'literal') {
-		const litExpr: AST.LiteralExpr = { type: 'literal', value: value.value };
-		// Type the synthesized literal from the attribute it is compared against, so a
-		// non-null constant whose JS shape does not name its logical type (a JSON
-		// document is a plain object) still reports the column's type. A null keeps the
-		// inferred NULL_TYPE — the attribute's type would claim `nullable: false`.
-		const litType = value.value !== null
-			? { ...attr.type, nullable: false, isReadOnly: true }
-			: undefined;
-		valueNode = new LiteralNode(scope, litExpr, litType);
-	} else {
-		const paramExpr: AST.ParameterExpr = typeof value.paramRef === 'string'
-			? { type: 'parameter', name: value.paramRef }
-			: { type: 'parameter', index: value.paramRef };
-		valueNode = new ParameterReferenceNode(scope, paramExpr, value.paramRef, attr.type);
-	}
+	const valueNode = value.kind === 'literal'
+		? synthesizeLiteral(scope, value.value, attr.type)
+		: synthesizeParameter(scope, value, attr.type);
 
 	const eqAst: AST.BinaryExpr = {
 		type: 'binary',
@@ -144,6 +134,37 @@ function synthesizeEquality(scope: Scope, attr: Attribute, columnIndex: number, 
 		right: valueNode.expression,
 	};
 	return new BinaryOpNode(scope, eqAst, colRef, valueNode);
+}
+
+/**
+ * Type the synthesized literal from the attribute it is compared against, so a
+ * non-null constant whose JS shape does not name its logical type (a JSON
+ * document is a plain object) still reports the column's type. A null keeps the
+ * inferred NULL_TYPE — the attribute's type would claim `nullable: false`.
+ */
+function synthesizeLiteral(scope: Scope, value: SqlValue, columnType: ScalarType): LiteralNode {
+	const litType = value !== null
+		? { ...columnType, nullable: false, isReadOnly: true }
+		: undefined;
+	return new LiteralNode(scope, { type: 'literal', value }, litType);
+}
+
+/**
+ * Rebuild a bound parameter with the casts the original condition put around it.
+ *
+ * A parameter under a cast is typed as unknown (ANY), not from the column: with the
+ * column's type, a cast to that type would read as one that changes nothing
+ * (`isNoOpCast`) and be stripped, and the column would be compared with the raw value.
+ */
+function synthesizeParameter(scope: Scope, value: ParameterConstant, type: ScalarType): ScalarPlanNode {
+	if (value.kind === 'cast') {
+		const operand = synthesizeParameter(scope, value.operand, DEFAULT_PARAMETER_TYPE);
+		return wrapInCast(scope, operand, value.targetType, value.synthetic);
+	}
+	const paramExpr: AST.ParameterExpr = typeof value.paramRef === 'string'
+		? { type: 'parameter', name: value.paramRef }
+		: { type: 'parameter', index: value.paramRef };
+	return new ParameterReferenceNode(scope, paramExpr, value.paramRef, type);
 }
 
 function andTogether(scope: Scope, left: ScalarPlanNode, right: ScalarPlanNode): ScalarPlanNode {
@@ -162,6 +183,9 @@ function valueSignature(value: ConstantValue): string {
 		if (v === null) return 'lit:null';
 		if (v instanceof Uint8Array) return `lit:blob:${Array.from(v).join(',')}`;
 		return `lit:${typeof v}:${String(v)}`;
+	}
+	if (value.kind === 'cast') {
+		return `cast:${value.synthetic}:${value.targetType}(${valueSignature(value.operand)})`;
 	}
 	return `param:${value.paramRef}`;
 }

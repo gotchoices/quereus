@@ -10,8 +10,9 @@ import {
 } from '../../src/planner/util/fd-utils.js';
 import { EmptyScope } from '../../src/planner/scopes/empty.js';
 import { BinaryOpNode, LiteralNode } from '../../src/planner/nodes/scalar.js';
+import { wrapInCast } from '../../src/planner/building/coercion.js';
 import { ColumnReferenceNode, ParameterReferenceNode } from '../../src/planner/nodes/reference.js';
-import type { ScalarPlanNode } from '../../src/planner/nodes/plan-node.js';
+import type { ConstantValue, ScalarPlanNode } from '../../src/planner/nodes/plan-node.js';
 import type * as AST from '../../src/parser/ast.js';
 import { INTEGER_TYPE, TEXT_TYPE } from '../../src/types/builtin-types.js';
 
@@ -111,6 +112,21 @@ describe('fd-utils: ConstantBinding helpers', () => {
 			expect(result.constantBindings[0].value).to.deep.equal({ kind: 'parameter', paramRef: 1 });
 		});
 
+		it('keeps the casts around a parameter in the binding', () => {
+			const attrMap = new Map<number, number>([[100, 0]]);
+			const valueOf = (comparand: ScalarPlanNode): ConstantValue =>
+				extractEqualityFds(eqNode(colNode(100, 0), comparand), attrMap).constantBindings[0].value;
+			const parameter = { kind: 'parameter', paramRef: 1 };
+
+			const coerced = { kind: 'cast', operand: parameter, targetType: 'NUMERIC', synthetic: true };
+			expect(valueOf(wrapInCast(scope, paramNode(1), 'numeric'))).to.deep.equal(coerced);
+
+			const written = { kind: 'cast', operand: parameter, targetType: 'INTEGER', synthetic: false };
+			expect(valueOf(wrapInCast(scope, paramNode(1), 'int', false))).to.deep.equal(written);
+			expect(valueOf(wrapInCast(scope, wrapInCast(scope, paramNode(1), 'int', false), 'real', false)))
+				.to.deep.equal({ kind: 'cast', operand: written, targetType: 'REAL', synthetic: false });
+		});
+
 		it('mixes literal + parameter bindings in a single conjunction', () => {
 			const attrMap = new Map<number, number>([[100, 0], [101, 1]]);
 			const pred = andNode(
@@ -155,6 +171,22 @@ describe('fd-utils: ConstantBinding helpers', () => {
 			const merged = mergeConstantBindings(a, b);
 			expect(merged).to.have.length(1);
 			expect(merged[0].attrs).to.deep.equal([0, 3]);
+		});
+
+		it('merges equal casts of one parameter and keeps every other form of it apart', () => {
+			const parameter = { kind: 'parameter', paramRef: 1 } as const;
+			const cast = (targetType: string, synthetic: boolean): ConstantValue =>
+				({ kind: 'cast', operand: parameter, targetType, synthetic });
+			const attrsMergedWith = (other: ConstantValue): (readonly number[])[] =>
+				mergeConstantBindings(
+					[{ attrs: [0], value: cast('INTEGER', false) }],
+					[{ attrs: [1], value: other }],
+				).map(b => b.attrs);
+
+			expect(attrsMergedWith(cast('INTEGER', false))).to.deep.equal([[0, 1]]);
+			expect(attrsMergedWith(parameter), 'bare parameter').to.deep.equal([[0], [1]]);
+			expect(attrsMergedWith(cast('TEXT', false)), 'other type').to.deep.equal([[0], [1]]);
+			expect(attrsMergedWith(cast('INTEGER', true)), 'other conversion').to.deep.equal([[0], [1]]);
 		});
 
 		it('keeps parameters with different refs as distinct bindings', () => {

@@ -13,7 +13,7 @@ import { normalizeParamKey } from '../../core/param.js';
 // is pass-through, and it is never identical to a declared column type, so
 // consumers convert. (This used to be TEXT — an arbitrary guess that made
 // `select ? as v` announce TEXT and yield whatever was bound.)
-const DEFAULT_PARAMETER_TYPE: ScalarType = {
+export const DEFAULT_PARAMETER_TYPE: ScalarType = {
 	typeClass: 'scalar',
 	logicalType: ANY_TYPE,
 	nullable: true,

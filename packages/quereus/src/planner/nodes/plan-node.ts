@@ -193,13 +193,34 @@ export type GuardClause =
   | { readonly kind: 'or-of'; readonly clauses: readonly GuardClause[] };
 
 /**
- * A pinned-constant value associated with a `ConstantBinding`. Either a
- * compile-time literal `SqlValue`, or a bound parameter identified by
- * `paramRef` (numeric 1-based index for `?`, string name for `:foo`-style).
+ * A pinned-constant value associated with a `ConstantBinding`: a compile-time
+ * literal `SqlValue` (any cast already applied), or a value known once the
+ * statement's parameters are bound.
  */
 export type ConstantValue =
   | { readonly kind: 'literal'; readonly value: SqlValue }
-  | { readonly kind: 'parameter'; readonly paramRef: string | number };
+  | ParameterConstant;
+
+/**
+ * A bound parameter identified by `paramRef` (numeric 1-based index for `?`,
+ * string name for `:foo`-style), or a cast of one.
+ *
+ * The cast is a form of its own rather than a field on `parameter` so that a reader
+ * which handles only parameters cannot take the unconverted value by mistake: `'5'`
+ * bound to `cast(? as integer)` pins the column to 5.
+ *
+ * - `targetType` is the name of the resolved logical type, so `int` and `integer` agree.
+ * - `synthetic` is {@link import('./scalar.js').CastNode.synthetic}. It selects the
+ *   conversion, so two casts that differ in it are different values.
+ */
+export type ParameterConstant =
+  | { readonly kind: 'parameter'; readonly paramRef: string | number }
+  | {
+      readonly kind: 'cast';
+      readonly operand: ParameterConstant;
+      readonly targetType: string;
+      readonly synthetic: boolean;
+    };
 
 /**
  * Output columns pinned to a single value across every row of one execution.

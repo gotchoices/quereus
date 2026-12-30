@@ -1,5 +1,6 @@
 import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
+import type { SqlValue } from '../../src/common/types.js';
 
 interface PlanRow {
 	id: number;
@@ -248,5 +249,60 @@ describe('rulePredicateInferenceEquivalence', () => {
 		expect(seeksWith,
 			`expected more INDEXSEEKs with rule enabled (with=${seeksWith}, without=${seeksWithout})`,
 		).to.be.greaterThan(seeksWithout);
+	});
+
+	describe('a parameter under a cast', () => {
+		// `u.k` is a key, so the inferred condition becomes a seek; `w.k` has no index, so it
+		// stays a filter. Both used to compare the column with the value as it was bound.
+		beforeEach(async () => {
+			await db.exec('create table t (k integer primary key) using memory');
+			await db.exec('create table u (k integer primary key, v text) using memory');
+			await db.exec('create table w (id integer primary key, k integer, v text) using memory');
+			await db.exec('insert into t values (1), (10)');
+			await db.exec("insert into u values (1, 'a'), (10, 'j')");
+			await db.exec("insert into w values (1, 1, 'a'), (2, 10, 'j')");
+		});
+
+		async function joinedValues(joined: string, comparand: string, bound: SqlValue): Promise<unknown[]> {
+			const values: unknown[] = [];
+			for await (const r of db.eval(`select j.v from t join ${joined} j on j.k = t.k where t.k = ${comparand}`, [bound])) {
+				values.push(r.v);
+			}
+			return values;
+		}
+
+		for (const joined of ['u', 'w']) {
+			it(`finds the row of ${joined} the converted value names`, async () => {
+				expect(await joinedValues(joined, '?', '10'), "'10' bound").to.deep.equal(['j']);
+				expect(await joinedValues(joined, 'cast(? as integer)', '10'), "cast of '10'").to.deep.equal(['j']);
+				expect(await joinedValues(joined, 'cast(? as integer)', 10.7), 'cast of 10.7').to.deep.equal(['j']);
+				expect(await joinedValues(joined, '?', '10.5'), "'10.5' bound").to.deep.equal([]);
+				expect(await joinedValues(joined, '?', '11'), "'11' bound").to.deep.equal([]);
+			});
+		}
+
+		it('converts the text bound for a date key on both tables', async () => {
+			await db.exec('create table d1 (d date primary key) using memory');
+			await db.exec('create table d2 (d date primary key, v text) using memory');
+			await db.exec("insert into d1 values ('2024-01-02')");
+			await db.exec("insert into d2 values ('2024-01-02', 'x')");
+
+			const values: unknown[] = [];
+			for await (const r of db.eval('select d2.v from d1 join d2 on d1.d = d2.d where d1.d = ?', ['2024-01-02T00:00:00Z'])) {
+				values.push(r.v);
+			}
+			expect(values).to.deep.equal(['x']);
+		});
+
+		it('keeps the cast in the seek and in the filter it infers', async () => {
+			const onKey = await planRows(db, 'select u.v from t join u on u.k = t.k where t.k = cast(? as integer)');
+			const seek = constantSeeks(onKey).find(r => r.object_name === 'main.u');
+			expect(seek, 'expected a constant seek on u').to.not.equal(undefined);
+			expect(onKey.some(r => r.parent_id === seek!.id && r.node_type === 'Cast'), 'expected a cast as the seek key').to.equal(true);
+
+			const unindexed = await planRows(db, 'select w.v from t join w on w.k = t.k where t.k = cast(? as integer)');
+			expect(filtersByDetail(unindexed).some(d => /w\.k = cast\(\? as integer\)/i.test(d)),
+				`filters: ${JSON.stringify(filtersByDetail(unindexed))}`).to.equal(true);
+		});
 	});
 });
