@@ -34,6 +34,12 @@ select trim(',x.', '+-/');      -- today: 'x'      expected: ',x.'
 select trim('--x--', '_- ');    -- today: '--x--'  expected: 'x'
 ```
 
+The same character class also cuts an emoji in half, because the expression has no `u` flag and so works on UTF-16 halves (added 2026-12-30, run on the source after v6.4.0). Two emoji that share their first half are enough:
+
+```sql
+select hex(trim('😀a', '😎'));    -- today: 'EFBFBD61' (a broken character, then 'a')  expected: 'F09F988061' (unchanged)
+```
+
 **Variance and standard deviation**
 
 ```sql
