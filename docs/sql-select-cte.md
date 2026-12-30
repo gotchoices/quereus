@@ -314,6 +314,8 @@ with recursive counter(n) as (
 select n from counter;  -- 1, 2, 3, 4, 5
 ```
 
+A `limit` inside the parentheses of the starting query picks the starting rows and does not end the recursion: `(select id from a order by id limit 1) union all select id + 10 from r where id < 30`.
+
 The values obey the same rules as any other `limit` / `offset` ([§3.6](sql-select.md#36-limit-and-offset-clauses)): NULL or negative is an error, checked before the base case runs.
 
 **Performance Characteristics:**

@@ -260,10 +260,15 @@ export class Parser {
 	 * relation positions (FROM subquery, scalar / IN / EXISTS subquery,
 	 * compound leg, CTE body, view body) must carry a RETURNING clause —
 	 * the outer position consumes a relation, not a side-effect.
+	 *
+	 * `isCompoundSubquery` marks an operand of a set operation written without
+	 * parentheses: the clauses after it (ORDER BY / LIMIT / WITH SCHEMA / WITH
+	 * DEFAULTS) are left for the enclosing compound.
 	 */
 	private parseQueryExpr(
 		outerWithContext?: AST.WithClause,
 		requireReturning: boolean = false,
+		isCompoundSubquery: boolean = false,
 	): AST.QueryExpr {
 		// Inner body-level WITH (e.g. `(WITH t AS (…) SELECT … FROM t)`). The
 		// inner WITH is owned by the produced statement; we still pass it down
@@ -292,8 +297,8 @@ export class Parser {
 		} else {
 			const kw = startToken.lexeme.toUpperCase();
 			switch (kw) {
-				case 'SELECT': this.advance(); stmt = this.selectStatement(startToken, resolutionContext); break;
-				case 'VALUES': this.advance(); stmt = this.valuesStatementWithOptionalCompound(startToken, resolutionContext); break;
+				case 'SELECT': this.advance(); stmt = this.selectStatement(startToken, resolutionContext, isCompoundSubquery); break;
+				case 'VALUES': this.advance(); stmt = this.valuesStatementWithOptionalCompound(startToken, resolutionContext, isCompoundSubquery); break;
 				case 'INSERT': this.advance(); stmt = this.insertStatement(startToken, resolutionContext); break;
 				case 'UPDATE': this.advance(); stmt = this.updateStatement(startToken, resolutionContext); break;
 				case 'DELETE': this.advance(); stmt = this.deleteStatement(startToken, resolutionContext); break;
@@ -753,7 +758,7 @@ export class Parser {
 	 * nested compound, and the inner's OWN trailing ORDER BY / LIMIT all bind
 	 * inside the parens) or a bare keyword-led operand (SELECT / VALUES / DML).
 	 *
-	 * Bare SELECT / VALUES legs parse with `isCompoundSubquery=true` so a
+	 * Bare legs, WITH-led ones included, parse with `isCompoundSubquery=true` so a
 	 * trailing ORDER BY / LIMIT binds to the OUTER compound, and a bare SELECT
 	 * leg greedily consumes the remaining unparenthesized chain (preserving the
 	 * historical right-leaning shape). `requireReturning` is propagated so a
@@ -779,7 +784,7 @@ export class Parser {
 			return this.valuesStatementWithOptionalCompound(start, withClause, /*isCompoundSubquery*/ true);
 		}
 		if (this.check(TokenType.WITH) || this.check(TokenType.INSERT) || this.check(TokenType.UPDATE) || this.check(TokenType.DELETE)) {
-			return this.parseQueryExpr(undefined, requireReturning);
+			return this.parseQueryExpr(undefined, requireReturning, /*isCompoundSubquery*/ true);
 		}
 		throw this.error(this.peek(), "Expected SELECT, VALUES, a DML statement, or '(' to begin a query operand.");
 	}
@@ -807,14 +812,23 @@ export class Parser {
 	}
 
 	/**
+	 * True when `sel` has a clause that a SELECT with a `compound` applies to the whole
+	 * compound. On a parenthesized operand such a clause belongs to that operand alone.
+	 */
+	private hasCompoundWideClause(sel: AST.SelectStmt): boolean {
+		return !!(sel.withClause || sel.schemaPath || sel.orderBy || sel.limit || sel.offset);
+	}
+
+	/**
 	 * Left-associative tail parser shared by every compound site. Consumes a
 	 * chain of `compound-op [membership] query-term` after an already-parsed
 	 * left operand and returns the resulting SELECT.
 	 *
 	 * A parenthesized operand iterates the loop (left-associative), wrapping the
-	 * accumulator whenever it cannot host the new compound — either it is not a
-	 * plain SELECT (e.g. a parenthesized VALUES/DML/compound operand) or its
-	 * `compound` slot is already taken. The first BARE keyword operand greedily
+	 * accumulator whenever it cannot host the new compound: it is not a plain
+	 * SELECT (e.g. a parenthesized VALUES/DML operand), its `compound` slot is
+	 * already taken, or it is parenthesized and has a clause that would then cover the
+	 * whole compound ({@link hasCompoundWideClause}). The first BARE keyword operand greedily
 	 * consumes the rest of the chain itself (its own `selectStatement` /
 	 * `valuesStatementWithOptionalCompound` recursion), so an unparenthesized
 	 * chain keeps today's right-leaning shape byte-for-byte. The user's explicit
@@ -826,12 +840,14 @@ export class Parser {
 		startToken: Token,
 	): AST.SelectStmt {
 		let acc: AST.QueryExpr = left;
+		// A bare `select … with schema s union …` declares its path for every operand.
+		const leftParenthesized = startToken.type === TokenType.LPAREN;
 		while (this.match(TokenType.UNION, TokenType.INTERSECT, TokenType.EXCEPT, TokenType.DIFF)) {
 			const { op, existence } = this.parseCompoundOperator();
 			const parenthesized = this.check(TokenType.LPAREN);
 			const right = this.parseCompoundOperand(withClause, /*requireReturning*/ true);
 
-			if (acc.type !== 'select' || acc.compound) {
+			if (acc.type !== 'select' || acc.compound || (leftParenthesized && this.hasCompoundWideClause(acc))) {
 				acc = this.wrapAsSubquerySelect(acc, startToken);
 			}
 			acc.compound = existence ? { op, select: right, existence } : { op, select: right };

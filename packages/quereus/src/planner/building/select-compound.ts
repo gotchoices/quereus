@@ -34,11 +34,13 @@ export function buildCompoundSelect(
 		throw new QuereusError('buildCompoundSelect called without compound clause', StatusCode.INTERNAL);
 	}
 
-	// Build left side by cloning the statement without compound and stripping ORDER BY/LIMIT/OFFSET that belong to outer query
-	const { compound: _outerCompound, orderBy: outerOrderBy, limit: outerLimit, offset: outerOffset, ...leftCore } = stmt;
+	// The left operand is the statement without the clauses that cover the whole compound. Its
+	// ORDER BY / LIMIT / OFFSET are applied below, its WITH is already in `cteNodes`.
+	const { compound: _outerCompound, withClause: _outerWith, orderBy: outerOrderBy, limit: outerLimit, offset: outerOffset, ...leftCore } = stmt;
 
-	// A parenthesized LEFT compound operand (`(A∪B) union[…] (C∪D)`) is lifted by the parser
-	// into a `select * from (A∪B) as values_N` passthrough wrapper. Building that wrapper as a
+	// A parenthesized LEFT operand that is a compound (`(A∪B) union[…] (C∪D)`) or has clauses
+	// of its own (`(A limit 1) union[…] B`) is lifted by the parser into a
+	// `select * from (A∪B) as values_N` passthrough wrapper. Building that wrapper as a
 	// `select *` ProjectNode over the inner SetOperationNode would mis-count the inner's
 	// surfaced flag columns as DATA columns at the outer arity check, throwing for a flagged
 	// parallel-sibling view (`set-op-leftwrap-arity`). Unwrap the wrapper so the operand plan
@@ -49,20 +51,19 @@ export function buildCompoundSelect(
 	const leftToBuild = unwrapToSelect(leftCore as AST.SelectStmt);
 	const leftPlan = buildSelectStmt(contextWithCTEs, leftToBuild, cteNodes) as RelationalPlanNode;
 
-	// Right side: any QueryExpr. SELECT legs strip ORDER BY/LIMIT/OFFSET (those
-	// belong to the outer compound). VALUES legs build directly. DML legs
+	// Right side: any QueryExpr. A SELECT leg keeps its own ORDER BY/LIMIT/OFFSET: the parser
+	// gives an unparenthesized leg's trailing clauses to the outer compound, so what is on the
+	// leg was written inside its parentheses. VALUES legs build directly. DML legs
 	// (RETURNING enforced by the parser) build through the standard DML
 	// builders; their RETURNING projection supplies the compound-leg arity.
 	const rightStmt = stmt.compound.select;
 	let rightPlan: RelationalPlanNode;
 	switch (rightStmt.type) {
-		case 'select': {
-			const { orderBy: _rightOrderBy, limit: _rightLimit, offset: _rightOffset, ...rightCore } = rightStmt;
+		case 'select':
 			// Symmetric unwrap: a (defensively) parenthesized compound right operand also builds
 			// as a direct SetOperationNode subtree operand rather than an opaque `select *`.
-			rightPlan = buildSelectStmt(contextWithCTEs, unwrapToSelect(rightCore as AST.SelectStmt), cteNodes) as RelationalPlanNode;
+			rightPlan = buildSelectStmt(contextWithCTEs, unwrapToSelect(rightStmt), cteNodes) as RelationalPlanNode;
 			break;
-		}
 		case 'values':
 			rightPlan = buildValuesStmt(contextWithCTEs, rightStmt);
 			break;

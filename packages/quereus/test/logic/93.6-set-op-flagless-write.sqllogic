@@ -860,3 +860,49 @@ select id from zea order by id;
 → [{"id":2}]
 select id from zeb order by id;
 → [{"id":2}]
+
+-- ===================================================================
+-- A leg with its own `limit` / `offset` leaves out rows, so a write could change a row that the
+-- view does not show. On either side it makes the whole view read-only.
+-- ===================================================================
+create table lga (id integer primary key, x integer);
+create table lgb (id integer primary key, x integer);
+insert into lga values (1,10),(2,20);
+insert into lgb values (11,110),(12,120);
+
+create view LGR as select id, x, 'a' as src from lga union all (select id, x, 'b' as src from lgb order by id limit 1);
+create view LGL as (select id, x, 'a' as src from lga order by id limit 1 offset 1) union all select id, x, 'b' as src from lgb;
+select is_insertable_into, is_updatable, is_deletable from view_info('LGR');
+→ [{"is_insertable_into":"NO","is_updatable":"NO","is_deletable":"NO"}]
+select is_insertable_into, is_updatable, is_deletable from view_info('LGL');
+→ [{"is_insertable_into":"NO","is_updatable":"NO","is_deletable":"NO"}]
+select column_name, is_updatable from column_info('LGR');
+→ [{"column_name":"id","is_updatable":"NO"},{"column_name":"x","is_updatable":"NO"},{"column_name":"src","is_updatable":"NO"}]
+
+update LGR set x = 0;
+-- error: cannot write through view
+delete from LGR where src = 'b';
+-- error: cannot write through view
+insert into LGR (id, x, src) values (13, 130, 'b');
+-- error: cannot write through view
+update LGL set x = 0 where src = 'a';
+-- error: cannot write through view
+select id, x from lga order by id;
+→ [{"id":1,"x":10},{"id":2,"x":20}]
+select id, x from lgb order by id;
+→ [{"id":11,"x":110},{"id":12,"x":120}]
+
+-- A leg with only `order by` shows all its rows and stays writable. The left leg has a `with` of
+-- its own, which its sub-select still reads when the write is lowered onto the table.
+create view LGO as
+  (with pick as (select 2 as id) select id, x, 'a' as src from lga where id in (select id from pick) order by x)
+  union all
+  (select id, x, 'b' as src from lgb order by x desc);
+select is_insertable_into, is_updatable, is_deletable from view_info('LGO');
+→ [{"is_insertable_into":"YES","is_updatable":"YES","is_deletable":"YES"}]
+update LGO set x = x + 1;
+select id, x from lga order by id;
+→ [{"id":1,"x":10},{"id":2,"x":21}]
+delete from LGO where id = 12;
+select id, x from lgb order by id;
+→ [{"id":11,"x":111}]

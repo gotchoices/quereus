@@ -4,10 +4,11 @@ import type * as AST from '../../parser/ast.js';
  * The inner query-expression of a pure `select * from (<query-expr>) as values_N`
  * passthrough wrapper, or `undefined` when `sel` is not such a wrapper.
  *
- * The parser carries a parenthesized LEFT compound operand of a set operation as this
- * wrapper (`wrapAsSubquerySelect` / `parseCompoundTail`): `(A∪B) union[…] (C∪D)` parses
- * with the left `(A∪B)` lifted into `select * from (A∪B) as values_<offset>` so the
- * SELECT-level `compound` slot can host the outer operator. This helper is the inverse —
+ * The parser carries a parenthesized LEFT operand of a set operation as this wrapper
+ * (`wrapAsSubquerySelect` / `parseCompoundTail`) when it is a compound or has a clause of its
+ * own, such as `limit`: `(A∪B) union[…] (C∪D)` parses with the left `(A∪B)` lifted into
+ * `select * from (A∪B) as values_<offset>` so the SELECT-level `compound` slot can host the
+ * outer operator. This helper is the inverse —
  * it recognizes that pure-regrouping shape so the build / write paths can address the
  * inner compound DIRECTLY (a first-class `SetOperationNode` subtree operand) instead of an
  * opaque `select *` projection over it. The opaque projection mis-counts the inner's

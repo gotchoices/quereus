@@ -122,6 +122,19 @@ describe('Emit: statement round-trips', () => {
 					.to.equal('select 1 union (select 2 order by 1 limit 1)');
 			});
 
+			it('a LEFT leg with its own order by / limit stays limited alone', () => {
+				expect(roundTripStmt('(select 2 order by 1 limit 1) union select 1'))
+					.to.equal('select * from (select 2 order by 1 limit 1) as values_0 union select 1');
+			});
+
+			it('a limit of the whole compound after a WITH-led right leg stays on the compound', () => {
+				const sql = 'select 1 union all with n as (select 2) select * from n order by 1 limit 3';
+				expect(roundTripStmt(sql)).to.equal(sql);
+				const ast = parse(sql) as SelectStmt;
+				expect(ast.limit, 'limit of the compound').to.not.equal(undefined);
+				expect((ast.compound?.select as SelectStmt).limit, 'limit of the leg').to.equal(undefined);
+			});
+
 			// Regression: an OUTER order by / limit on a compound applies to the whole
 			// compound, so it must be emitted AFTER the compound chain — not in its
 			// normal (left-leg) position, which produced un-reparseable SQL.

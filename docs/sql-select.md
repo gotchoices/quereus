@@ -171,6 +171,17 @@ query expression: it may carry its own `WITH`, a nested compound, and its own tr
 `(select 1)` ≡ `select 1`, and a simple `(select 1) union (select 2)` carries the same AST
 as the unparenthesized `select 1 union select 2`.
 
+**Clauses of one operand.** `with`, `with schema`, `order by`, `limit` and `offset` written inside an operand's parentheses apply to that operand only, on either side:
+
+```sql
+-- the three oldest open orders and the newest closed one
+(select id from open_orders order by placed limit 3) union all (select id from closed_orders order by placed desc limit 1)
+```
+
+- An `order by` inside an operand decides which rows its `limit` keeps, not the order of the combined result. For that, write `order by` after the last operand, outside the parentheses.
+- Without parentheses, the clauses after the last operand belong to the whole set operation, also when that operand starts with `with`: `a union all with n as (…) select … from n limit 3` returns three rows. A `with schema` is not accepted there; write it after the first operand, where it covers all of them.
+- A statement that starts with a parenthesis takes no clause after its last operand. Put the set operation in a CTE and sort or limit the query that reads it: `with u as ((A) union (B)) select * from u order by 1`.
+
 > **Note (associativity):** Parenthesized operands group **as written** (left-associative):
 > `(A) union (B) union (C)` evaluates as `(A union B) union C`. Unparenthesized chains keep
 > their existing **right-leaning** grouping: `A except B union C` evaluates as

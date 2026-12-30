@@ -15,6 +15,8 @@ import { resolveSetOpColumnCollation, collationConflictError } from '../analysis
 import { mergeSetOpColumnType, mergeSetOpAdvertisedType } from '../analysis/set-op-type-merge.js';
 import { physicalSourceRows, setOperationRowsFrom } from '../util/row-estimates.js';
 import { ProjectNode, type Projection } from './project-node.js';
+import { SortNode } from './sort.js';
+import { LimitOffsetNode } from './limit-offset.js';
 import { ColumnReferenceNode } from './reference.js';
 import { CastNode } from './scalar.js';
 
@@ -49,9 +51,12 @@ export interface SetOpMembershipSpec {
  * Recursive DATA (non-flag) arity of a set-operation operand. Flags are always
  * appended after the data columns at every depth, so a `SetOperationNode`'s data
  * arity is its left operand's data arity — bottoming out at the left-most non-set-op
- * leaf. A plain operand's data arity is simply its column count.
+ * leaf. A plain operand's data arity is simply its column count. An operand with its own
+ * ORDER BY / LIMIT has a `SortNode` / `LimitOffsetNode` above its set operation, and
+ * those forward its columns, flags included.
  */
 function dataArity(node: RelationalPlanNode): number {
+  if (node instanceof SortNode || node instanceof LimitOffsetNode) return dataArity(node.source);
   return node instanceof SetOperationNode ? node.dataColumnCount() : node.getType().columns.length;
 }
 

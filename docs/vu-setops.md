@@ -412,11 +412,17 @@ deliberately contrasts with — the **INSERT** empty-route, which stays a genuin
 writable leg`** diagnostic: a row that routes to no branch would be invisible through every branch, so it
 is an error, not a silent no-op.
 
+**Clauses of one operand.** The parser also uses the wrapper for a parenthesized left operand that is not a compound but has its own `with`, `with schema`, `order by`, `limit` or `offset`, since on the `SELECT` that carries the `compound` slot those clauses cover the whole set operation. A right operand carries them directly. On a write:
+
+- An operand with its own `limit` / `offset` makes the view read-only. A write finds an operand's rows by their values, so it could change a row that the limit leaves out. A membership view is refused with `unsupported-limit`, a flag-less one with the refusal of any other non-writable set-operation body, and `view_info` / `column_info` report `NO`.
+- An `order by` alone shows every row, so the operand stays writable and the clause is ignored.
+- An operand's own `with` and `with schema` replace those of the body in the environment its sub-selects resolve names in (`withOwnEnvironment`). When the body has a `with` too, a left operand with either clause is not writable, and a right operand's own definitions are not found.
+
 **Static surfaces gate on branch writability.** `view_info` / `column_info` for a
 membership body now mirror the **non-decomposable join shape gate**: they confirm the
 membership shape *and* that both operands are themselves branch-writable before reporting
 writable, via an AST-only probe (`isSetOpBranchWritable`) that is the static shadow of the
-dynamic write's pre-write rejections — an outer `LIMIT`/`OFFSET` (the body is not
+dynamic write's pre-write rejections — a `LIMIT`/`OFFSET` on the body or an operand (the body is not
 decomposable, a write would escape the window), a non-SELECT right operand, a `select *`
 leg, a computed leg, or legs whose plain-column counts disagree. A body that fails the probe
 reports the conservative shape (`view_info` all-`NO`, every `column_info` row

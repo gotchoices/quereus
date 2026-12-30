@@ -8,7 +8,7 @@ files:
   - packages/quereus/src/runtime/emit/fanout-lookup-join.ts
   - packages/quereus/src/runtime/emit/async-gather.ts
   - packages/quereus/src/runtime/emit/hash-aggregate.ts
-tradeoffs: The one known violation is already fixed; this is a property test to catch the next one, and constructing a valid input row for every physical operator is substantial test machinery.
+tradeoffs: One of the two known violations is already fixed and the other has a ticket of its own; this is a property test to catch the next one, and constructing a valid input row for every physical operator is substantial test machinery.
 ---
 
 # No test asserts a physical node's emitted row matches the attributes it advertises
@@ -70,3 +70,7 @@ invariant this ticket should assert is:
 level and only for `BloomJoinNode` / `MergeJoinNode`. The emitted-row-level check across
 every physical emitter — the thing that would have caught the original defect without a
 hand-written repro — is still this ticket. This ticket is no longer waiting on anything.
+
+## A second violation
+
+`bug-membership-columns-are-missing-over-slow-storage`: `AsyncGatherNode` advertises the membership column of the `union all` it replaces and yields rows without it. `row.length === node.getAttributes().length` fails there, so the walk needs a plan over a module that reports a latency, not only over the memory module.

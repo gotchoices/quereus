@@ -811,8 +811,8 @@ function deriveViewInfo(db: Database, view: ViewSchema): ViewInfoRow {
 	// `targetIds.size === 0` conservative row below (no membership column to address a branch).
 	if (isSetOpMembershipBody(view.selectAst)) {
 		// Branch-writability shape gate (mirrors the non-decomposable join shape gate below):
-		// a membership body the dynamic write (`analyzeSetOpView`) would reject — an outer
-		// LIMIT/OFFSET (non-decomposable window), a non-SELECT right operand, a `select *`
+		// a membership body the dynamic write (`analyzeSetOpView`) would reject — a LIMIT/OFFSET
+		// on the body or on an operand (non-decomposable window), a non-SELECT right operand, a `select *`
 		// leg, a computed leg, or legs with mismatched column counts — is gated out here.
 		// Without this gate the
 		// surface would over-claim writable from the membership flag's presence alone; report
@@ -838,8 +838,8 @@ function deriveViewInfo(db: Database, view: ViewSchema): ViewInfoRow {
 	// legs), updatable (data-column fan-out; the literal discriminators are read-only), and
 	// deletable (fan-out) — agreeing with the dynamic `buildFlaglessSetOpWrite` truth. The
 	// recognizer is the static shadow of the dynamic write's shape acceptance (it admits
-	// literal projections, unlike the membership probe), so a body it rejects (outer
-	// LIMIT/OFFSET, `select *` / computed leg, deep intersect/except) falls through to the
+	// literal projections, unlike the membership probe), so a body it rejects (a LIMIT/OFFSET
+	// on it or on a leg, `select *` / computed leg, deep intersect/except) falls through to the
 	// `targetIds.size === 0` conservative row below.
 	if (isSetOpFlaglessWritableBody(view.selectAst)) {
 		const targets = [...new Set([...buildTableRefsById(nodes).values()].map(r => r.tableSchema.name))].sort();
@@ -1252,7 +1252,7 @@ function deriveBodyColumnRows(
 	// column), the same writable-through-effect shape a join-side existence flag reports.
 	//
 	// Gated on the branch-writability shape probe (parity with `deriveViewInfo`): a body
-	// the dynamic write rejects (outer LIMIT/OFFSET, non-SELECT right, `select *` leg,
+	// the dynamic write rejects (a LIMIT/OFFSET, non-SELECT right, `select *` leg,
 	// computed leg, mismatched leg arity) falls THROUGH to the per-column walk below
 	// instead of the all-`YES` short-circuit. That walk reports every column non-updatable
 	// with null base — a `SetOperationNode` root threads `updateLineage` ONLY for its

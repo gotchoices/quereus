@@ -242,3 +242,107 @@ EXCEPT
 SELECT value FROM (VALUES ('b')) AS t2(value)
 ORDER BY value;
 → [{"value":"a"},{"value":"c"}]
+
+-- ===================================================================
+-- Clauses written inside a parenthesized part cover that part only.
+-- A statement that starts with `(` takes no clause after its last part, so the tests that
+-- need a fixed row order put it in a CTE.
+-- ===================================================================
+create table part_a (id integer primary key, v integer);
+create table part_b (id integer primary key, v integer);
+insert into part_a values (1, 30), (2, 20), (3, 10);
+insert into part_b values (11, 3), (12, 2), (13, 1);
+
+-- limit on the right part
+with u as (select id from part_a union all (select id from part_b order by id desc limit 1)) select id from u order by id;
+→ [{"id":1},{"id":2},{"id":3},{"id":13}]
+
+-- limit on the left part
+with u as ((select id from part_a order by id limit 1) union all select id from part_b) select id from u order by id;
+→ [{"id":1},{"id":11},{"id":12},{"id":13}]
+
+-- offset on both parts
+with u as ((select id from part_a order by id limit 1 offset 1) union all (select id from part_b order by id limit 5 offset 2)) select id from u order by id;
+→ [{"id":2},{"id":13}]
+
+-- sort by a column that the part does not select
+with u as ((select id from part_a order by v limit 1) union all (select id from part_b order by v limit 1)) select id from u order by id;
+→ [{"id":3},{"id":13}]
+
+-- three parts, each with its own limit
+with u as ((select id from part_a order by id limit 1) union all (select id from part_b order by id limit 1) union all (select v from part_a order by v limit 2)) select id from u order by id;
+→ [{"id":1},{"id":10},{"id":11},{"id":20}]
+
+-- the part's clauses together with the clauses of the whole
+select id from part_a union all (select id from part_b order by id limit 2) order by id desc limit 3;
+→ [{"id":12},{"id":11},{"id":3}]
+
+-- a filter above the compound must not move below the part's limit
+select id from (select id from part_b union all (select id from part_a order by id limit 2)) as u where id between 2 and 11 order by id;
+→ [{"id":2},{"id":11}]
+
+-- without parentheses, the clauses after a right part that starts with `with` belong to the whole
+select id from part_a union all with n as (select id from part_b) select id from n order by id desc limit 2;
+→ [{"id":13},{"id":12}]
+
+select id from part_a union all with n as (select id from part_b) select id from n with schema main;
+-- error: Expected 'AS' after CTE name
+
+-- a `with` in the left part does not hide the table that the right part reads
+with u as ((with part_a as (select 99 as id) select id from part_a) union all select id from part_a) select id from u order by id;
+→ [{"id":1},{"id":2},{"id":3},{"id":99}]
+
+-- nor does it replace the `with` of the whole statement
+with q as (select 5 as id) (with q as (select 6 as id) select id from q) union all select id from q;
+→ [{"id":6},{"id":5}]
+
+-- `with schema` in the left part does not apply to the right part. Without parentheses it covers both.
+create table temp.part_a (id integer primary key);
+insert into temp.part_a values (77);
+with u as ((select id from part_a with schema "temp") union all select id from part_a) select id from u order by id;
+→ [{"id":1},{"id":2},{"id":3},{"id":77}]
+select id from part_a with schema "temp" union all select id from part_a;
+→ [{"id":77},{"id":77}]
+drop table temp.part_a;
+
+-- a part that is itself a compound
+with u as (select id from part_a union all (select id from part_a union all select id from part_b order by id desc limit 2)) select id from u order by id;
+→ [{"id":1},{"id":2},{"id":3},{"id":12},{"id":13}]
+
+-- the same with membership columns, limited on the right and on the left. They stay flags of the
+-- outer result and do not count as data columns.
+with u as (select id from part_b union exists left as outer_l (select id from part_a union exists left as inner_l select id from part_b order by id limit 4)) select * from u order by id;
+→ [{"id":1,"inner_l":true,"outer_l":false},{"id":2,"inner_l":true,"outer_l":false},{"id":3,"inner_l":true,"outer_l":false},{"id":11,"inner_l":false,"outer_l":true},{"id":12,"inner_l":false,"outer_l":true},{"id":13,"inner_l":false,"outer_l":true}]
+with u as ((select id from part_a union exists left as inner_l select id from part_b order by id limit 2) union exists left as outer_l select id from part_b) select * from u order by id;
+→ [{"id":1,"inner_l":true,"outer_l":true},{"id":2,"inner_l":true,"outer_l":true},{"id":11,"inner_l":false,"outer_l":false},{"id":12,"inner_l":false,"outer_l":false},{"id":13,"inner_l":false,"outer_l":false}]
+
+-- values
+with u as ((values (1), (2), (3) order by 1 desc limit 1) union all (values (4), (5) order by 1 limit 1)) select * from u order by 1;
+→ [{"column_0":3},{"column_0":4}]
+
+-- intersect, except and diff. `diff` reads each part twice, once for each direction.
+with u as (select id from part_a intersect (select id from part_a order by id limit 2)) select id from u order by id;
+→ [{"id":1},{"id":2}]
+with u as ((select id from part_a order by id limit 2) except (select id from part_a order by id limit 1)) select id from u order by id;
+→ [{"id":2}]
+with u as ((select id from part_a order by id limit 2) diff (select id from part_a order by id desc limit 2)) select id from u order by id;
+→ [{"id":1},{"id":3}]
+
+-- the start rows of a recursion: the limit picks them and does not end the recursion
+with recursive r(n) as ((select id from part_a order by id limit 1) union all select n + 10 from r where n < 30) select n from r order by n;
+→ [{"n":1},{"n":11},{"n":21},{"n":31}]
+
+-- insert … select stores the limited rows
+create table part_copy (id integer primary key);
+insert into part_copy (id) select id from part_a where id = 1 union all (select id from part_b order by id desc limit 1);
+select id from part_copy order by id;
+→ [{"id":1},{"id":13}]
+
+-- a stored view keeps the clauses in their part
+create view part_view as (select id from part_a order by id desc limit 1) union all (select id from part_b order by id limit 1);
+select id from part_view order by id;
+→ [{"id":3},{"id":11}]
+drop view part_view;
+drop table part_copy;
+drop table part_a;
+drop table part_b;

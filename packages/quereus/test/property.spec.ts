@@ -2872,6 +2872,33 @@ describe('Property-Based Tests', () => {
 			expect(threw, 'a LIMIT set-op data write rejects dynamically').to.equal(true);
 		});
 
+		it('a branch with its own LIMIT makes the view read-only; one with only ORDER BY stays writable', async () => {
+			await seed();
+			const viewInfo = async (name: string) =>
+				(await readRows(`select is_insertable_into as i, is_updatable as u, is_deletable as d from view_info('${name}')`))[0];
+			const flags = 'exists left as inA, exists right as inB';
+			await db.exec(`create view UlLeft as (select id, x from A order by id limit 1) union ${flags} select id, x from B`);
+			await db.exec(`create view UlRight as select id, x from A union ${flags} (select id, x from B order by id limit 1)`);
+			await db.exec(`create view UlNested as select id, x from A union ${flags} (select id, x from B union select id, x from A limit 1)`);
+			for (const name of ['UlLeft', 'UlRight', 'UlNested']) {
+				expect(await viewInfo(name), name).to.deep.equal({ i: 'NO', u: 'NO', d: 'NO' });
+				for (const c of await readRows(`select column_name, is_updatable from column_info('${name}')`)) {
+					expect(c.is_updatable, `${name}.${c.column_name}`).to.equal('NO');
+				}
+				for (const sql of [`update ${name} set x = 5`, `update ${name} set inB = false`, `delete from ${name}`]) {
+					let reason: string | undefined;
+					try { await db.exec(sql); } catch (e) { reason = (e as { mutationDiagnostic?: { reason?: string } }).mutationDiagnostic?.reason; }
+					expect(reason, sql).to.equal('unsupported-limit');
+				}
+			}
+
+			await db.exec(`create view Uo as (select id, x from A order by x desc) union ${flags} (select id, x from B order by x)`);
+			expect(await viewInfo('Uo')).to.deep.equal({ i: 'YES', u: 'YES', d: 'YES' });
+			await db.exec('update Uo set x = 0 where inA and inB');
+			expect(await readRows('select id, x from A order by id')).to.deep.equal([{ id: 1, x: 10 }, { id: 2, x: 0 }, { id: 3, x: 0 }]);
+			expect(await readRows('select id, x from B order by id')).to.deep.equal([{ id: 2, x: 0 }, { id: 3, x: 0 }, { id: 4, x: 40 }]);
+		});
+
 		it('grammar: the membership clause is captured in the AST and rejects on DIFF', () => {
 			const parser = new Parser();
 			const ast = parser.parse('select id, x from A union exists left as inA, exists right as inB select id, x from B') as unknown as AST.SelectStmt;
@@ -3161,6 +3188,22 @@ describe('Property-Based Tests', () => {
 			const right = ast.compound?.select;
 			expect(right?.orderBy?.length, 'inner order by binds inside the parens').to.equal(1);
 			expect(right?.limit, 'inner limit binds inside the parens').to.not.equal(undefined);
+		});
+
+		it('a parenthesized LEFT leg keeps each of its own clauses in a wrapper', () => {
+			const clauses = {
+				orderBy: '(select a from t order by a)',
+				limit: '(select a from t limit 1)',
+				offset: '(select a from t limit 1 offset 1)',
+				withClause: '(with w as (select 1) select a from t)',
+				schemaPath: '(select a from t with schema main)',
+			};
+			for (const [clause, left] of Object.entries(clauses)) {
+				const ast = parseStmt(`${left} union select 2`);
+				expect(ast[clause], `${clause} is not on the compound`).to.equal(undefined);
+				expect(ast.from[0].type, clause).to.equal('subquerySource');
+				expect(ast.from[0].subquery[clause], `${clause} stays on its leg`).to.not.equal(undefined);
+			}
 		});
 
 		it('top-level parenthesized query: `(select 1) union (select 2);` parses (SQLite parity)', () => {

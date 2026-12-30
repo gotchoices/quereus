@@ -17,7 +17,7 @@ import { ColumnReferenceNode } from '../nodes/reference.js';
 import { raiseMutationDiagnostic } from './mutation-diagnostic.js';
 import { propagate, type BaseOp, type MutableViewLike, type MutationRequest } from './propagate.js';
 import { MS_UPDATE_KEYS_CTE, isJoinBody, isInnerJoinBody, analyzeJoinView, analyzeMultiSourceInsert, decomposeUpdate, decomposeDelete, buildMultiSourceKeyCapture, capturedSideIndices, withKeyCapture, type MultiSourceKeyCapture, type JoinViewAnalysis } from './multi-source.js';
-import { cloneExpr, transformExpr } from './scope-transform.js';
+import { cloneExpr, mapNestedSelects, transformExpr } from './scope-transform.js';
 import { captureKeyEquality } from './capture-correlation.js';
 import { bodyPlanningContext } from './body-context.js';
 import { unwrapPassthroughSubquery } from '../util/set-op-wrapper.js';
@@ -135,8 +135,8 @@ export function isSetOpMembershipBody(selectAst: AST.QueryExpr): boolean {
 
 /**
  * True iff a set-op membership body is reportable-writable by the static surfaces — the
- * no-plan shadow of {@link analyzeSetOpView}'s pre-write rejections: an outer LIMIT/OFFSET
- * (the body is not decomposable — a write would escape the limited window), a non-SELECT
+ * no-plan shadow of {@link analyzeSetOpView}'s pre-write rejections: a LIMIT/OFFSET on the
+ * body or on an operand (not decomposable — a write would escape the limited window), a non-SELECT
  * right operand, a `select *` leg, or a computed (non-plain-column) leg. Lets the
  * `column_info` / `view_info` static surfaces gate the membership-writable claim on the SAME
  * shape the dynamic write enforces, instead of reporting writable from the membership flag's
@@ -165,7 +165,7 @@ export function isSetOpBranchWritable(selectAst: AST.QueryExpr): boolean {
  */
 function isSetOpBodyWritable(selectAst: AST.SelectStmt): boolean {
 	if (!selectAst.compound) return false;
-	if (selectAst.limit || selectAst.offset) return false;
+	if (isRowLimited(selectAst)) return false;
 	const ex = selectAst.compound.existence ?? [];
 	const leftFlag = ex.some(e => e.branch === 'left');
 	const rightFlag = ex.some(e => e.branch === 'right');
@@ -176,8 +176,9 @@ function isSetOpBodyWritable(selectAst: AST.SelectStmt): boolean {
 /**
  * True iff an operand (a compound leg) is recursively branch-writable: a (recursively)
  * writable set-op body, OR a plain-column leaf (the shape that round-trips a base column
- * through the branch's single-source spine). A non-SELECT operand, a `select *` leg, or a
- * computed leg is non-writable — the dynamic write rejects all three.
+ * through the branch's single-source spine). A non-SELECT operand, a `select *` leg, a
+ * computed leg, or an operand with its own LIMIT / OFFSET is non-writable — the dynamic
+ * write rejects all four.
  *
  * `hasGatingFlag` is whether the parent compound declared a boundary membership flag for this
  * operand's side. A **union / union all** subtree ignores it (a leaf ⊆ the subtree, so the
@@ -193,6 +194,7 @@ function isOperandWritable(operand: AST.QueryExpr, hasGatingFlag: boolean): bool
 	// classified as the subtree it is, mirroring the dynamic `buildBranch` unwrap — a no-op on a
 	// direct operand (`set-op-leftwrap-write`).
 	const effective = unwrapBranchSelect(operand);
+	if (isRowLimited(effective)) return false;
 	if (effective.compound && effective.compound.op !== 'diff') {
 		// An except / intersect subtree needs a boundary flag to gate the membership fan on.
 		if (!isUnionLikeSubtree(effective.compound.op) && !hasGatingFlag) return false;
@@ -494,7 +496,7 @@ function analyzeSetOpView(ctx: PlanningContext, view: MutableViewLike): SetOpAna
 
 	// LIMIT / OFFSET on the outer compound would put the capture's filter above the
 	// window — a write would escape it. Reject (parity with the join / single-source spine).
-	if (sel.limit || sel.offset) {
+	if (isRowLimited(sel)) {
 		raiseMutationDiagnostic({
 			reason: 'unsupported-limit',
 			table: view.name,
@@ -600,10 +602,34 @@ function analyzeSetOpBranches(view: MutableViewLike, branchView: MutableViewLike
 	];
 }
 
-/** The left operand's SELECT — the compound statement stripped of its outer modifiers. */
+/**
+ * The left operand's SELECT — the compound statement stripped of its outer modifiers. The
+ * compound's `with` clause stays on it, because a branch is planned as a statement of its own.
+ * For a parenthesized operand the parser's wrapper is taken off first, so that the clause does
+ * not hide it from {@link unwrapBranchSelect}. An operand with a `with` or `with schema` of its
+ * own stays wrapped and is rejected as a `select *` leg: one statement cannot carry both `with`
+ * clauses, and the operand's schema path does not apply to the compound's.
+ */
 function leftBranchSelect(sel: AST.SelectStmt): AST.SelectStmt {
-	const { compound: _c, orderBy: _o, limit: _l, offset: _f, ...leftCore } = sel;
-	return leftCore as AST.SelectStmt;
+	const { compound: _c, orderBy: _o, limit: _l, offset: _f, withClause, ...leftCore } = sel;
+	if (!withClause) return leftCore;
+	const operand = unwrapBranchSelect(leftCore);
+	return { ...(operand.withClause || operand.schemaPath ? leftCore : operand), withClause };
+}
+
+/**
+ * True iff `sel` has a LIMIT / OFFSET of its own and so can leave out some of its rows. A
+ * branch identifies the rows a write affects by their values, so a write through it could
+ * change a row that the view does not show.
+ */
+function isRowLimited(sel: AST.SelectStmt): boolean {
+	return sel.limit !== undefined || sel.offset !== undefined;
+}
+
+/** `sel` without its ORDER BY, which does not change which rows a write affects. */
+function withoutOrderBy(sel: AST.SelectStmt): AST.SelectStmt {
+	const { orderBy: _o, ...core } = sel;
+	return core;
 }
 
 /**
@@ -641,6 +667,27 @@ function withDeclaredPath(sel: AST.SelectStmt, declaredPath: string[] | undefine
 }
 
 /**
+ * Give a branch's sub-selects the branch's own `with` and `with schema` clauses. A write
+ * copies them into a base-table statement, where they resolve names through the environment
+ * that `buildViewMutation` stamped on them ({@link AST.StoredBodyEnv}). That one has the
+ * clauses of the whole body, so those written inside a branch's parentheses would be missing.
+ *
+ * NOTE: the stamped environment holds one `with` clause and one path. When the whole body has
+ * a `with` it is kept, and a right branch's own clauses do not reach its sub-selects. If such
+ * views need to be writable, let the environment hold a chain of clauses.
+ */
+function withOwnEnvironment(view: MutableViewLike, sel: AST.SelectStmt): AST.SelectStmt {
+	const bodyWith = view.selectAst.type === 'select' ? view.selectAst.withClause : undefined;
+	if (!(sel.withClause || sel.schemaPath) || bodyWith || view.ephemeral) return sel;
+	const storedBodyEnv: AST.StoredBodyEnv = {
+		homeSchema: view.schemaName,
+		schemaPath: sel.schemaPath,
+		withClause: sel.withClause,
+	};
+	return mapNestedSelects(sel, nested => ({ ...nested, storedBodyEnv })) as AST.SelectStmt;
+}
+
+/**
  * The **left-most leaf** SELECT of a (possibly nested, possibly wrapped) operand — the leg whose
  * projection positionally aligns to the set operation's data columns (a `SetOperationNode`
  * preserves its left child's column ids verbatim at every depth). A direct operand IS its own
@@ -658,7 +705,7 @@ function leftmostLeafSelect(branchSelect: AST.SelectStmt): AST.SelectStmt {
 	return cur;
 }
 
-/** The right operand's SELECT, stripped of any leg-local ORDER BY / LIMIT / OFFSET. */
+/** The right operand's SELECT. */
 function rightBranchSelect(view: MutableViewLike, right: AST.QueryExpr): AST.SelectStmt {
 	if (right.type !== 'select') {
 		raiseMutationDiagnostic({
@@ -667,8 +714,7 @@ function rightBranchSelect(view: MutableViewLike, right: AST.QueryExpr): AST.Sel
 			message: `cannot write through view '${view.name}': the right branch is a ${right.type.toUpperCase()} operand, which is not a recursively-writable body (v1 supports SELECT operands)`,
 		});
 	}
-	const { orderBy: _o, limit: _l, offset: _f, ...core } = right;
-	return core as AST.SelectStmt;
+	return right;
 }
 
 /**
@@ -692,7 +738,15 @@ function buildBranch(
 	// direct operand. Then stamp the compound's declared `with schema` path onto it when it has
 	// none of its own — the leading leg's body keeps its path by parser accident, every other
 	// leg's does not (`withDeclaredPath`).
-	const effectiveSelect = withDeclaredPath(unwrapBranchSelect(branchSelect), declaredPath);
+	const operand = unwrapBranchSelect(branchSelect);
+	if (isRowLimited(operand)) {
+		raiseMutationDiagnostic({
+			reason: 'unsupported-limit',
+			table: view.name,
+			message: `cannot write through view '${view.name}': the ${side} branch has its own LIMIT/OFFSET and is not decomposable (a write would escape the limited window)`,
+		});
+	}
+	const effectiveSelect = withDeclaredPath(withoutOrderBy(operand), declaredPath);
 	// A subtree operand carries its own (non-diff) compound; its fan-out recurses to leaves.
 	const isNested = !!effectiveSelect.compound && effectiveSelect.compound.op !== 'diff';
 	// A non-nested **multi-source (INNER join) leg** is now writable for UPDATE / DELETE
@@ -725,7 +779,7 @@ function buildBranch(
 	const branchView: MutableViewLike = {
 		name: `__setop_${side}`,
 		schemaName: view.schemaName,
-		selectAst: effectiveSelect,
+		selectAst: withOwnEnvironment(view, effectiveSelect),
 		// Carry the target's ephemeral flag: a branch of an ephemeral CTE / inline-subquery
 		// target is still part of the caller's statement, so its body must keep the caller's
 		// schema path. Without this the branch would re-acquire the home path in
@@ -1572,20 +1626,14 @@ interface FlaglessShape {
 	readonly legSelects: readonly AST.SelectStmt[];
 }
 
-/** Strip a leg's own ORDER BY / LIMIT / OFFSET (those belong to the outer compound), keeping `compound`. */
-function stripLegModifiers(sel: AST.SelectStmt): AST.SelectStmt {
-	const { orderBy: _o, limit: _l, offset: _f, ...core } = sel;
-	return core as AST.SelectStmt;
-}
-
 /** True iff a leg projects ≥1 literal discriminator (a routing constant). */
 function hasLiteralDiscriminator(leaf: AST.SelectStmt): boolean {
 	return leaf.columns.some(rc => legColumnKind(rc)?.kind === 'literal');
 }
 
-/** True iff a leaf SELECT is a writable flag-less leg: single-source, no compound, ≥1 plain/literal column, all admitted. */
+/** True iff a leaf SELECT is a writable flag-less leg: single-source, no compound, no limit, ≥1 plain/literal column, all admitted. */
 function isWritableLeafLeg(leaf: AST.SelectStmt): boolean {
-	if (leaf.compound) return false;
+	if (leaf.compound || isRowLimited(leaf)) return false;
 	// A multi-source (join) leg is writable for UPDATE / DELETE when it is an INNER join
 	// (`set-op-write-multisource-leg-compose`, which builds an inner per-branch capture chained
 	// off the outer set-op capture). `isInnerJoinBody` keys only on `joinType`, so a non-equi
@@ -1604,7 +1652,8 @@ function isWritableLeafLeg(leaf: AST.SelectStmt): boolean {
  * peek (no plan built), the write-side shadow of {@link isSetOpBranchWritable} that ADMITS
  * literal discriminators (which `tryBranchColumnNames` rejects). Returns `null` for any
  * existence flag anywhere (mutual exclusion with {@link isSetOpMembershipBody}), a `diff`
- * body, a non-SELECT operand, a `select *` / computed leg, or a shape v1 does not flatten:
+ * body, a non-SELECT operand, a `select *` / computed leg, an operand with its own LIMIT /
+ * OFFSET, or a shape v1 does not flatten:
  *  - a **union-like** (`union` / `unionAll`) chain of any depth → N flat legs;
  *  - a **binary** `intersect` / `except` (a single depth-1 compound) → 2 legs;
  *  - anything else (a deep / mixed intersect/except chain) → `null` (kept on the existing reject).
@@ -1624,12 +1673,12 @@ function flaglessShape(sel: AST.SelectStmt): FlaglessShape | null {
 	// statement node only, so legs 2..n would otherwise plan on the view's plain home path.
 	let declared = sel.schemaPath;
 	for (;;) {
-		const leftLeg = withDeclaredPath(unwrapBranchSelect(leftBranchSelect(cur)), declared);
+		const leftLeg = withDeclaredPath(withoutOrderBy(unwrapBranchSelect(leftBranchSelect(cur))), declared);
 		if (!isWritableLeafLeg(leftLeg)) return null;
 		legs.push(leftLeg);
 		const right = cur.compound!.select;
 		if (right.type !== 'select') return null;
-		const rightEff = withDeclaredPath(unwrapBranchSelect(stripLegModifiers(right)), declared);
+		const rightEff = withDeclaredPath(withoutOrderBy(unwrapBranchSelect(right)), declared);
 		if (!rightEff.compound) {
 			if (!isWritableLeafLeg(rightEff)) return null;
 			legs.push(rightEff);
@@ -1643,7 +1692,9 @@ function flaglessShape(sel: AST.SelectStmt): FlaglessShape | null {
 		}
 		// The chain continues: only a uniform union-like chain may descend past depth 1; an
 		// intersect / except is supported only as a single binary compound (its associativity
-		// matters and is deferred for chains).
+		// matters and is deferred for chains). A limit on a parenthesized rest of the chain
+		// covers all its legs, so none of them is writable.
+		if (isRowLimited(rightEff)) return null;
 		if (rightEff.compound.op !== topOp || !isUnionLikeSubtree(topOp)) return null;
 		if (rightEff.compound.existence && rightEff.compound.existence.length > 0) return null;
 		// A parenthesized sub-compound's own declared path (already preserved by
@@ -1657,12 +1708,12 @@ function flaglessShape(sel: AST.SelectStmt): FlaglessShape | null {
  * True iff `selectAst` is a flag-less set-op body writable through predicate-honest branch
  * dispatch (`set-op-flagless-predicate-honest-writes`). Mutually exclusive with
  * {@link isSetOpMembershipBody} (any `exists … as <flag>` takes the membership path); a
- * non-decomposable shape (outer LIMIT/OFFSET, `select *` / computed leg, deep intersect/except)
+ * non-decomposable shape (a LIMIT/OFFSET, `select *` / computed leg, deep intersect/except)
  * returns `false` and keeps rejecting `unsupported-set-op` through the single-source spine.
  */
 export function isSetOpFlaglessWritableBody(selectAst: AST.QueryExpr): boolean {
 	if (selectAst.type !== 'select' || !selectAst.compound) return false;
-	if (selectAst.limit || selectAst.offset) return false;
+	if (isRowLimited(selectAst)) return false;
 	return flaglessShape(selectAst) !== null;
 }
 
@@ -1812,7 +1863,7 @@ function buildFlaglessLeg(
 	const aliasedColumns: AST.ResultColumn[] = legSel.columns.map((rc, i) => ({
 		type: 'column', expr: (rc as AST.ResultColumnExpr).expr, alias: dataColNames[i],
 	}));
-	const effectiveSelect: AST.SelectStmt = { ...legSel, columns: aliasedColumns };
+	const effectiveSelect = withOwnEnvironment(view, { ...legSel, columns: aliasedColumns });
 	// `ephemeral` rides along for the same reason as the flagged branch views above: a branch
 	// of an ephemeral target keeps the caller's schema path, not the home path. Defensive here
 	// — unlike the membership dispatch, the flag-less dispatch in `view-mutation-builder.ts` is
