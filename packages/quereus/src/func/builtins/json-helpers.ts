@@ -108,6 +108,8 @@ function readJsonMember(container: JSONValue, step: JsonPathStep): JSONValue | u
 export function writeJsonMember(container: JSONValue, step: JsonPathStep, value: JSONValue): void {
 	if (Array.isArray(container)) {
 		const index = step as number;
+		// NOTE: no limit on the padding, so `$[1000000000]` can exhaust memory; if paths ever come from
+		// untrusted input, refuse an index too far past the end here.
 		while (container.length < index) container.push(null);
 		container[index] = value;
 	} else if (step === '__proto__') {

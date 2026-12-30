@@ -217,7 +217,7 @@ export const jsonObjectFunc = createScalarFunction(
 			const key = args[i];
 			const value = args[i + 1];
 			if (typeof key !== 'string') return null;
-			obj[key] = prepareJsonValue(value);
+			writeJsonMember(obj, key, prepareJsonValue(value));
 		}
 		return obj;
 	}
@@ -443,7 +443,7 @@ export const jsonGroupObjectFunc = createAggregateFunction(
 		if (name === null || name === undefined) {
 			return acc;
 		}
-		acc[String(name)] = prepareJsonValue(value);
+		writeJsonMember(acc, String(name), prepareJsonValue(value));
 		return acc;
 	},
 	(acc: Record<string, JSONValue>): SqlValue => {

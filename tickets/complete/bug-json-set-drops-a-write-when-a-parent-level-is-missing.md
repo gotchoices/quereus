@@ -45,11 +45,33 @@ All in `97-json-function-edge-cases.sqllogic`:
 # Known gaps
 
 - A very large index fills memory: `json_set('[]', '$[1000000000]', 1)` pads that many nulls. The last step always did this; a step in the middle now does too. There is no limit.
-- `json_object` and `json_group_object` assign keys directly, so by reading, a `__proto__` key given to them is still lost when its value is an object. Not touched here.
 
-# Validation
+# Validation at the implement stage
 
 - All tests of every workspace pass, 11793 of them in `packages/quereus`.
 - `tsc -b tsconfig.build.json`, `yarn typecheck`, the `packages/quereus` lint (the only real one), `check-docs.mjs` and `yarn test:scripts` pass.
 - With `QUEREUS_TEST_STORE=true`, the logic files matching `json`, `06-builtin`, `24-builtin` or `aggregate` pass (25 tests).
 - Not run: the rest of `yarn test:store`, and the bundling of the three apps in `yarn build`.
+
+## Review findings
+
+**Read:** the implement diff, all of `json-helpers.ts` and `json.ts`, the new tests, both docs pages, and the next ticket that builds on this one (`bug-json-each-returns-no-rows-for-an-index-after-a-key`).
+
+**Correctness of the walk: no defect found.** With `createParents`, a level is only written after every existing level was accepted, and all levels below a created one are created in the kind the next step needs. So a refused path cannot leave a half-written document. The readers (`json_extract`, `json_type`, `json_array_length`, `json_remove`) treat the new null result as they treated `exists: false`. Arrays built here have no holes, so the own-property check is right for an index too.
+
+**Fixed here (minor)**
+- `json_object` and `json_group_object` lost a `__proto__` key whose value is an object, the gap the implementer noted. Both now write through `writeJsonMember`. One test covers both.
+
+**Tripwire (no ticket)**
+- Padding an array has no limit, so a huge index can exhaust memory. `NOTE:` in `writeJsonMember` (`json-helpers.ts`).
+
+**Tests:** none cut; each pins a rule stated in `docs/functions.md` or the reported bug.
+
+**Docs:** `docs/functions.md` and `docs/sql-functions.md` match the behaviour. No other page describes missing levels.
+
+**Tickets filed:** none; nothing major was found. `evaluateJsonPathBasic`, the second path reader, still exists; the ticket named above covers its removal.
+
+**Validation**
+- `packages/quereus` lint and typecheck pass; `yarn test` passes in every workspace; `check-docs.mjs` passes.
+- In store mode, the tests of `packages/quereus` whose name matches `json`, `aggregate`, `06-builtin` or `24-builtin` pass (390).
+- Not run: the rest of `yarn test:store`, and `yarn build`.

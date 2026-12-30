@@ -743,6 +743,10 @@ update json_args set doc = json_set('{}', '$.m', other, '$.m.v', 2) where id = 1
 select doc, other from json_args where id = 1;
 → [{"doc":{"m":{"v":2}},"other":{"v":1}}]
 
+-- The functions that build an object keep a `__proto__` key too
+select json_quote(json_object('__proto__', json('{"x":1}'))) as o, json_quote(json_group_object('__proto__', json('{"x":1}'))) as g;
+→ [{"o":"{\"__proto__\":{\"x\":1}}","g":"{\"__proto__\":{\"x\":1}}"}]
+
 -- The copies keep every key, `__proto__` included
 select json_quote(json_set('{"__proto__":1}', '$.a', json('{"__proto__":{"x":1},"b":2}'))) as result;
 → [{"result":"{\"__proto__\":1,\"a\":{\"__proto__\":{\"x\":1},\"b\":2}}"}]
