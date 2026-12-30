@@ -244,9 +244,10 @@ export interface ConstantBinding {
  * A bound on the values other than NULL that a single output column can take across
  * every row of one execution. It never says that the column holds no NULL: a CHECK
  * refuses a row only when it is false, so `check (n > 5)` stores a NULL `n`. A consumer
- * that concludes "no row" from a domain needs another fact that rejects NULL. Sourced from declared CHECK constraints at the table reference and
- * propagated like FDs/ECs/bindings — see `planner/util/fd-utils.ts` for the
- * merge/project/shift helpers.
+ * that concludes "no row" from a domain needs another fact that rejects NULL.
+ *
+ * Sourced from declared CHECK constraints at the table reference and propagated like
+ * FDs/ECs/bindings — see `planner/util/fd-utils.ts` for the merge/project/shift helpers.
  *
  * - `range`: an open or closed interval. `min`/`max` are absent for unbounded
  *   sides; `minInclusive`/`maxInclusive` are ignored when the corresponding
