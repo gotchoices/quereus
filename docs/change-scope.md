@@ -461,18 +461,25 @@ A statement a handler issues after its first `await` queues like any other calle
 
 ### Schema-change invalidation
 
-If a table or column the scope mentions is later dropped or altered
-(any `'table_removed'` or `'table_modified'` schema change), the
-subscription is **disposed**: capture-spec demand is released, the
-kernel forgets it, and further commits won't fire it. A warning is
-logged with the `Subscription.id`. Removing the *schema* a watched
-table lives in (`SchemaManager.removeSchema`, the host-side detach,
-which announces `'schema_removed'`) disposes the subscription the same
-way — subscriptions hold flat `schema.table` names, so one left alive
-would fire for the same-named table of a schema re-attached under that
-name. To continue watching, build a fresh
-`ChangeScope` against the new schema and re-subscribe. This is
-intentional v1 simplicity — auto-rebind is deferred.
+A subscription holds only its scope and cannot recompute it, so it ends when a schema change could make that scope wrong, and only then:
+
+| Change of the watched table | Subscription |
+|---|---|
+| Statistics (`analyze`, or the automatic refresh), a plain index, a table or column tag, a default | stays |
+| A check, foreign key or unique constraint (including a unique index) added | stays |
+| A check, foreign key or unique constraint dropped or replaced (renamed, retagged, or marked unverified) | ends |
+| A `not null` marked unverified | ends |
+| A column added, dropped, renamed, or given another type, collation, `not null` or generated expression | ends |
+| Another primary key | ends |
+| The table renamed or dropped, or its schema removed | ends |
+
+Constraints count because `getChangeScope()` reads the optimized plan. For `select o.id, o.total from orders o join customers c on c.id = o.customer_id`, a foreign key on a `not null` column lets the optimizer remove the join, and the scope then names only `orders`. Once the foreign key is gone, a deleted customer changes the result but the scope does not know `customers`. An added constraint can only make a scope smaller, so the older, wider scope stays valid. Constraints are compared by object identity, so a module whose `alterTable` rebuilds every constraint object ends the subscription on any change that goes through it.
+
+When a subscription ends, its capture-spec demand is released, the kernel forgets it, and further commits do not fire it. A warning is logged with the `Subscription.id`; the program is not told in any other way. To continue watching, build a fresh `ChangeScope` against the new schema and re-subscribe. Auto-rebind is deferred.
+
+A table that a constraint removed from the scope completely is not named by the subscription, so a later change of that table's own constraints does not end it.
+
+Once a table has statistics its row count is known, so a commit that changes a large share of its rows may be reported without exact keys; see [`hits` semantics](#hits-semantics).
 
 ### External / out-of-band changes
 

@@ -36,6 +36,9 @@ import type { Database } from './database.js';
 import type { SchemaChangeEvent } from '../schema/change-events.js';
 import { baseKeyIsInSchema, splitBaseKey } from '../util/qualified-name.js';
 import { catalogRowCount } from '../planner/stats/table-cardinality.js';
+import { isBodyIrrelevantTableChange } from '../runtime/emit/materialized-view-helpers.js';
+import type { TableSchema } from '../schema/table.js';
+import { columnNeverNullOnRead } from '../vtab/capabilities.js';
 
 const log = createLogger('core:watchers');
 const warnLog = log.extend('warn');
@@ -104,9 +107,14 @@ export class WatcherManager {
 	private subscribeToSchemaChanges(): void {
 		const notifier = this.ctx.schemaManager.getChangeNotifier();
 		this.unsubscribeSchemaChanges = notifier.addListener((event: SchemaChangeEvent) => {
-			if (event.type === 'table_removed' || event.type === 'table_modified') {
-				const fqName = `${event.schemaName}.${event.objectName}`.toLowerCase();
-				this.invalidateForTable(fqName);
+			if (event.type === 'table_removed') {
+				this.invalidateForTable(baseKey(event.schemaName, event.objectName));
+			} else if (event.type === 'table_modified') {
+				if (scopesSurviveTableChange(event.oldObject, event.newObject)) return;
+				this.invalidateForTable(baseKey(event.schemaName, event.objectName));
+				// A rename is announced under the new name, but the subscriptions hold the old one.
+				// On any other change this is the same key and finds nothing left.
+				this.invalidateForTable(baseKey(event.oldObject.schemaName, event.oldObject.name));
 			} else if (event.type === 'schema_removed') {
 				// Removing a schema fires no per-table event, and `ActiveSubscription.tables`
 				// holds plain `schema.table` strings with no identity guard — so without this
@@ -369,4 +377,30 @@ function djb2Base32(s: string): string {
 		n = n >>> 5;
 	}
 	return out;
+}
+
+/** The lowercased `schema.table` key subscriptions are matched by. */
+function baseKey(schemaName: string, tableName: string): string {
+	return `${schemaName}.${tableName}`.toLowerCase();
+}
+
+/**
+ * Whether every scope computed against `oldObject` still names all the changes that can
+ * alter its query's result. The columns and primary key must be the same, and no fact the
+ * optimizer may have used to drop a table from the plan may be gone: a removed join
+ * leaves its table out of the scope, and a subscription cannot recompute its scope.
+ * A new fact can only make a scope smaller, so the wider old one stays valid.
+ */
+function scopesSurviveTableChange(oldObject: TableSchema, newObject: TableSchema): boolean {
+	return isBodyIrrelevantTableChange(oldObject, newObject)
+		&& retainsEvery(oldObject.checkConstraints, newObject.checkConstraints)
+		&& retainsEvery(oldObject.foreignKeys, newObject.foreignKeys)
+		&& retainsEvery(oldObject.uniqueConstraints, newObject.uniqueConstraints)
+		&& oldObject.columns.every((_column, i) =>
+			!columnNeverNullOnRead(oldObject, i) || columnNeverNullOnRead(newObject, i));
+}
+
+/** Whether each old constraint is still present, by identity: a replaced one may assert less. */
+function retainsEvery<T>(before: readonly T[] | undefined, after: readonly T[] | undefined): boolean {
+	return (before ?? []).every(item => after?.includes(item) === true);
 }

@@ -568,8 +568,9 @@ example of the plug-in pattern below:
   and dropped rather than rolling anything back. The commit does not wait for a
   handler's promise; the statement that committed waits after releasing the execution
   mutex (see [Handler ordering](change-scope.md#handler-ordering)).
-- Schema changes (`table_removed` / `table_modified`) invalidate affected
-  subscriptions; `unsubscribe()` releases the kernel registration and all
+- A schema change that could make a subscription's scope wrong ends it (see
+  [Schema-change invalidation](change-scope.md#schema-change-invalidation)); statistics,
+  plain indexes, tags, defaults and added constraints do not. `unsubscribe()` releases the kernel registration and all
   capture-spec demand.
 
 Watchers prove the kernel is genuinely consumer-neutral: same binding extraction,

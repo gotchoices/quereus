@@ -3447,9 +3447,12 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * - Throws if any referenced table or column does not exist in the
 	 *   current schema.
 	 *
-	 * If the table or any column the scope mentions is later dropped or
-	 * altered, the subscription is **invalidated and disposed**; re-subscribe
-	 * to continue watching.
+	 * If a watched table is later dropped or renamed, or altered in a way that
+	 * could make the scope wrong (its columns, its primary key, or a constraint
+	 * dropped or replaced), the subscription is **invalidated and disposed**;
+	 * re-subscribe to continue watching. Statistics, plain indexes, defaults,
+	 * table and column tags and added constraints leave it in place. See
+	 * `docs/change-scope.md` § Schema-change invalidation.
 	 *
 	 * @returns A {@link Subscription} handle whose `unsubscribe()` is
 	 *   idempotent and releases capture-spec demand.

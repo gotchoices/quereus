@@ -462,4 +462,104 @@ describe('Database.watch (integration)', () => {
 		expect(events).to.have.length(1);
 		sub.unsubscribe();
 	});
+
+	describe('schema changes of the watched table', () => {
+		const fired: WatchEvent[] = [];
+		beforeEach(async () => {
+			fired.length = 0;
+			await db.exec(`
+				create table customers (id integer primary key, name text);
+				create table tasks (
+					id integer primary key,
+					title text not null,
+					note text null,
+					customer_id integer not null,
+					constraint title_present check (title <> ''),
+					constraint fk_customer foreign key (customer_id) references customers (id)
+				);
+				create index tasks_by_note on tasks (note);
+				insert into customers values (1, 'c');
+				insert into tasks values (1, 'a', null, 1);
+			`);
+		});
+
+		const watchQuery = (sql: string): void => {
+			db.watch(db.prepare(sql).getChangeScope(), e => { fired.push(e); });
+		};
+
+		/** Changes one row, whatever the last value was, and returns how many events that fired. */
+		const eventsFromOneChange = async (): Promise<number> => {
+			const before = fired.length;
+			await db.exec("update tasks set title = title || 'x' where id = 1");
+			return fired.length - before;
+		};
+
+		for (const ddl of [
+			'analyze tasks',
+			'analyze',
+			'create index tasks_by_title on tasks (title)',
+			'drop index tasks_by_note',
+			"alter table tasks alter column note set default 'n'",
+			"alter table tasks set tags (label = 'x')",
+			'alter table tasks add constraint title_short check (length(title) < 100)',
+		]) {
+			it(`keeps firing after: ${ddl}`, async () => {
+				watchQuery('select * from tasks');
+				await db.exec(ddl);
+				expect(await eventsFromOneChange()).to.equal(1);
+			});
+		}
+
+		for (const ddl of [
+			'alter table tasks drop constraint fk_customer',
+			'alter table tasks drop constraint title_present',
+			'alter table tasks add column extra text null',
+			'alter table tasks drop column note',
+			'alter table tasks rename column note to remark',
+			'alter table tasks alter column note set collate nocase',
+		]) {
+			it(`ends after: ${ddl}`, async () => {
+				watchQuery('select * from tasks');
+				expect(await eventsFromOneChange(), 'fires before the change').to.equal(1);
+				await db.exec(ddl);
+				expect(await eventsFromOneChange()).to.equal(0);
+			});
+		}
+
+		it('ends when a NOT NULL is no longer known to hold', async () => {
+			watchQuery('select * from tasks');
+			expect(await eventsFromOneChange(), 'fires before the change').to.equal(1);
+			db.schemaManager.setConstraintVerification('main', 'tasks', { notNull: { customer_id: false } });
+			expect(await eventsFromOneChange()).to.equal(0);
+		});
+
+		it('keeps firing after an automatic statistics refresh', async () => {
+			watchQuery('select * from tasks');
+			await db.exec(`
+				with recursive n(i) as (select 2 union all select i + 1 from n where i < 601)
+				insert into tasks select i, 'a', null, 1 from n
+			`);
+			await db._whenAutoAnalyzeIdle();
+			expect(db.schemaManager._findTable('tasks', 'main')?.statistics, 'statistics were refreshed').to.not.equal(undefined);
+			expect(await eventsFromOneChange()).to.equal(1);
+		});
+
+		it('a rows watch still reports the exact key after analyze', async () => {
+			await db.exec("insert into tasks values (2, 'b', null, 1), (3, 'c', null, 1), (4, 'd', null, 1)");
+			watchQuery('select * from tasks where id = 1');
+			await db.exec('analyze tasks');
+			expect(await eventsFromOneChange()).to.equal(1);
+			expect(fired[0].matched[0].hits).to.deep.equal([[1]]);
+			await db.exec("update tasks set title = 'z' where id = 2");
+			expect(fired).to.have.length(1);
+		});
+
+		it('ends when the table is renamed, and stays silent for a new table of the old name', async () => {
+			watchQuery('select * from tasks');
+			await db.exec('alter table tasks rename to jobs');
+			await db.exec('create table tasks (id integer primary key, title text)');
+			await db.exec("insert into tasks values (1, 'a')");
+			expect(fired).to.have.length(0);
+		});
+	});
 });
