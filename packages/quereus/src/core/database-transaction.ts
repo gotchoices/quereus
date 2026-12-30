@@ -856,9 +856,14 @@ export class TransactionManager {
 
 	/**
 	 * Merge a savepoint layer into its parent: all of it or, when it throws, none of it.
-	 * Going through {@link mergeRecordInto} keeps this consistent with the record path — in
-	 * particular, an UPDATE-after-UPDATE preserves the parent layer's `oldProjection`, so
-	 * per-group dispatch still sees the row's pre-savepoint state.
+	 * `source` must be discarded afterwards, because `target` takes over its row maps.
+	 *
+	 * A table `target` has no entry for moves over whole, even with no records left: the
+	 * entry says the transaction wrote the table (see {@link getChangedRowCounts}).
+	 * Otherwise a key both layers hold goes through {@link mergeRecordInto}, which keeps this
+	 * consistent with the record path — in particular, an UPDATE-after-UPDATE preserves the
+	 * parent layer's `oldProjection`, so per-group dispatch still sees the row's
+	 * pre-savepoint state.
 	 *
 	 * Only adding a key can throw: V8 limits the entries of one Map (8,388,608 on Node 24).
 	 * So the keys `target` lacks go in first, and come out again on a failure. A record for a
@@ -870,9 +875,13 @@ export class TransactionManager {
 		try {
 			for (const [table, rowMap] of source) {
 				const targetRows = target.get(table);
+				if (!targetRows) {
+					target.set(table, rowMap);
+					continue;
+				}
 				for (const [pkKey, record] of rowMap) {
-					if (targetRows?.has(pkKey)) held.push([table, pkKey, record]);
-					else this.mergeRecordInto(target, table, pkKey, record);
+					if (targetRows.has(pkKey)) held.push([table, pkKey, record]);
+					else targetRows.set(pkKey, record);
 				}
 			}
 		} catch (e) {
@@ -882,11 +891,15 @@ export class TransactionManager {
 		for (const [table, pkKey, record] of held) this.mergeRecordInto(target, table, pkKey, record);
 	}
 
-	/** Take out of `target` the record objects it shares with `source`. */
+	/** Take out of `target` the row maps and record objects it shares with `source`. */
 	private removeRecordsOf(source: ChangeLogLayer, target: ChangeLogLayer): void {
 		for (const [table, rowMap] of source) {
 			const targetRows = target.get(table);
 			if (!targetRows) continue;
+			if (targetRows === rowMap) {
+				target.delete(table);
+				continue;
+			}
 			for (const [pkKey, record] of rowMap) {
 				if (targetRows.get(pkKey) === record) targetRows.delete(pkKey);
 			}

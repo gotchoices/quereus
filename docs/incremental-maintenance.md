@@ -417,6 +417,9 @@ collapses to no entry, insert-then-update keeps INSERT semantics with the refres
 projection, etc.). So changes rolled back via a savepoint are never visible to
 COMMIT-time evaluation.
 
+A table the parent layer has no entry for is moved into it whole on RELEASE. It keeps its entry
+even when its writes cancelled out, so the table still counts as written by the transaction.
+
 A RELEASE merges a layer completely or, when the merge throws, not at all
 (`TransactionManager.mergeLayerInto`). It can throw because a JavaScript engine limits the
 entries of one `Map` (8,388,608 on Node 24, so that many rows written to one table in one

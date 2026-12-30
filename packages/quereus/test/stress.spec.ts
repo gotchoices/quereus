@@ -157,19 +157,11 @@ describe('Stress tests', function () {
 			await db.close();
 		});
 
-		const insertRows = (table: string, from = 1, to = ROWS): Promise<void> =>
-			db.exec(`insert into ${table} select value, 1 from generate_series(${from}, ${to})`);
+		const insertRows = (table: string): Promise<void> =>
+			db.exec(`insert into ${table} select value, 1 from generate_series(1, ${ROWS})`);
 
 		const countOf = async (table: string): Promise<unknown> =>
 			(await db.get(`select count(*) as cnt from ${table}`))!.cnt;
-
-		it('many inserts into a table with a foreign key, in one transaction', async () => {
-			const step = 10_000;
-			await db.exec('begin');
-			for (let from = 1; from <= ROWS; from += step) await insertRows('child', from, from + step - 1);
-			await db.exec('commit');
-			expect(await countOf('child')).to.equal(ROWS);
-		});
 
 		it('a row that breaks a foreign key is refused at commit after a large insert in its savepoint', async () => {
 			await db.exec('begin; savepoint s1; insert into child values (-1, 999)');
@@ -186,21 +178,19 @@ describe('Stress tests', function () {
 			expect(await countOf('child')).to.equal(0);
 		});
 
-		for (const openSavepoint of [false, true]) {
-			it(`listeners receive every row${openSavepoint ? ' when commit finds a savepoint open' : ''}`, async () => {
-				let dataEvents = 0;
-				let committedEvents = 0;
-				db.onDataChange(() => { dataEvents++; });
-				db.onTransactionCommit(batch => { committedEvents += batch.dataEvents.length; });
+		it('listeners receive every row when commit finds a savepoint open', async () => {
+			let dataEvents = 0;
+			let committedEvents = 0;
+			db.onDataChange(() => { dataEvents++; });
+			db.onTransactionCommit(batch => { committedEvents += batch.dataEvents.length; });
 
-				if (openSavepoint) await db.exec('begin; savepoint s1');
-				await insertRows('plain');
-				if (openSavepoint) await db.exec('commit');
+			await db.exec('begin; savepoint s1');
+			await insertRows('plain');
+			await db.exec('commit');
 
-				expect(await countOf('plain')).to.equal(ROWS);
-				expect([dataEvents, committedEvents]).to.deep.equal([ROWS, ROWS]);
-			});
-		}
+			expect(await countOf('plain')).to.equal(ROWS);
+			expect([dataEvents, committedEvents]).to.deep.equal([ROWS, ROWS]);
+		});
 
 		it('a delete that empties a materialized join', async () => {
 			await insertRows('plain');

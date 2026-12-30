@@ -74,7 +74,7 @@ describe('TransactionManager: savepoint merge preserves earliest oldProjection',
 		}
 	});
 
-	it('savepoint INSERT-then-DELETE collapses to no entry on RELEASE', async () => {
+	it('savepoint INSERT-then-DELETE collapses to no record on RELEASE, and the table still counts as written', async () => {
 		await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER) USING memory');
 		const dispose = db.registerCaptureSpec('main.t', { extraColumns: new Set([1]) });
 		try {
@@ -85,6 +85,7 @@ describe('TransactionManager: savepoint merge preserves earliest oldProjection',
 			await db.exec('RELEASE SAVEPOINT sp1');
 
 			expect(db.getChangedTuples('main.t', [1], [0])).to.deep.equal([]);
+			expect(db._transactionWroteTable('main', 't')).to.equal(true);
 			await db.exec('ROLLBACK');
 		} finally {
 			dispose();
@@ -95,7 +96,8 @@ describe('TransactionManager: savepoint merge preserves earliest oldProjection',
 /**
  * V8 limits the entries of one Map, so merging a released layer into its parent can throw
  * once a transaction has written millions of rows. The failed release must cost the
- * enclosing savepoint nothing.
+ * enclosing savepoint nothing. Records are only added one by one to a parent layer that
+ * already has the table, so every layer released into here has written `child`.
  */
 describe('TransactionManager: a savepoint release that throws', () => {
 	let db: Database;
@@ -144,16 +146,16 @@ describe('TransactionManager: a savepoint release that throws', () => {
 	}
 
 	// The failed statement moves the bad row's key, so its layer holds a delete of the bad
-	// row beside the insert that cannot be added.
+	// row beside the insert that cannot be added. Row 5 is valid.
 	for (const [where, setup] of [
-		['in the enclosing savepoint', 'begin; savepoint s1; insert into child values (-1, 999)'],
-		['before the enclosing savepoint', 'begin; insert into child values (-1, 999); savepoint s1'],
+		['in the enclosing savepoint', 'begin; savepoint s1; insert into child values (-1, 999), (5, 1)'],
+		['before the enclosing savepoint', 'begin; insert into child values (-1, 999); savepoint s1; insert into child values (5, 1)'],
 	]) {
 		it(`keeps the check of a row written ${where}`, async () => {
 			await db.exec(setup);
 			const failure = await execWithFullMap('update child set id = 2 where id = -1', [2]);
 			expect(String(failure)).to.contain('Map maximum size exceeded');
-			expect(await childIds()).to.deep.equal([-1]);
+			expect(await childIds()).to.deep.equal([-1, 5]);
 
 			await db.exec('release s1');
 			let refusal: unknown;
@@ -168,14 +170,18 @@ describe('TransactionManager: a savepoint release that throws', () => {
 	}
 
 	it('leaves connections and engine at the same depth when only the upper savepoints were released', async () => {
-		await db.exec('begin; savepoint a; savepoint b; insert into child values (1, 1)');
+		await db.exec(`
+			begin; insert into child values (8, 1);
+			savepoint a; insert into child values (9, 1);
+			savepoint b; insert into child values (1, 1);
+		`);
 		// The first merge, of b into a, succeeds; the second, of a into the base, does not.
 		const failure = await execWithFullMap('release a', [1], 2);
 		expect(String(failure)).to.contain('Map maximum size exceeded');
 
 		await db.exec('savepoint c; insert into child values (2, 1); rollback to c');
-		expect(await childIds()).to.deep.equal([1]);
+		expect(await childIds()).to.deep.equal([1, 8, 9]);
 		await db.exec('release a; commit');
-		expect(await childIds()).to.deep.equal([1]);
+		expect(await childIds()).to.deep.equal([1, 8, 9]);
 	});
 });
