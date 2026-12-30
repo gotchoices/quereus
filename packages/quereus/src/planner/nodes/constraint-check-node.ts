@@ -20,7 +20,7 @@ export interface ReferencedKeyColumn {
 }
 
 /**
- * When a foreign key of a table to itself is judged under an INSERT's OR clause, which
+ * How a foreign key of a table to itself is judged under an INSERT's OR clause, which
  * would otherwise judge it as the row is read: before the row itself, or a parent listed
  * later in the statement, is stored.
  *
@@ -29,7 +29,12 @@ export interface ReferencedKeyColumn {
  * - `retry`: judged as the row is read; a row whose parent is missing is held and judged
  *   again once the source has ended (OR IGNORE, OR FAIL, OR ROLLBACK).
  */
-export type SelfReferenceTiming = 'commit' | 'retry';
+export interface SelfReference {
+  readonly judged: 'commit' | 'retry';
+  /** Column indexes of the key, and of the columns it references, pairwise. */
+  readonly childColumns: readonly number[];
+  readonly parentColumns: readonly number[];
+}
 
 export interface ConstraintCheck {
   constraint: RowConstraintSchema;  // The constraint metadata
@@ -66,7 +71,7 @@ export interface ConstraintCheck {
   commitOnly?: ConstraintCheckCommitOnly;
   /** For 'fk-child' checks of an INSERT whose OR clause is not ABORT, when the parent is the
    *  table being written. */
-  selfReference?: SelfReferenceTiming;
+  selfReference?: SelfReference;
 }
 
 /**

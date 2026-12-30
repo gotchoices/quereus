@@ -624,6 +624,27 @@ describe('Performance sentinels', function () {
 	});
 
 	// ------------------------------- FK cascade bulk parent delete (stmt cache)
+	describe('INSERT OR IGNORE into a self-referencing table', function () {
+		this.timeout(60_000);
+
+		it('takes a 2000-row chain in scattered order under 3 s', async () => {
+			const db = new Database();
+			try {
+				await db.exec('create table chain (id integer primary key, prev integer null references chain(id))');
+				// Each row's predecessor sits about 0.38 of the list away from it, so a retry that
+				// just walks the held rows admits only two or three of them per pass (20 s).
+				const count = 2000;
+				const rows: string[] = [];
+				for (let id = 0; id < count; id++) rows[(id * 763) % count] = `(${id}, ${id === 0 ? 'null' : id - 1})`;
+				const elapsed = await timeMs(() => db.exec(`insert or ignore into chain values ${rows.join(', ')}`));
+				expect(await collect(db.eval('select count(*) as c from chain'))).to.deep.equal([{ c: count }]);
+				expect(elapsed).to.be.below(3000, `scattered chain insert took ${elapsed.toFixed(1)} ms`);
+			} finally {
+				await db.close();
+			}
+		});
+	});
+
 	describe('FK cascade bulk parent delete', function () {
 		this.timeout(60_000);
 

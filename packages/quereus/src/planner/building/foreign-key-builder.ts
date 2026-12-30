@@ -4,7 +4,7 @@ import { RowOpFlag, type RowOpMask, resolveReferencedColumnsForEnforcement, fore
 import type { Database } from '../../core/database.js';
 import { ConflictResolution } from '../../common/constants.js';
 import type { Attribute, ScalarPlanNode } from '../nodes/plan-node.js';
-import type { ConstraintCheck, SelfReferenceTiming } from '../nodes/constraint-check-node.js';
+import type { ConstraintCheck, SelfReference } from '../nodes/constraint-check-node.js';
 import { RegisteredScope } from '../scopes/registered.js';
 import { buildExpression } from './expression.js';
 import { ColumnReferenceNode } from '../nodes/reference.js';
@@ -234,9 +234,9 @@ function isSameTable(a: TableSchema, b: TableSchema): boolean {
 
 /**
  * When a self-referencing FK is judged under the INSERT's OR clause; undefined for the
- * ordinary deferral of ABORT. See {@link SelfReferenceTiming}.
+ * ordinary deferral of ABORT. See {@link SelfReference}.
  */
-function selfReferenceTiming(onConflict: ConflictResolution | undefined): SelfReferenceTiming | undefined {
+function selfReferenceTiming(onConflict: ConflictResolution | undefined): SelfReference['judged'] | undefined {
 	switch (onConflict) {
 		case ConflictResolution.REPLACE:
 			return 'commit';
@@ -311,9 +311,7 @@ export function buildChildSideFKChecks(
 		);
 
 		const constraintName = fk.name ?? `_fk_${tableSchema.name}`;
-		const selfReference = parentSchema && isSameTable(parentSchema, tableSchema)
-			? selfReferenceTiming(onConflict)
-			: undefined;
+		let selfReference: SelfReference | undefined;
 
 		let existsExpr: AST.Expression;
 		// Set only for the absent-parent fallback: the null-guard chain is engine-
@@ -332,11 +330,13 @@ export function buildChildSideFKChecks(
 			// A count mismatch means the FK cannot be checked at all — raise rather
 			// than skip, so an unenforceable constraint never looks enforced.
 			const parentColIndices = resolveReferencedColumnsForEnforcement(fk, parentSchema, tableSchema);
+			const judged = isSameTable(parentSchema, tableSchema) ? selfReferenceTiming(onConflict) : undefined;
+			if (judged) selfReference = { judged, childColumns: fk.columns, parentColumns: parentColIndices };
 
 			// Synthesize EXISTS(SELECT 1 FROM parent WHERE parent.ref = NEW.fk). Only a check
 			// judged before its row is written admits the row as its own parent: at commit the
 			// lookup finds the row, and the queued values may be stale (a later UPDATE of the key).
-			existsExpr = synthesizeExistsCheck(fk, tableSchema, parentSchema, parentColIndices, 'new', selfReference === 'retry');
+			existsExpr = synthesizeExistsCheck(fk, tableSchema, parentSchema, parentColIndices, 'new', judged === 'retry');
 		}
 
 		// Build as a RowConstraintSchema so it integrates with existing infrastructure

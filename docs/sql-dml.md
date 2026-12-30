@@ -57,7 +57,7 @@ When inserting a row that would violate a `UNIQUE`, `PRIMARY KEY`, `NOT NULL`, `
 
 What follows from holding a row:
 
-- It is written, and returned by `RETURNING`, after the other rows of the statement. If a later row has the same key, that row is written first and the held one is the duplicate.
+- It is written, and returned by `RETURNING`, after the other rows of the statement; among held rows, a parent before its children. If a later row has the same key, that row is written first and the held one is the duplicate.
 - `OR FAIL` keeps the valid rows that come after a row without a parent. When another violation stops the statement while a row is held, the held row is not written.
 - A column default that reads the table does not see the rows that are held. `mutation_ordinal()` counts the rows of the source, so a skipped row leaves a gap.
 - Two or more rows that are each other's parent, such as `(1, 2), (2, 1)`, are treated as rows without a parent: none of them can be written before another. A plain `INSERT` and `OR REPLACE` accept them.

@@ -1,4 +1,4 @@
-import type { ConstraintCheckNode, NotNullDefaultPlan } from '../../planner/nodes/constraint-check-node.js';
+import type { ConstraintCheckNode, NotNullDefaultPlan, SelfReference } from '../../planner/nodes/constraint-check-node.js';
 import type { Instruction, RuntimeContext } from '../types.js';
 import { asRun } from '../types.js';
 import type { Row } from '../../common/types.js';
@@ -11,6 +11,7 @@ import { withAsyncRowContext, createRowSlot } from '../context-helpers.js';
 import { composeCombinedDescriptor } from '../descriptor-helpers.js';
 import { buildCellCoercion } from '../../types/validation.js';
 import { stampMutationOrdinal } from '../mutation-ordinal.js';
+import { orderParentsFirst } from '../held-row-order.js';
 import {
 	buildConstraintMetadata,
 	evaluateRowConstraints,
@@ -29,8 +30,8 @@ type JudgeRow = (flatRow: Row, mayHold: boolean) => Promise<RowConstraintResult>
 
 /**
  * Yield the source's rows that satisfy the constraints, holding back those whose parent
- * is missing from the table being written ({@link ConstraintCheck.selfReference} `retry`)
- * until the source has ended and every other row is written.
+ * is missing from the table being written ({@link SelfReference} `retry`) until the source
+ * has ended and every other row is written.
  *
  * The executor counts the rows it is handed, and a held row is not handed on as it is
  * read, so the source is stamped here with its own ordinals: otherwise the row after a held
@@ -40,6 +41,7 @@ async function* admitWithRetry(
 	rctx: RuntimeContext,
 	source: AsyncIterable<Row>,
 	judge: JudgeRow,
+	parentsFirst: (held: readonly HeldRow[]) => HeldRow[],
 	onConflict: ConflictResolution | undefined,
 ): AsyncIterable<Row> {
 	const held: HeldRow[] = [];
@@ -52,31 +54,31 @@ async function* admitWithRetry(
 		}
 	}
 
-	const orphans = yield* admitHeldRows(rctx, held, judge);
+	const orphans = yield* admitHeldRows(rctx, parentsFirst(held), judge);
 	// Nothing was written since the pass that left these, so IGNORE need not judge them again.
 	if (onConflict === ConflictResolution.IGNORE) return;
-	for (const { flatRow } of orphans) {
+	for (const { flatRow } of held.filter(row => orphans.has(row))) {
 		const verdict = await judge(flatRow, false);
 		if (!verdict.skip) yield flatRow;
 	}
 }
 
 /**
- * Judge the held rows again, pass after pass, until one admits none; returns the rows left,
- * in source order. The consumer writes each yielded row before pulling the next, so a row
- * sees the parents admitted before it in the same pass. Passes alternate direction, from the
- * last row first: a list with the children first takes one pass that way.
+ * Judge the held rows again, pass after pass, until one admits none; returns the rows left.
+ * The consumer writes each yielded row before pulling the next, so a row sees the parents
+ * admitted before it in the same pass. `held` comes parents first, so one pass normally
+ * admits every row that has a parent.
  *
- * NOTE: each pass admits at least every row whose parent is already stored, so the passes
- * number at most the depth of the held tree, plus one that admits none. If a deep tree in
- * scattered order ever shows up as slow, retry a row only once its parent's key is written.
+ * NOTE: the order goes by {@link orderParentsFirst}'s loose key. Where the foreign key calls
+ * two values equal and that key does not (a custom collation, say), it takes up to one pass
+ * per level of the held tree. If that ever shows up as slow, build the key from the
+ * collation's normalizer.
  */
-async function* admitHeldRows(rctx: RuntimeContext, held: HeldRow[], judge: JudgeRow): AsyncGenerator<Row, HeldRow[]> {
+async function* admitHeldRows(rctx: RuntimeContext, held: HeldRow[], judge: JudgeRow): AsyncGenerator<Row, ReadonlySet<HeldRow>> {
 	let pending = held;
-	let lastFirst = true;
 	while (pending.length > 0) {
 		const stillHeld: HeldRow[] = [];
-		for (const row of lastFirst ? pending.slice().reverse() : pending) {
+		for (const row of pending) {
 			throwIfAborted(rctx.signal);
 			const verdict = await judge(row.flatRow, true);
 			if (verdict.hold) {
@@ -88,12 +90,10 @@ async function* admitHeldRows(rctx: RuntimeContext, held: HeldRow[], judge: Judg
 				yield row.flatRow;
 			}
 		}
-		if (lastFirst) stillHeld.reverse();
 		if (stillHeld.length === pending.length) break;
 		pending = stillHeld;
-		lastFirst = !lastFirst;
 	}
-	return pending;
+	return new Set(pending);
 }
 
 export function emitConstraintCheck(plan: ConstraintCheckNode, ctx: EmissionContext): Instruction {
@@ -151,7 +151,12 @@ export function emitConstraintCheck(plan: ConstraintCheckNode, ctx: EmissionCont
 	);
 
 	const scope = { operation: plan.operation, hasNewSection: Boolean(plan.newRowDescriptor) };
-	const retriesMissingParents = constraintMetadata.some(metadata => metadata.selfReference === 'retry');
+	const retriedForeignKeys = constraintMetadata
+		.map(metadata => metadata.selfReference)
+		.filter((key): key is SelfReference => key?.judged === 'retry');
+	// A flat row is OLD then NEW; the key's column indexes count from the NEW section.
+	const parentsFirst = (held: readonly HeldRow[]): HeldRow[] =>
+		orderParentsFirst(held, ({ flatRow }) => flatRow.slice(tableSchema.columns.length), retriedForeignKeys);
 
 	async function* run(rctx: RuntimeContext, inputRows: AsyncIterable<Row>, ...evaluatorFunctions: Array<(ctx: RuntimeContext) => OutputValue>): AsyncIterable<Row> {
 		if (!inputRows) {
@@ -238,8 +243,8 @@ export function emitConstraintCheck(plan: ConstraintCheckNode, ctx: EmissionCont
 		};
 
 		try {
-			if (retriesMissingParents) {
-				yield* admitWithRetry(rctx, inputRows, judge, stmtOR);
+			if (retriedForeignKeys.length > 0) {
+				yield* admitWithRetry(rctx, inputRows, judge, parentsFirst, stmtOR);
 				return;
 			}
 			for await (const inputRow of inputRows) {

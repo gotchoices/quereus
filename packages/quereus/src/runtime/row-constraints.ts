@@ -1,4 +1,4 @@
-import type { ConstraintCheck, ReferencedKeyColumn, SelfReferenceTiming } from '../planner/nodes/constraint-check-node.js';
+import type { ConstraintCheck, ReferencedKeyColumn, SelfReference } from '../planner/nodes/constraint-check-node.js';
 import type { RuntimeContext } from './types.js';
 import type { Row, SqlValue, OutputValue } from '../common/types.js';
 import { ConstraintError, constraintErrorForAction } from '../common/errors.js';
@@ -53,7 +53,7 @@ export interface ConstraintMetadataEntry {
 	/** Carried from {@link ConstraintCheck.commitOnly}: deferred under every conflict action. */
 	commitOnly: boolean;
 	/** Carried from {@link ConstraintCheck.selfReference}. */
-	selfReference?: SelfReferenceTiming;
+	selfReference?: SelfReference;
 }
 
 export interface NotNullDefaultRuntime {
@@ -370,7 +370,7 @@ async function checkCheckConstraints(
 		const effectiveAction = resolveConflictAction(stmtOR, metadata.schema.defaultConflict);
 		const mustEvaluateNow = effectiveAction !== ConflictResolution.ABORT;
 
-		if (metadata.shouldDefer && (metadata.commitOnly || metadata.selfReference === 'commit' || !mustEvaluateNow)) {
+		if (metadata.shouldDefer && (metadata.commitOnly || metadata.selfReference?.judged === 'commit' || !mustEvaluateNow)) {
 			const activeConnectionId = rctx.activeConnection?.connectionId;
 			// Wrap so the deferred queue's evaluation at COMMIT throws the same
 			// attributed message as the immediate path below, instead of the queue's
@@ -412,8 +412,10 @@ async function checkCheckConstraints(
 		const result = (rawResult instanceof Promise ? await rawResult : rawResult) as SqlValue;
 
 		if (constraintFailed(metadata, result)) {
-			// Keep judging: a check that fails for another reason decides the row now.
-			if (mayHold && metadata.selfReference === 'retry') {
+			// Keep judging: a check that fails for another reason decides the row now. A
+			// held row leaves no deferred check behind to be queued twice: under these OR
+			// clauses every check is judged here.
+			if (mayHold && metadata.selfReference?.judged === 'retry') {
 				hold = true;
 				continue;
 			}
@@ -431,7 +433,5 @@ async function checkCheckConstraints(
 			throw constraintErrorForAction(effectiveAction, baseMessage);
 		}
 	}
-	// Judging the row again queues its deferred checks again.
-	if (hold) queue.withdrawRowChecks(constraintMetadata[0].baseTable, queuedBefore);
 	return { skip: false, hold };
 }

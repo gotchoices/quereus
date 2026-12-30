@@ -448,6 +448,16 @@ select name from st_nc order by name;
 
 drop table st_nc;
 
+-- under RTRIM too, where the two spellings differ in more than case: four levels, listed out of order
+create table st_rt (name text collate rtrim primary key, up text collate rtrim null references st_rt(name));
+
+insert or ignore into st_rt values ('c', 'b  '), ('d', 'c '), ('b', 'a '), ('x', 'y '), ('a', null);
+
+select name from st_rt order by name;
+→ [{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"}]
+
+drop table st_rt;
+
 -- 11k. Two foreign keys to the same table: the row needs both parents
 create table st_two (
 	id integer primary key,
