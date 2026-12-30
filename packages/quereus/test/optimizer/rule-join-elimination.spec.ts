@@ -322,6 +322,16 @@ describe('ruleJoinElimination', () => {
 		});
 	});
 
+	it('keeps a parent that a lateral child reads', async () => {
+		await db.exec('create table p (id integer primary key, a integer) using memory');
+		await db.exec('create table c (id integer primary key, pid integer not null references p(id), a integer) using memory');
+		await db.exec('insert into p values (1, 1), (2, 2)');
+		await db.exec('insert into c values (10, 1, 1), (11, 1, 2), (12, 2, 2)');
+		const from = 'from p join lateral (select * from c where c.a = p.a) c on c.pid = p.id';
+		expect(await results(db, `select c.id ${from} order by c.id`)).to.deep.equal([{ id: 10 }, { id: 12 }]);
+		expect(await results(db, `select count(*) as n ${from}`)).to.deep.equal([{ n: 2 }]);
+	});
+
 	// FK→PK alignment compares base-table column positions. A sub-select renames,
 	// reorders and drops columns, so the join condition's *output* positions are
 	// translated through `resolveTableColumnMapping` first. Without the

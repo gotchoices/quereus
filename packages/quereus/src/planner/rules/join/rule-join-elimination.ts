@@ -23,6 +23,8 @@
  * `splitEquiPairsFromCondition`): it can reject the parent row the FK guarantees.
  * A LEFT/RIGHT join keeps its preserved row either way and is still eliminated.
  *
+ * A side that a lateral partner reads is never eliminated.
+ *
  * The FK→PK alignment step speaks *base-table* column indices. The equi-pairs
  * arrive as each side's output column positions, which a sub-select in the FROM
  * list renames, reorders, and drops freely — so both sides are translated
@@ -48,6 +50,7 @@ import { normalizePredicate } from '../../analysis/predicate-normalizer.js';
 import { checkFkPkAlignment } from '../../util/key-utils.js';
 import { lookupCoveringFK, isRowPreservingPathToTable, mapColumnsToTable, resolveTableColumnMapping } from '../../util/ind-utils.js';
 import { PlanNodeCharacteristics } from '../../framework/characteristics.js';
+import { readsColumnsOf } from '../../cache/correlation-detector.js';
 
 const log = createLogger('optimizer:rule:join-elimination');
 
@@ -225,10 +228,15 @@ function tryEliminate(
 	// Refuse to drop a side that carries a write — the rewrite returns the
 	// preserved side directly and the eliminated side never executes again.
 	const eliminable = sideToRemove === 'right' ? join.right : join.left;
-	if (PlanNodeCharacteristics.subtreeHasSideEffects(eliminable as RelationalPlanNode)) {
+	if (PlanNodeCharacteristics.subtreeHasSideEffects(eliminable)) {
 		log('join-elimination skipped: %s side has side effects', sideToRemove);
 		return null;
 	}
+
+	// A lateral side can read the columns of the side it is joined to; without that
+	// side in the plan the columns have no value (and its filter no meaning).
+	const preserved = sideToRemove === 'right' ? join.left : join.right;
+	if (readsColumnsOf(preserved, eliminable)) return null;
 
 	// Equi-pairs index each side's OUTPUT columns; the FK/PK declarations speak
 	// base-table column indices. Translate before comparing — an intervening
@@ -263,11 +271,10 @@ function tryEliminate(
 		const match = lookupCoveringFK(fkSchema, pkSchema, fkEquiCols, pkEquiCols);
 		if (!match) return null;
 		if (match.nullable) return null;
-		const eliminableSide = sideToRemove === 'right' ? join.right : join.left;
-		if (!isRowPreservingPathToTable(eliminableSide as RelationalPlanNode)) return null;
+		if (!isRowPreservingPathToTable(eliminable)) return null;
 	}
 
-	return (sideToRemove === 'right' ? join.left : join.right) as RelationalPlanNode;
+	return preserved;
 }
 
 export function rebuildChain(chain: ReadonlyArray<ChainEntry>, bottom: RelationalPlanNode): RelationalPlanNode {

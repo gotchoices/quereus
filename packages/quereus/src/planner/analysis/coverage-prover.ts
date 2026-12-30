@@ -179,11 +179,11 @@
  * separate concern of the row-time-enforcement / lens tickets, not this one.
  */
 
-import type { RelationalPlanNode, ScalarPlanNode, GuardClause, InclusionDependency } from '../nodes/plan-node.js';
+import type { RelationalPlanNode, GuardClause, InclusionDependency } from '../nodes/plan-node.js';
 import { PlanNodeType } from '../nodes/plan-node-type.js';
-import { TableReferenceNode, ColumnReferenceNode } from '../nodes/reference.js';
+import { TableReferenceNode } from '../nodes/reference.js';
 import { FilterNode } from '../nodes/filter.js';
-import { JoinNode, extractEquiPairsFromCondition } from '../nodes/join-node.js';
+import { JoinNode, splitEquiPairsFromCondition } from '../nodes/join-node.js';
 import { BloomJoinNode } from '../nodes/bloom-join-node.js';
 import { MergeJoinNode } from '../nodes/merge-join-node.js';
 import { SeqScanNode, IndexScanNode } from '../nodes/table-access-nodes.js';
@@ -191,7 +191,6 @@ import { AliasNode } from '../nodes/alias-node.js';
 import { SortNode } from '../nodes/sort.js';
 import { RetrieveNode } from '../nodes/retrieve-node.js';
 import { CacheNode } from '../nodes/cache-node.js';
-import { BinaryOpNode } from '../nodes/scalar.js';
 import { BINARY_JOIN_TYPES, type EquiJoinPair } from '../nodes/join-utils.js';
 import { CapabilityDetectors } from '../framework/characteristics.js';
 import type { MaintainedTableSchema } from '../../schema/derivation.js';
@@ -200,7 +199,6 @@ import { columnNeverNullOnRead } from '../../vtab/capabilities.js';
 import type * as AST from '../../parser/ast.js';
 import { recognizeConjunctiveClauses, guardClausesEntail } from './partial-unique-extraction.js';
 import type { ColumnIndexResolver } from './predicate-shape.js';
-import { normalizePredicate } from './predicate-normalizer.js';
 import { isUnique } from '../util/fd-utils.js';
 import { lookupCoveringFK } from '../util/ind-utils.js';
 
@@ -702,43 +700,12 @@ function resolveFullScanTableRef(node: RelationalPlanNode): TableReferenceNode |
 }
 
 /**
- * The count of column-to-column equality conjuncts in `cond` (after
- * normalization) when `cond` is a pure conjunction of them — `a.x = b.y AND …`
- * with no other operator and no non-column operand — or `undefined` otherwise.
- * The inner-join no-row-loss proof needs this: a residual non-equi conjunct (or
- * an equality to a literal/expression) can drop `T` rows the FK→PK guarantee
- * assumes survive, so any such condition disqualifies. The count lets the caller
- * confirm every conjunct produced a cross-side equi-pair (see
- * `pureJoinEquiAttrPairs`): a column equality whose operands sit on the *same*
- * side is a single-relation filter that `extractEquiPairsFromCondition` silently
- * drops yet still restricts the join's row set.
- */
-function pureColumnEquiConjunctCount(cond: ScalarPlanNode): number | undefined {
-	const stack: ScalarPlanNode[] = [normalizePredicate(cond)];
-	let count = 0;
-	while (stack.length) {
-		const n = stack.pop()!;
-		if (n instanceof BinaryOpNode) {
-			const op = n.expression.operator;
-			if (op === 'AND') { stack.push(n.left, n.right); continue; }
-			if (op === '=' && n.left instanceof ColumnReferenceNode && n.right instanceof ColumnReferenceNode) { count++; continue; }
-		}
-		return undefined;
-	}
-	return count;
-}
-
-/**
  * Equi-pairs of a binary join in attribute-id form, or `undefined` when the join
  * carries anything beyond an equi-only condition (which could drop `T` rows and
  * so breaks the no-row-loss proof). Physical joins (`BloomJoin`/`MergeJoin`)
  * pre-extract their equi-pairs and stash any remainder in `residualCondition`; a
- * logical `JoinNode` carries a single `condition` that must be a pure
- * AND-of-column-equalities *every one of which crosses the two join sides*. A
- * same-side column equality (e.g. `c.x = c.y`) passes the pure-equi shape but is
- * a single-relation filter `extractEquiPairsFromCondition` drops — so we reject
- * unless the extracted cross-side pair count matches the conjunct count, rather
- * than leaning on predicate pushdown to have hoisted it below the join. A bare
+ * logical `JoinNode` carries a single `condition` in which every conjunct must have
+ * become a pair (`hasResidual` of `splitEquiPairsFromCondition` is false). A bare
  * cross join (no condition / no equi-pairs) yields an empty list, which the
  * caller treats as "no FK to align".
  *
@@ -757,16 +724,11 @@ export function pureJoinEquiAttrPairs(join: RelationalPlanNode): readonly JoinAt
 	}
 	if (join instanceof JoinNode) {
 		if (!join.condition) return [];
-		const conjunctCount = pureColumnEquiConjunctCount(join.condition);
-		if (conjunctCount === undefined) return undefined;
 		const leftAttrs = join.left.getAttributes();
 		const rightAttrs = join.right.getAttributes();
-		const pairs = extractEquiPairsFromCondition(join.condition, leftAttrs, rightAttrs)
-			.map(p => ({ leftAttrId: leftAttrs[p.left].id, rightAttrId: rightAttrs[p.right].id }));
-		// A conjunct that produced no cross-side pair is a same-side filter that
-		// restricts rows without aligning `T` to the lookup — disqualify.
-		if (pairs.length !== conjunctCount) return undefined;
-		return pairs;
+		const { pairs, hasResidual } = splitEquiPairsFromCondition(join.condition, leftAttrs, rightAttrs);
+		if (hasResidual) return undefined;
+		return pairs.map(p => ({ leftAttrId: leftAttrs[p.left].id, rightAttrId: rightAttrs[p.right].id }));
 	}
 	return undefined;
 }
