@@ -154,7 +154,7 @@ insert into orders values (1, 10), (2, 20), (3, 30);
 insert into returns values (3, 30), (4, 40), (5, 50);
 insert into c values (1, 12, 0, 50), (2, 38, 1, 10), (3, 50, 2, 30);
 
--- Parameters, on each operator
+-- Parameters. Every operator shares the trailing-clause code; `diff` is here because it is expanded into two
 -- params: [3, 1]
 select id from orders union all select id from returns order by id limit ? offset ?;
 → [{"id":2},{"id":3},{"id":3}]
@@ -162,14 +162,6 @@ select id from orders union all select id from returns order by id limit ? offse
 -- params: [2, 2]
 select id from orders union select id from returns order by id limit ? offset ?;
 → [{"id":3},{"id":4}]
-
--- params: [1, 0]
-select id from orders intersect select id from returns order by id limit ? offset ?;
-→ [{"id":3}]
-
--- params: [1, 1]
-select id from orders except select id from returns order by id limit ? offset ?;
-→ [{"id":2}]
 
 -- params: [2, 1]
 select id from orders diff select id from returns order by id limit ? offset ?;

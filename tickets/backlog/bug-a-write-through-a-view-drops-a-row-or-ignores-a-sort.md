@@ -44,6 +44,20 @@ select label from base;
 -- expected: 'a', as for `update base set …`, or with another result name
 ```
 
+The same place has a second fault (added 2026-12-29 by the review of `bug-a-union-that-ends-in-limit-with-a-parameter-is-refused`; run at that commit). The last `order by`, `limit` and `offset` of a compound subquery are rewritten as if they saw the tables of its first part. They do not: a column with a table name there belongs to the enclosing query. When the first part reads the view's own table, the reference is left as it was and the write fails. Nothing is stored.
+
+```sql
+create table orders (id integer primary key, amount integer);
+create table returns (id integer primary key, amount integer);
+insert into orders values (1, 10), (2, 20), (3, 30);
+insert into returns values (3, 30), (4, 40);
+create view v as select id, amount, (select amount from orders union all select amount from returns order by abs(amount - orders.amount - 9), amount limit 1) as near from orders;
+select * from v; -- works: near is 20, 30, 40
+update v set amount = 21 where near = 30;
+-- today: error `orders.amount isn't a column`
+-- expected: row 2 is updated. It is, in this shape, when the two parts of the union are swapped
+```
+
 **An optional row whose values are all NULL**
 
 ```sql
