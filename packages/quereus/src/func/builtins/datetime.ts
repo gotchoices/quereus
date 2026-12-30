@@ -266,7 +266,8 @@ function applyWeekdayAdjustment(dt: Temporal.ZonedDateTime, targetSqlWeekday: nu
 	return dt;
 }
 
-function applyTemporalModifier(dt: Temporal.ZonedDateTime, modifier: string): Temporal.ZonedDateTime {
+/** Applies one step; null when the text is not a known modifier, so that a misspelled step does not pass for a computed date. */
+function applyTemporalModifier(dt: Temporal.ZonedDateTime, modifier: string): Temporal.ZonedDateTime | null {
 	const trimmed = modifier.trim().toLowerCase();
 
 	const relativeMatch = trimmed.match(RELATIVE_MODIFIER_REGEX);
@@ -288,105 +289,83 @@ function applyTemporalModifier(dt: Temporal.ZonedDateTime, modifier: string): Te
 		return applyWeekdayAdjustment(dt, parseInt(weekdayMatch[1], 10));
 
 	warnLog('Modifier not implemented or unrecognized: %s', modifier);
-	return dt;
+	return null;
 }
 
 // --- Core Argument Processing --- //
 
-/** Recognized control modifiers that affect parsing/timezone, not datetime arithmetic. */
-type ControlModifier = 'unixepoch' | 'localtime' | 'utc' | 'subsec';
+interface SortedModifiers {
+	isUnixEpoch: boolean;
+	subsec: boolean;
+	targetTimeZoneId: string;
+	/** Everything that is not a control modifier, known or not, in the order given. */
+	arithmeticModifiers: string[];
+}
 
-const _CONTROL_MODIFIERS = new Set<string>(['unixepoch', 'localtime', 'utc', 'subsec']);
+/**
+ * Sorts modifiers into control settings (unixepoch, localtime, utc, subsec) and
+ * arithmetic steps; null when any of them is not text.
+ */
+function sortModifiers(modifiers: ReadonlyArray<SqlValue>): SortedModifiers | null {
+	const sorted: SortedModifiers = { isUnixEpoch: false, subsec: false, targetTimeZoneId: 'UTC', arithmeticModifiers: [] };
+
+	for (const mod of modifiers) {
+		if (typeof mod !== 'string') return null;
+		switch (mod.trim().toLowerCase()) {
+			case 'unixepoch': sorted.isUnixEpoch = true; break;
+			case 'subsec': sorted.subsec = true; break;
+			case 'localtime': sorted.targetTimeZoneId = Temporal.Now.timeZoneId(); break;
+			case 'utc': sorted.targetTimeZoneId = 'UTC'; break;
+			default: sorted.arithmeticModifiers.push(mod);
+		}
+	}
+
+	return sorted;
+}
 
 interface ProcessedArgs {
-	/** The resolved ZonedDateTime, or null on parse failure. */
+	/** The resolved ZonedDateTime, or null when the timestring or a modifier cannot be used. */
 	dt: Temporal.ZonedDateTime | null;
 	/** Whether the 'subsec' modifier was present. */
 	subsec: boolean;
 }
 
 /**
- * Core argument processor shared by all datetime functions.
- * Separates control modifiers (unixepoch, localtime, utc, subsec) from
- * arithmetic modifiers, parses the timestring, applies timezone conversion,
- * then applies arithmetic modifiers in order.
+ * Lenient argument processor for every datetime function but epoch_*.
+ * 'unixepoch' may also come before the timestring.
  */
 function processDateTimeArgs(args: ReadonlyArray<SqlValue>): ProcessedArgs {
 	if (args.length === 0) return { dt: null, subsec: false };
 
-	const { timeVal, isUnixEpoch, subsec, targetTimeZoneId, arithmeticModifiers } = classifyArgs(args);
+	const leadingUnixEpoch = typeof args[0] === 'string' && args[0].trim().toLowerCase() === 'unixepoch';
+	const [timeVal = null, ...modifiers] = leadingUnixEpoch ? args.slice(1) : args;
 
-	let dt = parseToTemporal(timeVal, isUnixEpoch);
-	if (!dt) return { dt: null, subsec };
+	const sorted = sortModifiers(modifiers);
+	if (!sorted) return { dt: null, subsec: false };
 
-	dt = convertTimezone(dt, targetTimeZoneId);
-	if (!dt) return { dt: null, subsec };
-
-	dt = applyModifiers(dt, arithmeticModifiers);
-
-	return { dt, subsec };
+	const dt = parseToTemporal(timeVal, leadingUnixEpoch || sorted.isUnixEpoch);
+	return { dt: dt && applySortedModifiers(dt, sorted), subsec: sorted.subsec };
 }
 
 /**
  * Strict variant for epoch_* functions: only accepts ISO 8601 strings and 'now'.
  * Rejects bare numbers (ambiguous), time-only strings, and YYYYMMDD format.
+ * 'unixepoch' and 'subsec' are accepted and have no effect.
  */
 function processStrictArgs(args: ReadonlyArray<SqlValue>): Temporal.ZonedDateTime | null {
 	if (args.length === 0) return null;
 
-	const timeVal = args[0];
-	const modifiers = args.slice(1).filter((m): m is string => typeof m === 'string');
+	const sorted = sortModifiers(args.slice(1));
+	if (!sorted) return null;
 
-	let targetTimeZoneId = 'UTC';
-	const arithmeticModifiers: string[] = [];
-
-	for (const mod of modifiers) {
-		const lower = mod.trim().toLowerCase();
-		if (lower === 'localtime') targetTimeZoneId = Temporal.Now.timeZoneId();
-		else if (lower === 'utc') targetTimeZoneId = 'UTC';
-		else arithmeticModifiers.push(mod);
-	}
-
-	let dt = parseStrictTimestring(timeVal);
-	if (!dt) return null;
-
-	dt = convertTimezone(dt, targetTimeZoneId);
-	if (!dt) return null;
-
-	return applyModifiers(dt, arithmeticModifiers);
+	const dt = parseStrictTimestring(args[0]);
+	return dt && applySortedModifiers(dt, sorted);
 }
 
-function classifyArgs(args: ReadonlyArray<SqlValue>) {
-	const hasUnixEpoch = args.some(a => typeof a === 'string' && a.trim().toLowerCase() === 'unixepoch');
-
-	let timeVal: SqlValue;
-	let rawModifiers: SqlValue[];
-
-	if (hasUnixEpoch && typeof args[0] === 'string' && args[0].trim().toLowerCase() === 'unixepoch') {
-		timeVal = args.length > 1 ? args[1] : null;
-		rawModifiers = args.slice(2) as SqlValue[];
-	} else {
-		timeVal = args[0];
-		rawModifiers = args.slice(1) as SqlValue[];
-	}
-
-	let targetTimeZoneId = 'UTC';
-	let subsec = false;
-	const arithmeticModifiers: string[] = [];
-
-	for (const mod of rawModifiers) {
-		if (typeof mod !== 'string') continue;
-		const lower = mod.trim().toLowerCase() as ControlModifier;
-		if (lower === 'unixepoch') continue;
-		if (lower === 'localtime') { targetTimeZoneId = Temporal.Now.timeZoneId(); continue; }
-		if (lower === 'utc') { targetTimeZoneId = 'UTC'; continue; }
-		if (lower === 'subsec') { subsec = true; continue; }
-		arithmeticModifiers.push(mod);
-	}
-
-	const isUnixEpoch = hasUnixEpoch && typeof timeVal === 'number';
-
-	return { timeVal, isUnixEpoch, subsec, targetTimeZoneId, arithmeticModifiers };
+/** Converts to the chosen timezone, then applies the arithmetic steps in order. */
+function applySortedModifiers(dt: Temporal.ZonedDateTime, sorted: SortedModifiers): Temporal.ZonedDateTime | null {
+	const zoned = convertTimezone(dt, sorted.targetTimeZoneId);
+	return zoned && applyModifiers(zoned, sorted.arithmeticModifiers);
 }
 
 function convertTimezone(dt: Temporal.ZonedDateTime, targetTimeZoneId: string): Temporal.ZonedDateTime | null {
@@ -400,8 +379,9 @@ function convertTimezone(dt: Temporal.ZonedDateTime, targetTimeZoneId: string): 
 }
 
 function applyModifiers(dt: Temporal.ZonedDateTime, modifiers: string[]): Temporal.ZonedDateTime | null {
-	let current = dt;
+	let current: Temporal.ZonedDateTime | null = dt;
 	for (const modifier of modifiers) {
+		if (!current) return null;
 		try {
 			current = applyTemporalModifier(current, modifier);
 		} catch (e) {

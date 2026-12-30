@@ -54,6 +54,30 @@ SELECT julianday('2024-01-01') - julianday('2023-01-01');
 SELECT strftime('%Y-%m-%d', '2024-07-26');
 → ["2024-07-26"]
 
+-- A date step that is null, not text, or not a known modifier gives null, not the unmoved date
+select date('2026-01-31', null) as a, date('2026-01-31', '+' || null || ' days') as b, date('2026-01-31', 90) as c, date('2026-01-31', x'01') as d;
+→ [{"a":null,"b":null,"c":null,"d":null}]
+select date('2026-01-31', '+x days') as a, date('2026-01-31', 'nonsense') as b, date('2026-01-31', '+90') as c, date('2026-01-31', '') as d, date('2026-01-31', 'weekday 9') as e, date('2026-01-31', 'nonsense', '+1 day') as f;
+→ [{"a":null,"b":null,"c":null,"d":null,"e":null,"f":null}]
+select datetime('2026-01-31', null) as a, time('10:00', null) as b, julianday('2026-01-31', null) as c, strftime('%Y-%m-%d', '2026-01-31', null) as d, date('now', 'localtime', null) as e, date('unixepoch', 86400, null) as f;
+→ [{"a":null,"b":null,"c":null,"d":null,"e":null,"f":null}]
+select epoch_s('2026-01-31', null) as a, epoch_ms('2026-01-31', null) as b, epoch_s_frac('2026-01-31', null) as c, epoch_s('2026-01-31', 'nonsense') as d;
+→ [{"a":null,"b":null,"c":null,"d":null}]
+
+-- The step's length comes from a left join with no matching row
+create table step_item (id integer primary key, recorded_on text);
+create table step_term (item_id integer primary key, months integer);
+insert into step_item values (1, '2026-01-15'), (2, '2026-01-15');
+insert into step_term values (1, 3);
+select i.id, date(i.recorded_on, '+' || t.months || ' months') as due from step_item i left join step_term t on t.item_id = i.id order by i.id;
+→ [{"id":1,"due":"2026-04-15"},{"id":2,"due":null}]
+drop table step_term;
+drop table step_item;
+
+-- epoch_* accept the control words that have no effect on them
+select epoch_s('2026-01-31', 'subsec') as a, epoch_s('2026-01-31', 'unixepoch') as b, date('unixepoch', 86400) as c, date('2026-01-31', 'unixepoch') as d;
+→ [{"a":1769817600,"b":1769817600,"c":"1970-01-02","d":"2026-01-31"}]
+
 -- ISO Validation Functions
 SELECT IsISODate('2024-02-29'), IsISODate('2023-02-29'), IsISODate('2024-13-01'), IsISODate('2024-01-32'), IsISODate('2024-01-01'), IsISODate(NULL);
 → [{"isisodate('2024-02-29')":true,"isisodate('2023-02-29')":false,"isisodate('2024-13-01')":false,"isisodate('2024-01-32')":false,"isisodate('2024-01-01')":true,"isisodate(null)":false}]

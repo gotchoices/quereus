@@ -89,7 +89,7 @@ The functions support various modifiers (applied sequentially) to adjust the par
     *   `start of month`
     *   `start of year`
 *   **Weekday Adjustment:**
-    *   `weekday N`: Moves the date *backward* to the last occurrence of weekday N (where N=0 for Sunday, 1 for Monday, ..., 6 for Saturday). If the date is already weekday N, it remains unchanged.
+    *   `weekday N`: Moves the date *forward* to the next occurrence of weekday N (where N=0 for Sunday, 1 for Monday, ..., 6 for Saturday). If the date is already weekday N, it remains unchanged.
 *   **Timezone Control:**
     *   `localtime`: Interprets the `timestring` and performs calculations relative to the system's local timezone. Subsequent formatting (e.g., via `strftime`) will also use the local time.
     *   `utc`: Interprets the `timestring` and performs calculations relative to UTC. Subsequent formatting will use UTC. (This is the default if neither `localtime` nor `utc` is specified).
@@ -97,7 +97,9 @@ The functions support various modifiers (applied sequentially) to adjust the par
     *   `unixepoch`: When present, forces the initial numeric `timestring` value to be interpreted as seconds since the Unix epoch.
     *   `subsec`: When present, `datetime()` and `time()` include fractional seconds (milliseconds) in their output (e.g., `12:30:45.123`). Without this modifier, output is truncated to whole seconds.
 
-Unrecognized modifiers are typically ignored. If applying a modifier causes an error (e.g., invalid numeric value), the function returns `NULL`.
+The `epoch_*` functions accept `unixepoch` and `subsec`, but neither has any effect there.
+
+A modifier that cannot be applied makes the result `NULL`; it is never skipped. This covers a `NULL` modifier (so `date(d, '+' || n || ' months')` is `NULL` when `n` is), a modifier that is not text (a number or a blob), text that is not one of the modifiers above, and a modifier whose application fails (e.g., a result out of range). SQLite modifiers not listed above (`auto`, `julianday`, `ceiling`, `floor`, `subsecond`, `±HH:MM`, …) count as unknown text.
 
 ### Return Values
 
