@@ -398,8 +398,8 @@ export class DatabaseEventEmitter {
 	 */
 	private publicEventSuppressionDepth = 0;
 
-	/** Map of module emitters we've subscribed to, for cleanup */
-	private moduleSubscriptions = new Map<string, { dataUnsub?: () => void; schemaUnsub?: () => void }>();
+	/** The module emitters we've subscribed to, by lowercased module name */
+	private moduleSubscriptions = new Map<string, { emitter: VTableEventEmitter; dataUnsub?: () => void; schemaUnsub?: () => void }>();
 
 	/**
 	 * Set the maximum number of listeners per event type.
@@ -702,19 +702,18 @@ export class DatabaseEventEmitter {
 	}
 
 	/**
-	 * Hook a module's event emitter to forward events to the database level.
-	 * Called when a module with native event support is detected.
+	 * Hook a module's event emitter to forward events to the database level, in place of any
+	 * other emitter hooked under the name. The emitter already hooked is left as it is: hosts
+	 * share one across module instances, and hooking it twice would deliver every event twice.
 	 *
 	 * @param moduleName The name of the module
 	 * @param emitter The module's event emitter
 	 */
 	hookModuleEmitter(moduleName: string, emitter: VTableEventEmitter): void {
-		// Avoid double-subscription
-		if (this.moduleSubscriptions.has(moduleName)) {
-			return;
-		}
+		if (this.moduleSubscriptions.get(moduleName.toLowerCase())?.emitter === emitter) return;
+		this.unhookModuleEmitter(moduleName);
 
-		const subs: { dataUnsub?: () => void; schemaUnsub?: () => void } = {};
+		const subs: { emitter: VTableEventEmitter; dataUnsub?: () => void; schemaUnsub?: () => void } = { emitter };
 
 		// Subscribe to data changes if supported
 		if (emitter.onDataChange) {
@@ -730,22 +729,23 @@ export class DatabaseEventEmitter {
 			});
 		}
 
-		this.moduleSubscriptions.set(moduleName, subs);
+		this.moduleSubscriptions.set(moduleName.toLowerCase(), subs);
 		log('Hooked module emitter: %s', moduleName);
 	}
 
 	/**
-	 * Unhook a module's event emitter.
-	 * Called when a module is unregistered.
+	 * Unhook a module's event emitter, if one is hooked. Called when the module is replaced
+	 * by one with another emitter or none.
 	 *
 	 * @param moduleName The name of the module
 	 */
 	unhookModuleEmitter(moduleName: string): void {
-		const subs = this.moduleSubscriptions.get(moduleName);
+		const key = moduleName.toLowerCase();
+		const subs = this.moduleSubscriptions.get(key);
 		if (subs) {
 			subs.dataUnsub?.();
 			subs.schemaUnsub?.();
-			this.moduleSubscriptions.delete(moduleName);
+			this.moduleSubscriptions.delete(key);
 			log('Unhooked module emitter: %s', moduleName);
 		}
 	}

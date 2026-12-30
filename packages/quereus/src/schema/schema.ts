@@ -6,10 +6,17 @@ import { quereusError, QuereusError } from '../common/errors.js';
 import { createLogger } from '../common/logger.js';
 import type { IntegrityAssertionSchema } from './assertion.js';
 import type { LensSlot } from './lens.js';
+import type { AnyVirtualTableModule } from '../vtab/module.js';
 
 /** Discriminates a module-backed (`physical`) schema from a design-only
  *  (`logical`) schema. See `docs/lens.md` § Schema Kinds. */
 export type SchemaKind = 'physical' | 'logical';
+
+/** What `SchemaManager.registerModule` holds under a module name. */
+export interface RegisteredModule {
+	module: AnyVirtualTableModule;
+	auxData?: unknown;
+}
 
 const log = createLogger('schema:schema');
 
@@ -31,10 +38,16 @@ export class Schema {
 	 * Creates a new schema instance
 	 *
 	 * @param name The schema name (e.g. "main", "temp")
+	 * @param lookupModule The module registered under a name (case-insensitive), which
+	 *   {@link addTable} puts on every table record
 	 * @param kind Whether this schema is module-backed (`physical`, the default)
 	 *   or design-only (`logical`). See `docs/lens.md` § Schema Kinds.
 	 */
-	constructor(name: string, public readonly kind: SchemaKind = 'physical') {
+	constructor(
+		name: string,
+		private readonly lookupModule: (moduleName: string) => RegisteredModule | undefined,
+		public readonly kind: SchemaKind = 'physical',
+	) {
 		this.name = name;
 	}
 
@@ -52,8 +65,10 @@ export class Schema {
 	 * Adds or replaces a table definition in the schema.
 	 *
 	 * Registration is not always the identity: statistics naming a column `table` does not
-	 * have are pruned on the way in (see {@link pruneStaleColumnStatistics}), so what lands
-	 * in the catalog can differ from what was handed over. A caller that only registers can
+	 * have are pruned on the way in (see {@link pruneStaleColumnStatistics}), and the record
+	 * is given the module registered under its `vtabModuleName` (see
+	 * {@link withRegisteredModule}), so what lands in the catalog can differ from what was
+	 * handed over. A caller that only registers can
 	 * ignore that; **a caller that goes on to hand the schema to anything else — a
 	 * `table_modified` notification, a persist, a module's cached copy — must pass the
 	 * RETURN value on**, or it propagates the very schema the catalog just corrected. That
@@ -63,8 +78,8 @@ export class Schema {
 	 * table-carrying announcement (see `assertAnnouncedTableIsRegistered`).
 	 *
 	 * Generic so a maintained-table caller keeps its narrower type on the return: the
-	 * only correction is a spread that replaces `statistics`, so every other field
-	 * (including `derivation`) survives.
+	 * only corrections are spreads that replace `statistics` or the module fields, so every
+	 * other field (including `derivation`) survives.
 	 *
 	 * @param table The table schema object
 	 * @returns The schema actually registered — `table` itself unless it needed correcting
@@ -82,7 +97,7 @@ export class Schema {
 		// {@link pruneStaleColumnStatistics}. Enforced here because this is the one seam
 		// every registration passes through (CREATE TABLE, each module's ALTER result,
 		// ANALYZE's own write, the store's reopen-time stamp).
-		const registered = pruneStaleColumnStatistics(table);
+		const registered = this.withRegisteredModule(pruneStaleColumnStatistics(table));
 		// Same seam, same reason: a key member's definition collation must equal its
 		// column's — see {@link assertPrimaryKeyCollationsMatchColumns}.
 		assertPrimaryKeyCollationsMatchColumns(registered);
@@ -91,6 +106,19 @@ export class Schema {
 		assertGeneratedColumnGraphMatchesColumns(registered);
 		this.tables.set(table.name.toLowerCase(), registered);
 		return registered;
+	}
+
+	/**
+	 * `table` carrying the module instance and aux data registered under its
+	 * `vtabModuleName`: `table` itself when it already does, or when nothing is registered
+	 * under that name. A producer can hold a record that names an instance since replaced —
+	 * a module's `alterTable` answers from its own cached schema (docs/invariants.md SCH-008).
+	 */
+	private withRegisteredModule<T extends TableSchema>(table: T): T {
+		const registered = this.lookupModule(table.vtabModuleName);
+		if (!registered) return table;
+		if (table.vtabModule === registered.module && table.vtabAuxData === registered.auxData) return table;
+		return { ...table, vtabModule: registered.module, vtabAuxData: registered.auxData };
 	}
 
 	/**

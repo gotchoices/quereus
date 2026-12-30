@@ -1,4 +1,4 @@
-import { Schema, type SchemaKind } from './schema.js';
+import { Schema, type RegisteredModule, type SchemaKind } from './schema.js';
 import { normalizeCollationName } from '../util/comparison.js';
 import { buildAssertionViolationSql, type AssertionDependentTable, type IntegrityAssertionSchema } from './assertion.js';
 import type { Database } from '../core/database.js';
@@ -391,7 +391,7 @@ function rejectUnresolvableQualifiedDefaultRefs(
 export class SchemaManager {
 	private schemas: Map<string, Schema> = new Map();
 	private currentSchemaName: string = 'main';
-	private modules: Map<string, { module: AnyVirtualTableModule, auxData?: unknown }> = new Map();
+	private modules: Map<string, RegisteredModule> = new Map();
 	private defaultVTabModuleName: string = 'memory';
 	private defaultVTabModuleArgs: Record<string, SqlValue> = {};
 	private db: Database;
@@ -470,8 +470,8 @@ export class SchemaManager {
 	constructor(db: Database) {
 		this.db = db;
 		// Ensure 'main' and 'temp' schemas always exist
-		this.schemas.set('main', new Schema('main'));
-		this.schemas.set('temp', new Schema('temp'));
+		this.schemas.set('main', this.newSchema('main'));
+		this.schemas.set('temp', this.newSchema('temp'));
 		// Self-subscribe so any table FK-lifecycle event invalidates the reverse FK
 		// index. An FK is declared on a table, and a table enters/leaves/changes the
 		// catalog ONLY through one of these events: `create table … references`
@@ -518,18 +518,24 @@ export class SchemaManager {
 	}
 
 	/**
-	 * Registers a virtual table module
+	 * Registers a virtual table module. Over a name in use it replaces what was registered,
+	 * and every table recorded under the name gets a record that carries the new instance.
+	 *
+	 * This changes the catalog only. `Database.registerModule` is what also takes the old
+	 * instance's connections out and announces the change.
 	 *
 	 * @param name Module name
 	 * @param module Module implementation
 	 * @param auxData Optional client data associated with the module registration
+	 * @returns What was registered under the name before, if anything
 	 * @throws MisuseError when the module's capabilities set a retired key to `true`
 	 *   (`findRetiredCapability`); nothing is registered.
 	 */
-	registerModule(name: string, module: AnyVirtualTableModule, auxData?: unknown): void {
+	registerModule(name: string, module: AnyVirtualTableModule, auxData?: unknown): RegisteredModule | undefined {
 		const lowerName = name.toLowerCase();
 		rejectRetiredCapability(lowerName, module);
-		if (this.modules.has(lowerName)) {
+		const previous = this.modules.get(lowerName);
+		if (previous) {
 			warnLog(`Replacing existing virtual table module: %s`, lowerName);
 		}
 		// Resolved here only to report a bad declaration once, naming the module;
@@ -537,6 +543,29 @@ export class SchemaManager {
 		resolveModuleCostProfile(module.costProfile, message => warnLog('Module %s: %s', lowerName, message));
 		this.modules.set(lowerName, { module, auxData });
 		log(`Registered VTab module: %s`, lowerName);
+		if (previous) this.reregisterTablesOfModule(lowerName);
+		return previous;
+	}
+
+	/**
+	 * Passes every table of the named module through {@link Schema.addTable} again, which
+	 * puts the instance now registered on its record. A new record rather than a changed
+	 * one, because caches are keyed by record identity.
+	 */
+	private reregisterTablesOfModule(moduleName: string): void {
+		for (const table of this.tablesOfModule(moduleName)) {
+			this.getSchemaOrFail(table.schemaName).addTable(table);
+		}
+		// Both hold table records.
+		this.invalidateReverseFkIndex();
+		this.invalidateLensFkGate();
+	}
+
+	/** Every registered table recorded under a module name (case-insensitive), in all schemas. */
+	tablesOfModule(moduleName: string): TableSchema[] {
+		const lowerName = moduleName.toLowerCase();
+		return [...this._getAllSchemas()].flatMap(schema =>
+			[...schema.getAllTables()].filter(table => table.vtabModuleName.toLowerCase() === lowerName));
 	}
 
 	/**
@@ -545,7 +574,7 @@ export class SchemaManager {
 	 * @param name Module name to look up
 	 * @returns The module and its auxData, or undefined if not found
 	 */
-	getModule(name: string): { module: AnyVirtualTableModule, auxData?: unknown } | undefined {
+	getModule(name: string): RegisteredModule | undefined {
 		return this.modules.get(name.toLowerCase());
 	}
 
@@ -819,6 +848,11 @@ export class SchemaManager {
 		}
 	}
 
+	/** An empty schema whose table records follow this manager's module registry. */
+	private newSchema(lowerName: string, kind?: SchemaKind): Schema {
+		return new Schema(lowerName, moduleName => this.getModule(moduleName), kind);
+	}
+
 	/**
 	 * Adds a new schema (e.g., for ATTACH)
 	 *
@@ -833,7 +867,7 @@ export class SchemaManager {
 		if (this.schemas.has(lowerName)) {
 			throw new QuereusError(`Schema '${name}' already exists`, StatusCode.ERROR);
 		}
-		const schema = new Schema(lowerName, kind);
+		const schema = this.newSchema(lowerName, kind);
 		this.schemas.set(lowerName, schema);
 		// ATTACH can bring (or, via later import, an attached schema can hold) a
 		// cross-schema FK target; this method fires no change event, so reset directly.
@@ -855,7 +889,7 @@ export class SchemaManager {
 		const lowerName = name.toLowerCase();
 		let schema = this.schemas.get(lowerName);
 		if (!schema) {
-			schema = new Schema(lowerName);
+			schema = this.newSchema(lowerName);
 			this.schemas.set(lowerName, schema);
 			// Fires no change event; a cross-schema FK can land in/under this schema, and
 			// a lens slot can later resolve a basis under it — reset both derived caches.

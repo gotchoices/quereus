@@ -1171,8 +1171,7 @@ the statement spelled. This holds at all four write sites: INSERT, UPDATE,
 `ON CONFLICT … DO UPDATE`, and the `ALTER TABLE … ADD COLUMN` backfill. INSERT interleaves
 `coerceToDeclared` into its row-expansion chain, so a later stage reads an earlier stage's
 converted cell; the two late single-cell injectors read that already-converted row and
-convert only the cell they inject. A site that evaluated before converting would compute a
-different value for the same written input than its siblings do.
+convert only the cell they inject.
 
 ### RT-002 — A check that reads the relation its write lands in is decided only at commit
 
@@ -1204,9 +1203,8 @@ table in the same schema (`IF NOT EXISTS` does not suppress it), and `computeSch
 rejects two `index` declarations sharing a name. Implicit covering structures are excluded
 by `isImplicitCoveringIndex`: a UNIQUE constraint's auto-built index takes the constraint's
 name, which is unique only per *table*. An **exposed** implicit structure is likewise
-outside the guarantee. That is what makes by-name resolution carrying no table name
-unambiguous, and there is exactly one such resolver — `SchemaManager.findIndexOwner` —
-which every by-name caller goes through. `importIndex` warns rather than fails, so an
+outside the guarantee. Every by-name caller goes through one resolver,
+`SchemaManager.findIndexOwner`. `importIndex` warns rather than fails, so an
 older database still opens.
 
 ### SCH-002 — The per-column primary-key flags mirror `primaryKeyDefinition`
@@ -1222,10 +1220,7 @@ older database still opens.
 uniqueness hints and by the `ColumnDef` AST that `RENAME COLUMN` reconstructs. DDL
 generation renders both the inline and the table-level `PRIMARY KEY` clause from the
 definition alone, never from the mirror. Every module re-keying a table rebuilds both
-records together through `rekeySchemaPrimaryKey`; moving the definition without the mirror
-leaves the generator emitting a key the table no longer has, and on a composite→single move
-emits two inline `PRIMARY KEY` clauses that a re-parse silently merges back into the
-retired composite key.
+records together through `rekeySchemaPrimaryKey`.
 
 ### SCH-003 — A declared schema names each object once
 
@@ -1257,9 +1252,8 @@ negotiated behaviorally. A module handed an arm it cannot honor MUST throw
 `QuereusError(StatusCode.UNSUPPORTED)` with a sited message; it must never accept the call and
 leave the physical state unchanged. The engine relies on that throw to substitute a defined
 fallback — generic rebuild, schema-only rename, engine-side logical enforcement — or to surface
-a clean user error. A silent no-op leaves the catalog and the physical state diverged with the
-engine none the wiser, and stays invisible until a later read returns wrong rows. The same holds
-for the separate `alterTags` hook: it applies the tag edit or throws, and never silently no-ops.
+a clean user error. A silent no-op stays invisible until a later read returns wrong rows. The
+same holds for the separate `alterTags` hook.
 
 ### SCH-005 — One table, one backing structure name
 
@@ -1307,6 +1301,17 @@ the set of indices of columns marked `generated` (both empty when there are none
 and UPDATE compute generated columns by walking that order, so a missing index is a column
 silently written as NULL. The order is engine bookkeeping a module's `alterTable` /
 `alterTags` answer does not carry, so every ALTER arm re-derives it before registering.
+
+### SCH-008 — A registered table's module is the one registered under its name
+
+- code: `packages/quereus/src/schema/schema.ts` — `withRegisteredModule`
+- code: `packages/quereus/src/schema/manager.ts` — `reregisterTablesOfModule`
+- guard: `packages/quereus-store/test/module-replacement.spec.ts` — `Replacing a registered module`
+- doc: [Usage § Replacing a registered module](usage.md#replacing-a-registered-module)
+
+A registered table whose `vtabModuleName` names a registered module carries that instance and
+its aux data. Scans and row writes find the module by name, DDL and view maintenance through
+the record, so a disagreement splits one table between two instances.
 
 ## SYNC — Sync
 
@@ -1420,5 +1425,6 @@ never overlap. The connection receives `begin`, then savepoint calls at in-range
 exactly one `commit` or `rollback`, before the next `begin`. A `commit` that rejects leaves it
 open, and `rollback` follows; a `begin` that rejects leaves it idle. With no statement running,
 an engine in autocommit means every registered connection is idle. A connection removed from
-the registry while open receives no further calls. Only the registered object is covered:
-calls a wrapper connection makes on the connections inside it are its own.
+the registry while open receives no further calls, except `rollback` when its module was
+replaced. Only the registered object is covered: calls a wrapper connection makes on the
+connections inside it are its own.

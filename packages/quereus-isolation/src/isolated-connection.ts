@@ -1,5 +1,6 @@
 import type { VirtualTableConnection } from '@quereus/quereus';
 import type { IsolatedTable } from './isolated-table.js';
+import type { IsolationModule } from './isolation-module.js';
 
 let connectionIdCounter = 0;
 
@@ -7,6 +8,7 @@ let connectionIdCounter = 0;
  * Callback interface for IsolatedTable to receive transaction events.
  */
 export interface IsolatedTableCallback {
+	readonly isolationModule: IsolationModule;
 	onConnectionCommit(): Promise<void>;
 	onConnectionRollback(): Promise<void>;
 	onConnectionSavepoint(index: number): Promise<void>;
@@ -39,6 +41,11 @@ export class IsolatedConnection implements VirtualTableConnection {
 		this.underlyingConnection = underlyingConnection;
 		this.overlayConnection = overlayConnection;
 		this.tableCallback = tableCallback;
+	}
+
+	/** Whether this connection commits and rolls back the overlays of `module`. */
+	coordinates(module: IsolationModule): boolean {
+		return this.tableCallback?.isolationModule === module;
 	}
 
 	async begin(): Promise<void> {

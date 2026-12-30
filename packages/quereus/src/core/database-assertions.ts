@@ -203,6 +203,10 @@ export class AssertionEvaluator {
 				|| event.type === 'materialized_view_behind') {
 				this.schemaGeneration++;
 				log('Schema generation bumped to %d due to %s on %s', this.schemaGeneration, event.type, event.objectName);
+			} else if (event.type === 'module_added' && event.replaced) {
+				// A compiled plan reads through the instance it was planned against.
+				this.schemaGeneration++;
+				log('Schema generation bumped to %d due to replacement of module %s', this.schemaGeneration, event.objectName);
 			} else if (event.type === 'schema_removed') {
 				// A removed schema's assertions leave the catalog without a per-assertion event,
 				// so `getOrCompilePlan` never re-consults their cache entries and never releases

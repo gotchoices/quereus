@@ -270,14 +270,17 @@ Removes a view definition from the schema.
 
 Programmatic alternative to `CREATE TABLE` — registers a `TableSchema` directly in the `main` schema. A `Database`-level method (not SchemaManager), for a `TableSchema` obtained by parsing or built programmatically. Only the `main` schema is supported; throws `MisuseError` for others.
 
+`vtabModuleName` decides the module: the table gets the instance registered under that name, whatever `vtabModule` holds ([SCH-008](invariants.md#sch-008--a-registered-tables-module-is-the-one-registered-under-its-name)).
+
 ```typescript
+db.registerModule('metrics_source', myModule);
 db.defineTable({
   name: 'metrics',
   schemaName: 'main',
   columns: [ /* ... */ ],
   primaryKey: [ /* ... */ ],
   vtabModule: myModule,
-  vtabModuleName: 'memory'
+  vtabModuleName: 'metrics_source'
 });
 ```
 
@@ -289,7 +292,7 @@ Clears all tables, functions, and views from all schemas. Does not call module d
 
 | Method | Description |
 |--------|-------------|
-| `registerModule(name, module, auxData?)` | Registers a virtual table module by name. Replaces any existing module with the same name |
+| `registerModule(name, module, auxData?)` | Registers a virtual table module by name. Over a name in use it replaces the module, gives every table recorded under the name a new record that carries the new instance, and returns the registration it replaced. It changes the catalog only: call `Database.registerModule`, which also takes the old instance's connections out and sends `module_added` ([Replacing a registered module](usage.md#replacing-a-registered-module)) |
 | `getModule(name)` | Retrieves a registered module and its auxData |
 | `setDefaultVTabModuleName(name)` | Sets the module used when `USING` is omitted in `CREATE TABLE`. Defaults to `'memory'` |
 | `getDefaultVTabModuleName()` | Returns the current default module name |
@@ -486,15 +489,15 @@ The `SchemaChangeEvent` discriminated union includes:
 | `materialized_view_modified` | `oldObject`, `newObject: TableSchema` (the maintained table) | After `ALTER MATERIALIZED VIEW … SET TAGS` (catalog-only, no re-materialize), or when an `ALTER TABLE/COLUMN RENAME` rewrites a dependent MV body or its `with defaults` clause |
 | `materialized_view_refreshed` | `object: TableSchema` (the maintained table) | After `REFRESH MATERIALIZED VIEW` |
 | `materialized_view_behind` | `behind: boolean`, `object: TableSchema` (the maintained table) | When a host [marks the view behind its sources](mv-ingestion.md#marking-a-view-behind-its-sources) (`behind: true`), and when a refresh or attach ends that state (`false`). The definition is unchanged; plans that read the view are not |
-| `module_added` | _(name only)_ | After module registration |
-| `module_removed` | _(name only)_ | After module removal |
+| `module_added` | `replaced: boolean` | At the end of `Database.registerModule`, after the module's `onRegister` hook, also when that hook throws. `replaced` is true when the name was in use and the instance or its aux data changed: compiled plans then hold the old one, so prepared statements that use the module, assertion plans and the maintenance plans of materialized views are built again. No table's definition changed, so no `table_modified` is sent |
+| `module_removed` | _(name only)_ | Never sent: there is no way to remove a module |
 | `collation_added` | _(name only)_ | After collation registration |
 | `collation_removed` | _(name only)_ | After collation removal |
 | `schema_removed` | _(schema name only)_ | After `SchemaManager.removeSchema` — the host-side detach. Fired last, so listeners see the schema, its tables, views, functions and assertions already absent, and its maintenance plans already released |
 
-All events carry `schemaName` and `objectName` fields. For `schema_removed` both are the removed schema's own name, because the object being removed *is* the schema — which is what keeps this contract, the notifier's dispatch log and the registered-object check below unchanged by that event. **Naming contract:** events fire the *stored* names of the swapped object — `schemaName` is the canonical (lowercase) schema name (canonicalized on tables/views/MVs at create/import time via `SchemaManager.canonicalSchemaName`), and `objectName` is the object's stored display casing, never the raw spelling from the triggering statement. Prepared statements rely on this: `Statement.compile()` invalidates its cached plan by comparing recorded dependencies (which carry stored names) against event names **exactly**, so a raw-cased name on either side would silently miss invalidation. The same stored-name guarantee holds for the **module-facing calls** the SchemaManager makes (`create`, `connect`, `createIndex`, `dropIndex`, `destroy`, `alterTable`, `renameTable`, …) — see [module authoring § Identifier casing in module-facing calls](module-authoring.md#identifier-casing-in-module-facing-calls).
+All events carry `schemaName` and `objectName` fields. For `module_added`, `objectName` is the lowercased module name and `schemaName` is empty, because modules belong to no schema. For `schema_removed` both are the removed schema's own name, because the object being removed *is* the schema — which is what keeps this contract, the notifier's dispatch log and the registered-object check below unchanged by that event. **Naming contract:** events fire the *stored* names of the swapped object — `schemaName` is the canonical (lowercase) schema name (canonicalized on tables/views/MVs at create/import time via `SchemaManager.canonicalSchemaName`), and `objectName` is the object's stored display casing, never the raw spelling from the triggering statement. Prepared statements rely on this: `Statement.compile()` invalidates its cached plan by comparing recorded dependencies (which carry stored names) against event names **exactly**, so a raw-cased name on either side would silently miss invalidation. The one exception is a dependency on a module, which has the spelling of the table's `using` clause and is compared case-insensitively. The same stored-name guarantee holds for the **module-facing calls** the SchemaManager makes (`create`, `connect`, `createIndex`, `dropIndex`, `destroy`, `alterTable`, `renameTable`, …) — see [module authoring § Identifier casing in module-facing calls](module-authoring.md#identifier-casing-in-module-facing-calls).
 
-**Registered-object contract:** an event that claims the catalog holds a table definition — `table_added`, `table_modified`, `materialized_view_added`, `materialized_view_modified`, `materialized_view_refreshed`, `materialized_view_behind` — carries the very object the catalog holds under that name: the value `Schema.addTable` *returned*, which can differ from what it was handed (it prunes stale column statistics). Listeners cache the payload, so announcing anything else puts an uncorrected definition back into circulation. `notifyChange` checks this before any listener runs and throws an `INTERNAL` error on a mismatch (`assertAnnouncedTableIsRegistered` in `schema/change-events.ts`).
+**Registered-object contract:** an event that claims the catalog holds a table definition — `table_added`, `table_modified`, `materialized_view_added`, `materialized_view_modified`, `materialized_view_refreshed`, `materialized_view_behind` — carries the very object the catalog holds under that name: the value `Schema.addTable` *returned*, which can differ from what it was handed (it prunes stale column statistics and puts in the registered module instance). Listeners cache the payload, so announcing anything else puts an uncorrected definition back into circulation. `notifyChange` checks this before any listener runs and throws an `INTERNAL` error on a mismatch (`assertAnnouncedTableIsRegistered` in `schema/change-events.ts`).
 
 Listener errors are caught and logged — a failing listener does not disrupt other listeners or the originating operation. Only the registered-object check above can throw out of `notifyChange`.
 

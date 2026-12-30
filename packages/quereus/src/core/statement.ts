@@ -434,9 +434,11 @@ export class Statement {
 
 					// Check if this change affects any of our dependencies
 					const planDependencies = dependencies.getDependencies();
+					// A module dependency has the spelling in the table's `using` clause and the
+					// event the registry's lowercased one; every other name matches exactly.
 					const affectedDependency = planDependencies.find((dep: SchemaDependency) =>
 						dependencyTypes.includes(dep.type) &&
-						dep.objectName === event.objectName &&
+						(dep.type === 'vtab_module' ? dep.objectName.toLowerCase() : dep.objectName) === event.objectName &&
 						(!dep.schemaName || dep.schemaName === event.schemaName)
 					);
 

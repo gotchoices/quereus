@@ -1535,7 +1535,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	}
 
 	/**
-	 * Registers a virtual table module.
+	 * Registers a virtual table module. Over a name in use it replaces the module: existing
+	 * tables, prepared statements and materialized views go on with the new instance. A
+	 * transaction that is open and has changed one of those tables can then only be rolled
+	 * back. See docs/usage.md § Replacing a registered module.
 	 * @param name The name of the module.
 	 * @param module The module implementation.
 	 * @param auxData Optional client data passed to create/connect.
@@ -1557,7 +1560,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		if (typeof module.destroy !== 'function') {
 			throw new MisuseError('registerModule: module.destroy must be a function');
 		}
-		this.schemaManager.registerModule(name, module, auxData);
+		const previous = this.schemaManager.registerModule(name, module, auxData);
+		// Before anything can look a connection up: a table of the new instance that adopted
+		// one of the old instance's would write rows nothing commits.
+		if (previous && previous.module !== module) this.retireConnectionsOfModule(name);
 
 		// Check if the module has a getEventEmitter method and hook it up
 		this.hookModuleEvents(name, module);
@@ -1567,12 +1573,58 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		// module persisting views, which never route through a table hook) can subscribe
 		// now. Deliberately LAST, and deliberately not guarded: a throw propagates to the
 		// caller, but the module is already registered and its events already hooked, so
-		// this is not an abort seam — see `VirtualTableModule.onRegister`.
-		module.onRegister?.(this, name);
+		// this is not an abort seam — see `VirtualTableModule.onRegister`. The announcement
+		// follows it, because its listeners ask the new instance for plans.
+		try {
+			module.onRegister?.(this, name);
+		} finally {
+			this.schemaManager.getChangeNotifier().notifyChange({
+				type: 'module_added',
+				schemaName: '',
+				objectName: name.toLowerCase(),
+				replaced: previous !== undefined && (previous.module !== module || previous.auxData !== auxData),
+			});
+		}
 	}
 
 	/**
-	 * Hook a module's event emitter to forward events to the database level.
+	 * Takes the connections of a replaced instance's tables out of the registry and hands
+	 * them to the transaction manager, which ends those that are open. A connection carries
+	 * no module, only a table name, so it is matched by that: the qualified name, or the
+	 * bare one unless a table of another module has it too.
+	 */
+	private retireConnectionsOfModule(moduleName: string): void {
+		const served = new Set(this.schemaManager.tablesOfModule(moduleName));
+		const servedElsewhere = new Set<string>();
+		for (const schema of this.schemaManager._getAllSchemas()) {
+			for (const table of schema.getAllTables()) {
+				if (!served.has(table)) servedElsewhere.add(table.name.toLowerCase());
+			}
+		}
+
+		const tablesByConnectionName = new Map<string, string[]>();
+		for (const table of served) {
+			const bareName = table.name.toLowerCase();
+			const tableKey = `${table.schemaName}.${table.name}`.toLowerCase();
+			for (const connectionName of servedElsewhere.has(bareName) ? [tableKey] : [tableKey, bareName]) {
+				tablesByConnectionName.set(connectionName, [...tablesByConnectionName.get(connectionName) ?? [], tableKey]);
+			}
+		}
+
+		const retired = new Map<VirtualTableConnection, readonly string[]>();
+		for (const [id, connection] of this.activeConnections) {
+			const tables = tablesByConnectionName.get(connection.tableName.toLowerCase());
+			if (!tables) continue;
+			this.activeConnections.delete(id);
+			retired.set(connection, tables);
+			log(`Removed connection ${id} for table ${connection.tableName}: module ${moduleName} was replaced`);
+		}
+		this.transactionManager.retireConnections(moduleName, retired, this._isExecuting());
+	}
+
+	/**
+	 * Hook a module's event emitter to forward events to the database level, in place of
+	 * the one of any instance registered under the name before.
 	 * @internal
 	 */
 	private hookModuleEvents(name: string, module: AnyVirtualTableModule): void {
@@ -1580,6 +1632,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		if (emitter) {
 			this.eventEmitter.hookModuleEmitter(name, emitter);
 			log('Hooked event emitter for module: %s', name);
+		} else {
+			this.eventEmitter.unhookModuleEmitter(name);
 		}
 	}
 

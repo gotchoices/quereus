@@ -15,6 +15,8 @@ import { MaybePromise } from "../common/types.js";
  *   rejects leaves the connection open, and `rollback` follows. A `begin` that
  *   rejects leaves it idle.
  * - With no statement running and the database in autocommit, the connection is idle.
+ * - Replacing its module mid-transaction ends it with `rollback`, also when the
+ *   transaction commits.
  *
  * `installConnectionLifecycleCheck` checks a module's test runs against this.
  */

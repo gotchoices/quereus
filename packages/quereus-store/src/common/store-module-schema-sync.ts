@@ -694,6 +694,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * `derivation.stale` flags are already current when this update reads them.
 	 */
 	private onEngineSchemaChange = (event: EngineSchemaChangeEvent): void => {
+		// Changes nothing in the catalog, and follows every registration, this module's own
+		// included: seeding the record on it would open the catalog store of a module nobody uses.
+		if (event.type === 'module_added') return;
 		// Ahead of this event's own catalog writes: when nothing on disk vouches for the stored
 		// rows, the seed names every MV in the catalog, and one this event adds is not among them.
 		if (!this.staleMvRecordSeeded) this.enqueuePersist(async () => { await this.seedStaleMvRecord(); });

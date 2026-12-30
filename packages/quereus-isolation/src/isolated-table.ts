@@ -66,7 +66,7 @@ interface OverlayDelta {
  * Writes go to overlay only until commit.
  */
 export class IsolatedTable extends VirtualTable implements IsolatedTableCallback {
-	private readonly isolationModule: IsolationModule;
+	readonly isolationModule: IsolationModule;
 	private readonly underlyingTable: VirtualTable;
 	private readonly readCommitted: boolean;
 
@@ -380,9 +380,14 @@ export class IsolatedTable extends VirtualTable implements IsolatedTableCallback
 		// because the overlay and underlying maps are keyed by table name rather than by
 		// connection, so each table still resolves its own state. If per-connection state
 		// ever moves onto IsolatedConnection, retarget the connection across the rename.
+		//
+		// Those maps belong to one module instance. When the module has been replaced, a
+		// connection of the instance before can still be here under such an old name, and it
+		// flushes that instance's overlays, never ours: adopting it would lose every write.
 		const qualifiedName = `${this.schemaName}.${this.tableName}`;
 		const existing = (this.db as DatabaseInternal).getConnectionsForTable(qualifiedName);
-		const existingCovering = existing.find((c: VirtualTableConnection) => c.isCovering) as IsolatedConnection | undefined;
+		const existingCovering = existing.find((c: VirtualTableConnection): c is IsolatedConnection =>
+			c instanceof IsolatedConnection && c.coordinates(this.isolationModule));
 		if (existingCovering) {
 			this.registeredConnection = existingCovering;
 			return existingCovering;

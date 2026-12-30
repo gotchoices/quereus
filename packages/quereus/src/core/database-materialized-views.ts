@@ -264,8 +264,34 @@ export class MaterializedViewManager {
 				// report the view under its old name through this event alone.
 				this.rebuildConstraintValidatorsFor(
 					`${event.schemaName}.${event.objectName}`.toLowerCase(), /*matchOwnName*/ false);
+			} else if (event.type === 'module_added' && event.replaced) {
+				this.reregisterMaintainedViews(event.objectName);
 			}
 		});
+	}
+
+	/**
+	 * Registers every maintained view again after a module was replaced. A maintenance plan
+	 * and a derived-row validator hold the module instance they were planned against. A view
+	 * without a live plan (stale or behind) has nothing to rebuild and keeps its state.
+	 *
+	 * All views, not only those that read the module: a plan can reach a table its body does
+	 * not name, through a foreign key or a CHECK subquery.
+	 */
+	private reregisterMaintainedViews(moduleName: string): void {
+		for (const key of [...this.rowTime.keys()]) {
+			// Marking one view stale takes the plans of the views that read it as well.
+			if (!this.rowTime.has(key)) continue;
+			const mv = this.ctx.schemaManager.getMaintainedTable(...splitBaseKey(key));
+			if (!mv) continue;
+			try {
+				this.registerMaterializedView(mv);
+			} catch (err) {
+				warnLog(`materialized view '%s.%s' cannot be maintained after module '%s' was replaced and is now stale: %s`,
+					mv.schemaName, mv.name, moduleName, err instanceof Error ? err.message : String(err));
+				this.markMaterializedViewStale(mv, `module ${moduleName} replaced`);
+			}
+		}
 	}
 
 	/** Mark stale every materialized view whose body inlined the named view. */

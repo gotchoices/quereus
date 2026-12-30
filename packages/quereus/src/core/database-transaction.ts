@@ -112,6 +112,14 @@ interface TableCaptureDemand {
 	union: Set<number>;
 }
 
+/** What {@link TransactionManager.retireConnections} keeps about a connection. */
+interface RetiredConnection {
+	/** The module whose instance was replaced. */
+	moduleName: string;
+	/** Change-log keys of the tables whose changes the connection may hold. */
+	writtenTables: readonly string[];
+}
+
 /**
  * Manages transaction state and lifecycle for a Database instance.
  *
@@ -163,6 +171,12 @@ export class TransactionManager {
 	 * open stays in the set but is filtered out by {@link openParticipants}.
 	 */
 	private readonly openConnections = new Set<VirtualTableConnection>();
+	/**
+	 * Open connections of a module instance that was replaced in this transaction
+	 * ({@link retireConnections}). They have left the registry and are never committed;
+	 * each gets its rollback when the transaction ends, whichever way it ends.
+	 */
+	private readonly retiredConnections = new Map<VirtualTableConnection, RetiredConnection>();
 	/**
 	 * Connections the engine has resolved as a maintained table's backing connection in
 	 * this transaction ({@link markBackingConnection}); they commit after every other
@@ -350,6 +364,7 @@ export class TransactionManager {
 			await connection.begin();
 		} catch (error) {
 			this.openConnections.delete(connection);
+			this.retiredConnections.delete(connection);
 			errorLog(`Error beginning transaction on connection ${connection.connectionId}: %O`, error);
 			throw error;
 		}
@@ -426,7 +441,8 @@ export class TransactionManager {
 	 * stays in it, so the caller's rollback reaches that connection and those not yet
 	 * committed, and none that already committed. One that an earlier commit removed from
 	 * the registry is skipped (docs/invariants.md TXN-001): the isolation layer's flush
-	 * removes the connections of the staging tables it destroys.
+	 * removes the connections of the staging tables it destroys. One whose module was
+	 * replaced meanwhile fails the commit if it holds changes.
 	 */
 	private async commitOpenConnections(): Promise<void> {
 		const order = this.commitOrder(this.openParticipants());
@@ -434,6 +450,7 @@ export class TransactionManager {
 		this.inCoordinatedCommit = true;
 		try {
 			for (const connection of order) {
+				this.assertNoRetiredChanges();
 				if (!this.ctx.isConnectionRegistered(connection)) continue;
 				try {
 					await connection.commit();
@@ -442,6 +459,7 @@ export class TransactionManager {
 					throw error;
 				}
 				this.openConnections.delete(connection);
+				this.retiredConnections.delete(connection);
 			}
 		} finally {
 			this.inCoordinatedCommit = false;
@@ -449,21 +467,75 @@ export class TransactionManager {
 	}
 
 	/**
-	 * Rolls back every open participant. Each call is isolated, so one that throws,
-	 * synchronously included, cannot keep the others from being reached. Failures
-	 * are logged, never rethrown. A connection that an earlier call removed from the
-	 * registry is skipped, as in {@link commitOpenConnections}.
+	 * Takes over the connections of a module instance that has just been replaced, which the
+	 * caller has removed from the registry. Those that are open stay with the transaction:
+	 * they are rolled back when it ends, and while the transaction has changes that one of
+	 * them may hold it cannot be committed ({@link assertNoRetiredChanges}), because the old
+	 * instance and the new one cannot commit together.
+	 *
+	 * A change made after the replacement went to the new instance and does not count, except
+	 * while a statement is running: that one may go on writing through the old instance.
+	 *
+	 * @param connections Each with the `schema.table` keys of the tables it can belong to
+	 * @param statementRunning Whether the execution mutex is held
+	 */
+	retireConnections(
+		moduleName: string,
+		connections: ReadonlyMap<VirtualTableConnection, readonly string[]>,
+		statementRunning: boolean,
+	): void {
+		// The log keeps the name a table had when it was written, so changes under a name
+		// that is gone can be those of a table renamed since.
+		const renamedOrDropped = [...this.getChangedRowCounts().keys()].filter(key => !this.ctx.findTableByKey(key));
+		for (const [connection, tables] of connections) {
+			if (!this.openConnections.delete(connection)) continue;
+			const written = statementRunning ? tables : tables.filter(key => this.hasChangeLogEntry(key));
+			this.retiredConnections.set(connection, { moduleName, writtenTables: [...written, ...renamedOrDropped] });
+		}
+	}
+
+	/** Throws when the transaction still has changes that a retired connection may hold. */
+	private assertNoRetiredChanges(): void {
+		for (const { moduleName, writtenTables } of this.retiredConnections.values()) {
+			const table = writtenTables.find(key => this.hasChangeLogEntry(key));
+			if (table === undefined) continue;
+			throw new QuereusError(
+				`Cannot commit: module '${moduleName}' was replaced while this transaction was open, and the changes the transaction `
+					+ `made to '${table}' through the replaced instance cannot be saved. The transaction is rolled back; run it again.`,
+				StatusCode.ERROR,
+			);
+		}
+	}
+
+	/**
+	 * Rolls back every open participant and every retired connection. A participant that
+	 * an earlier call removed from the registry is skipped, as in {@link commitOpenConnections}.
 	 */
 	private async rollbackOpenConnections(): Promise<void> {
-		await Promise.all(this.openParticipants().map(async connection => {
+		const participants = this.openParticipants().map(async connection => {
 			this.openConnections.delete(connection);
-			if (!this.ctx.isConnectionRegistered(connection)) return;
-			try {
-				await connection.rollback();
-			} catch (error) {
-				errorLog(`Error rolling back transaction on connection ${connection.connectionId}: %O`, error);
-			}
-		}));
+			if (this.ctx.isConnectionRegistered(connection)) await this.rollbackConnection(connection);
+		});
+		await Promise.all([...participants, this.rollbackRetiredConnections()]);
+	}
+
+	/** Gives every retired connection the rollback it is owed. */
+	private async rollbackRetiredConnections(): Promise<void> {
+		const retired = [...this.retiredConnections.keys()];
+		this.retiredConnections.clear();
+		await Promise.all(retired.map(connection => this.rollbackConnection(connection)));
+	}
+
+	/**
+	 * Isolated, so a connection that throws, synchronously included, cannot keep others from
+	 * being reached. The failure is logged, never rethrown.
+	 */
+	private async rollbackConnection(connection: VirtualTableConnection): Promise<void> {
+		try {
+			await connection.rollback();
+		} catch (error) {
+			errorLog(`Error rolling back transaction on connection ${connection.connectionId}: %O`, error);
+		}
 	}
 
 	/** Returns the manager to autocommit. Runs in a `finally` on every path that ends a transaction. */
@@ -473,6 +545,7 @@ export class TransactionManager {
 		this.transactionSource = null;
 		this.closingTransaction = false;
 		this.openConnections.clear();
+		this.retiredConnections.clear();
 		this.backingConnections.clear();
 		this.clearChangeLog();
 		this.undoLayers = [[]];
@@ -501,6 +574,9 @@ export class TransactionManager {
 		let commitSucceeded = false;
 		const outcomes: TransactionOutcomeListener[] = [];
 		try {
+			// First, so that no check below runs against rows only the old instance can see.
+			this.assertNoRetiredChanges();
+
 			// Evaluate global assertions and deferred row constraints BEFORE
 			// committing. With a sink (report mode) a violation is collected and the
 			// commit proceeds — derived effects land and watch dispatches; with none
@@ -513,6 +589,7 @@ export class TransactionManager {
 			await this.announceCommit(outcomes);
 			await this.commitOpenConnections();
 			commitSucceeded = true;
+			await this.rollbackRetiredConnections();
 
 			// Fire post-commit watchers while the change log is still alive.
 			// Errors are swallowed inside the manager — watchers do not roll
@@ -647,6 +724,7 @@ export class TransactionManager {
 		}
 
 		try {
+			this.assertNoRetiredChanges();
 			if (connection.commitEarly) await connection.commitEarly();
 			else await connection.commit();
 			this.openConnections.delete(connection);

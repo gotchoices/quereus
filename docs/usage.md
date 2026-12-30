@@ -494,6 +494,16 @@ Returns a public handle to a table for inspection and per-table event subscripti
 ### `db.registerModule(...)`, `db.createScalarFunction(...)`, `db.createAggregateFunction(...)`, `db.registerCollation(...)`
 Methods for extending database functionality.
 
+#### Replacing a registered module
+
+Call `db.registerModule(name, module)` with a name already in use to replace the module, for example with a new instance over the same data after the connection to a store was lost. Everything that exists goes on with the new instance: tables, prepared statements, assertions and materialized views. The new instance must serve the tables the old one served. The database does not close the old instance; do that yourself, or it goes on listening for schema changes.
+
+- **Replace it while no transaction is open, if you can.** The two instances cannot commit together. If the open transaction has already changed a table of the module, its `commit` fails with an error that names the module, and everything it did is rolled back. Run it again. A transaction that only read those tables, or wrote only tables of other modules, can commit.
+- **A foreign key or CHECK that waits for the commit still reads through the old instance** if the row it judges was written before the replacement. When the old instance can no longer be read, that `commit` fails and rolls back as well.
+- **A materialized view the new instance cannot maintain becomes stale**, with a warning in the log. `refresh materialized view` brings it back.
+- **Handles from `db.getTable` are snapshots** and keep the old instance. Get them again.
+- **Events** come from the new instance's emitter. An emitter that both instances share is still heard once.
+
 #### Shadowing a built-in function
 
 Function registration overwrites by `name`/argument-count, so `db.createScalarFunction('upper', …)` or `db.createAggregateFunction('min', …)` **replaces** the built-in of that name for every query on the connection. Optimizer rewrites whose soundness depends on a built-in's own semantics detect the shadow by schema identity — not by name — and decline, so those queries stay correct and merely lose the speedup (`ruleMinMaxIndexBoundary` and `ruleGroupByFdSimplification`; see [Optimizer Rules](optimizer-rules.md)).

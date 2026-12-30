@@ -156,7 +156,15 @@ interface SchemaNameEvent<Type extends string> {
 	objectName: string;
 }
 
-export type ModuleAddedEvent = SchemaNameEvent<'module_added'>;
+/**
+ * Emitted by `Database.registerModule` once the module can be used: after its `onRegister`
+ * hook, even when that hook threw. `objectName` is the lowercased module name; `schemaName`
+ * is empty, because modules belong to no schema.
+ */
+export type ModuleAddedEvent = SchemaNameEvent<'module_added'> & {
+	/** True when another instance was registered under the name before. */
+	readonly replaced: boolean;
+};
 export type ModuleRemovedEvent = SchemaNameEvent<'module_removed'>;
 export type CollationAddedEvent = SchemaNameEvent<'collation_added'>;
 export type CollationRemovedEvent = SchemaNameEvent<'collation_removed'>;
