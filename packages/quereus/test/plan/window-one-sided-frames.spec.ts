@@ -221,17 +221,16 @@ describe('Window one-sided sliding frames', () => {
 		});
 	});
 
-	// NOTE: these cases stream only because the optimizer picks the `r_k` / `rnull_k`
-	// index scan for `order by k`. A cost-model change that prefers a different access
-	// path would drop them to the buffered walk, and `expectStreamingModes` would fail
-	// pointing at the window rule — the frame recognition, not the plan choice, is what
-	// it looks like it is accusing. Check the chosen index first.
+	// NOTE: these cases read an ordered subquery because its sort is what advertises
+	// monotonicOn(k) to the window; the final ORDER BY sits above the window and gives it
+	// nothing. If the optimizer ever drops the subquery's sort, `expectStreamingModes`
+	// fails pointing at the window rule. Check the window's source first.
 	describe('RANGE mode with peer ties', () => {
 		// k = 10, 10, 20, 25, 40 — the two k=10 rows are peers, so `CURRENT ROW`
 		// must cover both of them at either edge of the frame.
 		it('n PRECEDING AND CURRENT ROW covers the whole trailing peer group', async () => {
 			const sql = 'select k, sum(v) over (order by k range between 10 preceding and current row) as s'
-				+ ' from r order by k, id';
+				+ ' from (select * from r order by k, id) q order by k, id';
 			await expectStreamingModes(sql, [['slidingAgg']]);
 			expect(await bothShapes(sql)).to.deep.equal([
 				{ k: 10, s: 3 },   // [0,10] → both k=10 rows
@@ -244,7 +243,7 @@ describe('Window one-sided sliding frames', () => {
 
 		it('CURRENT ROW AND m FOLLOWING covers the whole leading peer group', async () => {
 			const sql = 'select k, sum(v) over (order by k range between current row and 10 following) as s'
-				+ ' from r order by k, id';
+				+ ' from (select * from r order by k, id) q order by k, id';
 			await expectStreamingModes(sql, [['slidingAgg']]);
 			expect(await bothShapes(sql)).to.deep.equal([
 				{ k: 10, s: 7 },   // [10,20] → 1+2+4
@@ -259,7 +258,7 @@ describe('Window one-sided sliding frames', () => {
 			const sql = 'select k,'
 				+ ' sum(v) over (order by k range between current row and current row) as s,'
 				+ ' count(*) over (order by k range between current row and current row) as c'
-				+ ' from r order by k, id';
+				+ ' from (select * from r order by k, id) q order by k, id';
 			await expectStreamingModes(sql, [['slidingAgg', 'slidingAgg']]);
 			expect(await bothShapes(sql)).to.deep.equal([
 				{ k: 10, s: 3, c: 2 },
@@ -279,7 +278,7 @@ describe('Window one-sided sliding frames', () => {
 				'between current row and 1 following',
 			]) {
 				const sql = `select id, count(*) over (order by kt range ${bounds}) as c`
-					+ ' from rtext order by kt, id';
+					+ ' from (select * from rtext order by kt, id) q order by kt, id';
 				for (const db of [streamingDb, bufferedDb]) {
 					expect(await errorOf(db, sql), sql).to.match(/requires a numeric ORDER BY key; got TEXT/);
 				}
@@ -288,7 +287,7 @@ describe('Window one-sided sliding frames', () => {
 			// peers in `Number` space, where every TEXT key is one NaN span — so
 			// the rule must not fire.
 			const sql = 'select id, count(*) over (order by kt range between current row and current row) as c'
-				+ ' from rtext order by kt, id';
+				+ ' from (select * from rtext order by kt, id) q order by kt, id';
 			expect(await windowModes(streamingDb, sql), sql).to.deep.equal([null]);
 			expect(await bothShapes(sql)).to.deep.equal([
 				{ id: 1, c: 2 },
@@ -304,7 +303,7 @@ describe('Window one-sided sliding frames', () => {
 			// reaching down to zero — `k=10` with `10 preceding` summed the two
 			// NULL-keyed rows in, while the streaming scan (NULL ⇒ NaN) did not.
 			const sql = 'select k, sum(v) over (order by k range between 10 preceding and current row) as s'
-				+ ' from rnull order by k, id';
+				+ ' from (select * from rnull order by k, id) q order by k, id';
 			await expectStreamingModes(sql, [['slidingAgg']]);
 			expect(await bothShapes(sql)).to.deep.equal([
 				// The NULL peer group sees only itself, and v is 1 and 2 there.
@@ -319,7 +318,7 @@ describe('Window one-sided sliding frames', () => {
 
 		it('a NULL ordering key is its own peer group under CURRENT ROW', async () => {
 			const sql = 'select k, count(*) over (order by k range between current row and current row) as c'
-				+ ' from rnull order by k, id';
+				+ ' from (select * from rnull order by k, id) q order by k, id';
 			await expectStreamingModes(sql, [['slidingAgg']]);
 			expect(await bothShapes(sql)).to.deep.equal([
 				{ k: null, c: 2 },
@@ -357,7 +356,7 @@ describe('Window one-sided sliding frames', () => {
 		});
 
 		it('the start-only spelling RANGE n PRECEDING means the same frame', async () => {
-			const sql = 'select k, min(v) over (order by k range 10 preceding) as mn from r order by k, id';
+			const sql = 'select k, min(v) over (order by k range 10 preceding) as mn from (select * from r order by k, id) q order by k, id';
 			await expectStreamingModes(sql, [['slidingAgg']]);
 			expect(await bothShapes(sql)).to.deep.equal([
 				{ k: 10, mn: 1 },
@@ -473,7 +472,7 @@ describe('Window one-sided sliding frames', () => {
 				'between current row and 0.5 following',
 				'between 5.5 preceding and 0.5 following',
 			]) {
-				const sql = `select k, sum(v) over (order by k range ${bounds}) as s from r order by k, id`;
+				const sql = `select k, sum(v) over (order by k range ${bounds}) as s from (select * from r order by k, id) q order by k, id`;
 				expect(await windowModes(streamingDb, sql), sql).to.deep.equal([null]);
 				for (const db of [streamingDb, bufferedDb]) {
 					expect(await errorOf(db, sql), sql).to.match(/Invalid window frame offset/);

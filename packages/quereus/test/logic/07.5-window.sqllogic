@@ -1628,17 +1628,17 @@ select upper(a) as k, count(*) as c from wg group by upper(a) order by upper(a);
 select upper(a) as k, row_number() over (order by upper(a)) as rn from wg group by upper(a);
 → [{"k":"X","rn":1},{"k":"Y","rn":2}]
 
--- The `preWindowSort` placement (an ORDER BY column absent from the select list gets
--- its sort BELOW the window projection) with a QUALIFIED spelling of a grouping key:
--- that sort still sits ABOVE the AggregateNode, so its key is redirected onto the
--- aggregate's own output column like every other post-aggregate sort key. (The
--- window's own ordering wins on output — pre-existing preWindowSort semantics; what
--- these pin is that the qualified key plans and evaluates instead of dying.)
-select a, row_number() over (order by a) as rn from wg group by a, b order by wg.b;
-→ [{"a":"x","rn":1},{"a":"x","rn":2},{"a":"y","rn":3}]
+-- An ORDER BY column absent from the select list, under a QUALIFIED spelling of a
+-- grouping key: the sort sits above the window's projection, and its key is
+-- redirected onto the aggregate's own output column like every other
+-- post-aggregate sort key. It reads that column through the WindowNode, which
+-- passes its input columns through, so the final ORDER BY decides the row order.
+-- The window sorts by both keys so that the numbers are defined.
+select a, row_number() over (order by a, b) as rn from wg group by a, b order by wg.b;
+→ [{"a":"x","rn":1},{"a":"y","rn":3},{"a":"x","rn":2}]
 
-select a, row_number() over (order by a) as rn from wg group by a, b order by wg.b desc;
-→ [{"a":"x","rn":1},{"a":"x","rn":2},{"a":"y","rn":3}]
+select a, row_number() over (order by a, b) as rn from wg group by a, b order by wg.b desc;
+→ [{"a":"x","rn":2},{"a":"y","rn":3},{"a":"x","rn":1}]
 
 -- The EARLY ORDER BY placement (taken when ORDER BY introduces an aggregate the
 -- select list does not have) alongside a qualified grouping-key spelling: both keys
@@ -1650,9 +1650,9 @@ select a from wg group by a order by count(*), wg.a;
 → [{"a":"y"},{"a":"x"}]
 
 -- The grouping key is NOT in the select list, so no projection output column carries it
--- and the redirect is the only thing that can bind the sort key. A non-column ORDER BY
--- expression, so `preWindowSort` does not divert it either — this reaches the redirect
--- and reads the AggregateNode's group column through the WindowNode's passthrough.
+-- and the redirect is the only thing that can bind the sort key. Here the key is an
+-- expression over the grouping key rather than the bare column; it too reads the
+-- AggregateNode's group column through the WindowNode's passthrough.
 select count(*) as c, row_number() over (order by count(*)) as rn from wg group by a order by upper(wg.a) desc;
 → [{"c":1,"rn":1},{"c":2,"rn":2}]
 
@@ -1991,3 +1991,58 @@ select k, v, row_number() over (order by v desc) as rn from wpo order by k;
 → [{"k":1,"v":10,"rn":4},{"k":2,"v":20,"rn":3},{"k":3,"v":30,"rn":2},{"k":4,"v":40,"rn":1}]
 
 drop table wpo;
+
+-- =============================================================================
+-- The final ORDER BY sorts the finished rows, also when its column is not written
+-- out in the select list. Window order, `created` order and `id` order all differ.
+-- =============================================================================
+
+create table wfo (id integer primary key, total integer, created integer);
+insert into wfo values (1,10,4),(2,30,3),(3,20,2),(4,40,1);
+
+select id, row_number() over (order by total desc) as rk from wfo order by created;
+→ [{"id":4,"rk":1},{"id":3,"rk":3},{"id":2,"rk":2},{"id":1,"rk":4}]
+
+-- LIMIT / OFFSET keep rows of the final order.
+select id, row_number() over (order by total desc) as rk from wfo order by created limit 2 offset 1;
+→ [{"id":3,"rk":3},{"id":2,"rk":2}]
+
+-- A column that comes only from `*`.
+select *, row_number() over (order by total desc) as rk from wfo order by id;
+→ [{"id":1,"total":10,"created":4,"rk":4},{"id":2,"total":30,"created":3,"rk":2},{"id":3,"total":20,"created":2,"rk":3},{"id":4,"total":40,"created":1,"rk":1}]
+
+-- An unselected column and a window output in one list; `rk` breaks the ties.
+insert into wfo values (5,25,1),(6,50,2);
+select id, row_number() over (order by total desc) as rk from wfo order by created, rk;
+→ [{"id":4,"rk":2},{"id":5,"rk":4},{"id":6,"rk":1},{"id":3,"rk":5},{"id":2,"rk":3},{"id":1,"rk":6}]
+delete from wfo where id > 4;
+
+-- Qualified name, descending.
+select id, row_number() over (order by total) as rk from wfo order by wfo.created desc;
+→ [{"id":1,"rk":1},{"id":2,"rk":3},{"id":3,"rk":2},{"id":4,"rk":4}]
+
+-- PARTITION BY (partitions {1,3} and {2,4}), and two different windows.
+select id, sum(total) over (partition by id % 2) as s, row_number() over (order by total desc) as rk from wfo order by created;
+→ [{"id":4,"s":70,"rk":1},{"id":3,"s":30,"rk":3},{"id":2,"s":70,"rk":2},{"id":1,"s":30,"rk":4}]
+
+select distinct id, row_number() over (order by total desc) as rk from wfo order by created;
+→ [{"id":4,"rk":1},{"id":3,"rk":3},{"id":2,"rk":2},{"id":1,"rk":4}]
+
+-- LIMIT inside a subquery: the final order decides which rows exist at all.
+select id from (select id, row_number() over (order by total desc) as rk from wfo order by created limit 2) q order by id;
+→ [{"id":3},{"id":4}]
+
+-- LEAD over the primary key streams and reads one row ahead of the row it emits; the
+-- sort key must come from the emitted row.
+select id, lead(total) over (order by id) as nx from wfo order by created;
+→ [{"id":4,"nx":null},{"id":3,"nx":40},{"id":2,"nx":20},{"id":1,"nx":30}]
+
+-- A name that is both an output alias and a source column means the alias.
+select id, -created as created, row_number() over (order by total) as rk from wfo order by created;
+→ [{"id":1,"created":-4,"rk":1},{"id":2,"created":-3,"rk":3},{"id":3,"created":-2,"rk":2},{"id":4,"created":-1,"rk":4}]
+
+-- No GROUP BY: the ORDER BY sorts the input rows, as without a window.
+select group_concat(id) as g, count(*) over () as n from wfo order by created;
+→ [{"g":"4,3,2,1","n":1}]
+
+drop table wfo;

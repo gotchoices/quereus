@@ -497,8 +497,7 @@ This is enforced, in two halves, both in `planner/building`:
 
 - **One redirect choke point.** Every post-aggregate expression of a grouped query —
   the rebuilt select list, the window phase's specifications and function arguments,
-  the HAVING predicate, and every post-aggregate sort key (including the sort
-  `buildSelectStmt` places below the window phase) — is passed through `redirectPostAggregate`
+  the HAVING predicate, and every post-aggregate sort key — is passed through `redirectPostAggregate`
   (`select-aggregates.ts`), which rewrites any spelling of a grouping key that fell
   through to a pre-grouping attribute onto the AggregateNode's own group output
   column. It is gated on `referencesAggregateInput`, so a reference that already
@@ -518,6 +517,14 @@ This is enforced, in two halves, both in `planner/building`:
   aggregation are all subject to the same rule. (The `order by` that stays *below* the
   aggregation — the pre-aggregate input sort of `select group_concat(b) from t order by
   a` — is outside the walk by construction.)
+
+**A sort above the final projection relies on that adjacency.** The `order by` of a grouped
+or windowed query may read a column the select list lacks: a sort-only aggregate, or a
+source column of a window query (`select id, row_number() over (…) … order by created`).
+The key resolves through the projection's *source* row, which `emitProject` keeps live while
+it yields. Only a `DistinctNode` can sit between the two, and it streams. The comment at
+`applyOrderBy`'s call in `buildSelectStmt` says what to do if a buffering node is ever put
+there.
 
   "Aggregate query" there includes one whose only trigger is a `having`: a `having`
   with neither aggregates nor a `group by` still builds an AggregateNode (empty

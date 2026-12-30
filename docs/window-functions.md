@@ -297,6 +297,10 @@ relative to one node per function (the unrecognized function forced a sort and a
 materialization either way); it does mean adding a function to an existing `over (…)` can
 turn streaming off for the ones already there.
 
+### The query's final ORDER BY
+
+The query's own `order by` is always a `SortNode` above the projection that ends the window phase (`applyOrderBy` in `planner/building/select-modifiers.ts`), never below a `WindowNode`: a window sorts and partitions its input again, so an order given to it from below does not survive. A sort key may name a source column the select list lacks. The `WindowNode` passes its input columns through, and the key reads them from the row the projection is working on — see `docs/runtime.md` § "Corollary: a published source row reaches only the adjacent consumer". A streaming window that reads ahead (`lead`, frames with following rows) sets its own row context before each row it emits, so the key belongs to the emitted row.
+
 ### Efficient Execution
 
 - **O(n) ranking pre-computation**: After sorting each partition, a single linear pass (`precomputeRankings`) detects peer group boundaries and computes RANK, DENSE_RANK, PERCENT_RANK, and CUME_DIST for all rows at once. Per-row ranking lookups are then O(1).
@@ -463,6 +467,8 @@ Window functions are comprehensively tested through SQL Logic Tests (`test/logic
   multi-key or missing ORDER BY
 - Window functions in a GROUPED query (window over the groups, HAVING interaction,
   plan-time rejection of an ungrouped column in the window specification)
+- The final ORDER BY on a column the select list lacks (LIMIT, DISTINCT, PARTITION BY,
+  a window that reads ahead)
 - `*` alongside a window column (position, duplicate-name disambiguation) — column
   names and order in `test/plan/grouped-projection-shape.spec.ts`
 

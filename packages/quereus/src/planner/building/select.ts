@@ -38,11 +38,10 @@ import { storedBodyContext } from '../stored-body-context.js';
 import { rejectStoredBodyWrites } from './reject-stored-body-writes.js';
 import { buildCompoundSelect } from './select-compound.js';
 import { analyzeSelectColumns, buildStarProjections } from './select-projections.js';
-import { buildAggregatePhase, buildFinalAggregateProjections, assertGroupedPlanCoverage, redirectPostAggregate } from './select-aggregates.js';
+import { buildAggregatePhase, buildFinalAggregateProjections, assertGroupedPlanCoverage } from './select-aggregates.js';
 import { buildWindowPhase } from './select-window.js';
 import { buildFinalProjections, applyDistinct, applyOrderBy, applyLimitOffset, createProjectionOutputScope } from './select-modifiers.js';
-import { SortNode, type SortKey } from '../nodes/sort.js';
-import { buildOrdinalAwareExpression, buildSelectListEntries } from './select-ordinal.js';
+import { buildSelectListEntries } from './select-ordinal.js';
 
 import { buildInsertStmt } from './insert.js';
 import { buildUpdateStmt } from './update.js';
@@ -250,47 +249,6 @@ export function buildSelectStmt(
 
 	// Handle window functions if present
 	if (hasWindowFunctions) {
-		// Check if ORDER BY references columns not in SELECT before applying window functions
-		let preWindowSort = false;
-		if (stmt.orderBy) {
-			const selectedColumns = new Set<string>();
-			for (const column of stmt.columns) {
-				if (column.type === 'column' && column.expr.type === 'column') {
-					selectedColumns.add(column.expr.name.toLowerCase());
-				}
-				if (column.type === 'column' && column.alias) {
-					selectedColumns.add(column.alias.toLowerCase());
-				}
-			}
-
-			// Check if ORDER BY references columns not in SELECT
-			for (const orderByClause of stmt.orderBy) {
-				if (orderByClause.expr.type === 'column') {
-					const orderColumn = orderByClause.expr.name.toLowerCase();
-					if (!selectedColumns.has(orderColumn)) {
-						// Apply ORDER BY before window projections. This sort sits BELOW the
-						// window projection, so a positional reference resolves through the
-						// select list (no output attributes exist yet to bind to). In a
-						// grouped query this SortNode sits ABOVE the AggregateNode, so a key
-						// naming a grouping key by a spelling the aggregate output scope does
-						// not publish must land on the aggregate's own output column.
-						const sortKeys: SortKey[] = stmt.orderBy.map(orderBy => ({
-							expression: redirectPostAggregate(
-								buildOrdinalAwareExpression(selectContext, orderBy.expr, selectListEntries, 'ORDER BY'),
-								groupedRedirectContext,
-								selectContext.scope,
-							),
-							direction: orderBy.direction,
-							nulls: orderBy.nulls
-						}));
-						input = new SortNode(selectContext.scope, input, sortKeys);
-						preWindowSort = true;
-						break;
-					}
-				}
-			}
-		}
-
 		// NOTE: the redirect context here is the GROUPED one, and `undefined` for an
 		// UNGROUPED aggregate query is correct rather than a gap. That shape IS reachable
 		// — `select count(*) as c, row_number() over (order by count(*)) as rn from wg`
@@ -317,11 +275,6 @@ export function buildSelectStmt(
 		// Create combined scope that includes both original columns and window output
 		const combinedScope = new ShadowScope([windowOutputScope, selectScope]);
 		selectContext = { ...selectContext, scope: combinedScope };
-
-		// Don't apply ORDER BY again if we already did it
-		if (preWindowSort) {
-			preAggregateSort = true;
-		}
 	}
 
 	// Handle final projections for non-aggregate, non-window cases.
@@ -371,16 +324,18 @@ export function buildSelectStmt(
 		// this sort sits above; the key still resolves because emitProject keeps its
 		// source row context live while it yields (docs/runtime.md § "Invariant:
 		// source-attr contexts and child pulls") and the SortNode evaluates its keys
-		// during that pull.
+		// during that pull. A window query's key on an unselected source column
+		// (`select id, row_number() over (…) … order by created`) resolves the same way:
+		// the WindowNode passes its input columns through on the row it emits.
 		//
 		// NOTE: that leans on every node between the final ProjectNode and this
 		// SortNode being *streaming*. Exactly one can sit there today — the
 		// DistinctNode applyDistinct just added — and it yields each surviving row
 		// straight through, so the projection's source context is still live when the
 		// sort reads it. If a builder or optimizer rule ever inserts a *buffering*
-		// node there, the sort-only aggregate key loses its row context and the query
+		// node there, such a key loses its row context and the query
 		// dies with "No row context found". Remedy then: widen the final projection
-		// with one extra ColumnReferenceNode projection per sort-only aggregate, sort
+		// with one extra ColumnReferenceNode projection per such column, sort
 		// above that, and add a stripping projection above the sort. LIMIT already sits
 		// above this sort and would stay above the strip; DISTINCT is the awkward one —
 		// it must keep deduping on the select-list columns alone, never on the widened
