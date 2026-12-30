@@ -362,7 +362,7 @@ export function resolveSetOpColumnCollation(left: ScalarType, right: ScalarType)
  *
  * NOTE: `LIKE` is deliberately NOT included, even though it is a two-operand
  * predicate over text. `buildLikeOpSpec` (runtime/emit/binary.ts) ignores
- * collation entirely — matching is `simpleLike`'s own case folding — so raising
+ * collation entirely — `simpleLike` is always case-sensitive — so raising
  * an "ambiguous collation" error here would report a conflict about a collation
  * the operator never applies. If LIKE ever becomes collation-aware, accept the
  * `'like'` class here in the same breath.
