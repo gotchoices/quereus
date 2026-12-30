@@ -2046,3 +2046,36 @@ select group_concat(id) as g, count(*) over () as n from wfo order by created;
 → [{"g":"4,3,2,1","n":1}]
 
 drop table wfo;
+
+-- =============================================================================
+-- DISTINCT in a windowed aggregate: each value is read once per frame.
+-- =============================================================================
+
+create table wdi (id integer primary key, customer integer, amount integer null);
+insert into wdi values (1,1,5),(2,1,5),(3,1,7),(4,2,null),(5,2,null),(6,3,5);
+
+-- Whole partition. Customer 2 has only NULLs. count(x) shares the window.
+select id, count(amount) over (partition by customer) as n, count(distinct amount) over (partition by customer) as c, sum(distinct amount) over (partition by customer) as s, avg(distinct amount) over (partition by customer) as a from wdi order by id;
+→ [{"id":1,"n":3,"c":2,"s":12,"a":6},{"id":2,"n":3,"c":2,"s":12,"a":6},{"id":3,"n":3,"c":2,"s":12,"a":6},{"id":4,"n":0,"c":0,"s":null,"a":null},{"id":5,"n":0,"c":0,"s":null,"a":null},{"id":6,"n":1,"c":1,"s":5,"a":5}]
+
+-- Running.
+select id, count(distinct amount) over (order by id) as c, sum(distinct amount) over (order by id) as s from wdi order by id;
+→ [{"id":1,"c":1,"s":5},{"id":2,"c":1,"s":5},{"id":3,"c":2,"s":12},{"id":4,"c":2,"s":12},{"id":5,"c":2,"s":12},{"id":6,"c":2,"s":12}]
+
+-- Sliding: at id 6 the earlier 5s have left the frame, so 5 counts again.
+select id, count(distinct amount) over (order by id rows between 1 preceding and current row) as c, sum(distinct amount) over (order by id rows between 1 preceding and current row) as s from wdi order by id;
+→ [{"id":1,"c":1,"s":5},{"id":2,"c":1,"s":5},{"id":3,"c":2,"s":12},{"id":4,"c":1,"s":7},{"id":5,"c":0,"s":null},{"id":6,"c":1,"s":5}]
+
+-- Empty frame on the first two rows.
+select id, count(distinct amount) over (order by id rows between 3 preceding and 2 preceding) as c, sum(distinct amount) over (order by id rows between 3 preceding and 2 preceding) as s from wdi where id <= 4 order by id;
+→ [{"id":1,"c":0,"s":null},{"id":2,"c":0,"s":null},{"id":3,"c":1,"s":5},{"id":4,"c":1,"s":5}]
+
+drop table wdi;
+
+-- Equality follows the argument's type and collation; blobs compare by content.
+create table wde (id integer primary key, t text collate nocase, b text, d timespan, x blob);
+insert into wde values (1,'a','a','PT1H',x'0102'),(2,'A','A','PT60M',x'0102'),(3,'b','b','PT2H',x'03');
+select id, count(distinct t) over () as t, count(distinct b) over () as b, count(distinct d) over () as d, count(distinct x) over () as x from wde order by id;
+→ [{"id":1,"t":2,"b":3,"d":2,"x":2},{"id":2,"t":2,"b":3,"d":2,"x":2},{"id":3,"t":2,"b":3,"d":2,"x":2}]
+
+drop table wde;

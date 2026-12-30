@@ -15,7 +15,8 @@ import { sqlValueIdentical } from '../src/util/comparison.js';
  * Driven by the window registry rather than a hand-written list, so an aggregate
  * registered as a window later is covered without anyone adding it here. Each
  * execution shape is checked: the buffered frame walk (`over ()`), the streaming
- * running aggregate, and the streaming ROWS and RANGE sliding frames.
+ * running aggregate, and the streaming ROWS and RANGE sliding frames. DISTINCT, which
+ * always takes the buffered walk, is checked over the same frames.
  *
  * The value domain mixes the exact-integer part of sum's accumulator (bigints past
  * 2^53, safe integers near the boundary, booleans) with its floating-point part:
@@ -138,10 +139,10 @@ describe('Window aggregates agree with their grouped aggregates', () => {
 		throw new Error(`no WINDOW node in the plan of: ${sql}`);
 	}
 
-	const windowSql = (f: string, shape: Shape): string => `select id, ${f}(v) over ${shape.over} as r from w`;
-	const groupedSql = (f: string, shape: Shape): string => shape.frame === null
-		? `select a.id, (select ${f}(v) from w) as r from w a`
-		: `select a.id, (select ${f}(b.v) from w b where ${shape.frame}) as r from w a`;
+	const windowSql = (f: string, shape: Shape, distinct = ''): string => `select id, ${f}(${distinct}v) over ${shape.over} as r from w`;
+	const groupedSql = (f: string, shape: Shape, distinct = ''): string => shape.frame === null
+		? `select a.id, (select ${f}(${distinct}v) from w) as r from w a`
+		: `select a.id, (select ${f}(${distinct}b.v) from w b where ${shape.frame}) as r from w a`;
 
 	async function resultsById(sql: string): Promise<Map<number, SqlValue>> {
 		const out = new Map<number, SqlValue>();
@@ -164,34 +165,49 @@ describe('Window aggregates agree with their grouped aggregates', () => {
 		}
 	});
 
-	it('every shape matches the grouped aggregate over the same frame, storage class included', async () => {
-		const names = windowAggregates();
-		await fc.assert(fc.asyncProperty(fc.array(valueArb, { minLength: 1, maxLength: 12 }), async (values) => {
-			await db.exec('delete from w');
-			await db.exec(
-				`insert into w values ${values.map((_v, i) => `(${i + 1}, ?)`).join(', ')}`,
-				values,
-			);
-			const partitionMagnitude = sumOfMagnitudes(values);
-			for (const f of names) {
-				for (const shape of SHAPES) {
-					const got = await resultsById(windowSql(f, shape));
-					const want = await resultsById(groupedSql(f, shape));
-					expect(got.size, `${f} ${shape.name}: row count`).to.equal(values.length);
-					for (const [id, expected] of want) {
-						const actual = got.get(id) ?? null;
-						const frame = values.filter((_v, i) => shape.inFrame(id, i + 1));
-						const approximate = APPROXIMATE_OVER_REAL.has(f) && frame.some(isReal);
-						const agrees = sameValueAndClass(actual, expected) || (approximate
-							&& withinRounding(actual, expected, realTolerance(sumOfMagnitudes(frame), partitionMagnitude)));
-						if (!agrees) {
-							throw new Error(`${f}(v) ${shape.name} at id ${id}: window ${show(actual)}, grouped ${show(expected)}; `
-								+ `values ${values.map(show).join(', ')}`);
-						}
+	/** Load `values` as rows 1..n, then compare every aggregate on every shape with its grouped form. */
+	async function expectWindowMatchesGrouped(values: readonly SqlValue[], distinct: '' | 'distinct '): Promise<void> {
+		await db.exec('delete from w');
+		await db.exec(
+			`insert into w values ${values.map((_v, i) => `(${i + 1}, ?)`).join(', ')}`,
+			[...values],
+		);
+		const partitionMagnitude = sumOfMagnitudes(values);
+		for (const f of windowAggregates()) {
+			for (const shape of SHAPES) {
+				const got = await resultsById(windowSql(f, shape, distinct));
+				const want = await resultsById(groupedSql(f, shape, distinct));
+				expect(got.size, `${f} ${shape.name}: row count`).to.equal(values.length);
+				for (const [id, expected] of want) {
+					const actual = got.get(id) ?? null;
+					const frame = values.filter((_v, i) => shape.inFrame(id, i + 1));
+					const approximate = APPROXIMATE_OVER_REAL.has(f) && frame.some(isReal);
+					const agrees = sameValueAndClass(actual, expected) || (approximate
+						&& withinRounding(actual, expected, realTolerance(sumOfMagnitudes(frame), partitionMagnitude)));
+					if (!agrees) {
+						throw new Error(`${f}(${distinct}v) ${shape.name} at id ${id}: window ${show(actual)}, grouped ${show(expected)}; `
+							+ `values ${values.map(show).join(', ')}`);
 					}
 				}
 			}
-		}), { numRuns: 50 });
+		}
+	}
+
+	it('every shape matches the grouped aggregate over the same frame, storage class included', async () => {
+		await fc.assert(fc.asyncProperty(
+			fc.array(valueArb, { minLength: 1, maxLength: 12 }),
+			values => expectWindowMatchesGrouped(values, ''),
+		), { numRuns: 50 });
+	});
+
+	it('DISTINCT matches the grouped DISTINCT aggregate over the same frame', async () => {
+		// Rows draw from a pool of at most four values, so most frames hold repeats.
+		const repeating = fc.array(valueArb, { minLength: 1, maxLength: 4 })
+			.chain(pool => fc.array(fc.constantFrom(...pool), { minLength: 1, maxLength: 12 }));
+		await fc.assert(fc.asyncProperty(
+			repeating,
+			values => expectWindowMatchesGrouped(values, 'distinct '),
+		), { numRuns: 50 });
 	});
 
 	it('a ROWS frame sliding past a large or REAL value recovers the grouped total and storage class', async () => {

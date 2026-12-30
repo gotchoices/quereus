@@ -234,6 +234,18 @@ numeric line, so its frame is its peer group — every other NULL-keyed row, and
 nothing else. Symmetrically, NULL-keyed rows never fall inside a non-NULL row's
 `[v - n, v + m]` interval, not even one that spans zero.
 
+### DISTINCT in a windowed aggregate
+
+`count(distinct x) over (…)`, and likewise `sum`, `avg`, `min` and `max`, reads each
+value once per frame. The set of values seen is new for each row's frame, so a value
+counts again once its earlier copy has left a sliding frame. Two values are the same
+when the grouped `count(distinct x)` says so: by the argument's declared type and
+collation (`'a'` and `'A'` under NOCASE, the timespans `'PT1H'` and `'PT60M'`), blobs
+by content. NULLs are skipped as without DISTINCT.
+
+DISTINCT is accepted but has no effect on ranking, navigation and value functions
+(`row_number`, `lag`, `first_value`, …).
+
 ### Navigation Functions
 
 ```sql
@@ -368,7 +380,7 @@ WindowNode are individually recognized):
 | One-sided sliding (`n PRECEDING AND CURRENT ROW`, `CURRENT ROW AND m FOLLOWING`, `CURRENT ROW AND CURRENT ROW`) | yes | `CURRENT ROW` is the offset-zero case of the bound it replaces, so these run the same sliding state machine. The start-only spellings (`ROWS n PRECEDING`, `RANGE n PRECEDING`, `ROWS CURRENT ROW`) mean `... AND CURRENT ROW` and stream too |
 | `NTILE`, `PERCENT_RANK`, `CUME_DIST` | no | need partition size up-front |
 | Unbounded-on-one-side sliding (`UNBOUNDED PRECEDING AND m FOLLOWING`, `n PRECEDING AND UNBOUNDED FOLLOWING`) | no | future work — no bounded buffer |
-| `DISTINCT` aggregates | no | future work |
+| Any call with `DISTINCT` | no | future work; the buffered path computes it (see *DISTINCT in a windowed aggregate*) |
 
 **Bail conditions** (any one drops to the buffered path):
 
@@ -455,6 +467,8 @@ Window functions are comprehensively tested through SQL Logic Tests (`test/logic
 - Frame specifications (ROWS BETWEEN, UNBOUNDED PRECEDING/FOLLOWING)
 - Aggregate functions with window frames
 - NULL handling and edge cases
+- DISTINCT aggregates (whole-partition, running, sliding and empty frames; collation,
+  timespan and blob arguments)
 - Multiple window functions in single query
 - Collation-aware PARTITION BY (NOCASE grouping)
 - Collation-aware ranking (DENSE_RANK / RANK with NOCASE ORDER BY)
@@ -505,8 +519,8 @@ SUM the exact-integer part retracts exactly and the floating-point part in
 float — so a slid ROWS frame over REAL values can differ from a fresh fold,
 by more than rounding under cancellation (see the NOTE on
 `aggregateWindowParts`). `test/window-aggregate-equivalence.spec.ts` checks every such registry
-entry, on every execution shape, against the grouped aggregate over the same
-frame, storage class included. A new aggregate meant to work with `OVER`
+entry, on every execution shape, with and without DISTINCT, against the grouped
+aggregate over the same frame, storage class included. A new aggregate meant to work with `OVER`
 should be registered through the same adapter rather than given its own
 `step`/`final` copy.
 

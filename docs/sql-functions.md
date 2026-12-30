@@ -294,6 +294,8 @@ window_function([arguments]) over (
   by the same comparison as their plain-aggregate forms and as `order by` — the
   argument's logical type semantics for `timespan` / `json`, the argument's
   collation for text (see `docs/types.md`, "Semantic ordering")
+- `count(distinct expr)`, `sum(distinct expr)`, `avg(distinct expr)`: As above, with
+  each value read once per window frame. Values are compared as in the grouped form
 
 **Navigation Functions (Planned):**
 - `lead(expr[, offset[, default]])`: Accesses data from subsequent rows

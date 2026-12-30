@@ -5,12 +5,13 @@ import type { OutputValue, Row, SqlValue } from '../../common/types.js';
 import type { EmissionContext } from '../emission-context.js';
 import { emitPlanNode, emitCallFromPlan } from '../emitters.js';
 import { bindWindowSchema, resolveWindowFunction, type WindowFunctionSchema } from '../../schema/window-function.js';
-import { argComparisonContext } from './aggregate-setup.js';
+import { argComparator, argComparisonContext } from './aggregate-setup.js';
 import { QuereusError } from '../../common/errors.js';
 import { StatusCode } from '../../common/types.js';
 import { createTypedComparator, createTypedOrderByComparator, getSqlDataTypeName, semanticKeyTransform } from '../../util/comparison.js';
 import { hashKeyCollationName } from '../../planner/analysis/comparison-collation.js';
 import { serializeKeyNullGrouping } from '../../util/key-serializer.js';
+import { createValueSet } from '../../util/value-set.js';
 import { createLogger } from '../../common/logger.js';
 import { buildRowDescriptor } from '../../util/row-descriptor.js';
 import { RowDescriptor } from '../../planner/nodes/plan-node.js';
@@ -19,6 +20,8 @@ import { createRowSlot, type RowSlot, type ContextInstaller } from '../context-h
 import { tryExtractNumericLiteral } from '../../util/ast-literal.js';
 
 const log = createLogger('runtime:emit:window');
+
+type ValueComparator = (a: SqlValue, b: SqlValue) => number;
 
 export function emitWindow(plan: WindowNode, ctx: EmissionContext): Instruction {
 	// Resolve + bind each window function's schema ONCE here: the call site's
@@ -36,6 +39,15 @@ export function emitWindow(plan: WindowNode, ctx: EmissionContext): Instruction 
 		}
 		const argBindings = (plan.functionArguments[fi] ?? []).map(argPlan => argComparisonContext(argPlan, ctx));
 		return bindWindowSchema(schema, argBindings);
+	});
+
+	// Set only for an aggregate with DISTINCT. The streaming path never needs it:
+	// rule-monotonic-window leaves every DISTINCT call to the buffered path.
+	const distinctComparators = plan.functions.map((func, fi): ValueComparator | undefined => {
+		const arg = plan.functionArguments[fi]?.[0];
+		return func.isDistinct && arg && functionSchemas[fi].kind === 'aggregate'
+			? argComparator(arg, ctx)
+			: undefined;
 	});
 
 	// Emit callbacks for partition expressions
@@ -143,7 +155,7 @@ export function emitWindow(plan: WindowNode, ctx: EmissionContext): Instruction 
 			if (plan.windowSpec.partitionBy.length === 0) {
 				// No partitioning - process as single partition
 				yield* processPartition(
-					allRows, plan, functionSchemas, rctx,
+					allRows, plan, functionSchemas, distinctComparators, rctx,
 					sourceRowDescriptor,
 					partitionCallbackList, orderByCallbackList, funcArgCallbackGroups,
 					sourceSlot, orderByComparators, orderByEqualityComparators
@@ -156,7 +168,7 @@ export function emitWindow(plan: WindowNode, ctx: EmissionContext): Instruction 
 
 				for (const partitionRows of partitions.values()) {
 					yield* processPartition(
-						partitionRows, plan, functionSchemas, rctx,
+						partitionRows, plan, functionSchemas, distinctComparators, rctx,
 						sourceRowDescriptor,
 						partitionCallbackList, orderByCallbackList, funcArgCallbackGroups,
 						sourceSlot, orderByComparators, orderByEqualityComparators
@@ -219,6 +231,7 @@ async function* processPartition(
 	partitionRows: Row[],
 	plan: WindowNode,
 	functionSchemas: WindowFunctionSchema[],
+	distinctComparators: ReadonlyArray<ValueComparator | undefined>,
 	rctx: RuntimeContext,
 	_sourceRowDescriptor: RowDescriptor,
 	_partitionCallbacks: Array<(ctx: RuntimeContext) => OutputValue>,
@@ -266,7 +279,7 @@ async function* processPartition(
 				);
 			} else if (schema.kind === 'aggregate') {
 				value = await computeAggregateFunction(
-					schema, argCallbacks[0] ?? null, sortedRows, currentIndex,
+					schema, argCallbacks[0] ?? null, distinctComparators[funcIndex], sortedRows, currentIndex,
 					plan.windowSpec.frame, plan.windowSpec.orderBy.length > 0,
 					orderByValues, preResolvedEqualityComparators, sign,
 					rctx, sourceSlot
@@ -536,6 +549,7 @@ async function computeValueFunction(
 async function computeAggregateFunction(
 	schema: WindowFunctionSchema,
 	argCallback: ((ctx: RuntimeContext) => OutputValue) | null,
+	distinctComparator: ValueComparator | undefined,
 	sortedRows: Row[],
 	currentIndex: number,
 	frame: AST.WindowFrame | undefined,
@@ -550,6 +564,8 @@ async function computeAggregateFunction(
 
 	let accumulator = initialAccumulator(schema);
 	let rowCount = 0;
+	// New for each frame, so a value counts again once its earlier copy has left.
+	const seen = distinctComparator && createValueSet<SqlValue>(distinctComparator);
 
 	// Process rows within the frame
 	for (let i = frameBounds.start; i <= frameBounds.end; i++) {
@@ -562,6 +578,8 @@ async function computeAggregateFunction(
 		if (argCallback) {
 			argValue = await Promise.resolve(argCallback(rctx)) as SqlValue;
 		}
+
+		if (seen && !seen.insert(argValue).on) continue;
 
 		// Apply aggregate step function
 		if (schema.step) {

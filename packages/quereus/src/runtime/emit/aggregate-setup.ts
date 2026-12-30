@@ -46,7 +46,9 @@ export function argComparisonContext(
 	};
 }
 
-function argComparator(arg: ScalarPlanNode, ctx: EmissionContext): (a: SqlValue, b: SqlValue) => number {
+/** Compares two values of one argument under its declared type and collation: the equality
+ *  DISTINCT uses, in a grouped aggregate and in a windowed one. */
+export function argComparator(arg: ScalarPlanNode, ctx: EmissionContext): (a: SqlValue, b: SqlValue) => number {
 	const { logicalType, collation } = argComparisonContext(arg, ctx);
 	return createTypedComparator(logicalType, collation);
 }
