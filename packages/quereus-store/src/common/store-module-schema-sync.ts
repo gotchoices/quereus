@@ -232,9 +232,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *      same reason.
 	 *   4. **Assertions** — `importCatalog` per entry (silent; the engine compiles each body, so
 	 *      everything it can read has to be loaded by then). One that cannot be compiled, or
-	 *      that reads a materialized view phase 3 could not import, is not registered and goes to `errors`; its entry stays, so a later open that has
-	 *      what it reads enforces it again. Assertions do not read each other, so their
-	 *      order does not matter.
+	 *      that reads a materialized view phase 3 could not import, is not registered and
+	 *      goes to `errors`; its entry stays, so a later open that has what it reads enforces
+	 *      it again. Assertions do not read each other, so their order does not matter.
 	 *
 	 * **Repair.** Earlier versions loaded maintained tables without their rules and indexes. A
 	 * rehydrate that finds no `MV_RULES_LOADED_META_NAME` entry therefore puts back the constraints

@@ -266,6 +266,7 @@ to its declaration and creates nothing.
 to be created once more. Such a version takes an assertion's entry for a table's: it reports one
 error for each in `errors`, loads the rest and does not enforce the assertion.
 
-**Logical schemas.** An assertion declared in a logical schema that reads only physical tables does
-load, and its import creates a physical schema of that name, which makes a later deploy of the
-logical schema fail. A view has the same problem.
+**Logical schemas.** An assertion that `create assertion` put in a logical schema and that reads only
+physical tables does load, and its import creates a physical schema of that name. The next
+`apply schema` of the logical schema then fails, until the assertion is dropped and the database is
+opened again. A view has the same problem.
