@@ -27,12 +27,27 @@ describe('pattern matching (util/patterns)', () => {
 			['a__b', 'a\r\nb', true],     // CRLF is two characters
 			['a_b', 'a\u2028b', true],
 			['a', 'a\n', false],          // anchored to the whole text, not a line
+			['%?', 'plain', false],       // `?` is a literal
+			['%?', 'what?', true],
+			['what?', 'what?', true],
+			['what?', 'wha', false],
+			['?abc%', '?abc', true],
 		];
 		for (const [pattern, text, expected] of cases) {
 			it(`like(${JSON.stringify(pattern)}, ${JSON.stringify(text)}) === ${expected}`, () => {
 				expect(simpleLike(pattern, text)).to.equal(expected);
 			});
 		}
+
+		it('every ASCII punctuation character except % and _ matches only itself', () => {
+			for (const c of '!"#$&\'()*+,-./:;<=>?@[\\]^`{|}~') {
+				expect(simpleLike(`a${c}b`, `a${c}b`), `a${c}b matches itself`).to.equal(true);
+				expect(simpleLike(`a${c}b`, 'ab'), `a${c}b against ab`).to.equal(false);
+				expect(simpleLike(`a${c}b`, 'axb'), `a${c}b against axb`).to.equal(false);
+				expect(simpleLike(c, c), `${c} matches itself`).to.equal(true);
+				expect(simpleLike(c, 'x'), `${c} against x`).to.equal(false);
+			}
+		});
 	});
 
 	// --- GLOB semantics ---

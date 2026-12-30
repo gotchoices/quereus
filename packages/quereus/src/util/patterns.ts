@@ -61,10 +61,11 @@ function memoizeCompile(compile: (pattern: string) => PatternMatcher): (pattern:
  * Supports SQL LIKE patterns:
  * - % matches any sequence of characters (including empty sequence)
  * - _ matches any single character
+ * Every other character matches itself.
  */
 function compileLike(pattern: string): PatternMatcher {
 	// Escape regex special characters except % and _
-	const escapedPattern = pattern.replace(/[.*+^${}()|[\]\\]/g, '\\$&');
+	const escapedPattern = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	// Convert SQL LIKE wildcards to regex equivalents
 	const regexPattern = escapedPattern.replace(/%/g, '.*').replace(/_/g, '.');
 

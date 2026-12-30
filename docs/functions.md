@@ -120,7 +120,7 @@ to `1`, but `0` is never a result). Storage class survives too:
 | `reverse(X)` | 1 | TEXT | Reverse the string. Unicode-aware |
 | `lpad(X, N, P)` | 3 | TEXT | Left-pad X to length N using pad string P |
 | `rpad(X, N, P)` | 3 | TEXT | Right-pad X to length N using pad string P |
-| `like(pattern, string)` | 2 | BOOLEAN | LIKE match: `%` = any chars, `_` = one char, line breaks included. Case-sensitive. `NULL` if either argument is `NULL` |
+| `like(pattern, string)` | 2 | BOOLEAN | LIKE match: `%` = any chars, `_` = one char, line breaks included. Every other character, `?` included, matches itself. Case-sensitive. `NULL` if either argument is `NULL` |
 | `glob(pattern, string)` | 2 | BOOLEAN | GLOB match: `*` = any chars, `?` = one char, line breaks included. Case-sensitive. `NULL` if either argument is `NULL` |
 | `hex(X)` | 1 | TEXT | Uppercase hex spelling of X's bytes, no separator. A non-blob argument converts to bytes first, the same path `cast(X as blob)` takes |
 | `unhex(X)` | 1 | BLOB | Parses a hex string into bytes. `NULL` (not an error) if X is not a whole number of hex digit pairs |

@@ -31,6 +31,22 @@ select like('12%', n) from like_num;
 → [{"like('12%', n)":true}]
 drop table like_num;
 
+-- LIKE: `?` is an ordinary character, not a wildcard or a quantifier
+create table like_q (id integer primary key, note text null, pat text);
+insert into like_q values (1, 'plain', '%?'), (2, 'what?', 'what?'), (3, 'wha', 'what?'), (4, null, '%?');
+select id from like_q where note like 'what?' order by id;
+→ [{"id":2}]
+select id from like_q where note like pat order by id;
+→ [{"id":2}]
+select id from like_q where note not like '%?%' order by id;
+→ [{"id":1},{"id":3}]
+select id from like_q where like('what?', note) order by id;
+→ [{"id":2}]
+delete from like_q where note like '%?';
+select id from like_q order by id;
+→ [{"id":1},{"id":3},{"id":4}]
+drop table like_q;
+
 -- GLOB is also case-sensitive
 select glob('ABC*', 'abcdef') as result;
 → [{"result":false}]
