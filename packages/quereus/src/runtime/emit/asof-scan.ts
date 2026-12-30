@@ -6,12 +6,11 @@ import type { Row } from '../../common/types.js';
 import type { EmissionContext } from '../emission-context.js';
 import { createLogger } from '../../common/logger.js';
 import { buildRowDescriptor } from '../../util/row-descriptor.js';
-import { createRowSlot } from '../context-helpers.js';
+import { createRowSlot, type RowSlot } from '../context-helpers.js';
 import { compareSqlValuesFast } from '../../util/comparison.js';
 import type { CollationFunction } from '../../util/comparison.js';
 import { serializeRowKey } from '../../util/key-serializer.js';
 import { effectiveCollationOfTypes, hashKeyCollationName } from '../../planner/analysis/comparison-collation.js';
-import { joinOutputRow } from './join-output.js';
 import { closeIterator } from '../async-util.js';
 
 const log = createLogger('runtime:emit:asof-scan');
@@ -29,14 +28,13 @@ interface AsofScanSetup {
 	rightPartitionIndices: number[];
 	partitionCollations: CollationFunction[];
 	keyNormalizers: ((s: string) => string)[];
-	rightOutputColumnIndices: readonly number[];
-	projectedRightColCount: number;
-	outerJoinType: 'left' | 'inner';
 	strict: boolean;
 	direction: 'asc' | 'desc';
 	leftRowDescriptor: ReturnType<typeof buildRowDescriptor>;
 	rightRowDescriptor: ReturnType<typeof buildRowDescriptor>;
 	projectRight: (row: Row) => Row;
+	/** Output for a left row without a match: NULL-padded, with `rightSlot` set to match, or null for an inner scan. */
+	unmatchedRow: (leftRow: Row, rightSlot: RowSlot) => Row | null;
 }
 
 function resolveSetup(plan: AsofScanNode, ctx: EmissionContext): AsofScanSetup {
@@ -110,6 +108,17 @@ function resolveSetup(plan: AsofScanNode, ctx: EmissionContext): AsofScanSetup {
 		return out;
 	};
 
+	// The slot's descriptor indexes the whole right row, so the slot needs NULLs at
+	// that width. A read past the end of a shorter row falls through to any other
+	// live context for the column, such as the right scan's own cursor.
+	const nullRight: Row = new Array(rightAttrs.length).fill(null);
+	const nullOutput = projectRight(nullRight);
+	const unmatchedRow = (leftRow: Row, rightSlot: RowSlot): Row | null => {
+		if (!plan.outer) return null;
+		rightSlot.set(nullRight);
+		return [...leftRow, ...nullOutput];
+	};
+
 	return {
 		leftMatchIdx,
 		rightMatchIdx,
@@ -118,14 +127,12 @@ function resolveSetup(plan: AsofScanNode, ctx: EmissionContext): AsofScanSetup {
 		rightPartitionIndices,
 		partitionCollations,
 		keyNormalizers,
-		rightOutputColumnIndices,
-		projectedRightColCount,
-		outerJoinType: plan.outer ? 'left' : 'inner',
 		strict: plan.strict,
 		direction: plan.direction,
 		leftRowDescriptor,
 		rightRowDescriptor,
 		projectRight,
+		unmatchedRow,
 	};
 }
 
@@ -170,10 +177,9 @@ function emitAsofScanHash(plan: AsofScanNode, ctx: EmissionContext): Instruction
 		leftMatchIdx, rightMatchIdx, matchCollation,
 		leftPartitionIndices, rightPartitionIndices,
 		keyNormalizers,
-		projectedRightColCount,
-		outerJoinType, strict, direction,
+		strict, direction,
 		leftRowDescriptor, rightRowDescriptor,
-		projectRight,
+		projectRight, unmatchedRow,
 	} = setup;
 
 	async function* run(
@@ -216,7 +222,7 @@ function emitAsofScanHash(plan: AsofScanNode, ctx: EmissionContext): Instruction
 				const leftMatch = leftRow[leftMatchIdx];
 				if (leftMatch === null) {
 					// Left match is NULL — three-valued logic excludes it from any match.
-					const padding = joinOutputRow(outerJoinType, false, false, leftRow, projectedRightColCount, rightSlot);
+					const padding = unmatchedRow(leftRow, rightSlot);
 					if (padding) yield padding;
 					continue;
 				}
@@ -224,14 +230,14 @@ function emitAsofScanHash(plan: AsofScanNode, ctx: EmissionContext): Instruction
 				const pk = serializeRowKey(leftRow, leftPartitionIndices, keyNormalizers);
 				if (pk === null) {
 					// NULL partition value — bucket can't be matched.
-					const padding = joinOutputRow(outerJoinType, false, false, leftRow, projectedRightColCount, rightSlot);
+					const padding = unmatchedRow(leftRow, rightSlot);
 					if (padding) yield padding;
 					continue;
 				}
 
 				const bucket = buckets.get(pk);
 				if (!bucket || bucket.length === 0) {
-					const padding = joinOutputRow(outerJoinType, false, false, leftRow, projectedRightColCount, rightSlot);
+					const padding = unmatchedRow(leftRow, rightSlot);
 					if (padding) yield padding;
 					continue;
 				}
@@ -266,7 +272,7 @@ function emitAsofScanHash(plan: AsofScanNode, ctx: EmissionContext): Instruction
 
 				if (!matchedRight) {
 					// No row in this bucket qualifies for the current left.match.
-					const padding = joinOutputRow(outerJoinType, false, false, leftRow, projectedRightColCount, rightSlot);
+					const padding = unmatchedRow(leftRow, rightSlot);
 					if (padding) yield padding;
 					continue;
 				}
@@ -322,10 +328,9 @@ function emitAsofScanMerge(plan: AsofScanNode, ctx: EmissionContext): Instructio
 		leftMatchIdx, rightMatchIdx, matchCollation,
 		leftPartitionIndices, rightPartitionIndices,
 		partitionCollations,
-		projectedRightColCount,
-		outerJoinType, strict, direction,
+		strict, direction,
 		leftRowDescriptor, rightRowDescriptor,
-		projectRight,
+		projectRight, unmatchedRow,
 	} = setup;
 
 	const partitionLen = plan.partitionAttrs.length;
@@ -419,13 +424,13 @@ function emitAsofScanMerge(plan: AsofScanNode, ctx: EmissionContext): Instructio
 				// NULL match or partition on left: pad/drop and advance.
 				if (leftRow[leftMatchIdx] === null || hasNullPartitionLeft(leftRow)) {
 					leftSlot.set(leftRow);
-					const padding = joinOutputRow(outerJoinType, false, false, leftRow, projectedRightColCount, rightSlot);
+					const padding = unmatchedRow(leftRow, rightSlot);
 					if (padding) {
 						// Re-claim, as on the matched / padded paths below: the release at
 						// the top of this loop handed the right attribute IDs back to the
 						// right scan, so without this a downstream read of a right column
 						// would resolve to the scan's cursor row instead of the NULL
-						// padding `joinOutputRow` just set into the slot.
+						// padding `unmatchedRow` just set into the slot.
 						// NOTE: kept for that symmetry, not because a test observes it.
 						// Under the merge premise a NULL match or partition value sorts to
 						// the front of its partition, so in an unpartitioned plan this
@@ -522,7 +527,7 @@ function emitAsofScanMerge(plan: AsofScanNode, ctx: EmissionContext): Instructio
 					rightSlot.reactivate();
 					yield [...leftRow, ...projectedRight] as Row;
 				} else {
-					const padding = joinOutputRow(outerJoinType, false, false, leftRow, projectedRightColCount, rightSlot);
+					const padding = unmatchedRow(leftRow, rightSlot);
 					if (padding) {
 						// Same shadowing concern as the matched branch: ensure NULL
 						// padding wins the attributeIndex race against the still-

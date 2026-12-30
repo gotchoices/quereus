@@ -12,8 +12,7 @@
  *     walks both inputs forward — `direction='desc'` (latest right ≤ left)
  *     accumulates the largest qualifier seen; `direction='asc'` (earliest
  *     right ≥ left) returns the first qualifier. Both forms assume ASC sort
- *     on the matchAttr; that aligns with how access-path `monotonicOn` is
- *     advertised today (always ascending).
+ *     on the matchAttr, which `rule-lateral-top1-asof` arranges.
  *   - The right's estimated row count meets the configured
  *     `tuning.asof.mergeRowThreshold` — below it, hash's constant factors win.
  *

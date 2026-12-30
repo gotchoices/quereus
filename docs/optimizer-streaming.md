@@ -77,7 +77,7 @@ agree with the predicate (`desc` ↔ `<=`/`<`, `asc` ↔ `>=`/`>`).
 **Required vtab capabilities**: the underlying right table's `getBestAccessPlan`
 must advertise `monotonicOn(K)` and `supportsAsofRight: true` for an ordered
 scan on the asof match column. The `memory` module advertises this for the
-leading column of the primary key.
+leading column of the primary key or of an index.
 
 That capability only decides whether the rule fires. The order itself is required
 by the plan: the rule puts an ascending `SortNode` on the match column over the
@@ -104,6 +104,7 @@ ascending and put the `desc` on the outer query.
 - the sort direction disagrees with the predicate (e.g. `q.K <= t.K` with `order by q.K asc`),
 - the left is not ascending on the match attribute,
 - the two match columns have different collations (each side is sorted under its own),
+- a partition equality compares with a column from outside the join,
 - the right input reads a column of the left below the filter (e.g.
   `from (select ts, bid from quotes where symbol = t.symbol) q`): it is read once,
   before there is a left row.

@@ -383,6 +383,14 @@ export function ruleLateralTop1Asof(node: PlanNode, context: OptContext): PlanNo
 	const classified = classifyPredicates(conjuncts, rightAttrIds);
 	if (!classified) return null;
 
+	// A partition value from outside the join is not a column the scan can read off
+	// its left input. (The match column is held to the same by the ordering check below.)
+	const leftIndex = node.left.getAttributeIndex();
+	if (classified.partition.some(p => !leftIndex.has(p.leftAttrId))) {
+		log('Partition equality reads a column from outside the join; skipping');
+		return null;
+	}
+
 	// Sort key must match the asof match attribute on the right.
 	if (classified.asof.rightAttrId !== sortInfo.attrId) return null;
 	// Sort direction must match the asof direction (desc → latest-le, asc → earliest-ge).

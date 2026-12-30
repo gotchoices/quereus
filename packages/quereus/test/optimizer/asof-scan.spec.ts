@@ -451,6 +451,26 @@ describe('AsofScan rule (lateral-top-1 → AsofScanNode)', () => {
 			expect(await collectRows(db, sql)).to.deep.equal([{ id: 1, bid: 1 }, { id: 2, bid: 1 }, { id: 3, bid: 4 }]);
 		});
 
+		it('shows null for an unmatched row to an expression over the right column', async () => {
+			// Trades 1 and 3 precede every tick. The expression reads the column by attribute,
+			// while the merge's right scan already stands on the first tick.
+			await db.exec('delete from ticks where ts < 190');
+			const sql = lateral(LATEST).replace('q.bid from (', 'coalesce(q.bid, -1) as bid from (');
+			const plain = await rowsWithoutRule(sql);
+			expect(plain.some(r => r.bid === -1), 'some row is unmatched').to.equal(true);
+			const { hash, merge } = await rowsUnderBothStrategies(db, sql);
+			expect(hash, 'hash').to.deep.equal(plain);
+			expect(merge, 'merge').to.deep.equal(plain);
+		});
+
+		it('does not fire when an equality compares with a column from outside the join', async () => {
+			const sql = `select o.id, (select sum(q.bid) from (select id, ts from trades order by ts) t cross join lateral (
+				select bid from ticks q where q.symbol = o.symbol and q.ts <= t.ts order by q.ts desc limit 1
+			) q) as bid from trades o order by o.id`;
+			expect(findOp(await getPlanRows(db, sql), 'ASOFSCAN')).to.equal(undefined);
+			expect(await collectRows(db, sql)).to.deep.equal(await rowsWithoutRule(sql));
+		});
+
 		it('still fires when the right side reads a row from outside the join', async () => {
 			const sql = `select o.id, (select sum(q.bid) from (select id, ts from trades order by ts) t cross join lateral (
 				select bid from (select ts, bid from ticks where symbol = o.symbol) q where q.ts <= t.ts order by q.ts desc limit 1
