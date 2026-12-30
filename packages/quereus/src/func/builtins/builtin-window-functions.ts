@@ -108,8 +108,8 @@ function registerExtremumWindowFunction(direction: 'min' | 'max'): void {
  * take the small ones beside it along (frame `1e20, 0.5` sliding to `0.5, 5` gives
  * 5.5). Its storage class follows the frame's current contents: once the last REAL
  * value leaves, the float part is reset and the frame finalizes exactly (`bigint` past
- * 2^53). The streaming ROWS path is the only one that retracts; RANGE and buffered
- * frames refold.
+ * 2^53). The streaming ROWS path is the only one that retracts; every other
+ * path only adds rows, and refolds a frame whose start moves.
  */
 function aggregateWindowParts(aggSchema: AggregateFunctionSchema): WindowFunctionBinding {
 	const { stepFunction: step, finalizeFunction: finalize, algebra } = aggSchema;

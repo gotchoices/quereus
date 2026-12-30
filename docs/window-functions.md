@@ -237,7 +237,7 @@ nothing else. Symmetrically, NULL-keyed rows never fall inside a non-NULL row's
 ### DISTINCT in a windowed aggregate
 
 `count(distinct x) over (…)`, and likewise `sum`, `avg`, `min` and `max`, reads each
-value once per frame. The set of values seen is new for each row's frame, so a value
+value once per frame. Each frame counts its own values, so a value
 counts again once its earlier copy has left a sliding frame. Two values are the same
 when the grouped `count(distinct x)` says so: by the argument's declared type and
 collation (`'a'` and `'A'` under NOCASE, the timespans `'PT1H'` and `'PT60M'`), blobs
@@ -315,10 +315,11 @@ The query's own `order by` is always a `SortNode` above the projection that ends
 
 ### Efficient Execution
 
-- **O(n) ranking pre-computation**: After sorting each partition, a single linear pass (`precomputeRankings`) detects peer group boundaries and computes RANK, DENSE_RANK, PERCENT_RANK, and CUME_DIST for all rows at once. Per-row ranking lookups are then O(1).
+- **O(n) ranking pre-computation**: After sorting each partition, a single linear pass (`precomputeRankings`) records each row's peer group boundaries (used by RANGE frame bounds) and computes RANK, DENSE_RANK, PERCENT_RANK, and CUME_DIST for all rows at once. Per-row ranking lookups are then O(1).
 - **Pre-evaluated ORDER BY values**: Sort keys are evaluated once and cached in `orderByValues`, reused for sorting, peer detection, and frame bounds — no re-evaluation of expressions.
 - **Partitioned functions**: Buffer only current partition
-- **Frame-bounded aggregates**: Process only necessary frame data
+- **Aggregates carried from row to row**: The buffered path keeps each aggregate's accumulator (and its DISTINCT set) from one row to the next. A frame equal to the previous row's repeats its value; one with the same start and a later end steps in only the new rows; any other frame is added up from its first row. So every frame that starts at `UNBOUNDED PRECEDING`, and every frame that is the whole partition, costs one pass over the partition. A frame whose start moves (`3 PRECEDING AND CURRENT ROW`, `CURRENT ROW AND UNBOUNDED FOLLOWING`) is still added up again for each row.
+- **Aggregate arguments evaluated once per row**: An aggregate's argument is evaluated at most once for each row of the partition, however many frames read the row. A non-deterministic argument therefore has one value per row: `sum(random()) over ()` gives every row the same total.
 
 ### Streaming fast path over `MonotonicOn`
 
@@ -500,7 +501,9 @@ registerWindowFunction({
     kind: 'aggregate',       // 'ranking' | 'aggregate' | 'value' | 'navigation'
     initial: () => null,     // fresh accumulator; absent ⇒ null
     step: (state, value) => { /* update state */ },
-    final: (state, rowCount) => { /* return result */ },
+    final: (state, rowCount) => { /* return result; must not change state, nor return
+                                     anything a later step changes: it runs once per
+                                     distinct frame, between steps */ },
     inverse: (state, value) => { /* remove one earlier step(…, value) */ }  // optional
 });
 ```

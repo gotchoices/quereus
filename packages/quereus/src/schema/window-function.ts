@@ -44,6 +44,13 @@ export interface WindowFunctionSchema {
 	// Optional custom step/final hooks for aggregate-style windows
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	step?: (state: any, value: SqlValue) => any;
+
+	/**
+	 * The result for the rows stepped into `state` so far. It may be called again after
+	 * more `step`s on the same `state`: a running total is finalized for each row. So it
+	 * must not change `state`, and its result must not change when later rows are stepped in
+	 * (return a copy, not a mutable part of `state`).
+	 */
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	final?: (state: any, rowCount: number) => SqlValue;
 

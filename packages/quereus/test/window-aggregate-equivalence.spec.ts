@@ -14,7 +14,8 @@ import { sqlValueIdentical } from '../src/util/comparison.js';
  *
  * Driven by the window registry rather than a hand-written list, so an aggregate
  * registered as a window later is covered without anyone adding it here. Each
- * execution shape is checked: the buffered frame walk (`over ()`), the streaming
+ * execution shape is checked: the buffered frame walk (`over ()`, and a running and a
+ * sliding frame ordered by an expression, which the source order cannot serve), the streaming
  * running aggregate, and the streaming ROWS and RANGE sliding frames. DISTINCT, which
  * always takes the buffered walk, is checked over the same frames.
  *
@@ -99,6 +100,15 @@ const SHAPES: readonly Shape[] = [
 		frame: 'b.id between a.id - 2 and a.id + 1', inFrame: (a, b) => b >= a - 2 && b <= a + 1,
 		streamingMode: 'slidingAgg',
 	},
+	{
+		name: 'running (buffered)', over: '(order by id + 0)',
+		frame: 'b.id <= a.id', inFrame: (a, b) => b <= a, streamingMode: null,
+	},
+	{
+		name: 'ROWS sliding (buffered)', over: '(order by id + 0 rows between 2 preceding and 1 following)',
+		frame: 'b.id between a.id - 2 and a.id + 1', inFrame: (a, b) => b >= a - 2 && b <= a + 1,
+		streamingMode: null,
+	},
 ];
 
 const show = (v: SqlValue): string => (typeof v === 'bigint' ? `${v}n` : JSON.stringify(v));
@@ -106,7 +116,10 @@ const sameValueAndClass = (a: SqlValue, b: SqlValue): boolean => typeof a === ty
 const withinRounding = (a: SqlValue, b: SqlValue, tolerance: number): boolean =>
 	typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) <= tolerance;
 
-describe('Window aggregates agree with their grouped aggregates', () => {
+describe('Window aggregates agree with their grouped aggregates', function () {
+	// Each property runs some thousands of statements, near the default limit on a loaded machine.
+	this.timeout(30_000);
+
 	let db: Database;
 
 	before(async () => {

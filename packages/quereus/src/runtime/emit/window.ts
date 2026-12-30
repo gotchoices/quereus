@@ -250,10 +250,21 @@ async function* processPartition(
 	const orderByValues = sorted.orderByValues;
 
 	const partitionSize = sortedRows.length;
-	const sign = rangeSign(plan.windowSpec.orderBy);
 
 	// Pre-compute ranking values in a single O(n) pass using cached orderByValues
 	const rankings = precomputeRankings(partitionSize, orderByValues, preResolvedEqualityComparators);
+
+	const frameSource: FrameSource = {
+		frame: plan.windowSpec.frame,
+		hasOrderBy: plan.windowSpec.orderBy.length > 0,
+		totalRows: partitionSize,
+		orderByValues,
+		rankings,
+		sign: rangeSign(plan.windowSpec.orderBy),
+	};
+	const carriedAggregates = functionSchemas.map((schema, fi) => schema.kind === 'aggregate'
+		? startCarriedAggregate(schema, funcArgCallbackGroups[fi][0], distinctComparators[fi], plan.windowSpec.frame)
+		: undefined);
 
 	// Process each row in the sorted partition
 	for (let currentIndex = 0; currentIndex < sortedRows.length; currentIndex++) {
@@ -269,6 +280,7 @@ async function* processPartition(
 			const func = plan.functions[funcIndex];
 			const schema = functionSchemas[funcIndex];
 			const argCallbacks = funcArgCallbackGroups[funcIndex];
+			const carried = carriedAggregates[funcIndex];
 
 			let value: SqlValue;
 
@@ -277,12 +289,9 @@ async function* processPartition(
 					func.functionName, currentIndex, partitionSize,
 					rankings, argCallbacks, rctx
 				);
-			} else if (schema.kind === 'aggregate') {
+			} else if (carried) {
 				value = await computeAggregateFunction(
-					schema, argCallbacks[0] ?? null, distinctComparators[funcIndex], sortedRows, currentIndex,
-					plan.windowSpec.frame, plan.windowSpec.orderBy.length > 0,
-					orderByValues, preResolvedEqualityComparators, sign,
-					rctx, sourceSlot
+					carried, sortedRows, getFrameBounds(frameSource, currentIndex), rctx, sourceSlot
 				);
 			} else if (schema.kind === 'navigation') {
 				value = await computeNavigationFunction(
@@ -292,10 +301,7 @@ async function* processPartition(
 			} else if (schema.kind === 'value') {
 				value = await computeValueFunction(
 					func.functionName, sortedRows, currentIndex,
-					argCallbacks, plan.windowSpec.frame,
-					plan.windowSpec.orderBy.length > 0,
-					orderByValues, preResolvedEqualityComparators, sign,
-					rctx, sourceSlot
+					argCallbacks, frameSource, rctx, sourceSlot
 				);
 			} else {
 				throw new QuereusError(
@@ -372,6 +378,9 @@ async function sortRows(
 
 /** Pre-computed ranking values for all rows in a partition (O(n) single pass) */
 interface PrecomputedRankings {
+	/** Index of the first and last row of each row's peer group (rows with equal ORDER BY values). */
+	firstPeer: number[];
+	lastPeer: number[];
 	rank: number[];
 	denseRank: number[];
 	percentRank: number[];
@@ -384,6 +393,8 @@ function precomputeRankings(
 	orderByValues: SqlValue[][],
 	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>
 ): PrecomputedRankings {
+	const firstPeer = new Array<number>(partitionSize);
+	const lastPeer = new Array<number>(partitionSize);
 	const rank = new Array<number>(partitionSize);
 	const denseRank = new Array<number>(partitionSize);
 	const percentRank = new Array<number>(partitionSize);
@@ -405,6 +416,8 @@ function precomputeRankings(
 		const percentRankValue = partitionSize <= 1 ? 0 : (rankValue - 1) / (partitionSize - 1);
 
 		for (let k = i; k <= j; k++) {
+			firstPeer[k] = i;
+			lastPeer[k] = j;
 			rank[k] = rankValue;
 			denseRank[k] = denseRankCounter;
 			percentRank[k] = percentRankValue;
@@ -414,7 +427,7 @@ function precomputeRankings(
 		i = j + 1;
 	}
 
-	return { rank, denseRank, percentRank, cumeDist };
+	return { firstPeer, lastPeer, rank, denseRank, percentRank, cumeDist };
 }
 
 async function computeRankingFunction(
@@ -513,11 +526,7 @@ async function computeValueFunction(
 	sortedRows: Row[],
 	currentIndex: number,
 	argCallbacks: Array<(ctx: RuntimeContext) => OutputValue>,
-	frame: import('../../parser/ast.js').WindowFrame | undefined,
-	hasOrderBy: boolean,
-	orderByValues: SqlValue[][],
-	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>,
-	sign: RangeSign,
+	frameSource: FrameSource,
 	rctx: RuntimeContext,
 	sourceSlot: RowSlot
 ): Promise<SqlValue> {
@@ -526,7 +535,7 @@ async function computeValueFunction(
 		throw new QuereusError(`${functionName} requires one argument`, StatusCode.ERROR);
 	}
 
-	const frameBounds = getFrameBounds(frame, sortedRows.length, currentIndex, hasOrderBy, orderByValues, equalityComparators, sign);
+	const frameBounds = getFrameBounds(frameSource, currentIndex);
 	const name = functionName.toLowerCase();
 
 	let targetIndex: number;
@@ -546,49 +555,113 @@ async function computeValueFunction(
 	return await Promise.resolve(exprCallback(rctx)) as SqlValue;
 }
 
-async function computeAggregateFunction(
+/**
+ * One aggregate's total over one partition, carried from each row to the next so that
+ * a frame which only grows costs one pass over the partition. `accumulator`,
+ * `rowCount`, `seen` and `value` describe the rows `start..end`.
+ */
+interface CarriedAggregate {
+	readonly schema: WindowFunctionSchema;
+	readonly argCallback: ((ctx: RuntimeContext) => OutputValue) | undefined;
+	readonly distinctComparator: ValueComparator | undefined;
+	/** Argument value by row index, filled as frames first read each row. Absent when
+	 *  the frame's start is fixed: no row is then read twice. */
+	readonly argValues: SqlValue[] | undefined;
+	start: number;
+	end: number;
+	accumulator: unknown;
+	rowCount: number;
+	/** The values already stepped in, for DISTINCT. */
+	seen: ReturnType<typeof createValueSet<SqlValue>> | undefined;
+	value: SqlValue;
+}
+
+function startCarriedAggregate(
 	schema: WindowFunctionSchema,
-	argCallback: ((ctx: RuntimeContext) => OutputValue) | null,
+	argCallback: ((ctx: RuntimeContext) => OutputValue) | undefined,
 	distinctComparator: ValueComparator | undefined,
+	frame: AST.WindowFrame | undefined
+): CarriedAggregate {
+	const startIsFixed = !frame || frame.start.type === 'unboundedPreceding';
+	const carried: CarriedAggregate = {
+		schema, argCallback, distinctComparator,
+		argValues: startIsFixed ? undefined : [],
+		start: 0, end: -1, accumulator: null, rowCount: 0, seen: undefined, value: null,
+	};
+	restartCarriedAggregate(carried, 0);
+	return carried;
+}
+
+/** Empty the carried total, ready to step in rows from `start` on. */
+function restartCarriedAggregate(carried: CarriedAggregate, start: number): void {
+	carried.start = start;
+	carried.end = start - 1;
+	carried.accumulator = initialAccumulator(carried.schema);
+	carried.rowCount = 0;
+	// Emptied with the total, so a value counts again once its earlier copy has left.
+	carried.seen = carried.distinctComparator && createValueSet<SqlValue>(carried.distinctComparator);
+}
+
+/**
+ * The aggregate over `bounds`, reusing what the previous row's frame computed: the same
+ * frame repeats its value, a frame with the same start and a later end steps in only the
+ * new rows, and any other frame is added up from its first row.
+ *
+ * NOTE: a frame whose start moves is therefore refolded for each row, so
+ * `current row and unbounded following` is still quadratic in the partition. Taking rows
+ * out again (`schema.inverse`) would change the last digits of REAL totals; revisit if
+ * such frames show up as slow.
+ */
+async function computeAggregateFunction(
+	carried: CarriedAggregate,
 	sortedRows: Row[],
-	currentIndex: number,
-	frame: AST.WindowFrame | undefined,
-	hasOrderBy: boolean,
-	orderByValues: SqlValue[][],
-	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>,
-	sign: RangeSign,
+	bounds: FrameBounds,
 	rctx: RuntimeContext,
 	sourceSlot: RowSlot
 ): Promise<SqlValue> {
-	const frameBounds = getFrameBounds(frame, sortedRows.length, currentIndex, hasOrderBy, orderByValues, equalityComparators, sign);
+	const { schema } = carried;
+	if (bounds.start > bounds.end) {
+		// Leaves the carried total alone: a later frame may still extend it.
+		return finalizeAccumulator(schema, initialAccumulator(schema), 0);
+	}
 
-	let accumulator = initialAccumulator(schema);
-	let rowCount = 0;
-	// New for each frame, so a value counts again once its earlier copy has left.
-	const seen = distinctComparator && createValueSet<SqlValue>(distinctComparator);
+	if (bounds.start !== carried.start || bounds.end < carried.end) {
+		restartCarriedAggregate(carried, bounds.start);
+	} else if (bounds.end === carried.end) {
+		return carried.value;
+	}
 
-	// Process rows within the frame
-	for (let i = frameBounds.start; i <= frameBounds.end; i++) {
-		const frameRow = sortedRows[i];
-		sourceSlot.set(frameRow);
-
-		let argValue: SqlValue = null;
-
-		// Get argument value if callback exists
-		if (argCallback) {
-			argValue = await Promise.resolve(argCallback(rctx)) as SqlValue;
-		}
-
-		if (seen && !seen.insert(argValue).on) continue;
-
-		// Apply aggregate step function
+	for (let i = carried.end + 1; i <= bounds.end; i++) {
+		const argValue = await aggregateArgument(carried, sortedRows, i, rctx, sourceSlot);
+		if (carried.seen && !carried.seen.insert(argValue).on) continue;
 		if (schema.step) {
-			accumulator = schema.step(accumulator, argValue);
-			rowCount++;
+			carried.accumulator = schema.step(carried.accumulator, argValue);
+			carried.rowCount++;
 		}
 	}
 
-	return finalizeAccumulator(schema, accumulator, rowCount);
+	carried.end = bounds.end;
+	carried.value = finalizeAccumulator(schema, carried.accumulator, carried.rowCount);
+	return carried.value;
+}
+
+/** The aggregate's argument on row `index` (NULL when it takes none), evaluated at most once per row. */
+async function aggregateArgument(
+	carried: CarriedAggregate,
+	sortedRows: Row[],
+	index: number,
+	rctx: RuntimeContext,
+	sourceSlot: RowSlot
+): Promise<SqlValue> {
+	const { argCallback, argValues } = carried;
+	if (!argCallback) return null;
+	if (argValues && index in argValues) return argValues[index];
+
+	sourceSlot.set(sortedRows[index]);
+	const raw = argCallback(rctx);
+	const value = (raw instanceof Promise ? await raw : raw) as SqlValue;
+	if (argValues) argValues[index] = value;
+	return value;
 }
 
 /** A fresh accumulator for an aggregate-style window: the schema's `initial`, else NULL. */
@@ -600,15 +673,24 @@ function finalizeAccumulator(schema: WindowFunctionSchema, accumulator: unknown,
 	return schema.final ? schema.final(accumulator, rowCount) : accumulator as SqlValue;
 }
 
-function getFrameBounds(
-	frame: AST.WindowFrame | undefined,
-	totalRows: number,
-	currentIndex: number,
-	hasOrderBy: boolean,
-	orderByValues: SqlValue[][],
-	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>,
-	sign: RangeSign
-): { start: number; end: number } {
+/** What the frame of any row in one sorted partition is worked out from. */
+interface FrameSource {
+	readonly frame: AST.WindowFrame | undefined;
+	readonly hasOrderBy: boolean;
+	readonly totalRows: number;
+	readonly orderByValues: SqlValue[][];
+	readonly rankings: PrecomputedRankings;
+	readonly sign: RangeSign;
+}
+
+/** First and last row index of a frame, inclusive; empty when `start > end`. */
+interface FrameBounds {
+	start: number;
+	end: number;
+}
+
+function getFrameBounds(source: FrameSource, currentIndex: number): FrameBounds {
+	const { frame, hasOrderBy, totalRows, rankings } = source;
 	if (!frame) {
 		if (!hasOrderBy) {
 			// No ORDER BY: default frame is entire partition (all rows)
@@ -616,8 +698,7 @@ function getFrameBounds(
 		} else {
 			// With ORDER BY: default frame is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
 			// In RANGE mode, CURRENT ROW means all peer rows (same ORDER BY values)
-			const lastPeer = findLastPeer(currentIndex, totalRows, orderByValues, equalityComparators);
-			return { start: 0, end: lastPeer };
+			return { start: 0, end: rankings.lastPeer[currentIndex] };
 		}
 	}
 
@@ -631,19 +712,19 @@ function getFrameBounds(
 		start = 0;
 	} else if (frame.start.type === 'currentRow') {
 		start = isRange
-			? findFirstPeer(currentIndex, totalRows, orderByValues, equalityComparators)
+			? rankings.firstPeer[currentIndex]
 			: currentIndex;
 	} else if (frame.start.type === 'preceding') {
 		const offset = getFrameOffset(frame.start.value);
 		if (isRange) {
-			start = rangeOffsetStart(currentIndex, totalRows, orderByValues, equalityComparators, sign, -offset);
+			start = rangeOffsetStart(source, currentIndex, -offset);
 		} else {
 			start = currentIndex - offset;
 		}
 	} else if (frame.start.type === 'following') {
 		const offset = getFrameOffset(frame.start.value);
 		if (isRange) {
-			start = rangeOffsetStart(currentIndex, totalRows, orderByValues, equalityComparators, sign, offset);
+			start = rangeOffsetStart(source, currentIndex, offset);
 		} else {
 			start = currentIndex + offset;
 		}
@@ -655,25 +736,25 @@ function getFrameBounds(
 	if (frame.end === null) {
 		// Single bound frame - end is current row
 		end = isRange
-			? findLastPeer(currentIndex, totalRows, orderByValues, equalityComparators)
+			? rankings.lastPeer[currentIndex]
 			: currentIndex;
 	} else if (frame.end.type === 'unboundedFollowing') {
 		end = totalRows - 1;
 	} else if (frame.end.type === 'currentRow') {
 		end = isRange
-			? findLastPeer(currentIndex, totalRows, orderByValues, equalityComparators)
+			? rankings.lastPeer[currentIndex]
 			: currentIndex;
 	} else if (frame.end.type === 'preceding') {
 		const offset = getFrameOffset(frame.end.value);
 		if (isRange) {
-			end = rangeOffsetEnd(currentIndex, totalRows, orderByValues, equalityComparators, sign, -offset);
+			end = rangeOffsetEnd(source, currentIndex, -offset);
 		} else {
 			end = currentIndex - offset;
 		}
 	} else if (frame.end.type === 'following') {
 		const offset = getFrameOffset(frame.end.value);
 		if (isRange) {
-			end = rangeOffsetEnd(currentIndex, totalRows, orderByValues, equalityComparators, sign, offset);
+			end = rangeOffsetEnd(source, currentIndex, offset);
 		} else {
 			end = currentIndex + offset;
 		}
@@ -695,36 +776,6 @@ function getFrameBounds(
 	}
 
 	return { start, end };
-}
-
-/** Find the first row in the peer group (rows with same ORDER BY values) */
-function findFirstPeer(
-	currentIndex: number,
-	_totalRows: number,
-	orderByValues: SqlValue[][],
-	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>
-): number {
-	const currentVals = orderByValues[currentIndex];
-	let first = currentIndex;
-	while (first > 0 && arePeerRows(orderByValues[first - 1], currentVals, equalityComparators)) {
-		first--;
-	}
-	return first;
-}
-
-/** Find the last row in the peer group */
-function findLastPeer(
-	currentIndex: number,
-	totalRows: number,
-	orderByValues: SqlValue[][],
-	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>
-): number {
-	const currentVals = orderByValues[currentIndex];
-	let last = currentIndex;
-	while (last < totalRows - 1 && arePeerRows(orderByValues[last + 1], currentVals, equalityComparators)) {
-		last++;
-	}
-	return last;
 }
 
 /** Check if two rows have equal ORDER BY values */
@@ -785,18 +836,20 @@ function rangeOrdinal(value: SqlValue, sign: RangeSign): number {
  * not `offset` away from anything and its frame is its peer group, exactly the
  * reading `CURRENT ROW` gets. The streaming emitter's non-finite peer span is the
  * same rule; the two paths must not answer differently for the same frame.
+ *
+ * NOTE: this and {@link rangeOffsetEnd} look for the bound from one end of the partition
+ * for each row, one number comparison a step, so a RANGE offset frame is quadratic in the
+ * partition. If that shows up as slow, move each bound on from the previous row's.
  */
 function rangeOffsetStart(
+	source: FrameSource,
 	currentIndex: number,
-	totalRows: number,
-	orderByValues: SqlValue[][],
-	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>,
-	sign: RangeSign,
 	offset: number // negative for PRECEDING, positive for FOLLOWING
 ): number {
+	const { totalRows, orderByValues, rankings, sign } = source;
 	const currentVal = rangeOrdinal(orderByValues[currentIndex][0], sign);
 	if (!Number.isFinite(currentVal)) {
-		return findFirstPeer(currentIndex, totalRows, orderByValues, equalityComparators);
+		return rankings.firstPeer[currentIndex];
 	}
 
 	// First row whose signed ordering value is >= the target. Reads key 0 only: the
@@ -815,16 +868,14 @@ function rangeOffsetStart(
  *  ordering value is <= (currentValue + offset), or the peer group's last row when
  *  the current row's key is non-finite. */
 function rangeOffsetEnd(
+	source: FrameSource,
 	currentIndex: number,
-	totalRows: number,
-	orderByValues: SqlValue[][],
-	equalityComparators: Array<(a: SqlValue, b: SqlValue) => number>,
-	sign: RangeSign,
 	offset: number
 ): number {
+	const { totalRows, orderByValues, rankings, sign } = source;
 	const currentVal = rangeOrdinal(orderByValues[currentIndex][0], sign);
 	if (!Number.isFinite(currentVal)) {
-		return findLastPeer(currentIndex, totalRows, orderByValues, equalityComparators);
+		return rankings.lastPeer[currentIndex];
 	}
 
 	const targetVal = currentVal + offset;
