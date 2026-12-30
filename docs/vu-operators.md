@@ -332,9 +332,9 @@ A parenthesized subquery is a real **inline DML write target** for UPDATE and DE
 
 ## Window Functions
 
-The window function's output column is `computed` (read-only). Other columns from the windowed input remain updateable per the normal rules.
+The window function's output column is `computed` (read-only). In principle the other columns stay updateable, since a window changes no input value, but no window body accepts an `update` today: over a join every column reports as read-only.
 
-A window keeps every input row, so a `delete` through a windowed join body removes exactly the rows the predicate names. A body that also groups is refused as an aggregate body (see [Aggregation](#aggregation)). A windowed body over a single table is refused with `unsupported-window`.
+A window keeps every input row, so a `delete` through a windowed join body removes exactly the rows the predicate names. The predicate can use only the columns that do not come from the window function; one that names the window function's own column fails before anything is written. A body that also groups is refused as an aggregate body (see [Aggregation](#aggregation)). A windowed body over a single table is refused with `unsupported-window`.
 
 ## Aggregation
 
