@@ -851,6 +851,70 @@ function viewModifiedFor(events: SchemaChangeEvent[], name: string) {
 			e.type === 'view_modified' && e.objectName === name);
 }
 
+describe('view persistence: a table function keeps the column names its alias gives it', () => {
+	/** Reopen stand-in: a fresh database with the same base table, loaded from the generated DDL. */
+	async function reopen(setup: string, ddl: string): Promise<Database> {
+		const db = new Database();
+		await db.exec(setup);
+		await db.schemaManager.importCatalog([ddl]);
+		return db;
+	}
+
+	const orders = `create table orders (id integer primary key, items json);
+		insert into orders values (1, '{"a":10,"b":20}')`;
+
+	const viewCases = [
+		{ label: 'new names', body: 'select o.id, j.k, j.v from orders o cross join lateral json_each(o.items) as j(k, v)',
+			expected: [{ id: 1, k: 'a', v: 10 }, { id: 1, k: 'b', v: 20 }] },
+		// The function has both names itself, so losing the list swaps the values silently.
+		{ label: 'swapped names', body: 'select o.id, j.value, j.key from orders o cross join lateral json_each(o.items) as j(value, key)',
+			expected: [{ id: 1, value: 'a', key: 10 }, { id: 1, value: 'b', key: 20 }] },
+	];
+
+	for (const { label, body, expected } of viewCases) {
+		it(`view, ${label}`, async () => {
+			const db = new Database();
+			let reopened: Database | undefined;
+			try {
+				await db.exec(orders);
+				await db.exec(`create view order_items as ${body}`);
+				expect(await rows(db, 'select * from order_items')).to.deep.equal(expected);
+
+				reopened = await reopen(orders, generateViewDDL(db.schemaManager.getView('main', 'order_items')!));
+				expect(await rows(reopened, 'select * from order_items')).to.deep.equal(expected);
+			} finally {
+				await db.close();
+				await reopened?.close();
+			}
+		});
+	}
+
+	it('materialized view', async () => {
+		const read = 'select id, v from numbers order by id, v';
+		const db = new Database();
+		let reopened: Database | undefined;
+		try {
+			await db.exec('create table src (id integer primary key, n integer); insert into src values (1, 2), (2, 1)');
+			await db.exec(`create materialized view numbers as
+				select s.id, g.v from src s cross join lateral generate_series(1, s.n) as g(v)`);
+			expect(await rows(db, read)).to.deep.equal([{ id: 1, v: 1 }, { id: 1, v: 2 }, { id: 2, v: 1 }]);
+
+			await db.exec('update src set n = 2 where id = 2');
+			const updated = [{ id: 1, v: 1 }, { id: 1, v: 2 }, { id: 2, v: 1 }, { id: 2, v: 2 }];
+			expect(await rows(db, read)).to.deep.equal(updated);
+
+			reopened = await reopen(
+				'create table src (id integer primary key, n integer); insert into src values (1, 2), (2, 2)',
+				generateMaintainedTableDDL(asMaintained(db.schemaManager.getTable('main', 'numbers')!)),
+			);
+			expect(await rows(reopened, read)).to.deep.equal(updated);
+		} finally {
+			await db.close();
+			await reopened?.close();
+		}
+	});
+});
+
 describe('view persistence: RENAME rewrites a view body and fires view_modified', () => {
 	it('table rename fires one view_modified for the dependent view with rewritten DDL', async () => {
 		const db = new Database();

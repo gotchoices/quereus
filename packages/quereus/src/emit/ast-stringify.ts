@@ -837,6 +837,19 @@ function withClauseToString(withClause: AST.WithClause): string {
 	return result;
 }
 
+/**
+ * The ` as alias (col, …)` suffix of a FROM source or subquery write target; `''`
+ * without an alias. A list shorter than the source's columns is legal and is written
+ * as it stands. An empty list renames nothing, so it is written as no list.
+ */
+function sourceAliasToString(alias: string | undefined, columns?: readonly string[]): string {
+	if (!alias) return '';
+	const columnList = columns && columns.length > 0
+		? ` (${columns.map(quoteIdentifier).join(', ')})`
+		: '';
+	return ` as ${quoteIdentifier(alias)}${columnList}`;
+}
+
 function fromClauseToString(from: AST.FromClause): string {
 	switch (from.type) {
 		case 'table': {
@@ -851,14 +864,7 @@ function fromClauseToString(from: AST.FromClause): string {
 		case 'subquerySource': {
 			// QueryExpr body: SELECT / VALUES / INSERT|UPDATE|DELETE w/ RETURNING.
 			// astToString dispatches on the inner discriminator.
-			const subqueryStr = astToString(from.subquery);
-
-			let aliasStr = `as ${quoteIdentifier(from.alias)}`;
-			if (from.columns && from.columns.length > 0) {
-				aliasStr += ` (${from.columns.map(quoteIdentifier).join(', ')})`;
-			}
-
-			return `(${subqueryStr}) ${aliasStr}`;
+			return `(${astToString(from.subquery)})${sourceAliasToString(from.alias, from.columns)}`;
 		}
 
 		case 'functionSource': {
@@ -872,9 +878,7 @@ function fromClauseToString(from: AST.FromClause): string {
 			} else {
 				funcName = expressionToString(from.name);
 			}
-			let funcStr = `${funcName}(${args})`;
-			if (from.alias) funcStr += ` as ${quoteIdentifier(from.alias)}`;
-			return funcStr;
+			return `${funcName}(${args})${sourceAliasToString(from.alias, from.columns)}`;
 		}
 
 		case 'join': {
@@ -997,11 +1001,7 @@ function upsertClauseToString(upsert: AST.UpsertClause): string {
  * push (it would double-emit). Mirrors the `subquerySource` case of {@link fromClauseToString}.
  */
 function subqueryTargetToString(target: AST.SubquerySource): string {
-	let aliasStr = `as ${quoteIdentifier(target.alias)}`;
-	if (target.columns && target.columns.length > 0) {
-		aliasStr += ` (${target.columns.map(quoteIdentifier).join(', ')})`;
-	}
-	return `(${astToString(target.subquery)}) ${aliasStr}`;
+	return `(${astToString(target.subquery)})${sourceAliasToString(target.alias, target.columns)}`;
 }
 
 export function updateToString(stmt: AST.UpdateStmt): string {

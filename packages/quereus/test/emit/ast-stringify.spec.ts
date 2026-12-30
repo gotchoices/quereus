@@ -456,6 +456,26 @@ describe('Emit: ast-stringify AST round-trip', () => {
 		});
 	});
 
+	describe('FROM source alias and column list', () => {
+		const cases: ReadonlyArray<[label: string, sql: string, emitted: string]> = [
+			['function, no alias', 'select * from json_each(x)', 'select * from json_each(x)'],
+			['function, alias only', 'select * from json_each(x) j', 'select * from json_each(x) as j'],
+			['function, column list', 'select * from generate_series(1, 3) as g(n)', 'select * from generate_series(1, 3) as g (n)'],
+			['function, list shorter than its columns', 'select * from json_each(x) j(k, v)', 'select * from json_each(x) as j (k, v)'],
+			['function, name that needs quotes', 'select * from json_each(x) as j("my key", "select")', 'select * from json_each(x) as j ("my key", "select")'],
+			['function, empty list', 'select * from json_each(x) as j()', 'select * from json_each(x) as j'],
+			// The spelling of these two is saved in existing catalogs, so it must not drift.
+			['subquery source', 'select * from (select 1) as s(a)', 'select * from (select 1) as s (a)'],
+			['subquery update target', 'update (select id from t) as v(k) set k = 1', 'update (select id from t) as v (k) set k = 1'],
+		];
+
+		for (const [label, sql, emitted] of cases) {
+			it(label, () => {
+				expect(astToString(parse(sql))).to.equal(emitted);
+			});
+		}
+	});
+
 	describe('expressionToIdentityString', () => {
 		// The aggregate-identity fingerprint the planner compares HAVING / ORDER BY /
 		// window-spec aggregates against the SELECT list's. It must fold identifier case

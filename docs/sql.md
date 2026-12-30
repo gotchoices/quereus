@@ -387,7 +387,7 @@ from_clause        = "from" table_or_subquery { "," table_or_subquery } ;
 table_or_subquery  = table_name [ [ "as" ] table_alias ] 
                    | "(" select_stmt ")" [ "as" ] table_alias
                    | "(" ( insert_stmt | update_stmt | delete_stmt ) ")" [ "as" ] table_alias
-                   | function_name "(" [ expr { "," expr } ] ")" [ [ "as" ] table_alias ]
+                   | function_name "(" [ expr { "," expr } ] ")" [ [ "as" ] table_alias [ "(" column_alias { "," column_alias } ")" ] ]
                    | join_clause ;
 
 join_clause        = table_or_subquery { join_operator table_or_subquery join_constraint } ;

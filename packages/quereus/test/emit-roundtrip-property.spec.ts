@@ -691,6 +691,40 @@ const subquerySourceArb: fc.Arbitrary<AST.SelectStmt> = fc.tuple(
 	from: [{ type: 'subquerySource', subquery: query, alias }],
 }));
 
+/** `<name>(<literals>) [as <alias> [(c1, …)]]` — a table function with 0–3 column names. */
+const functionSourceArb: fc.Arbitrary<AST.FunctionSource> = fc.tuple(
+	identArb,
+	fc.array(literalArb, { maxLength: 2 }),
+	fc.option(
+		fc.tuple(identArb, fc.uniqueArray(identArb, { maxLength: 3 })),
+		{ nil: undefined },
+	),
+).map(([name, args, naming]): AST.FunctionSource => ({
+	type: 'functionSource',
+	name: { type: 'identifier', name },
+	args,
+	...(naming ? { alias: naming[0] } : {}),
+	...(naming && naming[1].length > 0 ? { columns: naming[1] } : {}),
+}));
+
+/** A function source alone, or on either side of a [lateral] cross join. */
+const functionSourceSelectArb: fc.Arbitrary<AST.SelectStmt> = fc.tuple(
+	functionSourceArb,
+	identArb, // joined table name
+	fc.constantFrom('alone', 'left', 'right'),
+	fc.boolean(),
+).map(([source, tableName, position, lateral]): AST.SelectStmt => {
+	const table: AST.TableSource = { type: 'table', table: { type: 'identifier', name: tableName } };
+	const from: AST.FromClause = position === 'alone' ? source : {
+		type: 'join',
+		joinType: 'cross',
+		left: position === 'left' ? source : table,
+		right: position === 'left' ? table : source,
+		...(lateral ? { isLateral: true } : {}),
+	};
+	return { type: 'select', columns: [{ type: 'all' }], from: [from] };
+});
+
 /** [NOT] MATERIALIZED hint on a CTE — `undefined` ≡ no keyword emitted. */
 const materializationHintArb: fc.Arbitrary<AST.CommonTableExpr['materializationHint']> = fc.constantFrom(
 	undefined,
@@ -1350,6 +1384,10 @@ describe('AST round-trip property: QueryExpr at every accepting site', () => {
 
 	it('SubquerySource.subquery in FROM round-trips structurally', () => {
 		fc.assert(fc.property(subquerySourceArb, checkRoundTrip), { numRuns: 100 });
+	});
+
+	it('FunctionSource (alias ⨯ column list ⨯ join side ⨯ lateral) round-trips structurally', () => {
+		fc.assert(fc.property(functionSourceSelectArb, checkRoundTrip), { numRuns: 200 });
 	});
 
 	it('CommonTableExpr.query body round-trips structurally', () => {

@@ -354,6 +354,8 @@ window w as (partition by product_id order by sales_date);
 
 Table-valued functions return a result set that can be queried like a table.
 
+The alias of a table-valued function can name its columns, in order: `generate_series(1, 3) as g(n)`. The list may be shorter than the function's columns; the rest keep their own names.
+
 **Generation Functions:**
 - `generate_series(start, stop)`: Generates the integers from start to stop, inclusive
 - `split_string(str, delimiter)`: Splits a string into rows based on a delimiter
@@ -375,6 +377,9 @@ Table-valued functions return a result set that can be queried like a table.
 ```sql
 -- Generate a series of numbers
 select value from generate_series(1, 10);
+
+-- The same, naming the function's column
+select g.n from generate_series(1, 10) as g(n);
 
 -- Get schema information
 select schema, type, name, sql from schema() where type = 'table';

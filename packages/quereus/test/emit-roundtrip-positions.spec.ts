@@ -93,6 +93,9 @@ const POSITIONS: Position[] = [
 	{ label: 'table alias', template: 'select * from t as {ID}' },
 	{ label: 'subquery-source alias', template: 'select * from (select 1) as {ID}' },
 	{ label: 'subquery-source column alias', template: 'select * from (select 1) as s ({ID})' },
+	{ label: 'function-source alias', template: 'select * from generate_series(5, 6) as {ID}' },
+	// Without the list, the inner name would bind to the outer `t` and match every row.
+	{ label: 'function-source column alias', template: 'delete from t where {ID} in (select {ID} from generate_series(5, 6) as g ({ID}))' },
 
 	// --- schema ---
 	{ label: 'schema-qualified table (s.t)', template: 'select * from {ID}.t' },
