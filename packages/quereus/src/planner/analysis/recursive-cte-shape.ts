@@ -30,8 +30,8 @@ export interface RecursiveCteShape {
 
 /**
  * True when `cte` recurses: its clause says `recursive`, and a query after the first one of its
- * compound body reads its own unqualified name. In the first query, and in the `order by` and
- * `limit` of the whole body, that name means an outer table, view or earlier member.
+ * compound body reads its own unqualified name. In the first query, and in the `with`, `order by`
+ * and `limit` of the whole body, that name means an outer table, view or earlier member.
  */
 export function isRecursiveCte(recursive: boolean, cte: AST.CommonTableExpr): boolean {
 	return recursiveBody(recursive, cte) !== undefined;
@@ -48,6 +48,7 @@ export function splitRecursiveCte(recursive: boolean, cte: AST.CommonTableExpr):
 	const { compound, withClause: _with, schemaPath: _path, limit: _limit, offset: _offset, ...first } = body;
 	const { op } = compound;
 	if (op !== 'union' && op !== 'unionAll') rejectNonUnion(cte, compound);
+	rejectMembershipFlags(cte, compound);
 
 	const { starting, recursive: step } = splitChain(compound.select, op, cte);
 	if (!step) quereusError(`Recursive CTE '${cte.name}' has no recursive query`, StatusCode.INTERNAL);
@@ -88,6 +89,7 @@ function splitChain(query: AST.QueryExpr, op: UnionOperator, cte: AST.CommonTabl
 	}
 
 	const { compound, ...head } = query;
+	rejectMembershipFlags(cte, compound);
 	const kind = readsCte(head, name) ? 'recursive' : 'starting';
 	const rest = splitChain(compound.select, op, cte);
 	const sameKind = rest[kind];
@@ -109,6 +111,18 @@ function rejectNonUnion(cte: AST.CommonTableExpr, compound: Compound): never {
 	quereusError(
 		`Recursive CTE '${cte.name}' reads its own rows to the right of ${op}. A recursion only adds rows, so it must be joined on with UNION or UNION ALL. Without parentheses, ${op} covers every query after it.`,
 		StatusCode.ERROR,
+		undefined,
+		compound.select,
+	);
+}
+
+/** Refuses `exists left as f` on an operator that joins the recursion: its rows have no such column. */
+function rejectMembershipFlags(cte: AST.CommonTableExpr, compound: Compound): void {
+	const flag = compound.existence?.[0];
+	if (!flag) return;
+	quereusError(
+		`Recursive CTE '${cte.name}' cannot have the membership column '${flag.name}': 'exists ${flag.branch} as' is not supported on a UNION that joins a recursion.`,
+		StatusCode.UNSUPPORTED,
 		undefined,
 		compound.select,
 	);

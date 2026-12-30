@@ -206,6 +206,12 @@ with recursive a(n) as (
 with recursive a(n) as (select id from t1 except select n + 1 from a) select * from a;
 -- error: reads its own rows to the right of EXCEPT
 
+-- Membership columns are not dropped without a message, on the first operator or on a later one.
+with recursive a as (select id from t1 union exists left as f select id + 1 from a where id < 5) select * from a;
+-- error: cannot have the membership column 'f'
+with recursive a as (select id from t1 union select id from t2 union exists left as f select id + 1 from a where id < 5) select * from a;
+-- error: cannot have the membership column 'f'
+
 -- a union all (b union step): the `union` covers a part that one recursion cannot express.
 with recursive a(n) as (select id from t1 union all select id from t2 union select n + 10 from a where n < 10) select * from a;
 -- error: Put the starting queries in parentheses

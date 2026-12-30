@@ -164,7 +164,7 @@ with recursive cte_name as (
 
 **Starting and recursive queries.** Both cases can be several queries. The first query is always a starting one: the CTE's name in it means an outer table, view or earlier CTE. A later query is recursive when it reads the CTE's own name, and a starting one when it does not. So a recursion may start from several lists: `a union all b union all step`.
 
-**Mixed operators.** A chain without parentheses groups from the right: `a union b union all step` means `a union (b union all step)`.
+**Mixed operators.** A chain without parentheses groups from the right: `a union b union all step` means `a union (b union all step)`. A chain whose later queries are each in parentheses groups from the left: in `a union all (step) union all (b)` the first query is `a union all (step)`, so the name in `step` is not the CTE's own. Write the recursive queries last there.
 
 | Body | Result |
 |---|---|
@@ -173,6 +173,7 @@ with recursive cte_name as (
 | `a union all b union step` | Error: the `union` covers `b` and `step` but not `a`, which one recursion cannot express. Write `(a union all b) union step` |
 | `a union all step1 union step2` | The recursion keeps duplicates; the `union` removes only those among the new rows of one round |
 | `a except step`, and the same with `intersect` or `diff` | Error: a recursion only adds rows |
+| `a union exists left as f step` | Error: an operator that joins a recursion cannot have membership columns |
 
 A part of the chain that cannot be taken apart is one query, evaluated as written in each round when it reads the CTE's name. That is a chain in parentheses with its own `with`, `with schema`, `order by` or `limit`, and a part joined by `except`, `intersect` or `diff`. So `a union b except step`, which means `a union (b except step)`, is accepted: each round adds the rows of `b` that `step` does not return for the previous round's rows. PostgreSQL refuses a recursive reference to the right of `except`.
 
