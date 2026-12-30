@@ -1,4 +1,4 @@
-import type { Database, VirtualTableModule, BaseModuleConfig, TableSchema, TableIndexSchema as IndexSchema, ModuleCapabilities, VirtualTable, BestAccessPlanRequest, BestAccessPlanResult, SchemaChangeInfo, TagChangeInfo, Row, Schema, MappingAdvertisement, LensDeploymentSnapshot, VtabConcurrencyMode, VirtualTableConnection, BackingHost, ContentStore, EffectiveRowSource, IssuerRowSources, DatabaseInternal, CatalogObjectKind, ViewSchema, ModuleRowCount, ModuleCostProfile, RestorableRowStates } from '@quereus/quereus';
+import type { Database, VirtualTableModule, BaseModuleConfig, TableSchema, TableIndexSchema as IndexSchema, ModuleCapabilities, VirtualTable, BestAccessPlanRequest, BestAccessPlanResult, SchemaChangeInfo, TagChangeInfo, Row, Schema, MappingAdvertisement, LensDeploymentSnapshot, VtabConcurrencyMode, VirtualTableConnection, BackingHost, ContentStore, EffectiveRowSource, IssuerRowSources, DatabaseInternal, CatalogObject, CatalogObjectKind, ModuleRowCount, ModuleCostProfile, RestorableRowStates } from '@quereus/quereus';
 import { describeAlterColumn, rolledBackRowsWouldViolate, MemoryTableModule, PhysicalType, QuereusError, StatusCode } from '@quereus/quereus';
 import type { ConnectionOverlayState, IsolationModuleConfig, Predicate, UnderlyingTableState } from './isolation-types.js';
 import { IsolatedTable } from './isolated-table.js';
@@ -1053,7 +1053,7 @@ export class IsolationModule implements VirtualTableModule<IsolatedTable, BaseMo
 	 * in `schema/catalog-persistability.ts` reads presence to skip the veto pass entirely;
 	 * mirroring only lets it skip more often.
 	 */
-	assertCatalogObjectPersistable?: (db: Database, kind: CatalogObjectKind, object: ViewSchema | TableSchema) => void;
+	assertCatalogObjectPersistable?: (db: Database, kind: CatalogObjectKind, object: CatalogObject) => void;
 
 	/**
 	 * Forwards the wait for saved schema changes to the underlying module, which is the one that

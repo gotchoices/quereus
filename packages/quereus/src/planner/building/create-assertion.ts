@@ -91,5 +91,5 @@ export function buildCreateAssertionStmt(ctx: PlanningContext, stmt: AST.CreateA
 	// the assertion's stored home schema.
 	const schemaName = stmt.name.schema ? sm.canonicalSchemaName(stmt.name.schema) : sm.getCurrentSchemaName();
 	planAssertionBody(ctx, schemaName, stmt.name.name, stmt.check);
-	return new CreateAssertionNode(ctx.scope, schemaName, stmt.name.name, stmt.check);
+	return new CreateAssertionNode(ctx.scope, schemaName, stmt.name.name, stmt.ifNotExists, stmt.check);
 }

@@ -416,7 +416,7 @@ describe('CREATE INDEX DDL round-trip: importCatalog multi-statement entries', (
 		const dst = new Database();
 		try {
 			const result = await dst.schemaManager.importCatalog(['']);
-			expect(result).to.deep.equal({ tables: [], indexes: [], views: [], materializedViews: [] });
+			expect(result).to.deep.equal({ tables: [], indexes: [], views: [], materializedViews: [], assertions: [] });
 		} finally {
 			await dst.close();
 		}

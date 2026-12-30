@@ -378,6 +378,7 @@ Out of scope (silently falls through to commit-time enforcement):
   synthesize `check (false)`; deliberately not recognized.
 - View-targeted assertions (only base `TableSchema` targets qualify).
 - Non-deterministic calls inside the inner predicate.
+- Assertions marked `unverified`, which [catalog import](view-persistence.md#assertions-at-a-reopen) sets.
 
 Wiring lives in `TableReferenceNode.computePhysical`, which calls
 `getAssertionHoistedConstraints(schemaManager, tableSchema)` from
@@ -385,9 +386,7 @@ Wiring lives in `TableReferenceNode.computePhysical`, which calls
 `(SchemaManager, TableSchema)` via a `WeakMap`-backed registry and a
 generation counter the registry bumps on every `assertion_added` /
 `assertion_removed` / `assertion_modified` event from `SchemaChangeNotifier`
-(see `schema/change-events.ts`). The cache compares generations on lookup
-and recomputes on mismatch — so `DROP ASSERTION` invalidates the hoisted
-view automatically.
+(see `schema/change-events.ts`). A lookup that finds an older generation recomputes.
 
 Hoisted contributions tag each emitted FD / `ConstantBinding` /
 `DomainConstraint` with `source = { kind: 'assertion', name }` (see

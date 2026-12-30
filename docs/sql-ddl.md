@@ -472,12 +472,14 @@ Quereus supports database-wide integrity assertions evaluated at COMMIT time.
 
 Syntax:
 ```sql
-create assertion [schema_name.]assertion_name check (condition_expression);
+create assertion [if not exists] [schema_name.]assertion_name check (condition_expression);
 drop assertion [if exists] [schema_name.]assertion_name;
 ```
 
 Behavior:
 - An assertion belongs to a schema. An unqualified name means the current schema, matching every other DDL statement; names are unique per schema, so two schemas may each hold an assertion of the same name and both enforce independently.
+- `if not exists` leaves an assertion of that name as it is, whatever the new condition says. The condition is still validated.
+- In a database kept by `@quereus/store` an assertion is saved and is enforced again after a reopen. One that cannot be loaded, because it reads a memory table for instance, is reported in `RehydrationResult.errors` (see [View Persistence § Assertions at a reopen](view-persistence.md#assertions-at-a-reopen)).
 - The stored CHECK body resolves its unqualified table names against the assertion's **own** schema first, independent of the session's search path — the same home-schema rule stored view and materialized-view bodies follow (see `sql-select.md` § 2.1.1).
 - The CHECK body is **validated at create time**, at exactly the strictness a `CREATE VIEW` body is validated: the derived violation SQL is planned under the assertion's home-schema path, so a body naming a missing table, a missing column, or an unknown function fails the `CREATE ASSERTION` (`Cannot create assertion 'a1': Table 't' not found …`). Anything the planner accepts for a view body is accepted here too — a type mismatch such as `x + 'abc'` is not a planner error and still creates. This matters because enforcement recompiles **every** live assertion on any commit that touched any table, so an assertion that cannot be planned would otherwise block writes to the whole database at some unrelated later statement.
 - For the same reason, `DROP TABLE` / `DROP VIEW` / `DROP MATERIALIZED VIEW` is **refused** while a live assertion can still reach the object: `cannot drop table 'main.t': assertion 'a1' still refers to it — drop or redefine the assertion first`. `IF EXISTS` does not weaken this (it governs absence, not dependency). The refusal is a clean no-op; `drop assertion a1` then lets the drop through. "Refers to" is decided by the same walk `ALTER TABLE … RENAME` uses to rewrite dependent bodies, so a name a CTE or a FROM alias merely shadows is not a reference and does not block the drop.

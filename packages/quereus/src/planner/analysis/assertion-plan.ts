@@ -12,6 +12,8 @@ import type { Database } from '../../core/database.js';
 import type * as AST from '../../parser/ast.js';
 import { Parser } from '../../parser/parser.js';
 import type { PlanNode } from '../nodes/plan-node.js';
+import type { AssertionDependentTable } from '../../schema/assertion.js';
+import { collectTableReferences } from './relation-key.js';
 
 /**
  * Builds and analysis-optimizes an assertion body.
@@ -44,4 +46,18 @@ export function planAssertionBodyForAnalysis(
 		const { plan } = db._buildPlan([ast], undefined, db._homeSchemaPath(schemaName));
 		return db.optimizer.optimizeForAnalysis(plan, db);
 	});
+}
+
+/**
+ * The base-table references an assertion's body reads, one entry per reference: what
+ * `IntegrityAssertionSchema.dependentTables` records.
+ *
+ * Walks the plan the commit-time evaluator derives its own set from, with the same collector,
+ * so the recorded list and the set enforcement uses cannot disagree about what the body reads.
+ */
+export function assertionDependentTables(db: Database, violationSql: string, schemaName: string): AssertionDependentTable[] {
+	const analyzed = planAssertionBodyForAnalysis(db, violationSql, schemaName);
+	return Array.from(
+		collectTableReferences(analyzed),
+		([relationKey, ref]): AssertionDependentTable => ({ relationKey, base: ref.base }));
 }

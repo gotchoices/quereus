@@ -1075,17 +1075,14 @@ function assertionSchemaToCatalog(assertionSchema: IntegrityAssertionSchema): Ca
 	// instead would embed a full `select 1 where not (...)` query in the CHECK
 	// slot, which is not a CHECK-expression and never round-trips through `parse()`.
 	//
-	// `checkExpression` is absent only for assertions reconstructed from persisted
-	// `violationSql` alone — a path that does not exist today (`importDDL`
-	// throws on assertion DDL), so the primary branch always fires. The fallback
-	// keeps a descriptive (non-reparseable) string for that hypothetical case
-	// rather than throwing. See assertion.ts:21-27.
+	// `checkExpression` is optional on the record, but every path that registers an
+	// assertion sets it (`create assertion`, `importAssertion`), so the primary branch
+	// always fires. The fallback keeps a descriptive (non-reparseable) string rather
+	// than throwing.
 	// NOTE: the fallback also feeds `definition`, and a `select 1 where not (…)`
-	// query never equals a declared CHECK body — so if assertion reconstruction
-	// from `violationSql` is ever implemented, every such assertion reads as
-	// permanently drifted and `apply schema` re-drops/recreates it on each run.
-	// Whoever lights that path up must re-parse the CHECK body (or persist it)
-	// rather than reuse `violationSql` here.
+	// query never equals a declared CHECK body — so an assertion registered without
+	// its expression would read as permanently drifted, and `apply schema` would
+	// drop and recreate it on each run. Such a path must supply the expression.
 	const checkSql = assertionSchema.checkExpression
 		? expressionToString(assertionSchema.checkExpression)
 		: assertionSchema.violationSql;

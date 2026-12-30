@@ -2,8 +2,8 @@
  * Keeping the engine's live schema and the persisted catalog in agreement, in both
  * directions: reading the catalog back at open (rehydration), lazily reconnecting a
  * table the engine already knows about, and reacting to the engine's schema-change
- * notifications (catalog-only tag swaps, view/materialized-view DDL upkeep, and the
- * stale-materialized-view set that survives a restart).
+ * notifications (catalog-only tag swaps, view/materialized-view/assertion DDL upkeep, and
+ * the stale-materialized-view set that survives a restart).
  *
  * Third layer of the store-module chain:
  *   StoreModuleBase -> StoreModuleCatalog -> StoreModuleSchemaSync -> StoreModuleIndex
@@ -36,7 +36,7 @@ import {
 	type DroppedColumnNote,
 	type StoredDroppedColumnNote,
 } from './dropped-column-note.js';
-import { StoreModuleCatalog, holdsNoObjects, materializedViewNames, recordsRulesLoaded, type CatalogEntry } from './store-module-catalog.js';
+import { StoreModuleCatalog, holdsNoRelations, materializedViewNames, recordsRulesLoaded, type CatalogEntry } from './store-module-catalog.js';
 import { restoreLostRules } from './lost-rules.js';
 import { effectiveDdlRows, validateUniqueOverExistingRows } from './store-module-index-build.js';
 import { StoredViewReads } from './stored-view-reads.js';
@@ -45,14 +45,16 @@ import type { TransactionCoordinator } from './transaction.js';
 /**
  * Result of catalog rehydration.
  *
- * `views` / `materializedViews` are additive (existing consumers — e.g.
- * `quoomb-web` — read only `.errors`). Errors from any phase land in `errors`.
+ * `views` / `materializedViews` / `assertions` are additive (existing consumers — e.g.
+ * `quoomb-web` — read only `.errors`). Errors from any phase land in `errors`. An assertion
+ * named there is not enforced in this session.
  */
 export interface RehydrationResult {
 	tables: string[];
 	indexes: string[];
 	views: string[];
 	materializedViews: string[];
+	assertions: string[];
 	errors: RehydrationError[];
 }
 
@@ -210,8 +212,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * established by `StoreModule.onRegister` at `Database.registerModule`, but this
 	 * entry point is also reachable with a `db` this module was never registered on, and
 	 * phase 3 cannot observe MV staleness without it. Then loads every catalog entry
-	 * once, classifies each by its key prefix into {tables, views, materialized views},
-	 * and imports in three phases:
+	 * once, classifies each by its key prefix into {tables, views, materialized views,
+	 * assertions}, and imports in four phases:
 	 *
 	 *   1. **Tables** — `importCatalog` (connect to existing storage; refresh connected
 	 *      `StoreTable` schemas).
@@ -228,6 +230,11 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *      otherwise refilled in place, because its phase-1 table is the only full record
 	 *      of them. A view whose own table did not load is not imported at all, for the
 	 *      same reason.
+	 *   4. **Assertions** — `importCatalog` per entry (silent; the engine compiles each body, so
+	 *      everything it can read has to be loaded by then). One that cannot be compiled, or
+	 *      that reads a materialized view phase 3 could not import, is not registered and goes to `errors`; its entry stays, so a later open that has
+	 *      what it reads enforces it again. Assertions do not read each other, so their
+	 *      order does not matter.
 	 *
 	 * **Repair.** Earlier versions loaded maintained tables without their rules and indexes. A
 	 * rehydrate that finds no `MV_RULES_LOADED_META_NAME` entry therefore puts back the constraints
@@ -271,8 +278,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// In the queue, behind the catalog writes and the names of earlier events.
 		const asOf = this.storedViewReadsForgotten;
 		const { entries, trustStoredRows, repairAll, unrestored } = await this.runOnPersistQueue(() => this.seedAndLoadCatalog(db));
-		this.keepStoredViewReads(new StoredViewReads(entries), asOf);
-		const result: RehydrationResult = { tables: [], indexes: [], views: [], materializedViews: [], errors: [] };
+		const storedViews = new StoredViewReads(entries);
+		this.keepStoredViewReads(storedViews, asOf);
+		const result: RehydrationResult = { tables: [], indexes: [], views: [], materializedViews: [], assertions: [], errors: [] };
 		if (entries.length === 0) return result;
 
 		const recordError: RecordError = (ddl, e) => {
@@ -285,10 +293,11 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		for (const { ddl, error } of unrestored) recordError(ddl, error);
 
 		// Classify every loaded entry by key prefix. The full-range catalog scan returns
-		// table, view, and MV entries intermixed; each must reach the correct phase — a
+		// table, view, MV and assertion entries intermixed; each must reach the correct phase — a
 		// view/MV entry fed to the table-phase importCatalog would fail-loud or mis-handle.
 		const tableEntries: Array<{ name: string; ddl: string }> = [];
 		const viewDDLs: string[] = [];
+		const assertionDDLs: string[] = [];
 		// MV entries retain their qualified `schema.mv` name (derived from the catalog
 		// key) so phase 3 can withhold the adopt fast path per-entry for any MV on the
 		// record of stale MVs.
@@ -296,6 +305,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		for (const { key, ddl } of entries) {
 			switch (classifyCatalogKey(key)) {
 				case 'view': { viewDDLs.push(ddl); break; }
+				case 'assertion': { assertionDDLs.push(ddl); break; }
 				case 'materializedView': { mvEntries.push({ name: parseMaterializedViewCatalogKey(key), ddl }); break; }
 				// Meta entries are store-internal, never DDL.
 				case 'meta': { break; }
@@ -430,6 +440,18 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 					`[StoreModule] Failed to load persisted statistics for `
 						+ `${current.schemaName}.${current.name}: ${e instanceof Error ? e.message : String(e)}`,
 				);
+			}
+		}
+
+		// Phase 4 — assertions. Not `pending`: a view this session created itself fails its import
+		// too, but it is maintained.
+		const unloadedViews = new Set(this.unloadedViews(storedViews));
+		for (const ddl of assertionDDLs) {
+			try {
+				const imported = await db.schemaManager.importCatalog([ddl], { pendingDerivations: unloadedViews });
+				result.assertions.push(...imported.assertions);
+			} catch (e) {
+				recordError(ddl, e);
 			}
 		}
 
@@ -596,7 +618,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * event-driven catalog write rides: `table_added` (a new store table's entry),
 	 * catalog-only mutations that bypass `module.alterTable` — notably `ALTER … SET TAGS`
 	 * and the programmatic `setTableTags`/`setColumnTags`/`setConstraintTags` — and the
-	 * whole view / materialized-view lifecycle.
+	 * whole view / materialized-view / assertion lifecycle.
 	 *
 	 * Normally called from `StoreModule.onRegister` at `Database.registerModule`, before
 	 * any statement runs; also called from `rehydrateCatalog` and the `create`/`connect`/
@@ -648,10 +670,12 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 *   Like `table_modified`, the `_added`/`_modified`/`_refreshed` arms also synchronously
 	 *   refresh the connected `StoreTable`'s cached schema so a tag change (e.g.
 	 *   `quereus.sync.replicate`) takes effect immediately without reopen.
+	 * - `assertion_added` / `_modified` / `_removed` — `CREATE`/`DROP ASSERTION`, and a rename
+	 *   that rewrites an assertion's body.
 	 *
-	 * Unlike the table path there is **no** catalog-absent self-filter for view/MV
+	 * Unlike the table path there is **no** catalog-absent self-filter for view/MV/assertion
 	 * add/remove: one `StoreModule` instance serves one `Database`, so that database's
-	 * views/MVs belong in its catalog unconditionally. A MEMORY-hosted maintained table
+	 * views/MVs/assertions belong in its catalog unconditionally. A MEMORY-hosted maintained table
 	 * fires `table_added`/`table_removed`/`table_modified` like any table, but gets no table
 	 * bundle (`table_added` fails the ownership filter, `table_removed` falls through, and
 	 * `table_modified` finds no bundle to update), so only the MV entry persists for it, with
@@ -811,9 +835,20 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 				this.enqueuePersist(() => this.removeMaterializedViewDDL(schemaName, objectName));
 				return;
 			}
+			case 'assertion_added':
+			case 'assertion_modified': {
+				const assertion = event.newObject;
+				this.enqueuePersist(() => this.saveAssertionDDL(assertion));
+				return;
+			}
+			case 'assertion_removed': {
+				const { schemaName, objectName } = event;
+				this.enqueuePersist(() => this.removeAssertionDDL(schemaName, objectName));
+				return;
+			}
 			// NOTE: removing a schema is a host-side DETACH, not a drop: the schema's persisted
 			// catalog entries and view DDL have to survive it so the same store reopens with
-			// its tables and views intact. Do not remove any of them here.
+			// its tables, views and assertions intact. Do not remove any of them here.
 			case 'schema_removed':
 				this.forgetStoredViewReads();
 				return;
@@ -884,7 +919,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		const entries = await this.loadCatalogEntries();
 		this.recordInQueue(materializedViewNames(entries));
 		// A new database has nothing to repair, now or later.
-		if (holdsNoObjects(entries)) await this.writeRulesLoaded();
+		if (holdsNoRelations(entries)) await this.writeRulesLoaded();
 		this.staleMvRecordSeeded = true;
 		return entries;
 	}

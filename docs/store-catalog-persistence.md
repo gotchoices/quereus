@@ -4,7 +4,7 @@
 
 How `@quereus/store` writes a table's definition to the catalog store — the bundled `CREATE TABLE` + index DDL entry, when it is written, and what survives a crash mid-rename — and how the collation of a key column reaches the physical key bytes it is encoded under. A satellite of [Persistent Store Module Design](store.md).
 
-This document covers **table** entries. Views and materialized views are engine-level
+This document covers **table** entries. Views, materialized views and assertions are engine-level
 objects that never reach a module hook; the store persists them under reserved-prefix
 keys through a schema-change subscription — see
 [view-persistence.md](view-persistence.md).

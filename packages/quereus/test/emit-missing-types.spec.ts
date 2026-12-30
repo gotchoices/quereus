@@ -187,6 +187,7 @@ describe('Emit: missing statement types', () => {
 			const node: CreateAssertionStmt = {
 				type: 'createAssertion',
 				name: { type: 'identifier', name: 'positive_balance' },
+				ifNotExists: false,
 				check: {
 					type: 'binary',
 					operator: '>',

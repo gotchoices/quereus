@@ -1,6 +1,6 @@
 import { Schema, type SchemaKind } from './schema.js';
 import { normalizeCollationName } from '../util/comparison.js';
-import type { IntegrityAssertionSchema } from './assertion.js';
+import { buildAssertionViolationSql, type AssertionDependentTable, type IntegrityAssertionSchema } from './assertion.js';
 import type { Database } from '../core/database.js';
 import type { TableSchema, RowConstraintSchema, IndexSchema, IndexColumnSchema, MutationContextDefinition, ForeignKeyConstraintSchema, UniqueConstraintSchema, PrimaryKeyColumnDefinition } from './table.js';
 import type { FunctionSchema } from './function.js';
@@ -35,7 +35,8 @@ import { assertAnnouncedTableIsRegistered, SchemaChangeNotifier } from './change
 import { foreignKeyMarkPending, tableAfterMarkingUnverified, tableAfterVerificationChange, type ConstraintVerificationChange, type UnverifiedConstraintTargets } from './constraint-verification.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
 import { buildExpression } from '../planner/building/expression.js';
-import { rejectDeclaredColumnBodyWrites } from '../planner/building/reject-stored-body-writes.js';
+import { rejectDeclaredColumnBodyWrites, rejectStoredBodyWrites } from '../planner/building/reject-stored-body-writes.js';
+import { assertionDependentTables } from '../planner/analysis/assertion-plan.js';
 import type { PlanningContext } from '../planner/planning-context.js';
 import type { RowCountSources } from '../planner/stats/table-cardinality.js';
 import { BuildTimeDependencyTracker } from '../planner/planning-context.js';
@@ -47,6 +48,8 @@ import type { VTableSchemaChangeEvent } from '../vtab/events.js';
 import { quoteIdentifier, createViewToString, astToString } from '../emit/ast-stringify.js';
 import { materializeView, adoptMaterializedView, buildBackingTableSchema, deriveBackingShape, backingShapeMatches, assertDeclaredColumnArity, canReshapeBacking, requireBackingModule, type MaterializeViewDefinition, type BackingShape } from '../runtime/emit/materialized-view-helpers.js';
 import { refillLoadedTable } from '../runtime/emit/materialized-view.js';
+import { emitPlanNode } from '../runtime/emitters.js';
+import { EmissionContext } from '../runtime/emission-context.js';
 
 const log = createLogger('schema:manager');
 const warnLog = log.extend('warn');
@@ -146,6 +149,9 @@ export interface ImportCatalogOptions {
 	 * the dependent would adopt/refill against content its upstream's own
 	 * import may be about to replace. (Pre-unification this ordering fell out
 	 * of the body failing to plan until the upstream MV record existed.)
+	 *
+	 * An assertion that reads one is refused too: nothing maintains the plain table, so no
+	 * commit would ever check the assertion.
 	 */
 	pendingDerivations?: ReadonlySet<string>;
 	/**
@@ -207,8 +213,17 @@ type IndexImportStmt = AST.CreateIndexStmt | AST.AlterIndexStmt;
 
 /** An object {@link SchemaManager.importCatalog} imported. */
 interface ImportedObject {
-	type: 'table' | 'index' | 'view' | 'materializedView';
+	type: 'table' | 'index' | 'view' | 'materializedView' | 'assertion';
 	name: string;
+}
+
+/** The qualified names of what {@link SchemaManager.importCatalog} imported, by kind. */
+export interface ImportedCatalog {
+	tables: string[];
+	indexes: string[];
+	views: string[];
+	materializedViews: string[];
+	assertions: string[];
 }
 
 /** Whether `stmt` declares a CHECK, UNIQUE or foreign key, on the table or on a column. */
@@ -3552,7 +3567,7 @@ export class SchemaManager {
 	 *
 	 * This method:
 	 * 1. Parses each DDL statement
-	 * 2. Registers the schema objects (tables, indexes, views, materialized views)
+	 * 2. Registers the schema objects (tables, indexes, views, materialized views, assertions)
 	 * 3. Calls module.connect() instead of module.create() for tables (a
 	 *    materialized view's memory backing is re-materialized instead — see
 	 *    {@link importMaterializedView})
@@ -3569,8 +3584,8 @@ export class SchemaManager {
 	 * @param options Adopt-fast-path options for materialized views — see {@link ImportCatalogOptions}
 	 * @returns Array of imported object names
 	 */
-	async importCatalog(ddlStatements: string[], options?: ImportCatalogOptions): Promise<{ tables: string[]; indexes: string[]; views: string[]; materializedViews: string[] }> {
-		const imported = { tables: [] as string[], indexes: [] as string[], views: [] as string[], materializedViews: [] as string[] };
+	async importCatalog(ddlStatements: string[], options?: ImportCatalogOptions): Promise<ImportedCatalog> {
+		const imported: ImportedCatalog = { tables: [], indexes: [], views: [], materializedViews: [], assertions: [] };
 
 		for (const ddl of ddlStatements) {
 			try {
@@ -3581,6 +3596,8 @@ export class SchemaManager {
 						imported.indexes.push(result.name);
 					} else if (result.type === 'view') {
 						imported.views.push(result.name);
+					} else if (result.type === 'assertion') {
+						imported.assertions.push(result.name);
 					} else {
 						imported.materializedViews.push(result.name);
 					}
@@ -3592,8 +3609,8 @@ export class SchemaManager {
 			}
 		}
 
-		log('Imported catalog: %d tables, %d indexes, %d views, %d materialized views',
-			imported.tables.length, imported.indexes.length, imported.views.length, imported.materializedViews.length);
+		log('Imported catalog: %d tables, %d indexes, %d views, %d materialized views, %d assertions',
+			imported.tables.length, imported.indexes.length, imported.views.length, imported.materializedViews.length, imported.assertions.length);
 		return imported;
 	}
 
@@ -3647,6 +3664,8 @@ export class SchemaManager {
 			} else if (stmt.type === 'alterIndex') {
 				// Tag re-application on an already-imported object — no result entry.
 				this.applyImportedIndexTags(stmt as AST.AlterIndexStmt);
+			} else if (stmt.type === 'createAssertion') {
+				results.push(this.importAssertion(stmt as AST.CreateAssertionStmt, options));
 			} else {
 				throw new QuereusError(`importCatalog does not support statement type: ${stmt.type}`, StatusCode.ERROR);
 			}
@@ -3730,6 +3749,81 @@ export class SchemaManager {
 		log(`Imported view %s.%s`, targetSchemaName, viewName);
 
 		return { type: 'view', name: `${targetSchemaName}.${viewName}` };
+	}
+
+	/**
+	 * Import an assertion from its parsed DDL, silently like the other objects. It comes back
+	 * `unverified`: the rows may have been written by something that did not enforce it.
+	 *
+	 * Unlike a view's, the body is compiled here, so everything it reads must be loaded. Every
+	 * commit that changes a table plans every assertion, so registering one that cannot be
+	 * planned would stop all writes. The schema is created only once the body has passed,
+	 * because an empty physical schema left behind would block a logical schema of that name.
+	 *
+	 * An assertion already registered under the name is kept, whether or not it was `unverified`;
+	 * one with another definition is an error, because nothing here would tell the caches that
+	 * hold plans and facts of the old one.
+	 */
+	private importAssertion(stmt: AST.CreateAssertionStmt, options?: ImportCatalogOptions): ImportedObject {
+		const schemaName = this.canonicalSchemaName(stmt.name.schema || this.getCurrentSchemaName());
+		const name = stmt.name.name;
+		const violationSql = buildAssertionViolationSql(stmt.check);
+
+		const existing = this.schemas.get(schemaName)?.getAssertion(name);
+		if (existing && existing.violationSql !== violationSql) {
+			throw new QuereusError(
+				`cannot import assertion '${schemaName}.${name}': an assertion with the same name and another definition already exists`,
+				StatusCode.CONSTRAINT,
+			);
+		}
+		if (!existing) {
+			const dependentTables = this.compileImportedAssertion(schemaName, name, violationSql);
+			const unmaintained = dependentTables.find(({ base }) => options?.pendingDerivations?.has(base));
+			if (unmaintained) {
+				throw new QuereusError(
+					`cannot import assertion '${schemaName}.${name}': it reads '${unmaintained.base}', a maintained table whose own catalog entry has not been imported`,
+					StatusCode.ERROR,
+				);
+			}
+			this.getOrCreateSchema(schemaName).addAssertion({
+				name,
+				schemaName,
+				violationSql,
+				deferrable: true,
+				initiallyDeferred: true,
+				dependentTables,
+				checkExpression: stmt.check,
+				unverified: true,
+			});
+			log(`Imported assertion %s.%s`, schemaName, name);
+		}
+		return { type: 'assertion', name: `${schemaName}.${name}` };
+	}
+
+	/**
+	 * Refuse an assertion body that writes or that does not compile; returns the tables it reads.
+	 * Goes as far as emission, because planning does not look up the collations the body names. One
+	 * the host has not registered would otherwise fail every later write to those tables.
+	 */
+	private compileImportedAssertion(
+		schemaName: string, name: string, violationSql: string,
+	): AssertionDependentTable[] {
+		const db = this.db;
+		try {
+			this.withSuppressedAssertionHoist(() => {
+				const { plan } = db._buildPlan([new Parser().parse(violationSql)], undefined, db._homeSchemaPath(schemaName));
+				rejectStoredBodyWrites(plan, 'assertion', name);
+				emitPlanNode(db.optimizer.optimize(plan, db), new EmissionContext(db));
+			});
+			return assertionDependentTables(db, violationSql, schemaName);
+		} catch (e) {
+			const cause = e instanceof Error ? e : undefined;
+			throw new QuereusError(
+				`cannot import assertion '${schemaName}.${name}': ${cause?.message ?? String(e)}`,
+				e instanceof QuereusError ? e.code : StatusCode.ERROR,
+				cause,
+			);
+		}
 	}
 
 	/**

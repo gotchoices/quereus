@@ -82,6 +82,8 @@ export class StoredViewReads {
 
 	private addEntry(key: Uint8Array, ddl: string): string | undefined {
 		switch (classifyCatalogKey(key)) {
+			// Nothing reads from an assertion, and its name is not one a view's body can mean.
+			case 'assertion':
 			case 'meta': return undefined;
 			case 'table': return parseTableCatalogKey(key);
 			case 'view': {

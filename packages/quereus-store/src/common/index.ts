@@ -71,6 +71,7 @@ export {
 	buildCatalogKey,
 	buildViewCatalogKey,
 	buildMaterializedViewCatalogKey,
+	buildAssertionCatalogKey,
 	parseMaterializedViewCatalogKey,
 	buildMetaCatalogKey,
 	CLEAN_SHUTDOWN_META_NAME,
@@ -101,7 +102,7 @@ export {
 } from './events.js';
 
 // DDL generation (canonical implementation lives in @quereus/quereus)
-export { generateTableDDL, generateIndexDDL, generateViewDDL, generateMaintainedTableDDL, generateIndexTagsDDL } from '@quereus/quereus';
+export { generateTableDDL, generateIndexDDL, generateViewDDL, generateMaintainedTableDDL, generateIndexTagsDDL, generateAssertionDDL } from '@quereus/quereus';
 
 // Transaction support
 export {

@@ -2,13 +2,13 @@
 
 > **Stability: Beta** — see [Stability Tiers](stability.md#tiers).
 
-How `@quereus/store` durably persists engine-level views and materialized views: the
+How `@quereus/store` durably persists engine-level views, materialized views and assertions: the
 reserved-prefix catalog keys, the schema-change subscription that writes them, the pre-flight
 veto that stops an unencodable definition from being created, and the phased rehydrate that
 imports them on reopen. Schema management itself is [schema.md](schema.md); the table-side
 catalog format is [Store catalog persistence](store-catalog-persistence.md).
 
-Views and materialized views are engine-level catalog objects that never pass
+Views, materialized views and assertions are engine-level catalog objects that never pass
 through a vtab-module hook, so the store persists them by subscribing to their
 engine schema-change events (the same `SchemaChangeNotifier` it already uses for
 `table_modified`). Each object's DDL is written under a **reserved-prefix** catalog
@@ -17,23 +17,25 @@ store-hosted materialized view, whose maintained table persists its own unprefix
 table bundle under the very same `{schema}.{name}`:
 
 ```
-table key  =  encode(`{schema}.{table}`)             // unprefixed (unchanged)
-view key   =  encode(`\x00view\x00{schema}.{view}`)
-mv key     =  encode(`\x00mview\x00{schema}.{mv}`)
+table key      =  encode(`{schema}.{table}`)             // unprefixed (unchanged)
+view key       =  encode(`\x00view\x00{schema}.{view}`)
+mv key         =  encode(`\x00mview\x00{schema}.{mv}`)
+assertion key  =  encode(`\x00assertion\x00{schema}.{name}`)
 ```
 
 A leading `0x00` byte is a valid KV key byte for the in-memory, LevelDB, and
 IndexedDB stores; table identifier keys never contain it, so `classifyCatalogKey`
 routes each loaded entry to the right phase. `buildCatalogScanBounds()` is a full
-range scan, so it returns the prefixed view/MV entries alongside table entries —
+range scan, so it returns the prefixed entries alongside table entries —
 intended; rehydrate classifies and routes them.
 
 **Incremental writes (the listener).** `view_added`/`view_modified` and
 `materialized_view_added`/`_modified`/`_refreshed` regenerate the object's DDL
 (`generateViewDDL` / `generateMaterializedViewDDL`, which read live tags) and
 compare-write (skip identical); `view_removed`/`materialized_view_removed` delete
-the entry. Unlike the table path there is no catalog-absent self-filter: one
-`StoreModule` serves one `Database`, so its views/MVs belong in its catalog. A
+the entry. `assertion_added`, `assertion_modified` (a rename rewrote the body) and
+`assertion_removed` do the same through `generateAssertionDDL`. Unlike the table path there is no catalog-absent self-filter: one
+`StoreModule` serves one `Database`, so its views, MVs and assertions belong in its catalog. A
 `table_modified` for a maintained table (a constraint or index added or dropped, a tag
 change) compare-writes its MV entry too, if it has one. It has none while the view is
 still being created, and a create that fails must not leave one behind. All writes ride the
@@ -106,7 +108,8 @@ error. So there is a pre-flight veto: the optional module hook
 registered module. It is **synchronous, pure (no IO), and consulted before the object
 is registered** — from `emitCreateView` (before `schema.addView`), from
 `materializeView` (inside its existing rollback arm, since the MV's DDL text does not
-exist until the derivation is attached), and from `SchemaManager.updateViewTags` /
+exist until the derivation is attached), from `emitCreateAssertion` (before
+`schema.addAssertion`), and from `SchemaManager.updateViewTags` /
 `updateMaterializedViewTags` (tags ride the persisted DDL). A module that would not
 persist the object no-ops; a throw propagates and leaves the statement a clean no-op.
 The store implements it by running exactly the key + DDL derivation its write path
@@ -136,6 +139,7 @@ follow the change like the rest, so both arms run `assertRenameDependentsPersist
   renamed; `structuredClone` is not an option, because `LiteralExpr.value` may hold a
   Promise. A body the rewrite does not touch renders identically to what is persisted, so
   it is skipped.
+- Every assertion in every schema has its condition rewritten and probed the same way.
 - Every table in every schema is probed under kind `'table'`, on the same all-schema scope
   (`propagateTableRename` walks `_getAllSchemas()`, so a cross-schema FK reference is
   rewritten). Its rewritable state is spread over three fields
@@ -199,7 +203,8 @@ fires); (3) **materialized views** per entry (engine re-materialize via the shar
 row-time maintenance, re-run the eligibility gate — or adopt the phase-1 table
 without a refill, or, when that table declares rules or indexes,
 [refill it in place](mv-backing-host.md#refilling-a-stored-table); a table phase 1 did not
-load gets its rules and indexes from the entry). Between phases 2 and 3 each
+load gets its rules and indexes from the entry); (4) **assertions**, after everything their
+bodies can read ([below](#assertions-at-a-reopen)). Between phases 2 and 3 each
 live `StoreTable` gets its registered schema, indexes included, so that a refill in place
 maintains them; the first rehydrate of a store that earlier versions opened also
 [repairs its maintained tables](mv-backing-host.md#the-one-time-repair) there. Phase 3 threads `{ trustBackings, adoptedBackings,
@@ -221,8 +226,46 @@ reads one. The one shared `adoptedBackings` set composes across rounds: an upstr
 adopted in round 1 unlocks its dependent's adoption in round 2. A genuinely
 unbuildable MV — a missing (e.g. memory) source, an ineligible body, or an
 unresolvable cycle — makes no progress in a round and is recorded in the
-`RehydrationResult.errors` array (which also gains additive `views` /
-`materializedViews` name arrays). An MV over a non-persisted (memory) source is
+`RehydrationResult.errors` array (the result also names what was loaded, in `tables`,
+`indexes`, `views`, `materializedViews` and `assertions`). An MV over a non-persisted (memory) source is
 therefore an inherent limitation: its source is absent on reopen, so it lands in
 `errors` and is not registered. So does a memory-hosted maintained table with a foreign key
 or CHECK that needs a non-persisted table: it is reported rather than loaded without the rule.
+
+## Assertions at a reopen
+
+**The body is compiled before the assertion is registered**, unlike a view's. Every commit that
+changed a table plans every assertion, so one that cannot be planned would stop all writes, and one
+that names an unknown collation would stop writes to the tables it reads. An assertion that does not
+compile is reported in `RehydrationResult.errors` instead and is not enforced in that session. Its
+entry stays, so the next open tries again. The usual causes:
+
+- The body reads a memory table, or a table of a logical schema that is deployed after the
+  reopen. Neither exists yet when the assertion is imported.
+- The body needs a function or collation of the host, or a `schema_path`. Register or set it
+  before `rehydrateCatalog`.
+- The body reads a materialized view that could not be loaded. Its table is there with its old rows,
+  but nothing maintains it, so no commit would ever check the assertion.
+- The body writes. `create assertion` refuses that too, so only an edited catalog has one.
+
+`drop assertion` cannot remove an entry whose assertion was not loaded. Create the missing table
+and the assertion again, then drop it. A rename does not reach such an entry either, so an assertion
+whose table was renamed in the meantime has to be created again.
+
+**The stored rows are not checked.** An older version, which does not enforce the assertion, may
+have written to the database since. The import therefore sets `IntegrityAssertionSchema.unverified`,
+and the planner [takes no facts](optimizer-fd.md#assertion-derived-premises) from such an assertion.
+Enforcement ignores the flag: a row that already breaks the rule is not reported at the reopen, but
+fails the next commit that has the assertion read it.
+
+**An application that creates its assertions at every open** uses
+`create assertion if not exists`, or declares them: `apply schema` finds the loaded assertion equal
+to its declaration and creates nothing.
+
+**Other versions.** Versions before 6.5 never saved assertions, so those of an older database have
+to be created once more. Such a version takes an assertion's entry for a table's: it reports one
+error for each in `errors`, loads the rest and does not enforce the assertion.
+
+**Logical schemas.** An assertion declared in a logical schema that reads only physical tables does
+load, and its import creates a physical schema of that name, which makes a later deploy of the
+logical schema fail. A view has the same problem.

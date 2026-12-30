@@ -456,6 +456,7 @@ export interface CreateIndexStmt extends AstNode {
 export interface CreateAssertionStmt extends AstNode {
 	type: 'createAssertion';
 	name: IdentifierExpr; // Possibly schema-qualified assertion name
+	ifNotExists: boolean;
 	check: Expression; // The CHECK (<violation-query>) expression
 }
 

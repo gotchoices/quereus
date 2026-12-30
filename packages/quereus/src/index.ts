@@ -78,7 +78,7 @@ export {
 	planKindFromCode,
 	planCodeFromKind,
 } from './vtab/idx-str.js';
-export type { BaseModuleConfig, CatalogObjectKind, EffectiveRowSource, IssuerRowSources, ModuleRowCount, SchemaChangeInfo, TagChangeInfo, TagChangeTarget, TagEdit, VtabConcurrencyMode } from './vtab/module.js';
+export type { BaseModuleConfig, CatalogObject, CatalogObjectKind, EffectiveRowSource, IssuerRowSources, ModuleRowCount, SchemaChangeInfo, TagChangeInfo, TagChangeTarget, TagEdit, VtabConcurrencyMode } from './vtab/module.js';
 export { describeAddCheck, describeAddForeignKey, describeAlterColumn, distinctRestorableRows, judgeRestorableStates, rolledBackRowsWouldViolate, type AlterColumnAttributes, type RestorableRows, type RestorableRowStates } from './vtab/rollback-states.js';
 export { COST_PRESETS, resolveModuleCostProfile } from './vtab/cost-profile.js';
 export type { ModuleCostProfile, ResolvedModuleCostProfile } from './vtab/cost-profile.js';
@@ -268,11 +268,12 @@ export type { TableSchema, IndexSchema as TableIndexSchema, UniqueConstraintSche
 export { uniqueEnforcementCollations, resolveUniqueEnforcementCollations, uniqueEnforcementComparators, uniqueColumnsChanged } from './schema/unique-enforcement.js';
 export type { ColumnSchema } from './schema/column.js';
 export type { ViewSchema } from './schema/view.js';
+export type { AssertionDependentTable, IntegrityAssertionSchema } from './schema/assertion.js';
 export type { TableDerivation, MaintainedTableSchema } from './schema/derivation.js';
 export { isMaintainedTable, storedRowsMayDiffer } from './schema/derivation.js';
 // For a module that vouches for stored view rows without keeping derivation stamps.
 export { BUILTIN_SEMANTICS_EDITION } from './schema/derivation-stamp.js';
-export { generateTableDDL, generateIndexDDL, generateDropTableDDL, generateDropIndexDDL, generateViewDDL, generateMaintainedTableDDL, generateIndexTagsDDL } from './schema/ddl-generator.js';
+export { generateTableDDL, generateIndexDDL, generateDropTableDDL, generateDropIndexDDL, generateViewDDL, generateMaintainedTableDDL, generateIndexTagsDDL, generateAssertionDDL } from './schema/ddl-generator.js';
 export { isHiddenImplicitIndex, isImplicitCoveringIndex, exposedImplicitIndexes } from './schema/catalog.js';
 export type { SyntheticExposedIndex } from './schema/catalog.js';
 // A live schema as a `declare schema` statement (render with `astToString`), and the

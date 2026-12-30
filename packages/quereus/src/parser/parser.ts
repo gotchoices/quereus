@@ -3185,6 +3185,17 @@ export class Parser {
 	 * @returns AST for CREATE ASSERTION
 	 */
 	private createAssertionStatement(startToken: Token, _withClause?: AST.WithClause): AST.CreateAssertionStmt {
+		let ifNotExists = false;
+		if (this.matchKeyword('IF')) {
+			this.consumeKeyword('NOT', "Expected 'NOT' after 'IF'.");
+			this.consumeKeyword('EXISTS', "Expected 'EXISTS' after 'IF NOT'.");
+			ifNotExists = true;
+		}
+		return this.assertionDefinition(startToken, ifNotExists);
+	}
+
+	/** Parse `<name> check (<expr>)`, the part `create assertion` shares with a `declare schema` item. */
+	private assertionDefinition(startToken: Token, ifNotExists: boolean): AST.CreateAssertionStmt {
 		const name = this.tableIdentifier();
 
 		this.consumeKeyword('CHECK', "Expected 'CHECK' after assertion name.");
@@ -3197,6 +3208,7 @@ export class Parser {
 		return {
 			type: 'createAssertion',
 			name,
+			ifNotExists,
 			check,
 			loc: _createLoc(startToken, this.previous()),
 		};
@@ -4074,7 +4086,7 @@ export class Parser {
 
 	private declareAssertionItem(): AST.DeclaredAssertion {
 		const startToken = this.previous();
-		const assertionStmt = this.createAssertionStatement(startToken);
+		const assertionStmt = this.assertionDefinition(startToken, false);
 		return {
 			type: 'declaredAssertion',
 			assertionStmt,

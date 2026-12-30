@@ -40,12 +40,14 @@ export interface AssertionHoistCandidate {
 /**
  * Return a hoist candidate if the assertion matches the canonical
  * `not exists (select 1 from T [where P])` shape with a base-table target
- * and a determinist column-only predicate. Otherwise `undefined`.
+ * and a determinist column-only predicate. Otherwise `undefined`, as for an
+ * assertion the stored rows are not known to satisfy (`unverified`).
  */
 export function classifyAssertionForHoisting(
 	assertion: IntegrityAssertionSchema,
 	schemaManager: SchemaManager,
 ): AssertionHoistCandidate | undefined {
+	if (assertion.unverified) return undefined;
 	const expr = assertion.checkExpression;
 	if (!expr) return undefined;
 

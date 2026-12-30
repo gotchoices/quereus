@@ -90,13 +90,10 @@ export function propagateColumnRenameToAssertions(
  * Registration goes through `SchemaManager.addAssertion` rather than
  * `Schema.addAssertion` because only the former fires `assertion_modified`.
  *
- * NOTE: an assertion with no `checkExpression` (the schema field is optional, for
- * assertions reconstructed from persisted `violationSql` alone) is skipped by both
- * callers — there is no AST to walk. Unreachable today: nothing persists assertions
- * (`CatalogObjectKind` is `'view' | 'materializedView' | 'table'` and no store module
- * has an assertion catalog path), so every live assertion came from
- * `CREATE ASSERTION` and carries its expression. If an assertion-reconstruction path
- * is ever added, this pass needs a re-parse arm or those assertions break on rename.
+ * NOTE: an assertion with no `checkExpression` (the schema field is optional) is skipped
+ * by both callers — there is no AST to walk. Unreachable today: `CREATE ASSERTION` and
+ * the catalog import both set it. A path that registers one without it needs a re-parse
+ * arm here, or that assertion breaks on rename.
  *
  * NOTE: no per-assertion try/catch, deliberately — the only plausible throw is
  * `buildAssertionViolationSql` on an AST that already stringified at create time, and
@@ -104,8 +101,9 @@ export function propagateColumnRenameToAssertions(
  * the old table, which is silently the very breakage this pass exists to prevent. The
  * cost is that a throw here leaves earlier assertions in the loop already rewritten
  * against a rename the statement then reports as failed (the view loop above has the
- * same exposure). If that ever becomes reachable, the fix is a dry-run probe before
- * any mutation, like `assertRenameDependentsPersistable`'s — not a catch.
+ * same exposure). If that ever becomes reachable, the fix is to have
+ * `assertRenameDependentsPersistable` render the text for every assertion, not only
+ * when a module can veto — not a catch.
  */
 function reregisterRewrittenAssertion(
 	db: Database,

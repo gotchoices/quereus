@@ -1342,7 +1342,8 @@ export function refreshMaterializedViewToString(stmt: AST.RefreshMaterializedVie
 }
 
 export function createAssertionToString(stmt: AST.CreateAssertionStmt): string {
-	return `create assertion ${expressionToString(stmt.name)} check (${expressionToString(stmt.check)})`;
+	const ifNotExists = stmt.ifNotExists ? 'if not exists ' : '';
+	return `create assertion ${ifNotExists}${expressionToString(stmt.name)} check (${expressionToString(stmt.check)})`;
 }
 
 function alterTableToString(stmt: AST.AlterTableStmt): string {

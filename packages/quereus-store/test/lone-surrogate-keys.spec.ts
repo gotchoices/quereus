@@ -478,6 +478,12 @@ describe('Lone surrogates are refused by the store and accepted in memory', () =
 				.to.be.undefined;
 		});
 
+		it('rejects an assertion whose name or body carries a lone surrogate', async () => {
+			await rejects(db, `create assertion "${LONE_HIGH}" check (not exists (select 1 from t where v < 0))`);
+			await rejects(db, `create assertion a check (not exists (select 1 from t where v = '${LONE_HIGH}'))`);
+			expect(db.schemaManager.getAllAssertions(), 'neither may be registered').to.deep.equal([]);
+		});
+
 		it('rejects a memory-backed materialized view named with a lone surrogate, leaving no backing table', async () => {
 			// Default (memory) backing, so the store's physical-store-name guard never runs —
 			// the veto is the only thing standing between this and a silent drop. It fires
@@ -632,6 +638,17 @@ describe('Lone surrogates are refused by the store and accepted in memory', () =
 			expect(db.schemaManager.getTable('main', 'm')?.columnIndexMap.has('x'),
 				'the column keeps its name').to.be.true;
 			expect(await column(db, `select x from vm`, 'x'), 'the view body still names x').to.deep.equal([100]);
+		});
+
+		it('refuses to rename a memory table or a column that a persisted assertion reads', async () => {
+			await db.exec(`create assertion a check (not exists (select 1 from m where x < 0))`);
+
+			await rejects(db, `alter table m rename to "${LONE_HIGH}"`);
+			await rejects(db, `alter table m rename column x to "${LONE_HIGH}"`);
+
+			// The assertion compiles at this commit, so its live body must still name m and x.
+			await db.exec(`insert into m values (2, 5)`);
+			expect(await column(db, `select x from m order by id`, 'x')).to.deep.equal([100, 5]);
 		});
 
 		it('refuses to rename a memory table that a persisted view in ANOTHER SCHEMA reads', async () => {

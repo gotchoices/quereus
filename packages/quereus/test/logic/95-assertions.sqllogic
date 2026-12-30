@@ -1438,3 +1438,21 @@ drop assertion arc_a1;
 drop view arc_v1;
 drop table arc_w;
 -- run
+
+-- --- IF NOT EXISTS leaves an assertion of that name as it is, whatever the new body ---
+
+create table ine_t (id integer primary key, x integer);
+create assertion if not exists ine_a check (not exists (select 1 from ine_t where x < 0));
+create assertion if not exists ine_a check (not exists (select 1 from ine_t where x > 0));
+insert into ine_t values (1, 1);
+-- run
+
+insert into ine_t values (2, -1);
+-- error: Integrity assertion failed: ine_a
+
+create assertion ine_a check (not exists (select 1 from ine_t where x > 0));
+-- error: Assertion ine_a already exists
+
+drop assertion ine_a;
+drop table ine_t;
+-- run

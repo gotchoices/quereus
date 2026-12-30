@@ -51,12 +51,19 @@ export interface IntegrityAssertionSchema {
    */
   dependentTables?: AssertionDependentTable[];
   /**
-   * Original CHECK expression AST. Populated when the assertion is created
-   * via CREATE ASSERTION; absent for assertions reconstructed from persisted
-   * `violationSql` alone. Consumed by the optimizer's assertion-hoist analysis
-   * — assertions without it fall through to commit-time enforcement only.
+   * The CHECK expression AST. Both CREATE ASSERTION and the catalog import set it;
+   * a record without one is enforced from `violationSql`, but renames, the DROP
+   * guards and the optimizer's assertion-hoist analysis skip it.
    */
   checkExpression?: AST.Expression;
+  /**
+   * True when nothing has shown that the stored rows satisfy the assertion. Set by the
+   * catalog import: another program, or a version that did not load the assertion, can have
+   * written rows that break it. The optimizer then takes no fact from it
+   * (`classifyAssertionForHoisting`); enforcement at commit does not read this. A copy of
+   * the record has to keep it.
+   */
+  unverified?: boolean;
 }
 
 /**
@@ -156,12 +163,10 @@ export function* assertionReachesHomeSchemaFirst(
 	const resolvers = snapshotObjectRefResolvers(db);
 	for (const owned of assertionsHomeSchemaFirst(db, homeSchemaName)) {
 		// NOTE: an assertion with no `checkExpression` has no AST to scan and is
-		// skipped, exactly as the rename propagation skips it. Unreachable today —
-		// `SchemaManager.importDDL` accepts only createTable / createIndex /
-		// createView / createMaterializedView / alterIndex, so no assertion
-		// persistence path exists and every live assertion came from
-		// `CREATE ASSERTION`. If a reconstruction path is ever added, the guards
-		// need a re-parse arm here or they silently stop protecting those assertions.
+		// skipped, exactly as the rename propagation skips it. Unreachable today:
+		// `CREATE ASSERTION` and `SchemaManager.importAssertion` both set it. A path
+		// that registers one without it needs a re-parse arm here, or the guards
+		// silently stop protecting that assertion.
 		const check = owned.assertion.checkExpression;
 		if (!check) continue;
 		yield { owned, reach: reachableObjects(db, check, owned.schema.name, resolvers) };

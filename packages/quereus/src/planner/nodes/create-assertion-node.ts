@@ -14,19 +14,22 @@ export class CreateAssertionNode extends VoidNode {
     scope: Scope,
     public readonly schemaName: string,
     public readonly name: string,
+    public readonly ifNotExists: boolean,
     public readonly checkExpression: AST.Expression,
   ) {
     super(scope);
   }
 
   override toString(): string {
-    return `CREATE ASSERTION ${this.schemaName}.${this.name}`;
+    const ifNotExistsClause = this.ifNotExists ? 'IF NOT EXISTS ' : '';
+    return `CREATE ASSERTION ${ifNotExistsClause}${this.schemaName}.${this.name}`;
   }
 
   override getLogicalAttributes(): Record<string, unknown> {
     return {
       schemaName: this.schemaName,
       name: this.name,
+      ifNotExists: this.ifNotExists,
       checkExpression: this.checkExpression.toString?.() || 'complex expression',
     };
   }

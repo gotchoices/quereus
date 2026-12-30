@@ -2099,6 +2099,22 @@ describe('Isolated Store Module — catalog persistence across reopen', () => {
 		expect(counted[0].n).to.equal(0);
 	});
 
+	it('an assertion on a wrapped store table is enforced after a reopen', async () => {
+		const { db, store } = open();
+		await db.exec(`create table t (id integer primary key, x integer) using store;
+			create assertion a1 check (not exists (select 1 from t where x < 0))`);
+		await store.closeAll();
+
+		const { db: db2, store: store2 } = open();
+		const result = await store2.rehydrateCatalog(db2);
+		expect(result.errors, 'clean rehydrate').to.have.lengthOf(0);
+		expect(result.assertions).to.deep.equal(['main.a1']);
+
+		await db2.exec('insert into t values (1, 1)');
+		const raised = await db2.exec('insert into t values (2, -1)').then(() => undefined, (e: Error) => e.message);
+		expect(raised).to.match(/Integrity assertion failed: a1/);
+	});
+
 	it('a view created as the FIRST statement behind the isolation wrapper survives reopen', async () => {
 		const { db, store } = open();
 		await db.exec(`CREATE VIEW early AS SELECT 1 AS x`);

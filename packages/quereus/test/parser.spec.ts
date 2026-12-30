@@ -2,7 +2,7 @@ import { expect } from 'chai';
 import { parse, parseAll, type BinaryExpr, type UnaryExpr, type LiteralExpr, type SelectStmt, type Expression, type BetweenExpr } from '../src/parser/index.js';
 import { ParseError } from '../src/parser/parser.js';
 import { astToString } from '../src/emit/index.js';
-import type { ApplySchemaStmt, CreateMaterializedViewStmt, RefreshMaterializedViewStmt, DropStmt } from '../src/parser/ast.js';
+import type { ApplySchemaStmt, CreateAssertionStmt, CreateMaterializedViewStmt, RefreshMaterializedViewStmt, DropStmt } from '../src/parser/ast.js';
 
 /** Shorthand to parse an expression from a SELECT wrapper */
 function parseExpr(exprSql: string): Expression {
@@ -857,6 +857,15 @@ describe('Parser', () => {
 		it('accepts a previously-omitted reserved-but-table-legal keyword in a CTE column list', () => {
 			const stmt = parse(`with c(cascade, restrict) as (select 1, 2) select * from c`) as SelectStmt;
 			expect(stmt.withClause!.ctes[0].columns).to.deep.equal(['cascade', 'restrict']);
+		});
+	});
+
+	describe('Assertions', () => {
+		it('parses IF NOT EXISTS on create assertion, and not on a declared one', () => {
+			const parsed = (sql: string) => parse(sql) as CreateAssertionStmt;
+			expect(parsed('create assertion if not exists a check (1 = 1)')).to.include({ type: 'createAssertion', ifNotExists: true });
+			expect(parsed('create assertion a check (1 = 1)')).to.include({ type: 'createAssertion', ifNotExists: false });
+			expect(() => parse('declare schema main { assertion if not exists a check (1 = 1) }')).to.throw();
 		});
 	});
 

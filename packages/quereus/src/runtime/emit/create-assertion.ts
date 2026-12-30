@@ -8,22 +8,16 @@ import { SqlValue, StatusCode } from '../../common/types.js';
 import { createLogger } from '../../common/logger.js';
 import type { IntegrityAssertionSchema, AssertionDependentTable } from '../../schema/assertion.js';
 import { buildAssertionViolationSql } from '../../schema/assertion.js';
-import { planAssertionBodyForAnalysis } from '../../planner/analysis/assertion-plan.js';
-import { collectTableReferences } from '../../planner/analysis/relation-key.js';
+import { assertCatalogObjectPersistable } from '../../schema/catalog-persistability.js';
+import { assertionDependentTables } from '../../planner/analysis/assertion-plan.js';
 import { withStatementScopedSchemaEvents } from './ddl-event-scope.js';
 
 const log = createLogger('runtime:emit:create-assertion');
 const warnLog = log.extend('warn');
 
 /**
- * The base-table references the body reads, one entry per reference — the
- * informational list `assertion_info().dependent_tables` reports.
- *
- * Planned the same way the commit-time evaluator plans it — same home-schema path,
- * same analysis stage, same hoist suppression (see `planAssertionBodyForAnalysis`) —
- * and walked with the same collector the evaluator's `extractBindings` walks with,
- * so the informational list and the set enforcement actually derives cannot
- * disagree about what the body reads.
+ * {@link assertionDependentTables}, the informational list
+ * `assertion_info().dependent_tables` reports.
  *
  * Best-effort: enforcement does NOT read `dependentTables` (the evaluator recomputes
  * its base set when it compiles the body), so a failure here only blanks a column of
@@ -40,10 +34,7 @@ function discoverDependentTables(
 	name: string,
 ): AssertionDependentTable[] {
 	try {
-		const analyzed = planAssertionBodyForAnalysis(db, violationSql, schemaName);
-		const deps = Array.from(
-			collectTableReferences(analyzed),
-			([relationKey, ref]): AssertionDependentTable => ({ relationKey, base: ref.base }));
+		const deps = assertionDependentTables(db, violationSql, schemaName);
 		log('Assertion %s dependencies discovered: %o', name, deps);
 		return deps;
 	} catch (depErr) {
@@ -89,6 +80,10 @@ export function emitCreateAssertion(plan: CreateAssertionNode, _ctx: EmissionCon
 
 			// Assertion names are unique per schema.
 			if (schema.getAssertion(plan.name)) {
+				if (plan.ifNotExists) {
+					log('Assertion %s.%s already exists, and IF NOT EXISTS was specified', plan.schemaName, plan.name);
+					return null;
+				}
 				throw new QuereusError(
 					`Assertion ${plan.name} already exists`,
 					StatusCode.CONSTRAINT
@@ -104,6 +99,10 @@ export function emitCreateAssertion(plan: CreateAssertionNode, _ctx: EmissionCon
 				dependentTables: discoverDependentTables(rctx.db, violationSql, plan.schemaName, plan.name),
 				checkExpression: plan.checkExpression,
 			};
+
+			// Before anything is registered: a store saves the assertion on the event below, too
+			// late to refuse one it can never write.
+			assertCatalogObjectPersistable(rctx.db, 'assertion', assertionSchema);
 
 			schemaManager.addAssertion(schema.name, assertionSchema);
 

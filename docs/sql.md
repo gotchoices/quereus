@@ -536,7 +536,8 @@ create_materialized_view_stmt = "create" "materialized" "view"
 refresh_materialized_view_stmt = "refresh" "materialized" "view" view_name ;
 
 /* CREATE ASSERTION statement */
-create_assertion_stmt = "create" "assertion" assertion_name "check" "(" expr ")" ;
+create_assertion_stmt = "create" "assertion" [ "if" "not" "exists" ] assertion_name
+                     "check" "(" expr ")" ;
 
 /* DROP statement */
 drop_stmt          = "drop" ( "table" | "index" | "view" | "assertion"

@@ -16,6 +16,7 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 | An assertion that counts groups lets violations through and refuses valid work. | An assertion over a grouped subquery. | medium |
 | The first commit after an assertion is created can skip it. | An assertion that groups by a unique column which is not the key. | small |
 | Each commit plans every assertion over a whole table again: 7 ms a commit with five. | Several assertions. | small |
+| An assertion that names a collation nobody registered is accepted, and then every write to the table it reads fails until it is dropped. | An assertion with a misspelled collation. | small |
 
 **Where to look:** packages/quereus/src/runtime (deferred constraints and assertions), packages/quereus/src/planner (facts taken from assertions). This names the area; the cause was not traced here.
 
@@ -102,3 +103,15 @@ for (let i = 0; i < 400; i++) await stmt.run([11, i % 200]);
 // today: 6.98 ms per update; 1.76 ms with one assertion and 0.12 ms with none; the query of each assertion is planned at each commit
 // expected: planned once
 ```
+
+**A collation nobody registered** (run on 2026-12-29, on the tree after `bug-an-assertion-is-gone-after-a-reopen`)
+
+```sql
+create table s (id integer primary key, n text);
+create assertion col check (not exists (select 1 from s where n = 'a' collate rev));
+insert into s values (1, 'b');
+-- today: the assertion is created; the insert fails with "no such collation sequence: REV"
+-- expected: "create assertion" fails
+```
+
+`buildCreateAssertionStmt` only builds the plan, and a collation is looked up when the plan is emitted. `compileImportedAssertion` in `packages/quereus/src/schema/manager.ts` emits it for that reason, so the same assertion in a saved catalog is reported at the reopen.

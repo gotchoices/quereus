@@ -4406,7 +4406,7 @@ class UndoRenderer {
 		if (!assertion.check) return this.cannotUndo(`DROP ASSERTION ${name}`, 'the pre-apply catalog carries no CHECK body for it');
 		const check = cloneExpr(assertion.check);
 		this.replayRenames(check, undefined, {});
-		const stmt: AST.CreateAssertionStmt = { type: 'createAssertion', name: { type: 'identifier', name: assertion.name }, check };
+		const stmt: AST.CreateAssertionStmt = { type: 'createAssertion', name: { type: 'identifier', name: assertion.name }, ifNotExists: false, check };
 		return { undo: [createAssertionToString(applyAssertionSchemaDefault(stmt, this.schemaName))] };
 	}
 

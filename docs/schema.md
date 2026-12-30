@@ -18,7 +18,7 @@ This document is the **hub**: key types, the change-event surface, the schema pa
 | [Rename Detection](schema-rename-detection.md) | How the declarative differ pairs a declared object with an existing one across a rename; the body-change detection that overrides a rename with drop+recreate; tag-drift detection; and reserved-tag validation on the declarative path. |
 | [Declarative Schema](schema-declarative.md) | The `declare schema` / `apply schema` pipeline: applied-state fast path, logical schemas, migration order, failure and restoration, batch hooks, seeds, hashing and the declared-schema API. |
 | [Undo Plan](schema-undo-plan.md) | How the migration planner records, per step, the statements that take that step back (or why none can), and the two rules that keep an undo correct under renames. |
-| [View and Materialized-View Persistence](view-persistence.md) | How `@quereus/store` durably persists views and materialized views: the catalog keys, the schema-change subscription that writes them, and the reopen rehydrate. |
+| [View and Materialized-View Persistence](view-persistence.md) | How `@quereus/store` durably persists views, materialized views and assertions: the catalog keys, the schema-change subscription that writes them, and the reopen rehydrate. |
 
 ## Key Types
 
@@ -319,13 +319,14 @@ Within one `Database` the guard is silent: the same ALTER updates the module and
 
 ### Catalog Import
 
-#### `importCatalog(ddlStatements, options?): Promise<{ tables: string[]; indexes: string[]; views: string[]; materializedViews: string[] }>`
+#### `importCatalog(ddlStatements, options?): Promise<{ tables: string[]; indexes: string[]; views: string[]; materializedViews: string[]; assertions: string[] }>`
 
 Imports existing schema objects without creating new storage — used when connecting to a backend that already holds data. For each DDL statement:
 - `CREATE TABLE` calls `module.connect()` instead of `module.create()`
 - `CREATE INDEX` registers the index metadata without calling `module.createIndex()`, reconstructing it with full fidelity from the re-parsed DDL — the `UNIQUE` flag, the partial `WHERE` predicate, and per-column collation (including the collate-wrapped column form the parser folds `COLLATE` into). A `CREATE UNIQUE INDEX` also re-synthesizes its `derivedFromIndex` UNIQUE constraint, as the live create path does. The exception is an index that follows a maintained table in the same entry when no such table was loaded: it is built through `module.createIndex()`, since no storage holds it yet.
 - `CREATE VIEW` registers a plain view **without planning the body** — validation is deferred to first reference (as `importTable` defers create-time work via `connect`). View rehydration is therefore order-independent: a view over another view, a materialized view, or a not-yet-imported relation registers regardless of phase order, and a broken body surfaces only when the view is queried. The imported view name appears in the `views` result array.
 - `CREATE MATERIALIZED VIEW` **re-materializes** through the same `materializeView` core the create emitter uses (`runtime/emit/materialized-view-helpers.ts`): the body is re-planned against the already-imported sources, the maintained table is rebuilt and filled **in the declared `USING <module>(...)` backing-host module** (memory when the clause is absent; an unknown or capability-less module fails the entry), and row-time maintenance is re-registered — but no `materialized_view_added` fires (`table_added` for the maintained table still does, as on create). A pre-existing **derivation-less** table at the MV's **own name** in the entry's backing module (a durable module's phase-1 rehydration) is **adopted** when the options below allow and every adopt gate passes, otherwise refilled from the body: [in place](mv-backing-host.md#refilling-a-stored-table) when it declares a constraint or an index or a foreign key references it, which keeps those, else by dropping it. When no table is loaded, the constraints and indexes the entry declares are [built from it](mv-backing-host.md#building-a-table-that-is-not-loaded). Refilling in place takes the execution mutex, so never call `importCatalog` from inside a statement; a table there in a **different** module — or a maintained table already at the name — fails the entry without touching it. Unlike a plain view the body plans **eagerly** (the table cannot fill without running it), so MV import is order-dependent: sources, including another maintained table for MV-over-MV, must already be registered. A body that cannot plan, reads a still-pending maintained table (`pendingDerivations` below), fills with duplicate keys ("must be a set"), or fails the row-time eligibility gate throws after the half-built table is rolled back (a trusted pre-existing backing is instead preserved as a plain table — durable rows are not destroyed on a per-entry error). The imported MV name appears in the `materializedViews` result array.
+- `CREATE ASSERTION` compiles the body before it registers the assertion, so everything the body reads must already be registered. One that cannot compile, that writes, or that reads a maintained table named in `pendingDerivations` throws and leaves nothing behind, not even the schema it named. The stored rows are not checked, so the record is marked `unverified` and the planner takes no facts from it. A live assertion of that name is kept when its condition is the same, and otherwise the entry throws. See [View Persistence § Assertions at a reopen](view-persistence.md#assertions-at-a-reopen).
 - Schema change events are not emitted (these are existing objects), except for a maintained table the import has to create or rebuild, and its indexes
 
 **Options** (`ImportCatalogOptions`) — all default off; a plain `importCatalog(ddl)` always refills:
@@ -344,12 +345,13 @@ Each entry in `ddlStatements` may hold **more than one** statement: a table can 
 Canonical schema → DDL generators are exported from the package entry point:
 
 ```typescript
-import { generateTableDDL, generateIndexDDL, generateViewDDL, generateMaterializedViewDDL, generateIndexTagsDDL } from '@quereus/quereus';
+import { generateTableDDL, generateIndexDDL, generateViewDDL, generateMaterializedViewDDL, generateAssertionDDL, generateIndexTagsDDL } from '@quereus/quereus';
 
 const ddl = generateTableDDL(tableSchema, db?);                  // CREATE TABLE ...
 const idxDdl = generateIndexDDL(indexSchema, tableSchema, db?);  // CREATE INDEX ...
 const viewDdl = generateViewDDL(viewSchema);                     // CREATE VIEW main.v ...
 const mvDdl = generateMaterializedViewDDL(maintainedTable);      // CREATE MATERIALIZED VIEW main.mv ...
+const assertionDdl = generateAssertionDDL(assertionSchema);      // CREATE ASSERTION main.a CHECK (...)
 const tagDdl = generateIndexTagsDDL(schemaName, indexName, tags); // alter index s.i set tags (...)
 ```
 
@@ -402,7 +404,7 @@ protocol that orders those writes — lives in
 
 ### View and materialized-view persistence
 
-How `@quereus/store` persists engine-level views and materialized views — the reserved-prefix
+How `@quereus/store` persists engine-level views, materialized views and assertions — the reserved-prefix
 catalog keys, the schema-change subscription that writes them, the
 `assertCatalogObjectPersistable` pre-flight veto, and the phased rehydrate that imports them —
 lives in [view-persistence.md](view-persistence.md).
@@ -473,7 +475,7 @@ The `SchemaChangeEvent` discriminated union includes:
 | `function_modified` | `oldObject`, `newObject: FunctionSchema` | After function replacement |
 | `assertion_added` | `newObject: IntegrityAssertionSchema` | After `CREATE ASSERTION` |
 | `assertion_removed` | `oldObject: IntegrityAssertionSchema` | After `DROP ASSERTION` |
-| `assertion_modified` | `oldObject`, `newObject: IntegrityAssertionSchema` | After assertion replacement |
+| `assertion_modified` | `oldObject`, `newObject: IntegrityAssertionSchema` | After an `ALTER TABLE/COLUMN RENAME` rewrites the assertion's condition |
 | `view_added` | `newObject: ViewSchema` | After `CREATE VIEW` (fired from the runtime emitter, not `Schema.addView`) |
 | `view_removed` | `oldObject: ViewSchema` | After `DROP VIEW` |
 | `view_modified` | `oldObject`, `newObject: ViewSchema` | After `ALTER VIEW … SET TAGS`, or when an `ALTER TABLE/COLUMN RENAME` rewrites a dependent view body or its `with defaults` clause (which rides inside the body select, so the body rewrite covers it) |

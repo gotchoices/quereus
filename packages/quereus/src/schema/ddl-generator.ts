@@ -23,12 +23,14 @@ import type { TableSchema, IndexSchema, RowConstraintSchema, UniqueConstraintSch
 import { maskToOps } from './table.js';
 import type { ColumnSchema } from './column.js';
 import type { ViewSchema } from './view.js';
+import type { IntegrityAssertionSchema } from './assertion.js';
 import { normalizeBackingModule } from './view.js';
 import type { MaintainedTableSchema } from './derivation.js';
-import type { SqlValue } from '../common/types.js';
+import { StatusCode, type SqlValue } from '../common/types.js';
+import { QuereusError } from '../common/errors.js';
 import { ConflictResolution } from '../common/constants.js';
 import type * as AST from '../parser/ast.js';
-import { quoteIdentifier, expressionToString, constraintBodyToCanonicalString, createIndexBodyToCanonicalString, tableConstraintsToString, createViewToString, maintainedClauseToString, alterIndexToString, contextClauseToString } from '../emit/ast-stringify.js';
+import { quoteIdentifier, expressionToString, constraintBodyToCanonicalString, createIndexBodyToCanonicalString, tableConstraintsToString, createViewToString, createAssertionToString, maintainedClauseToString, alterIndexToString, contextClauseToString } from '../emit/ast-stringify.js';
 import { normalizeCollationName } from '../util/comparison.js';
 
 /**
@@ -272,6 +274,25 @@ export function generateViewDDL(view: ViewSchema): string {
 		tags: view.tags ? { ...view.tags } : undefined,
 	};
 	return createViewToString(stmt);
+}
+
+/**
+ * The persistence form of an assertion: its schema is always written, and the body is the live
+ * CHECK expression, so a rename that rewrote the body is saved in its new form.
+ */
+export function generateAssertionDDL(assertion: IntegrityAssertionSchema): string {
+	if (!assertion.checkExpression) {
+		throw new QuereusError(
+			`Assertion '${assertion.schemaName}.${assertion.name}' has no CHECK expression to write as DDL`,
+			StatusCode.INTERNAL,
+		);
+	}
+	return createAssertionToString({
+		type: 'createAssertion',
+		name: { type: 'identifier', name: assertion.name, schema: assertion.schemaName },
+		ifNotExists: false,
+		check: assertion.checkExpression,
+	});
 }
 
 /**

@@ -2,10 +2,9 @@ import type { Database } from '../core/database.js';
 import type * as AST from '../parser/ast.js';
 import { createLogger } from '../common/logger.js';
 import { spineCloneAst } from '../util/ast-spine-clone.js';
-import type { CatalogObjectKind } from '../vtab/module.js';
+import type { CatalogObject, CatalogObjectKind } from '../vtab/module.js';
 import { isMaintainedTable } from './derivation.js';
 import type { TableSchema } from './table.js';
-import type { ViewSchema } from './view.js';
 
 const errorLog = createLogger('schema:catalog-persistability').extend('error');
 
@@ -24,11 +23,11 @@ export async function whenSchemaPersisted(db: Database): Promise<void> {
 }
 
 /**
- * Pre-flight gate run before a view / materialized view is registered in the
+ * Pre-flight gate run before a view / materialized view / assertion is registered in the
  * catalog: asks every registered virtual-table module whether it could durably
  * persist `object`, and lets the first refusal propagate out of the statement.
  *
- * This exists because view/MV catalog persistence happens after the fact. It runs
+ * This exists because the catalog persistence of these objects happens after the fact. It runs
  * through `SchemaChangeNotifier`, and a store module then chains the write onto an
  * async queue. {@link whenSchemaPersisted} reports a failed write to the statement, but
  * by then the change is committed and stays in effect for the session. A definition the
@@ -43,7 +42,7 @@ export async function whenSchemaPersisted(db: Database): Promise<void> {
 export function assertCatalogObjectPersistable(
 	db: Database,
 	kind: CatalogObjectKind,
-	object: ViewSchema | TableSchema,
+	object: CatalogObject,
 ): void {
 	for (const { module } of db.schemaManager.allModules()) {
 		module.assertCatalogObjectPersistable?.(db, kind, object);
@@ -51,12 +50,12 @@ export function assertCatalogObjectPersistable(
 }
 
 /**
- * A rewrite of a view / materialized-view body, applied IN PLACE to the node it is
+ * A rewrite of a view / materialized-view / assertion body, applied IN PLACE to the node it is
  * handed, returning whether anything changed — the shape
  * {@link import('./rename-rewriter.js').renameTableInAst} and
  * {@link import('./rename-rewriter.js').renameColumnInAst} already have.
  */
-export type BodyRewrite = (ast: AST.QueryExpr) => boolean;
+export type BodyRewrite = (ast: AST.QueryExpr | AST.Expression) => boolean;
 
 /**
  * A {@link BodyRewrite} factory bound to the home schema of the body it will be handed.
@@ -77,8 +76,8 @@ export type TableRewrite = (table: TableSchema) => TableSchema;
 
 /**
  * Pre-flight gate for `ALTER TABLE … RENAME [COLUMN]`: computes what the rename would
- * make of every dependent catalog entry — view / materialized-view bodies via `rewriteFor`,
- * plain table records via `rewriteTable` — and vetoes each PROSPECTIVE object through
+ * make of every dependent catalog entry — view / materialized-view / assertion bodies via
+ * `rewriteFor`, plain table records via `rewriteTable` — and vetoes each PROSPECTIVE object through
  * {@link assertCatalogObjectPersistable}, so a rename that would leave a persisted
  * dependent unwritable fails the statement instead of succeeding and losing (or silently
  * diverging from) it.
@@ -95,7 +94,7 @@ export type TableRewrite = (table: TableSchema) => TableSchema;
  * prospective render needs. Dependents the rewrite does not touch render identically to
  * what is already persisted and are skipped.
  */
-// NOTE: clones and re-renders the body of every view and maintained table, and the
+// NOTE: clones and re-renders the body of every view, maintained table and assertion, and the
 // rewritable ASTs of every table, in EVERY schema, on every `ALTER … RENAME` — and the
 // propagation that follows renders each changed one again. DDL is rare and the ASTs are
 // small, so this is not worth caching today; if a schema-heavy workload ever shows up
@@ -122,6 +121,7 @@ export function assertRenameDependentsPersistable(
 ): void {
 	if (!anyModuleCanVeto(db)) return;
 	assertRenameDependentViewsPersistable(db, rewriteFor);
+	assertRenameDependentAssertionsPersistable(db, rewriteFor);
 	assertRenameDependentTablesPersistable(db, rewriteTable);
 }
 
@@ -150,6 +150,19 @@ function assertRenameDependentViewsPersistable(db: Database, rewriteFor: BodyRew
 				...table,
 				derivation: { ...table.derivation, selectAst },
 			});
+		}
+	}
+}
+
+/** The assertion arm of {@link assertRenameDependentsPersistable}; every schema, as in the view arm. */
+function assertRenameDependentAssertionsPersistable(db: Database, rewriteFor: BodyRewriteFor): void {
+	for (const schema of db.schemaManager._getAllSchemas()) {
+		const rewrite = rewriteFor(schema.name);
+		for (const assertion of Array.from(schema.getAllAssertions())) {
+			if (!assertion.checkExpression) continue;
+			const checkExpression = spineCloneAst(assertion.checkExpression);
+			if (!rewrite(checkExpression)) continue;
+			assertCatalogObjectPersistable(db, 'assertion', { ...assertion, checkExpression });
 		}
 	}
 }

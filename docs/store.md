@@ -465,6 +465,7 @@ When connecting to existing storage, the module reads DDL from the catalog store
 const result = await storeModule.rehydrateCatalog(db);
 // result.tables:  string[]           — imported table names
 // result.indexes: string[]           — imported index names
+// result.views, result.materializedViews, result.assertions: string[]
 // result.errors:  RehydrationError[] — collected failures
 ```
 
@@ -487,8 +488,8 @@ INDEX` (+ `alter index … set tags`) entry keyed `{schema}.{table}`, when that 
 written, the two-phase `RENAME TABLE` protocol and the residues it accepts, and how a key
 column's collation reaches the physical key bytes (including OBJECT-class encoding and
 index-derived UNIQUE enforcement) — lives in
-[store-catalog-persistence.md](store-catalog-persistence.md). Views and materialized views
-are engine-level objects that never reach a module hook; they persist under reserved-prefix
+[store-catalog-persistence.md](store-catalog-persistence.md). Views, materialized views and
+assertions are engine-level objects that never reach a module hook; they persist under reserved-prefix
 keys through a schema-change subscription, described in
 [view-persistence.md](view-persistence.md).
 
@@ -902,25 +903,25 @@ A member on a column DECLARED `json` does: it keys through the structural byte f
 string leaf or an object key raises exactly as `encodeText` raises for a text column.
 
 Identifiers are guarded the same way. `buildCatalogKey`, `buildViewCatalogKey`,
-`buildMaterializedViewCatalogKey`, and `buildStatsKey` (`key-builder.ts`) all raise before
-encoding a schema/table/view name carrying an unpaired surrogate, and the full persisted DDL
+`buildMaterializedViewCatalogKey`, `buildAssertionCatalogKey`, and `buildStatsKey`
+(`key-builder.ts`) all raise before encoding a schema/table/view/assertion name carrying an unpaired surrogate, and the full persisted DDL
 text (`saveTableDDL` and the other catalog-write sites in `store-module-catalog.ts`) is guarded too —
 a lone surrogate in a quoted column name or a `default`/`check` string literal is caught even
 when the table's own name is clean.
 
-For a **view, materialized view, or plain table** that guard alone is not enough, because the
+For a **view, materialized view, assertion, or plain table** that guard alone is not enough, because the
 catalog write follows the change (see [view-persistence.md](view-persistence.md)): the
 throw lands inside the persist queue, and the statement reports it with the definition already
 in effect, to be gone after reopen. `StoreModule.assertCatalogObjectPersistable`
-closes that on the CREATE TABLE / CREATE VIEW / CREATE MATERIALIZED VIEW / `ALTER … SET TAGS`
-paths — it runs the same key + DDL derivation the write path runs, synchronously, before the
+closes that on the CREATE TABLE / CREATE VIEW / CREATE MATERIALIZED VIEW / CREATE ASSERTION /
+`ALTER … SET TAGS` paths — it runs the same key + DDL derivation the write path runs, synchronously, before the
 object is registered, so a refusal is a clean no-op. `CREATE TABLE` calls it with the
 pre-`module.create` schema (`SchemaManager.createTable`, before the module is asked to
 instantiate the table) — the only thing a later reconcile can still change is a PK's collation,
 which can only substitute another engine-known collation name, never introduce an unencodable
 character, so the pre-create object is text-equivalent to the one that would actually persist.
 
-An ALTER that rewrites a view/MV **indirectly** rides the same hook, through the engine-side
+An ALTER that rewrites a view, MV or assertion **indirectly** rides the same hook, through the engine-side
 pre-flight dependent scan `assertRenameDependentsPersistable`: before
 `alter table … rename to` / `rename column` takes its first side effect, every dependent view
 and materialized-view body in that schema is rewritten on a clone and the prospective object

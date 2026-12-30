@@ -1,5 +1,5 @@
 /**
- * The catalog store: how a table / view / materialized view's DDL text is turned
+ * The catalog store: how a table / view / materialized view / assertion's DDL text is turned
  * into a persisted entry, written, compared, reloaded and removed, plus the two
  * pieces of durable open/close bookkeeping that live beside it (the clean-shutdown
  * marker and the stale-materialized-view set).
@@ -9,10 +9,11 @@
  *   -> StoreModuleAlterColumn -> StoreModuleAlter -> StoreModuleRename -> StoreModule
  */
 
-import type { CatalogObjectKind, Database, MaintainedTableSchema, TableSchema, ViewSchema } from '@quereus/quereus';
+import type { CatalogObject, CatalogObjectKind, Database, IntegrityAssertionSchema, MaintainedTableSchema, TableSchema, ViewSchema } from '@quereus/quereus';
 import {
 	BUILTIN_SEMANTICS_EDITION,
 	exposedImplicitIndexes,
+	generateAssertionDDL,
 	generateIndexDDL,
 	generateIndexTagsDDL,
 	generateMaintainedTableDDL,
@@ -26,6 +27,7 @@ import {
 	CLEAN_SHUTDOWN_META_NAME,
 	MV_RULES_LOADED_META_NAME,
 	STALE_MVS_META_NAME,
+	buildAssertionCatalogKey,
 	buildCatalogKey,
 	buildCatalogScanBounds,
 	buildDroppedColumnNoteKey,
@@ -74,8 +76,8 @@ export function materializedViewNames(entries: readonly CatalogEntry[]): string[
 }
 
 /** Whether `entries` define no table or view, so that the store has no rows either. */
-export function holdsNoObjects(entries: readonly CatalogEntry[]): boolean {
-	return entries.every(({ key }) => classifyCatalogKey(key) === 'meta');
+export function holdsNoRelations(entries: readonly CatalogEntry[]): boolean {
+	return entries.every(({ key }) => ['meta', 'assertion'].includes(classifyCatalogKey(key)));
 }
 
 /** Whether `entries` include the {@link MV_RULES_LOADED_META_NAME} entry. */
@@ -106,6 +108,14 @@ function viewCatalogEntry(view: ViewSchema): CatalogEntry {
 	return {
 		key: buildViewCatalogKey(view.schemaName, view.name),
 		ddl: generateViewDDL(view),
+	};
+}
+
+/** The catalog entry an assertion would be persisted as; shared as {@link viewCatalogEntry} is. */
+function assertionCatalogEntry(assertion: IntegrityAssertionSchema): CatalogEntry {
+	return {
+		key: buildAssertionCatalogKey(assertion.schemaName, assertion.name),
+		ddl: generateAssertionDDL(assertion),
 	};
 }
 
@@ -282,6 +292,18 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		await catalogStore.delete(buildViewCatalogKey(schemaName, viewName));
 	}
 
+	/** Persist an assertion's catalog entry. Compare-write (skip identical), as for a view. */
+	async saveAssertionDDL(assertion: IntegrityAssertionSchema): Promise<void> {
+		const { key, ddl } = assertionCatalogEntry(assertion);
+		await this.persistObjectCatalogEntryIfChanged(key, ddl);
+	}
+
+	/** Remove an assertion's catalog entry (on DROP ASSERTION). */
+	async removeAssertionDDL(schemaName: string, assertionName: string): Promise<void> {
+		const catalogStore = await this.provider.getCatalogStore();
+		await catalogStore.delete(buildAssertionCatalogKey(schemaName, assertionName));
+	}
+
 	/**
 	 * Persist a materialized view's catalog entry (DDL via `generateMaintainedTableDDL`
 	 * over the maintained table — the unified record), keyed by its reserved MV
@@ -314,11 +336,12 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 
 	/**
 	 * Pre-flight veto (see `VirtualTableModule.assertCatalogObjectPersistable`): refuse a
-	 * view / materialized view / table whose catalog entry this module could not durably
-	 * write.
+	 * view / materialized view / table / assertion whose catalog entry this module could not
+	 * durably write.
 	 *
 	 * It runs exactly the derivation the write path runs — {@link viewCatalogEntry} /
-	 * {@link maintainedViewCatalogEntry} / {@link tableCatalogEntry} build the key
+	 * {@link maintainedViewCatalogEntry} / {@link tableCatalogEntry} /
+	 * {@link assertionCatalogEntry} build the key
 	 * (rejecting an unencodable identifier) and {@link assertPersistableDdlText} checks the
 	 * generated DDL text — so the veto and the write cannot disagree about what is
 	 * persistable. It is the only path on which a rejection leaves the statement a no-op: the
@@ -332,7 +355,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * memory-backed table (a `using memory` create, a dependent of a rename) from being
 	 * refused on our behalf.
 	 *
-	 * Gated on `subscribedDb === db`: this module persists a view/MV only while subscribed
+	 * Gated on `subscribedDb === db`: this module persists a view/MV/assertion only while subscribed
 	 * to that `Database`'s change notifier. Since `StoreModule.onRegister` subscribes at
 	 * `Database.registerModule` — before any statement can run — the gate no longer
 	 * shields an unsubscribed module from vetoing; it now only declines to answer on
@@ -345,7 +368,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	// rare and the text is small, so the duplicate render is not worth caching today; if a
 	// schema-heavy workload (a large `apply schema` deploying many views) ever shows up hot
 	// here, thread the already-built CatalogEntry from the veto through to the write.
-	assertCatalogObjectPersistable(db: Database, kind: CatalogObjectKind, object: ViewSchema | TableSchema): void {
+	assertCatalogObjectPersistable(db: Database, kind: CatalogObjectKind, object: CatalogObject): void {
 		if (this.subscribedDb !== db) return;
 		const entry = this.prospectiveCatalogEntry(kind, object);
 		if (entry) assertPersistableDdlText(entry.ddl);
@@ -358,10 +381,11 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 */
 	private prospectiveCatalogEntry(
 		kind: CatalogObjectKind,
-		object: ViewSchema | TableSchema,
+		object: CatalogObject,
 	): CatalogEntry | undefined {
 		switch (kind) {
 			case 'view': return viewCatalogEntry(object as ViewSchema);
+			case 'assertion': return assertionCatalogEntry(object as IntegrityAssertionSchema);
 			case 'materializedView': return this.maintainedViewCatalogEntry(object as TableSchema);
 			case 'table': {
 				const table = object as TableSchema;
@@ -407,14 +431,14 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	 * Compare-write a catalog entry: write only when the entry is absent or its DDL
 	 * differs from `newDDL` (skip identical). Unlike {@link persistCatalogIfChanged}
 	 * there is **no** absent→skip self-filter — the callers have already established
-	 * that the object belongs in this db's catalog (a view/MV unconditionally, since
+	 * that the object belongs in this db's catalog (a view/MV/assertion unconditionally, since
 	 * one module instance serves one Database; a table via
 	 * {@link persistTableCatalogEntryIfChanged}'s ownership filter). Skipping identical
 	 * writes makes any event whose regenerated DDL is unchanged (e.g. a
 	 * `materialized_view_refreshed`, or a `table_added` re-delivered for an
 	 * already-persisted materialized-view backing during rehydration) a no-op, so a
-	 * second consecutive reopen yields identical catalog bytes. (View/MV rehydration
-	 * itself fires no view/MV events at all — `importCatalog` is silent.)
+	 * second consecutive reopen yields identical catalog bytes. (View/MV/assertion rehydration
+	 * itself fires no events for them at all — `importCatalog` is silent.)
 	 */
 	private async persistObjectCatalogEntryIfChanged(key: Uint8Array, newDDL: string): Promise<void> {
 		if (await this.readCatalogDDL(key) === newDDL) return;
@@ -480,9 +504,10 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	/**
 	 * Load all DDL **values** from the catalog store (keys discarded).
 	 * Used to restore persisted tables on startup and by tests asserting persisted DDL.
-	 * Note: this returns table, view, AND materialized-view entries intermixed —
+	 * Note: this returns table, view, materialized-view AND assertion entries intermixed —
 	 * `StoreModuleSchemaSync.rehydrateCatalog` uses {@link loadCatalogEntries} (keys retained) to
-	 * classify them. Meta entries (e.g. the clean-shutdown marker) are not DDL
+	 * classify them. Imported in the order given, an assertion fails: it comes before the tables
+	 * it reads. Meta entries (e.g. the clean-shutdown marker) are not DDL
 	 * and are filtered out.
 	 *
 	 * What an interrupted change left behind is neither finished nor reported here, so a host that
@@ -506,7 +531,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	/**
 	 * Load every catalog entry as `{ key, ddl }`. Unlike {@link loadAllDDL} (values
 	 * only) this retains the key so `StoreModuleSchemaSync.rehydrateCatalog` can classify each entry
-	 * (table / view / materialized view) by its reserved key prefix.
+	 * (table / view / materialized view / assertion) by its reserved key prefix.
 	 */
 	protected async loadCatalogEntries(): Promise<CatalogEntry[]> {
 		const catalogStore = await this.provider.getCatalogStore();

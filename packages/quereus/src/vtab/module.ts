@@ -12,6 +12,7 @@ import type { BackingHost } from './backing-host.js';
 import type { ContentStore } from './content-store.js';
 import type { Schema } from '../schema/schema.js';
 import type { ViewSchema } from '../schema/view.js';
+import type { IntegrityAssertionSchema } from '../schema/assertion.js';
 import type { LensDeploymentSnapshot } from '../schema/lens.js';
 import type { Row, SqlValue } from '../common/types.js';
 import type { RestorableRowStates } from './rollback-states.js';
@@ -882,19 +883,19 @@ export interface VirtualTableModule<
 	/**
 	 * Optional pre-flight veto: throw when this module would be UNABLE to durably
 	 * persist the catalog entry for `object`. Consulted over every registered module
-	 * by the CREATE TABLE / CREATE VIEW / CREATE MATERIALIZED VIEW / ALTER … SET TAGS paths BEFORE
-	 * the object is registered (or, for a materialized view, inside `materializeView`'s
+	 * by the CREATE TABLE / CREATE VIEW / CREATE MATERIALIZED VIEW / CREATE ASSERTION /
+	 * ALTER … SET TAGS paths BEFORE the object is registered (or, for a materialized view, inside `materializeView`'s
 	 * existing rollback arm), so a rejection leaves the statement a clean no-op.
 	 *
 	 * Why a veto instead of an error on the persist itself: catalog persistence for
-	 * views and materialized views rides the `SchemaChangeNotifier`, and a store module
+	 * views, materialized views and assertions rides the `SchemaChangeNotifier`, and a store module
 	 * chains the actual write onto an async queue. {@link whenSchemaPersisted} reports a
 	 * failed write to the statement, but only once the change is committed and in effect.
 	 * This hook is the one point where a module can refuse a definition it could never
 	 * write, with nothing to undo. See `docs/view-persistence.md`.
 	 *
 	 * Every registered module gets the veto, and one that would not persist `object` must
-	 * no-op: views and materialized views are not owned by any one module the way a table
+	 * no-op: views, materialized views and assertions are not owned by any one module the way a table
 	 * is, and the `'table'` kind is likewise offered to every module regardless of who owns
 	 * the table. Synchronous by contract: the check must be a pure function of the schema
 	 * (no IO) — so a module answering for `'table'` must decide ownership from what it
@@ -903,13 +904,13 @@ export interface VirtualTableModule<
 	 *
 	 * Call sites, each ahead of its statement's first side effect: `SchemaManager.createTable`
 	 * (before `module.create`, so a refusal leaves no storage behind); `emitCreateView`
-	 * (before `schema.addView`); `materializeView` (inside its existing rollback arm — an
+	 * (before `schema.addView`); `emitCreateAssertion`; `materializeView` (inside its existing rollback arm — an
 	 * MV's DDL text does not exist until the derivation is attached); the two view/MV SET
 	 * TAGS paths in `SchemaManager` (tags ride the persisted DDL); and both ALTER RENAME
 	 * arms in `runtime/emit/alter-table.ts`, which reach this through
 	 * `assertRenameDependentsPersistable` — the pre-flight scan that offers the
-	 * PROSPECTIVE (rewritten-on-a-clone) body of every dependent view / materialized view
-	 * and the prospective record of every dependent TABLE (the FK / CHECK / partial-index
+	 * PROSPECTIVE (rewritten-on-a-clone) body of every dependent view / materialized view /
+	 * assertion and the prospective record of every dependent TABLE (the FK / CHECK / partial-index
 	 * rewrites a rename propagates into other tables), plus, for a renamed materialized
 	 * view, its own prospective record under the new name.
 	 *
@@ -927,7 +928,7 @@ export interface VirtualTableModule<
 	assertCatalogObjectPersistable?(
 		db: Database,
 		kind: CatalogObjectKind,
-		object: ViewSchema | TableSchema,
+		object: CatalogObject,
 	): void;
 
 	/**
@@ -971,9 +972,13 @@ export interface VirtualTableModule<
  * or one whose own catalog entry a RENAME propagation would rewrite (its FKs, CHECK
  * expressions or partial-index predicates name the renamed object). A maintained table is
  * offered under BOTH kinds: a store-hosted materialized
- * view persists an ordinary table bundle alongside its MV entry.
+ * view persists an ordinary table bundle alongside its MV entry. `'assertion'` carries an
+ * {@link IntegrityAssertionSchema}.
  */
-export type CatalogObjectKind = 'view' | 'materializedView' | 'table';
+export type CatalogObjectKind = 'view' | 'materializedView' | 'table' | 'assertion';
+
+/** What {@link VirtualTableModule.assertCatalogObjectPersistable} is handed; {@link CatalogObjectKind} says which. */
+export type CatalogObject = ViewSchema | TableSchema | IntegrityAssertionSchema;
 
 /** What a tag statement addresses. Column and constraint names are in their stored spelling. */
 export type TagChangeTarget =

@@ -14,6 +14,9 @@ import {
 	buildCatalogKey,
 	buildViewCatalogKey,
 	buildMaterializedViewCatalogKey,
+	buildAssertionCatalogKey,
+	buildMetaCatalogKey,
+	classifyCatalogKey,
 	buildFullScanBounds,
 	buildIndexPrefixBounds,
 	buildPkPrefixBounds,
@@ -251,6 +254,21 @@ describe('key-builder', () => {
 	describe('buildMaterializedViewCatalogKey', () => {
 		it('rejects a materialized-view name carrying an unpaired surrogate', () => {
 			expect(() => buildMaterializedViewCatalogKey('main', '\uD800')).to.throw(/unpaired surrogate/i);
+		});
+	});
+
+	describe('buildAssertionCatalogKey', () => {
+		it('rejects an assertion name carrying an unpaired surrogate', () => {
+			expect(() => buildAssertionCatalogKey('main', '\uD800')).to.throw(/unpaired surrogate/i);
+		});
+	});
+
+	describe('classifyCatalogKey', () => {
+		it('tells the kinds of entry apart when all have one name', () => {
+			const keys = [buildCatalogKey, buildViewCatalogKey, buildMaterializedViewCatalogKey, buildAssertionCatalogKey]
+				.map(build => build('main', 'x'));
+			expect([...keys, buildMetaCatalogKey('x')].map(classifyCatalogKey))
+				.to.deep.equal(['table', 'view', 'materializedView', 'assertion', 'meta']);
 		});
 	});
 

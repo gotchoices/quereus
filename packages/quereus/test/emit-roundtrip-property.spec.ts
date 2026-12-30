@@ -803,10 +803,12 @@ const createIndexArb: fc.Arbitrary<AST.CreateIndexStmt> = fc.record({
 const createAssertionArb: fc.Arbitrary<AST.CreateAssertionStmt> = fc.record({
 	name: identArb,
 	schema: fc.option(identArb, { nil: undefined }),
+	ifNotExists: fc.boolean(),
 	check: checkExprArb,
-}).map(({ name, schema, check }): AST.CreateAssertionStmt => ({
+}).map(({ name, schema, ifNotExists, check }): AST.CreateAssertionStmt => ({
 	type: 'createAssertion',
 	name: { type: 'identifier', name, schema },
+	ifNotExists,
 	check,
 }));
 
@@ -914,7 +916,7 @@ const declaredAssertionItemArb: fc.Arbitrary<AST.DeclaredAssertion> = fc.record(
 	check: checkExprArb,
 }).map(({ name, check }): AST.DeclaredAssertion => ({
 	type: 'declaredAssertion',
-	assertionStmt: { type: 'createAssertion', name: { type: 'identifier', name }, check },
+	assertionStmt: { type: 'createAssertion', name: { type: 'identifier', name }, ifNotExists: false, check },
 }));
 
 const declareItemArb: fc.Arbitrary<AST.DeclareItem> = fc.oneof(

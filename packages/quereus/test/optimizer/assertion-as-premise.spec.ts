@@ -100,6 +100,11 @@ describe('classifyAssertionForHoisting (unit)', () => {
 		expect(c).to.not.equal(undefined);
 	});
 
+	it('an unverified assertion rejects', () => {
+		const a = assertion('no_neg', notExistsOnTable('orders', bin('<', col('qty'), lit(0))));
+		expect(classifyAssertionForHoisting({ ...a, unverified: true }, db.schemaManager)).to.equal(undefined);
+	});
+
 	it('not exists (select 1 from orders join customers on ...) rejects (multi-table)', () => {
 		const a = assertion('bad_join', notExpr(existsOnJoined('orders', 'customers')));
 		const c = classifyAssertionForHoisting(a, db.schemaManager);
