@@ -334,6 +334,10 @@ A parenthesized subquery is a real **inline DML write target** for UPDATE and DE
 
 The window function's output column is `computed` (read-only). Other columns from the windowed input remain updateable per the normal rules.
 
+A window keeps every input row, so a `delete` through a windowed join body removes exactly the rows the predicate names. A body that also groups is refused as an aggregate body (see [Aggregation](#aggregation)). A windowed body over a single table is refused with `unsupported-window`.
+
 ## Aggregation
 
 Aggregation is read-only at the column level. Grouping columns are passthrough-updateable in principle (uniquely determined per group), but the surrounding aggregate functions defeat row-level identifying predicates: a single view row corresponds to many base rows, and the engine cannot decompose `set group_col = ...` into per-base operations without an explicit row binding from the user. Aggregates remain a delta surface via the incremental-maintenance machinery (see [Incremental Maintenance](incremental-maintenance.md)); update propagation through aggregations is reserved for the future extension that consumes that framework.
+
+Every write through a body whose rows are groups is refused with `unsupported-aggregate`, over one table and over a join alike. The body counts as grouped with a `group by`, with a `having` alone, or with an aggregate call alone. For a single table the check is `classifyViewBody`; for a join, including a join leg of a set operation, it is `rejectGroupedBody` (`planner/mutation/multi-source.ts`), which looks for an `AggregateNode` between the root of the planned body and the join. An intermediate `with` member is checked before it is merged into its consumer (`assertInlinableInner`, `planner/mutation/cte-flatten.ts`). A set operation refuses only the writes that reach its grouped leg.

@@ -17,6 +17,7 @@ import { JoinNode, type ExistenceColumnSpec } from '../nodes/join-node.js';
 import { EXISTENCE_FLAG_TYPE } from '../nodes/join-utils.js';
 import { captureKeyEquality, keyColumnInfo, type KeyColumnInfo } from './capture-correlation.js';
 import { FilterNode } from '../nodes/filter.js';
+import { AggregateNode } from '../nodes/aggregate-node.js';
 import { ProjectNode, type Projection } from '../nodes/project-node.js';
 import { raiseMutationDiagnostic } from './mutation-diagnostic.js';
 import type { BaseOp, MutableViewLike, MutationRequest } from './propagate.js';
@@ -1204,6 +1205,7 @@ export function analyzeJoinView(ctx: PlanningContext, view: MutableViewLike): Jo
 	// Walk). The raw JoinNode + its column scope and the per-side routing layer on
 	// top.
 	const { root, tableRefsById, viewColToBaseRef, columns } = analyzeBodyLineage(ctx, view);
+	rejectGroupedBody(view, root);
 
 	// The raw JoinNode + the scope to resolve over it, captured from the SINGLE plan of
 	// the body above. The identity capture and RETURNING re-query build their
@@ -1364,6 +1366,29 @@ function resolveSourceTableRef(
 		});
 	}
 	return ref;
+}
+
+/**
+ * Reject a join body whose rows are groups. The identity capture reads the join BELOW
+ * the aggregate, so without this a write would reach base rows that `having` hides.
+ *
+ * Reads the plan, not the AST: `group by`, a lone `having` and a bare aggregate call all
+ * become one `AggregateNode` between the root and the join. A window keeps every joined
+ * row, so it is walked through, not rejected.
+ */
+function rejectGroupedBody(view: MutableViewLike, root: PlanNode): void {
+	const visit = (n: PlanNode): void => {
+		if (n instanceof JoinNode) return;
+		if (n instanceof AggregateNode) {
+			raiseMutationDiagnostic({
+				reason: 'unsupported-aggregate',
+				table: view.name,
+				message: `cannot write through view '${view.name}': an aggregate/grouping join body has no 1:1 base-row lineage`,
+			});
+		}
+		for (const child of n.getRelations()) visit(child);
+	};
+	visit(root);
 }
 
 /**

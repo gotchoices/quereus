@@ -2,6 +2,7 @@ import type * as AST from '../../parser/ast.js';
 import type { PlanningContext } from '../planning-context.js';
 import { transformExpr, cloneExpr, transformAliasScopedQuery } from './scope-transform.js';
 import { combineAnd } from './single-source.js';
+import { collectAggregateFunctionExprs } from '../building/select-aggregates.js';
 import { raiseMutationDiagnostic, type MutationDiagnosticReason } from './mutation-diagnostic.js';
 
 /**
@@ -140,7 +141,7 @@ function flattenInner(
 			message: `cannot write through common table expression chain: inlining '${inner.name}' exceeded the supported nesting depth or revisited a CTE (possible cycle)`,
 		});
 	}
-	assertInlinableInner(inner);
+	assertInlinableInner(ctx, inner);
 	const prefix = ctesBefore(visible, inner);
 	const nextVisited = new Set(visited);
 	nextVisited.add(lcName);
@@ -156,7 +157,7 @@ function flattenInner(
  * body or single-level CTE of that shape would. A SELECT whose FROM is a single `{type:'table'}`
  * source (a base table OR a further sibling CTE) passes — the recursion handles the latter.
  */
-function assertInlinableInner(inner: AST.CommonTableExpr): void {
+function assertInlinableInner(ctx: PlanningContext, inner: AST.CommonTableExpr): void {
 	const q = inner.query;
 	const name = inner.name;
 	if (q.type !== 'select') {
@@ -173,7 +174,7 @@ function assertInlinableInner(inner: AST.CommonTableExpr): void {
 	if (q.limit || q.offset) {
 		reject('unsupported-limit', name, `cannot write through common table expression '${name}': a LIMIT/OFFSET intermediate is not updateable in phase 1 (a mutation would escape the limited window)`);
 	}
-	if (q.groupBy || q.having) {
+	if (q.groupBy || q.having || selectListHasAggregate(ctx, q)) {
 		reject('unsupported-aggregate', name, `cannot write through common table expression '${name}': an aggregate/grouping intermediate is not updateable in phase 1`);
 	}
 	if (q.compound || q.union) {
@@ -190,6 +191,11 @@ function assertInlinableInner(inner: AST.CommonTableExpr): void {
 		// A FROM subquery source / table-valued function — no recoverable base lineage.
 		reject('no-base-lineage', name, `cannot write through common table expression '${name}': its body has no recoverable base table and is not updateable in phase 1`);
 	}
+}
+
+/** True when a select-list expression calls an aggregate, which makes the body one implicit group. */
+function selectListHasAggregate(ctx: PlanningContext, select: AST.SelectStmt): boolean {
+	return select.columns.some(c => c.type === 'column' && collectAggregateFunctionExprs(c.expr, ctx).length > 0);
 }
 
 /**

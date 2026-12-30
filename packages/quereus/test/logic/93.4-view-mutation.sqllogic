@@ -360,3 +360,16 @@ insert into evt_v with context now_ms = 12345 values (1), (2);
 
 select * from evt order by id;
 → [{"id":1,"created":12345},{"id":2,"created":12345}]
+
+-- ===================================
+-- `with` chain over a lone aggregate: the intermediate is one implicit group, so merging it
+-- into the target would drop the aggregate and widen the delete to every base row.
+-- ===================================
+
+create table lone (id integer primary key);
+insert into lone values (1), (2), (3);
+with a as (select count(*) as n from lone), v as (select 1 as x from a) delete from v;
+-- error: is not updateable in phase 1
+
+select count(*) as n from lone;
+→ [{"n":3}]

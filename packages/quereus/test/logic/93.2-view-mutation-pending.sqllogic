@@ -106,3 +106,93 @@ create view vdist as select distinct name from t;
 
 delete from vdist where name = 'a';
 -- error: DISTINCT body
+
+-- Grouped join body: a view row is a group, so no write can name its base rows. Each write
+-- is refused and removes nothing (it used to reach base rows that `having` hides).
+create table go (id integer primary key, note text null);
+create table gl (id integer primary key, order_id integer, foreign key (order_id) references go(id));
+insert into go values (1, 'a'), (2, 'b'), (3, 'c');
+insert into gl values (10, 1), (20, 2), (21, 2);
+create view gbig as
+    select o.id as id, count(l.id) as n
+    from go o join gl l on l.order_id = o.id
+    group by o.id having count(l.id) > 1;
+
+delete from gbig;
+-- error: aggregate/grouping join body
+
+delete from gbig where id = 1;
+-- error: aggregate/grouping join body
+
+update gbig set id = 5 where id = 2;
+-- error: aggregate/grouping join body
+
+insert into gbig (id, n) values (9, 1);
+-- error: aggregate/grouping join body
+
+select is_insertable_into, is_updatable, is_deletable from view_info('gbig');
+→ [{"is_insertable_into":"NO","is_updatable":"NO","is_deletable":"NO"}]
+
+-- The same body as an inline subquery and as a `with` member.
+delete from (select o.id as id from go o join gl l on l.order_id = o.id group by o.id having count(l.id) > 1) as v;
+-- error: aggregate/grouping join body
+
+with v as (select o.id as id from go o join gl l on l.order_id = o.id group by o.id having count(l.id) > 1) delete from v;
+-- error: aggregate/grouping join body
+
+-- Every spelling of grouping: `group by` alone, `having` alone, a bare aggregate, an
+-- aggregate inside an expression, over a left join, and below a window.
+delete from (select o.id as id from go o join gl l on l.order_id = o.id group by o.id) as v;
+-- error: aggregate/grouping join body
+
+delete from (select 1 as x from go o join gl l on l.order_id = o.id having 1 = 1) as v;
+-- error: aggregate/grouping join body
+
+delete from (select count(*) as n from go o join gl l on l.order_id = o.id) as v;
+-- error: aggregate/grouping join body
+
+delete from (select count(*) + 1 as n from go o join gl l on l.order_id = o.id) as v;
+-- error: aggregate/grouping join body
+
+delete from (select o.id as id from go o left join gl l on l.order_id = o.id group by o.id) as v;
+-- error: aggregate/grouping join body
+
+delete from (select o.id as id, row_number() over (order by o.id) as rn from go o join gl l on l.order_id = o.id group by o.id) as v;
+-- error: aggregate/grouping join body
+
+select (select count(*) from go) as o, (select count(*) from gl) as l;
+→ [{"o":3,"l":3}]
+
+-- Without a foreign key a join delete reaches both sides, so both must be intact.
+create table gp (id integer primary key);
+create table gq (id integer primary key, pid integer);
+insert into gp values (1), (2);
+insert into gq values (10, 1), (20, 2), (21, 2);
+delete from (select p.id as id from gp p join gq q on q.pid = p.id group by p.id having count(*) > 1) as v;
+-- error: aggregate/grouping join body
+
+select (select count(*) from gp) as p, (select count(*) from gq) as q;
+→ [{"p":2,"q":3}]
+
+-- A set operation with a grouped join leg: a write reaching that leg is refused; a delete
+-- routed only to the other leg goes through.
+create table gx (id integer primary key);
+insert into gx values (1), (2);
+create view gso as
+    select o.id as id, 'grouped' as kind from go o join gl l on l.order_id = o.id group by o.id
+    union all
+    select id, 'plain' as kind from gx;
+
+delete from gso where kind = 'grouped';
+-- error: aggregate/grouping join body
+
+delete from gso where kind = 'plain' and id = 1;
+select (select count(*) from go) as o, (select count(*) from gl) as l, (select count(*) from gx) as x;
+→ [{"o":3,"l":3,"x":1}]
+
+-- A window without grouping keeps every joined row, so a delete still removes just the named row.
+create view gwin as
+    select l.id as id, row_number() over (order by l.id) as rn from go o join gl l on l.order_id = o.id;
+delete from gwin where id = 20;
+select id from gl order by id;
+→ [{"id":10},{"id":21}]
