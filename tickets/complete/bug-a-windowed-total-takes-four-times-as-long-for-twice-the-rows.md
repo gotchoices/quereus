@@ -60,3 +60,22 @@ The "before" figures (114 ms to 5.8 s for the first line) are the ticket's, from
 # Validation
 
 Every package's tests pass (`@quereus/quereus`: 11,792 passing, 23 pending, run as three parallel parts; the others through `yarn workspaces foreach`), and so do the `scripts` tests. `@quereus/quereus` build, lint and test type check are clean. The two window specs and the window logic files also pass in the four strict modes (fork, context, repr, columns). The store-mode run was not done, because the change does not touch storage.
+
+# Review findings
+
+**Checked**
+
+- *The carried total.* Read the `ticket(implement): bug-a-windowed-total-takes-four-times-as-long-for-twice-the-rows` diff. The fixed-start case keeps no argument values, which is safe because its end never moves back for a non-empty frame, NULL and infinite keys included; if it did, the code would start over and still be correct. The current row is restored after each function, so skipping an evaluation does not affect the next one.
+- *Values, by a throwaway randomized comparison* (not kept): 7,800 rows over ROWS and RANGE frames with every sensible pair of bounds, both directions, NULLs first and last, two groups, for `sum`, `count`, `count(distinct)` and `max` against a direct computation. The only differences are the older defect below.
+- *Cost.* From 4,000 to 16,000 rows: `count(*) over ()` 31 to 82 ms, `order by id + 0` 54 to 91 ms, `order by x` with ties 74 to 92 ms, `partition by x` 64 to 82 ms (one run each).
+- *`step` and `final` of the built-in aggregates.* The window parts of `min` and `max` were read and neither changes its state in `final`; `count`, `sum` and `avg` are covered by the running comparison above.
+- *Tests.* The new spec counts calls and compares values; nothing in it restates the implementation or mocks a module. None cut, none added.
+- *Documents.* `docs/window-functions.md` matches the code, and no reference to the removed `findFirstPeer` / `findLastPeer` remains.
+- *Validation.* `@quereus/quereus` lint is clean, and its tests pass (11,792 passing, 23 pending). The other packages, the strict modes and the store mode were not run again in this review.
+
+**Found**
+
+- *Minor, fixed here:* none; nothing in the diff needed correcting.
+- *Major:* one, older than this change (the two bound searches kept their logic). A RANGE frame unbounded on one side leaves out the NULL-keyed rows there when no numeric row is in the frame. Added as a third row, with its reproduction, to `bug-lead-with-a-column-default-and-last-value-over-ties-are-wrong`, which already covers this file. Not fixed here because it changes results.
+- *Tripwires:* no new ones. The two the implementer left are accurate: `NOTE:` at `computeAggregateFunction` (a moving start is added up again) and at `rangeOffsetStart` (bounds searched from one end).
+- *File size:* `window.ts` is 1,789 lines (`wc -l`); `debt-oversized-source-files` already names it.
