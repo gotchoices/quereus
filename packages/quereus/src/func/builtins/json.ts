@@ -253,14 +253,15 @@ export const jsonPatchFunc = createScalarFunction(
 		if (data === undefined) return null;
 		if (!Array.isArray(patchData)) return null;
 
-		const patch = patchData as unknown as Operation[];
-		if (!patch.every(op => typeof op === 'object' && op !== null && 'op' in op && 'path' in op)) {
+		if (!patchData.every(op => typeof op === 'object' && op !== null && 'op' in op && 'path' in op)) {
 			return null;
 		}
 
 		try {
-			// deepCopy data since applyPatch mutates; native objects may be shared
+			// applyPatch writes into the document, and puts each operation's `value` into it by
+			// reference, so a later operation can write into the patch too. Both may be shared.
 			const dataCopy = deepCopyJson(data);
+			const patch = deepCopyJson(patchData) as unknown as Operation[];
 			const result = applyPatch(dataCopy, patch, true).newDocument;
 			return result as SqlValue;
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -289,7 +290,7 @@ export const jsonInsertFunc = createScalarFunction(
 
 			if (typeof pathVal !== 'string') return null;
 
-			const preparedValue = prepareJsonValue(valueVal);
+			const preparedValue = deepCopyJson(prepareJsonValue(valueVal)); // a later path can write into it
 			const pathInfo = resolveJsonPathForModify(currentData, pathVal);
 
 			if (pathInfo === null) continue;
@@ -331,7 +332,7 @@ export const jsonReplaceFunc = createScalarFunction(
 
 			if (typeof pathVal !== 'string') return null;
 
-			const preparedValue = prepareJsonValue(valueVal);
+			const preparedValue = deepCopyJson(prepareJsonValue(valueVal)); // a later path can write into it
 			const pathInfo = resolveJsonPathForModify(currentData, pathVal);
 
 			if (pathInfo === null) continue;
@@ -371,7 +372,7 @@ export const jsonSetFunc = createScalarFunction(
 
 			if (typeof pathVal !== 'string') return null;
 
-			const preparedValue = prepareJsonValue(valueVal);
+			const preparedValue = deepCopyJson(prepareJsonValue(valueVal)); // a later path can write into it
 			const pathInfo = resolveJsonPathForModify(currentData, pathVal, true);
 
 			if (pathInfo === null) continue;

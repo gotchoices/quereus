@@ -143,7 +143,7 @@ DROP TABLE events;
 CREATE TABLE json_agg_t (id INT, grp TEXT, val TEXT);
 INSERT INTO json_agg_t VALUES (1, 'A', '1'), (2, 'B', 'x'), (3, 'A', '2'), (4, 'B', 'y');
 SELECT grp, json_group_array(val) FROM json_agg_t GROUP BY grp ORDER BY grp;
-→ [{"grp":"A","json_group_array(val)":[1,2]},{"grp":"B","json_group_array(val)":["x","y"]}]
+→ [{"grp":"A","json_group_array(val)":["1","2"]},{"grp":"B","json_group_array(val)":["x","y"]}]
 SELECT grp, json_group_object(val, id) FROM (SELECT * FROM json_agg_t) GROUP BY grp ORDER BY grp;
 → [{"grp":"A","json_group_object(val, id)":{"1":1,"2":3}},{"grp":"B","json_group_object(val, id)":{"x":2,"y":4}}]
 DROP TABLE json_agg_t;

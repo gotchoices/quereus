@@ -780,7 +780,7 @@ describe('Key propagation and estimatedRows reduction', () => {
 		 */
 		async function assertHasUniqueKey(sql: string): Promise<void> {
 			const rows: Array<Record<string, unknown>> = [];
-			for await (const r of db.eval('SELECT json_group_array(properties) AS props FROM query_plan(?)', [sql])) rows.push(r as Record<string, unknown>);
+			for await (const r of db.eval('SELECT json_group_array(json(properties)) AS props FROM query_plan(?)', [sql])) rows.push(r as Record<string, unknown>);
 			const props = JSON.stringify(rows[0].props);
 			expect(props, sql).to.match(/"uniqueKeys":\[\[/);
 		}

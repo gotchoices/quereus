@@ -148,7 +148,12 @@ export function resolveJsonPathForModify(
  * - BigInt: Converts to number if in safe range, otherwise to string
  * - Blob: Converts to null as blobs can't be represented in JSON
  * - NaN/Infinity: Converts to null
- * - JSON strings: Parses into actual objects/arrays
+ *
+ * A string stays a string, whatever it spells: a value of type JSON is already an object,
+ * array or scalar when a function runs, so text that parses as JSON is still text.
+ *
+ * An object is returned by reference. It can be a cell of a stored row or a constant shared
+ * by all rows, so a caller that writes into the result must copy it (`deepCopyJson`).
  *
  * @param value The SQL value to convert
  * @returns A JSON-compatible value
@@ -165,13 +170,6 @@ export function prepareJsonValue(value: SqlValue): JSONValue {
 	}
 	if (typeof value === 'number' && !Number.isFinite(value)) {
 		return null;
-	}
-	if (typeof value === 'string') {
-		try {
-			return JSON.parse(value);
-		} catch {
-			return value;
-		}
 	}
 	return value;
 }

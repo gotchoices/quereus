@@ -114,11 +114,10 @@ describe('StoreModule predicate pushdown', () => {
 	 */
 	async function planProperties(query: string): Promise<string> {
 		const rows = await asyncIterableToArray(
-			db.eval(`select json_group_array(properties) as props from query_plan(?)`, [query]),
+			db.eval(`select json_group_array(json(properties)) as props from query_plan(?)`, [query]),
 		);
 		expect(rows).to.have.lengthOf(1);
-		// `properties` is itself JSON, so the group array comes back as a parsed structure
-		// rather than the text `detail` yields. Re-serialize so callers can regex it.
+		// `json(properties)` collects structure, not escaped text. Re-serialize so callers can regex it.
 		const props = rows[0].props;
 		return typeof props === 'string' ? props : JSON.stringify(props);
 	}

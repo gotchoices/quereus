@@ -546,7 +546,7 @@ describe('Isolated Store Module', () => {
 			/** The merged `(k, g)` rows of `sql`, after pinning that it really prefix-range seeks. */
 			const seekRows = async (sql: string) => {
 				const props = await asyncIterableToArray(
-					db.eval(`select json_group_array(properties) as props from query_plan(?)`, [sql]),
+					db.eval(`select json_group_array(json(properties)) as props from query_plan(?)`, [sql]),
 				);
 				const text = typeof props[0].props === 'string' ? props[0].props : JSON.stringify(props[0].props);
 				expect(text, sql).to.match(/plan=7;prefixLen=1/);

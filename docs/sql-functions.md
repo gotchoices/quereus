@@ -161,6 +161,8 @@ Quereus provides comprehensive functions for working with JSON data.
 - `json_schema(json, schema_def)`: Validates JSON against a structural schema (returns BOOLEAN)
 - `json_array_length(json[, path])`: Returns the length of a JSON array
 
+A text value given to a construction, modification or aggregate function goes in as a JSON string, whatever it spells: `json_array('1.10')` is `["1.10"]`. Wrap JSON text in `json(...)` to insert its structure. See [functions.md § Text and JSON values](functions.md#text-and-json-values).
+
 **JSON Construction Functions:**
 - `json_object(key, value, ...)`: Creates a JSON object from key-value pairs
 - `json_array(value, ...)`: Creates a JSON array from values

@@ -631,3 +631,86 @@ SELECT data FROM json_mut WHERE id = 1;
 → [{"data":{"a":[1,2,3]}}]
 
 DROP TABLE json_mut;
+
+
+-- ============================================================
+-- A text value goes in as a JSON string, whatever it spells
+-- ============================================================
+
+select json_set('{}', '$.a', '1.10') as result;
+→ [{"result":{"a":"1.10"}}]
+
+select json_array('1.10', '12345678901234567890', '1e5', '007', 'true', 'null', '"hi"', '[1.10]', '{"a":1}') as result;
+→ [{"result":["1.10","12345678901234567890","1e5","007","true","null","\"hi\"","[1.10]","{\"a\":1}"]}]
+
+create table json_txt (id integer primary key, t text, j json);
+insert into json_txt values
+	(1, '1.10', '"9"'), (2, '12345678901234567890', '"9"'), (3, 'true', '"9"'),
+	(4, 'null', '"9"'), (5, '"hi"', '"9"'), (6, '[1.10]', '"9"');
+
+-- From a text column, and from a JSON column holding the string "9"
+select json_array(t, j) as a, json_object('t', t, 'j', j) as o from json_txt order by id;
+→ [{"a":["1.10","9"],"o":{"t":"1.10","j":"9"}},{"a":["12345678901234567890","9"],"o":{"t":"12345678901234567890","j":"9"}},{"a":["true","9"],"o":{"t":"true","j":"9"}},{"a":["null","9"],"o":{"t":"null","j":"9"}},{"a":["\"hi\"","9"],"o":{"t":"\"hi\"","j":"9"}},{"a":["[1.10]","9"],"o":{"t":"[1.10]","j":"9"}}]
+
+select json_set('{}', '$.t', t, '$.j', j) as s, json_insert('{}', '$.t', t, '$.j', j) as i, json_replace('{"t":0,"j":0}', '$.t', t, '$.j', j) as r from json_txt order by id;
+→ [{"s":{"t":"1.10","j":"9"},"i":{"t":"1.10","j":"9"},"r":{"t":"1.10","j":"9"}},{"s":{"t":"12345678901234567890","j":"9"},"i":{"t":"12345678901234567890","j":"9"},"r":{"t":"12345678901234567890","j":"9"}},{"s":{"t":"true","j":"9"},"i":{"t":"true","j":"9"},"r":{"t":"true","j":"9"}},{"s":{"t":"null","j":"9"},"i":{"t":"null","j":"9"},"r":{"t":"null","j":"9"}},{"s":{"t":"\"hi\"","j":"9"},"i":{"t":"\"hi\"","j":"9"},"r":{"t":"\"hi\"","j":"9"}},{"s":{"t":"[1.10]","j":"9"},"i":{"t":"[1.10]","j":"9"},"r":{"t":"[1.10]","j":"9"}}]
+
+select json_group_array(t) as a, json_group_array(j) as aj, json_group_object(id, t) as o from (select * from json_txt order by id);
+→ [{"a":["1.10","12345678901234567890","true","null","\"hi\"","[1.10]"],"aj":["9","9","9","9","9","9"],"o":{"1":"1.10","2":"12345678901234567890","3":"true","4":"null","5":"\"hi\"","6":"[1.10]"}}]
+
+-- json(...) around the text gives the structure
+select json_array(json('1.10'), json('true'), json('null'), json('"hi"'), json('[1.10]')) as a, json_object('v', json('{"b":[1]}')) as o;
+→ [{"a":[1.1,true,null,"hi",[1.1]],"o":{"v":{"b":[1]}}}]
+
+select json_set('{}', '$.v', json('[1]')) as s, json_insert('{}', '$.v', json('[1]')) as i, json_replace('{"v":0}', '$.v', json('[1]')) as r;
+→ [{"s":{"v":[1]},"i":{"v":[1]},"r":{"v":[1]}}]
+
+select json_group_array(json(t)) as a, json_group_object(id, json(t)) as o from (select * from json_txt where id in (1, 3, 5, 6) order by id);
+→ [{"a":[1.1,true,"hi",[1.1]],"o":{"1":1.1,"3":true,"5":"hi","6":[1.1]}}]
+
+-- -> and json_extract of a container keep the structure
+select json_array('{"a":[1]}' -> 'a', json_extract('{"a":{"b":1}}', '$.a')) as result;
+→ [{"result":[[1],{"b":1}]}]
+
+drop table json_txt;
+
+-- json_each gives a nested container in `value` as text, so collecting it needs json()
+select json_group_array(value) as result from json_each('[1,"2",[3,4],{"a":5}]');
+→ [{"result":[1,"2","[3,4]","{\"a\":5}"]}]
+
+select json_group_array(case when type in ('object', 'array') then json(value) else value end) as result from json_each('[1,"2",[3,4],{"a":5}]');
+→ [{"result":[1,"2",[3,4],{"a":5}]}]
+
+-- ============================================================
+-- No function changes its arguments. A memory table hands out its stored
+-- objects, so a write into an argument would show in the table; the store
+-- decodes a fresh copy for each read, so these cannot fail there.
+-- ============================================================
+
+create table json_args (id integer primary key, doc json, other json, patch json);
+insert into json_args values
+	(1, '{}', '{"v":1}', '[{"op":"add","path":"/m","value":{"v":1}},{"op":"replace","path":"/m/v","value":2}]'),
+	(2, '{}', '{"v":1}', '[]');
+
+select json_set('{}', '$.m', other, '$.m.v', 2) as s, json_insert('{}', '$.m', other, '$.m.w', 2) as i, json_replace('{"m":0}', '$.m', other, '$.m.v', 2) as r from json_args where id = 1;
+→ [{"s":{"m":{"v":2}},"i":{"m":{"v":1,"w":2}},"r":{"m":{"v":2}}}]
+
+-- An object put at the root and written into by a later path
+select json_set('{}', '$', other, '$.v', 2) as s, json_replace('{}', '$', other, '$.v', 2) as r from json_args where id = 1;
+→ [{"s":{"v":2},"r":{"v":2}}]
+
+select json_patch(doc, patch) as result from json_args where id = 1;
+→ [{"result":{"m":{"v":2}}}]
+
+select other, patch from json_args where id = 1;
+→ [{"other":{"v":1},"patch":[{"op":"add","path":"/m","value":{"v":1}},{"op":"replace","path":"/m/v","value":2}]}]
+
+update json_args set doc = json_set('{}', '$.m', other, '$.m.v', 2) where id = 1;
+select doc, other from json_args where id = 1;
+→ [{"doc":{"m":{"v":2}},"other":{"v":1}}]
+
+-- The constant json(...) is one object shared by all rows
+select json_set('{}', '$.m', json('{}'), '$.m.id', id) as s, json_insert('{}', '$.m', json('{}'), '$.m.id', id) as i, json_replace('{"m":0}', '$.m', json('{"id":0}'), '$.m.id', id) as r from json_args order by id;
+→ [{"s":{"m":{"id":1}},"i":{"m":{"id":1}},"r":{"m":{"id":1}}},{"s":{"m":{"id":2}},"i":{"m":{"id":2}},"r":{"m":{"id":2}}}]
+
+drop table json_args;

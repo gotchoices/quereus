@@ -184,8 +184,8 @@ Aggregate functions compute a single result from multiple rows within a `GROUP B
 | `var_pop(X)` | 1 | REAL | Population variance. `NULL` for empty set |
 | `var_samp(X)` | 1 | REAL | Sample variance. `NULL` if fewer than 2 values |
 | `stddev_samp(X)` | 1 | REAL | Sample standard deviation |
-| `json_group_array(X)` | 1 | JSON | Native JSON array of all values (including NULLs as JSON `null`) |
-| `json_group_object(N, V)` | 2 | JSON | Native JSON object from key/value pairs. Skips NULL keys |
+| `json_group_array(X)` | 1 | JSON | Native JSON array of all values (including NULLs as JSON `null`). Text goes in as a string — see [Text and JSON values](#text-and-json-values) |
+| `json_group_object(N, V)` | 2 | JSON | Native JSON object from key/value pairs. Skips NULL keys. Text goes in as a string — see [Text and JSON values](#text-and-json-values) |
 
 ```sql
 select count(*), sum(salary), avg(salary) from employees;
@@ -358,6 +358,16 @@ JSON values are stored natively as JS objects/arrays in memory (`PhysicalType.OB
 
 JSON paths use `$` as root, `.key` for object members, and `[N]` for array indices (e.g., `$.phones[0].type`). Invalid JSON input typically returns `NULL`.
 
+### Text and JSON values
+
+**A text value goes in as a JSON string, whatever it spells.** This is the rule for each *value* given to `json_array`, `json_object`, `json_insert`, `json_replace`, `json_set`, `json_group_array` and `json_group_object`, and SQLite does the same. Only a value of type JSON goes in with its structure: a JSON column, or the result of `json(...)`, `->`, `json_extract` of a container or another function that returns JSON. Wrap JSON text in `json(...)` to insert its structure. The first argument of the mutation functions, the document, still accepts JSON text. A BLOB, NaN or infinity goes in as `null`, and an integer beyond ±(2^53 − 1) as a string. No JSON function changes its arguments.
+
+```sql
+select json_array('1.10', 'true', '[1]');              -- ["1.10","true","[1]"]
+select json_array(json('1.10'), json('[1]'));          -- [1.1,[1]]
+select json_set(doc, '$.tags', json(coalesce(tags, '[]'))) from t;  -- tags is a text column
+```
+
 ### Inspection
 
 | Function | Args | Returns | Description |
@@ -386,7 +396,7 @@ select '{"a":"hello"}' ->> 'a';        -- 'hello' (as TEXT)
 
 | Function | Args | Returns | Description |
 |---|---|---|---|
-| `json_quote(value)` | 1 | TEXT | SQL value as JSON literal (`NULL` becomes `'null'`, TEXT becomes quoted string) |
+| `json_quote(value)` | 1 | TEXT | SQL value as JSON literal (`NULL` becomes `'null'`, TEXT becomes quoted string). The result is text, so do not wrap a value in it for the functions below: the quotes would stay |
 | `json_array(V1, V2, ...)` | variadic | JSON | Build a JSON array from SQL values (returns native array) |
 | `json_object(N1, V1, ...)` | variadic | JSON | Build a JSON object from key/value pairs (returns native object) |
 
@@ -461,7 +471,7 @@ Both return the same columns:
 | Column | Type | Description |
 |---|---|---|
 | `key` | TEXT? | Array index or property name |
-| `value` | TEXT? | JSON value as text |
+| `value` | ANY? | A scalar as it is; a nested array or object as JSON text |
 | `type` | TEXT | `'null'`, `'true'`, `'false'`, `'integer'`, `'real'`, `'text'`, `'array'`, `'object'` |
 | `atom` | TEXT? | Scalar value; `NULL` for arrays/objects |
 | `id` | INTEGER | Unique element ID |
@@ -472,6 +482,10 @@ Both return the same columns:
 ```sql
 select key, value from json_each('[10, 20, 30]');
 select fullkey, type from json_tree('{"a": [1, 2]}');
+
+-- `value` holds a nested container as text; json() restores its structure when collecting
+select json_group_array(case when type in ('object', 'array') then json(value) else value end)
+from json_each('[1, [2, 3]]');  -- [1,[2,3]]
 ```
 
 ---
