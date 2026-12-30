@@ -81,7 +81,7 @@ The functions support various modifiers (applied sequentially) to adjust the par
     *   `+/- NNN days`
     *   `+/- NNN hours`
     *   `+/- NNN minutes`
-    *   `+/- NNN seconds` (Fractional seconds supported)
+    *   `+/- NNN seconds` (Fractional seconds supported; a fraction of a day, month or year is dropped, and a fraction of an hour or minute gives `NULL`)
     *   `+/- NNN months`
     *   `+/- NNN years`
 *   **Start/End of Unit:**

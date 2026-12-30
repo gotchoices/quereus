@@ -29,7 +29,7 @@ select datetime('2024-06-16T03:00:00Z', 'start of day', 'localtime');
 -- expected, and what SQLite gives: 2024-06-15 17:00:00
 ```
 
-**Where to look** (lines of v6.4.0): `classifyArgs` in packages/quereus/src/func/builtins/datetime.ts l.381 keeps the zone apart from the other modifiers; `processStrictArgs` does the same. docs/datetime.md says that modifiers are "applied sequentially", and in its part on time zones that the zone holds for the whole calculation. One of the two has to change. If the zone stays one setting, a call with both words should be refused.
+**Where to look** (lines of v6.4.0): `classifyArgs` in packages/quereus/src/func/builtins/datetime.ts l.381 keeps the zone apart from the other modifiers; `processStrictArgs` does the same. (After v6.4.0 both are in `sortModifiers` and `applySortedModifiers`.) docs/datetime.md says that modifiers are "applied sequentially", and in its part on time zones that the zone holds for the whole calculation. One of the two has to change. If the zone stays one setting, a call with both words should be refused.
 
 **Beside it:** `backlog/bug-built-in-functions-give-wrong-values-for-ordinary-input`.
 

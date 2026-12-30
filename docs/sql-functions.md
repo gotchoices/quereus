@@ -236,6 +236,8 @@ Quereus includes functions for manipulating dates and times.
 - `weekday N` (0=Sunday, 1=Monday, etc.)
 - `localtime`, `utc`
 
+A `NULL` or unknown modifier makes the result `NULL`. See [Modifiers](datetime.md#modifiers).
+
 **Examples:**
 ```sql
 -- Date functions
