@@ -167,6 +167,27 @@ interface ClientSession {
 
 Sessions are created on WebSocket handshake and destroyed on disconnect. HTTP requests are stateless but still go through authentication.
 
+## Cloud Storage and Local Copies
+
+With S3 configured, the bucket is the durable store and each local LevelDB folder is a cache of it. The bucket holds snapshots (a whole database) and batches (the changes of one apply). A restore loads the newest snapshot and replays the batches uploaded after it. Two rules follow:
+
+- **A local copy is deleted only if the bucket holds everything in it.** The upload of a batch runs after the client has its confirmation and can fail.
+- **A snapshot is uploaded only from a copy that holds everything in the bucket.** It becomes the newest one, and whatever it lacks is not restored any more.
+
+`S3Coverage` (`s3-coverage.ts`) records both per database, in memory. An applied batch counts as unconfirmed until its upload succeeds or a snapshot that started to read after it was applied has been uploaded. Every snapshot is made by `CoordinatorService.takeSnapshot`, which keeps that record. When an idle folder is due for deletion:
+
+| State | Action |
+|---|---|
+| The bucket covers the copy | delete the folder |
+| Something is unconfirmed | upload a snapshot, keep the folder until the next idle period |
+| Left by an earlier process, without data | delete it after the next idle period, without a snapshot |
+| Left by an earlier process, with an unfinished snapshot transfer | neither upload nor delete, log it |
+| Left by an earlier process, otherwise | complete the copy from the bucket, then as for unconfirmed |
+
+**Completing a copy** (`copy-merge.ts`) also comes before the first snapshot after an apply or by hand. The bucket's state is rebuilt in memory by the same code as a restore, and its changes are then applied to the copy. Replaying batches into the copy directly would be wrong in two ways: the newest snapshot can hold changes that are in no batch, and applying a batch again is not without effect once its table has been dropped, because rows are filed under the table that has their name at that moment. So both schemas are brought level before any row is added, and schema changes from clients wait until the merge is done.
+
+`StoreManager` makes an open wait for a running deletion, and keeps a folder whose store was opened while the decision was being made.
+
 ## HTTP API
 
 All endpoints are prefixed with `/sync` (configurable).

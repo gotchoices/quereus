@@ -12,6 +12,8 @@ tradeoffs: Only hosts that construct the service themselves with cloud storage a
 ----
 # Eviction checks that a snapshot exists, not that every confirmed change is in cloud storage
 
+**Same fault as `bug-the-sync-server-deletes-its-copy-although-an-upload-failed`, which fixed it on 2026-12-30, restarts included. Close this ticket once that one has passed review.**
+
 With S3 storage configured, `CoordinatorService` keeps a local database as a cache over snapshots and change batches in the bucket. `applyChanges` starts the upload of each batch without waiting for it and logs a failure as non-fatal. When the database has been idle, `onEvictStore` allows its local directory to be deleted if any snapshot exists.
 
 ## Reproduction (2026-12-24, real service and `SyncClient`, a local stand-in for S3; commits 0bf6ea84c and d6b5a3aa7, and tag v6.4.0)

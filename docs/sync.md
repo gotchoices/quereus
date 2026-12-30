@@ -465,8 +465,13 @@ the object key of the snapshot. Move that object out of `…/snapshots/`. The co
 restores from the next older snapshot and the batches since it, or, when no snapshot is
 left, from every batch in the bucket. Data that only the removed snapshot held (a batch
 whose upload failed, or changes from before S3 was configured) is missing until a client
-that has it sends it again. The next snapshot written carries the current stamp. Whether the
-coordinator should do this by itself is open — see
+that has it sends it again. The next snapshot written carries the current stamp.
+
+A coordinator that still has a local copy of such a database serves it, but after a restart it
+uploads no new snapshot of it and does not delete the copy: it first has to add what the bucket
+holds, and cannot read that. Batches are still uploaded. Moving the object resolves this too.
+
+Whether the coordinator should do this by itself is open — see
 `tickets/blocked/bug-coordinator-stale-snapshot-blocks-store-open.md`.
 
 Copies that an earlier version left incomplete after a failed restore cannot be recognized;

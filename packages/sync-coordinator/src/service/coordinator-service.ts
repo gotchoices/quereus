@@ -10,6 +10,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
+import { InMemoryKVStore } from '@quereus/store';
 import {
   type HLC,
   type SiteId,
@@ -18,6 +19,8 @@ import {
   type SnapshotChunk,
   type SnapshotCheckpoint,
   type SerializedChangeSet,
+  type SyncManager,
+  createSyncModule,
   siteIdFromBase64,
   siteIdEquals,
   siteIdToBase64,
@@ -39,7 +42,14 @@ import { StoreManager, type StoreEntry, type StoreManagerHooks, type StoreContex
 import { CoordinatorMaintenanceLoop } from './maintenance.js';
 import { type S3StorageConfig, createS3Client } from './s3-config.js';
 import { S3BatchStore } from './s3-batch-store.js';
-import { S3SnapshotStore, type DownloadedSnapshot, type SnapshotScheduleConfig } from './s3-snapshot-store.js';
+import {
+  S3SnapshotStore,
+  type DownloadedSnapshot,
+  type SnapshotMetadata,
+  type SnapshotScheduleConfig,
+} from './s3-snapshot-store.js';
+import { S3Coverage } from './s3-coverage.js';
+import { addMissingChanges, isEmptyCopy } from './copy-merge.js';
 
 /**
  * Outcome of a `getChangesSince` request. `snapshot-required` means the
@@ -79,6 +89,9 @@ export class CoordinatorService {
   private readonly _storeManager: StoreManager;
   private readonly s3BatchStore?: S3BatchStore;
   private readonly s3SnapshotStore?: S3SnapshotStore;
+  private readonly coverage = new S3Coverage();
+  /** Per database, the running merge of the bucket's changes into the local copy. Never rejects. */
+  private readonly runningMerges = new Map<string, Promise<void>>();
   private readonly maintenanceLoop: CoordinatorMaintenanceLoop;
 
   /** Active WebSocket sessions by connection ID */
@@ -125,13 +138,7 @@ export class CoordinatorService {
         : undefined,
       diskEvictionIdleMs,
       onEvictStore: this.s3SnapshotStore && diskEvictionIdleMs > 0
-        ? async (databaseId) => {
-            const hasSnapshot = await this.s3SnapshotStore!.hasSnapshot(databaseId);
-            if (!hasSnapshot) {
-              serviceLog('Disk eviction skipped (no S3 snapshot): %s', databaseId);
-            }
-            return hasSnapshot;
-          }
+        ? (databaseId) => this.canEvictFromDisk(databaseId)
         : undefined,
     });
 
@@ -147,6 +154,9 @@ export class CoordinatorService {
   /**
    * Get the underlying StoreManager for app-layer extensions.
    * Apps can use this to register listeners, cascade delete services, etc.
+   *
+   * With S3 configured, change data only through {@link applyChanges}. A change applied
+   * directly to a store is not uploaded, and is lost when its folder is evicted from disk.
    */
   get storeManager(): StoreManager {
     return this._storeManager;
@@ -415,7 +425,11 @@ export class CoordinatorService {
     const entry = await this.getStore(databaseId, context);
     try {
       // Apply
-      const result = await entry.syncManager.applyChanges(approvedChanges);
+      const result = await this.applyToCopy(entry, approvedChanges);
+      // Recorded before the hook, which can throw: the changes are in the store from here on.
+      const batchUploaded = this.s3BatchStore && result.applied > 0
+        ? this.coverage.batchApplied(databaseId)
+        : undefined;
       serviceLog('Apply result: applied=%d, skipped=%d, conflicts=%d',
         result.applied, result.skipped, result.conflicts);
       endTimer();
@@ -428,14 +442,14 @@ export class CoordinatorService {
       }
 
       // Store batch to S3 for durability (non-blocking, serialized for JSON-safe storage)
-      if (this.s3BatchStore && result.applied > 0) {
+      if (this.s3BatchStore && batchUploaded) {
         this.s3BatchStore.storeBatch(
           databaseId,
           siteIdToBase64(client.siteId),
           approvedChanges.map(cs => serializeChangeSet(cs)),
           { applied: result.applied, skipped: result.skipped, conflicts: result.conflicts }
-        ).catch(err => {
-          serviceLog('S3 batch storage failed (non-fatal): %s', err.message);
+        ).then(batchUploaded, err => {
+          serviceLog('S3 batch storage failed for %s, the next snapshot has to cover it: %s', databaseId, err.message);
         });
       }
 
@@ -445,7 +459,7 @@ export class CoordinatorService {
 
         // Check if snapshot is needed (non-blocking)
         if (this.s3SnapshotStore.needsSnapshot(databaseId)) {
-          this.s3SnapshotStore.createSnapshot(databaseId, entry.syncManager).catch(err => {
+          this.takeSnapshot(databaseId, context).catch(err => {
             serviceLog('Snapshot creation failed (non-fatal): %s', err.message);
           });
         }
@@ -466,6 +480,19 @@ export class CoordinatorService {
     } finally {
       this.releaseStore(databaseId);
     }
+  }
+
+  /**
+   * Apply changes to a local copy. A schema change waits for a running merge of the
+   * bucket's changes, which has aligned the two schemas and relies on that.
+   */
+  private async applyToCopy({ databaseId, syncManager }: StoreEntry, changes: ChangeSet[]): Promise<ApplyResult> {
+    if (changes.some(cs => cs.schemaMigrations?.length > 0)) {
+      let merge: Promise<void> | undefined;
+      while ((merge = this.runningMerges.get(databaseId))) await merge;
+    }
+    // No await may come between the check above and this call.
+    return syncManager.applyChanges(changes);
   }
 
   /**
@@ -735,69 +762,167 @@ export class CoordinatorService {
    * Restore a database from S3 snapshot + batches.
    * Called by StoreManager's onStoreCreated when there is no complete local copy.
    */
-  private async restoreFromS3(entry: StoreEntry): Promise<void> {
-    const { databaseId } = entry;
+  private async restoreFromS3({ databaseId, syncManager }: StoreEntry): Promise<void> {
+    await this.loadFromBucket(databaseId, syncManager);
+    this.coverage.restored(databaseId);
+    serviceLog('S3 restore complete for %s', databaseId);
+  }
 
-    if (!this.s3SnapshotStore) return;
+  /** Fill an empty replica with everything the bucket holds of a database. */
+  private async loadFromBucket(databaseId: string, target: SyncManager): Promise<void> {
+    serviceLog('Loading %s from S3', databaseId);
 
-    serviceLog('Attempting S3 restore for %s', databaseId);
-
-    const snapshot = await this.s3SnapshotStore.downloadLatestSnapshot(databaseId);
+    const snapshot = await this.s3SnapshotStore!.downloadLatestSnapshot(databaseId);
     if (snapshot) {
-      await this.loadSnapshot(entry, snapshot);
+      await this.loadSnapshot(databaseId, target, snapshot);
     } else {
       serviceLog('No S3 snapshot found for %s, replaying all of its batches', databaseId);
     }
 
     // A database younger than its first snapshot exists only as batches.
-    await this.replayBatches(entry, snapshot?.metadata.timestamp ?? '');
-
-    serviceLog('S3 restore complete for %s', databaseId);
+    await this.replayBatches(databaseId, target, snapshot?.metadata.timestamp ?? '');
   }
 
-  private async loadSnapshot(entry: StoreEntry, snapshot: DownloadedSnapshot): Promise<void> {
+  private async loadSnapshot(databaseId: string, target: SyncManager, snapshot: DownloadedSnapshot): Promise<void> {
     const { chunks, key, metadata } = snapshot;
     async function* chunkIterable() {
       yield* chunks;
     }
 
     try {
-      await entry.syncManager.applySnapshotStream(chunkIterable());
+      await target.applySnapshotStream(chunkIterable());
     } catch (err) {
-      serviceLog('Cannot load snapshot object %s; %s stays closed while it is the newest: %O',
-        key, entry.databaseId, err);
+      serviceLog('Cannot load snapshot object %s; %s cannot be restored while it is the newest: %O',
+        key, databaseId, err);
       throw err;
     }
-    serviceLog('Restored snapshot for %s: %s (%d chunks)',
-      entry.databaseId, metadata.snapshotId, chunks.length);
+    serviceLog('Loaded snapshot for %s: %s (%d chunks)', databaseId, metadata.snapshotId, chunks.length);
   }
 
   /**
    * Apply the batches uploaded after `sinceTimestamp`, or all of them if it is empty.
+   *
+   * NOTE: both timestamps come from this server's clock. If it is set back after a snapshot, batches
+   * uploaded before it has caught up are skipped here. If that happens in practice, never let the
+   * timestamp of a batch or snapshot fall below the last one used for the database.
    */
-  private async replayBatches(entry: StoreEntry, sinceTimestamp: string): Promise<void> {
+  private async replayBatches(databaseId: string, target: SyncManager, sinceTimestamp: string): Promise<void> {
     if (!this.s3BatchStore) return;
 
-    const batchKeys = await this.s3BatchStore.listBatchesSince(entry.databaseId, sinceTimestamp);
+    const batchKeys = await this.s3BatchStore.listBatchesSince(databaseId, sinceTimestamp);
     for (const key of batchKeys) {
       try {
         const batch = await this.s3BatchStore.downloadBatch(key);
         const changes = (batch.changes as SerializedChangeSet[]).map(c => deserializeChangeSet(c));
-        await entry.syncManager.applyChanges(changes);
+        await target.applyChanges(changes);
       } catch (err) {
-        serviceLog('Cannot replay batch object %s for %s: %O', key, entry.databaseId, err);
+        serviceLog('Cannot replay batch object %s for %s: %O', key, databaseId, err);
         throw err;
       }
     }
 
     if (batchKeys.length > 0) {
-      serviceLog('Replayed %d batches for %s', batchKeys.length, entry.databaseId);
+      serviceLog('Replayed %d batches for %s', batchKeys.length, databaseId);
     }
   }
 
   // ============================================================================
   // Snapshot Operations
   // ============================================================================
+
+  /**
+   * Upload a snapshot of a database. Every snapshot is made here, so that `coverage` stays right.
+   */
+  private async takeSnapshot(databaseId: string, context?: StoreContext): Promise<SnapshotMetadata> {
+    const entry = await this.getStore(databaseId, context);
+    let held = true;
+    const release = () => {
+      if (held) this.releaseStore(databaseId);
+      held = false;
+    };
+    let snapshotUploaded: () => void = () => {};
+    try {
+      const metadata = await this.s3SnapshotStore!.createSnapshot(databaseId, entry.syncManager, {
+        beforeRead: async () => {
+          await this.completeFromBucket(entry);
+          snapshotUploaded = this.coverage.snapshotStarted(databaseId);
+        },
+        afterRead: release,
+      });
+      snapshotUploaded();
+      return metadata;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Make sure that a snapshot of this copy may become the newest one. A folder left by an earlier
+   * process can be older than the bucket, or be what a failed restore of version 6.4.0 left behind.
+   * Such a copy looks like a complete one, so whatever the bucket holds is added to it.
+   */
+  private async completeFromBucket({ databaseId, syncManager }: StoreEntry): Promise<void> {
+    if (this.coverage.isComplete(databaseId)) return;
+    if ((await syncManager.listSnapshotCheckpoints()).length > 0) {
+      throw new Error(`The local copy of ${databaseId} holds a snapshot transfer that did not finish. `
+        + 'It is neither uploaded nor deleted.');
+    }
+
+    // NOTE: holds the whole database in memory once more, like the snapshot that follows
+    // (debt-sync-s3-snapshot-in-memory). Happens once per folder and process.
+    const { syncManager: bucketState } = await createSyncModule(new InMemoryKVStore(), { batchSize: Infinity });
+    await this.loadFromBucket(databaseId, bucketState);
+
+    const merge = addMissingChanges(syncManager, bucketState);
+    this.runningMerges.set(databaseId, merge.catch(() => {})); // the error is thrown below
+    try {
+      await merge;
+    } finally {
+      this.runningMerges.delete(databaseId);
+    }
+    this.coverage.completed(databaseId);
+    serviceLog('Local copy of %s completed from S3', databaseId);
+  }
+
+  /**
+   * Whether the closed store of a database can be deleted from disk. If the bucket does not
+   * cover it, this uploads a snapshot and answers no: the store was opened for that, so it
+   * is asked about again when it has been closed and idle for long enough.
+   *
+   * NOTE: a request that S3 accepts and never answers stops all evictions, because the S3
+   * client has no request timeout. If disks fill for that reason, set one in `createS3Client`.
+   */
+  private async canEvictFromDisk(databaseId: string): Promise<boolean> {
+    if (this.coverage.isCovered(databaseId)) return true;
+    if (this.s3SnapshotStore!.getState(databaseId)?.snapshotInProgress) {
+      serviceLog('Disk eviction of %s waits for a running snapshot', databaseId);
+      return false;
+    }
+
+    try {
+      if (!await this.isEmptyLeftover(databaseId)) {
+        await this.takeSnapshot(databaseId);
+      }
+    } catch (err) {
+      serviceLog('Disk eviction of %s postponed, S3 may lack changes of it (%d databases have batches to upload): %O',
+        databaseId, this.coverage.unconfirmedCount, err);
+    }
+    return false;
+  }
+
+  /** Recognize an empty folder left by an earlier process, which needs no snapshot to be deleted. */
+  private async isEmptyLeftover(databaseId: string): Promise<boolean> {
+    if (this.coverage.isComplete(databaseId)) return false;
+
+    const entry = await this.getStore(databaseId);
+    try {
+      if (!await isEmptyCopy(entry.syncManager)) return false;
+      this.coverage.foundEmpty(databaseId);
+      return true;
+    } finally {
+      this.releaseStore(databaseId);
+    }
+  }
 
   /**
    * Manually trigger a snapshot for a database.
@@ -809,13 +934,8 @@ export class CoordinatorService {
     }
 
     const context = client ? this.buildStoreContext(undefined, client) : undefined;
-    const entry = await this.getStore(databaseId, context);
-    try {
-      const metadata = await this.s3SnapshotStore.forceSnapshot(databaseId, entry.syncManager);
-      return { snapshotId: metadata.snapshotId };
-    } finally {
-      this.releaseStore(databaseId);
-    }
+    const { snapshotId } = await this.takeSnapshot(databaseId, context);
+    return { snapshotId };
   }
 
   /**

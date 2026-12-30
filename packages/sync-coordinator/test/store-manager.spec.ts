@@ -369,6 +369,70 @@ describe('StoreManager', () => {
     });
   });
 
+  describe('disk eviction racing with an open', () => {
+    let racer: StoreManager;
+    let folder: string;
+    let mayEvict: (databaseId: string) => Promise<boolean>;
+
+    beforeEach(async () => {
+      folder = join(testDataDir, TEST_DATABASE_ID);
+      mayEvict = async () => true;
+      // Not started: the tests run each cleanup themselves.
+      racer = new StoreManager({
+        dataDir: testDataDir,
+        maxOpenStores: 3,
+        idleTimeoutMs: 1,
+        diskEvictionIdleMs: 1,
+        onEvictStore: id => mayEvict(id),
+      });
+
+      const entry = await racer.acquire(TEST_DATABASE_ID);
+      racer.release(TEST_DATABASE_ID);
+      entry.lastAccess = 0;
+      await racer['cleanup']();
+      expect(racer.evictionCandidateCount).to.equal(1);
+      await new Promise(resolve => setTimeout(resolve, 5));
+    });
+
+    afterEach(() => racer.shutdown());
+
+    it('keeps the folder of a store that is opened while the callback decides', async () => {
+      mayEvict = async id => {
+        await racer.acquire(id);
+        return true;
+      };
+      await racer['cleanup']();
+
+      expect(racer.isOpen(TEST_DATABASE_ID)).to.be.true;
+      expect(existsSync(join(folder, 'CURRENT'))).to.be.true;
+    });
+
+    it('makes an acquire wait for the deletion and then open a new store', async () => {
+      let finishDeletion!: () => void;
+      const deletionMayFinish = new Promise<void>(resolve => { finishDeletion = resolve; });
+      const deletionStarted = new Promise<void>(resolve => {
+        const deleteFolder = racer['deleteFolder'].bind(racer);
+        racer['deleteFolder'] = async (...args) => {
+          resolve();
+          await deletionMayFinish;
+          await deleteFolder(...args);
+        };
+      });
+
+      const cleanup = racer['cleanup']();
+      await deletionStarted;
+      const acquired = racer.acquire(TEST_DATABASE_ID);
+      // Time enough for an acquire that does not wait to open the old folder.
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(racer.isOpen(TEST_DATABASE_ID)).to.be.false;
+      finishDeletion();
+
+      expect((await acquired).isNew).to.be.true;
+      await cleanup;
+      expect(existsSync(join(folder, 'CURRENT'))).to.be.true;
+    });
+  });
+
   describe('isNew detection', () => {
     it('should mark first-time stores as isNew', async () => {
       const entry = await manager.acquire(TEST_DATABASE_ID);
@@ -602,6 +666,20 @@ describe('StoreManager', () => {
       expect(entry1.store).to.equal(entry2.store);
       expect(entry1.refCount).to.equal(2);
       expect(manager.openCount).to.equal(1);
+    });
+
+    it('should deduplicate concurrent acquires when a store has to be evicted first', async () => {
+      for (const id of ['db-a', 'db-b', 'db-c']) { // maxOpenStores is 3
+        await manager.acquire(id);
+      }
+      manager.release('db-a');
+
+      const [entry1, entry2] = await Promise.all([
+        manager.acquire(TEST_DATABASE_ID),
+        manager.acquire(TEST_DATABASE_ID),
+      ]);
+      expect(entry1).to.equal(entry2);
+      expect(entry1.refCount).to.equal(2);
     });
 
     it('should open separate stores for different databaseIds concurrently', async () => {

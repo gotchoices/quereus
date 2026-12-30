@@ -10,6 +10,8 @@ type BucketCommand = GetObjectCommand | ListObjectsV2Command | PutObjectCommand;
 
 export class FakeBucket {
   readonly objects = new Map<string, Buffer>();
+  /** Keys per page of a listing. S3 returns at most 1000. */
+  pageSize = 1000;
   /** Decides which requests fail. */
   refuses: (command: BucketCommand) => boolean = () => false;
 
@@ -34,8 +36,13 @@ export class FakeBucket {
       const body = this.objects.get(command.input.Key!)!;
       return { Body: { transformToString: async () => body.toString(), transformToByteArray: async () => body } };
     }
-    const { Prefix = '', StartAfter = '' } = command.input;
-    const found = this.keys(Prefix).filter(key => key.startsWith(Prefix) && key > StartAfter);
-    return { Contents: found.map(Key => ({ Key })), KeyCount: found.length };
+    const { Prefix = '', StartAfter = '', ContinuationToken = StartAfter } = command.input;
+    const found = this.keys(Prefix).filter(key => key.startsWith(Prefix) && key > ContinuationToken);
+    const page = found.slice(0, this.pageSize);
+    return {
+      Contents: page.map(Key => ({ Key })),
+      KeyCount: page.length,
+      NextContinuationToken: found.length > page.length ? page[page.length - 1] : undefined,
+    };
   }
 }

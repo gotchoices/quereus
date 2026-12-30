@@ -31,6 +31,8 @@ This recurs at each change of the format, for every database whose local copy ha
 
 Until `bug-after-a-failed-restore-the-sync-server-opens-an-empty-database-as-complete` landed (2026-12-30), only the first attempt failed. The second one served the database empty, and the next snapshot of that empty copy became the newest. Now the database stays closed, clients get the temporary error `STORE_UNAVAILABLE` and keep retrying, and the server's debug log names the object key.
 
+Since `bug-the-sync-server-deletes-its-copy-although-an-upload-failed` (2026-12-30) the same object also affects a server that still has its local copy. After a restart it serves the database and uploads batches, but uploads no snapshot of it and never deletes the folder until the object is moved, because it first merges the bucket's state into the copy. Both options cover that case through `loadFromBucket`, which the restore and the merge share. Before that change, the next snapshot of the local copy simply became the newest one.
+
 ## Option A: keep it closed
 
 Behaviour stays as it is. The one change is where the operator learns of it. All of the server's logging goes through the `debug` library and is off by default, so an operator sees clients retrying and no reason. Print one line per database to the console with the object key and a pointer to the operator note.

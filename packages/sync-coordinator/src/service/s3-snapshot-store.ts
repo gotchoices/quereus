@@ -83,8 +83,19 @@ const DEFAULT_SCHEDULE_CONFIG: SnapshotScheduleConfig = {
  */
 interface DatabaseSnapshotState {
   lastSnapshotAt: number;
+  lastFailureAt: number;
   changesSinceSnapshot: number;
   snapshotInProgress: boolean;
+}
+
+/**
+ * Steps of the caller around the part of a snapshot that reads the store.
+ */
+export interface SnapshotReadHooks {
+  /** Runs before the snapshot gets its timestamp and starts to read. If it throws, no snapshot is made. */
+  beforeRead?: () => Promise<void>;
+  /** The store is not needed from here on; the upload follows. Not called if reading failed. */
+  afterRead?: () => void;
 }
 
 /**
@@ -135,16 +146,21 @@ export class S3SnapshotStore {
    * Record that changes have been applied to a database.
    */
   recordChanges(databaseId: string, changeCount: number): void {
+    this.stateOf(databaseId).changesSinceSnapshot += changeCount;
+  }
+
+  private stateOf(databaseId: string): DatabaseSnapshotState {
     let state = this.databaseStates.get(databaseId);
     if (!state) {
       state = {
         lastSnapshotAt: 0,
+        lastFailureAt: 0,
         changesSinceSnapshot: 0,
         snapshotInProgress: false,
       };
       this.databaseStates.set(databaseId, state);
     }
-    state.changesSinceSnapshot += changeCount;
+    return state;
   }
 
   /**
@@ -155,6 +171,11 @@ export class S3SnapshotStore {
     if (!state || state.snapshotInProgress) return false;
 
     const now = Date.now();
+
+    // An attempt can download the newest snapshot and read the whole store, so a
+    // failing one must not be repeated on every change.
+    if (now - state.lastFailureAt < this.scheduleConfig.intervalMs) return false;
+
     const timeSinceSnapshot = now - state.lastSnapshotAt;
 
     // Check time interval
@@ -188,14 +209,10 @@ export class S3SnapshotStore {
    */
   async createSnapshot(
     databaseId: string,
-    syncManager: SyncManager
+    syncManager: SyncManager,
+    hooks: SnapshotReadHooks = {}
   ): Promise<SnapshotMetadata> {
-    const state = this.databaseStates.get(databaseId) ?? {
-      lastSnapshotAt: 0,
-      changesSinceSnapshot: 0,
-      snapshotInProgress: false,
-    };
-    this.databaseStates.set(databaseId, state);
+    const state = this.stateOf(databaseId);
 
     if (state.snapshotInProgress) {
       throw new Error(`Snapshot already in progress for ${databaseId}`);
@@ -203,9 +220,12 @@ export class S3SnapshotStore {
 
     state.snapshotInProgress = true;
     const snapshotId = randomUUID();
-    const timestamp = new Date().toISOString();
 
     try {
+      await hooks.beforeRead?.();
+
+      // Taken before the first read: a restore replays only the batches uploaded after it.
+      const timestamp = new Date().toISOString();
       const storagePath = this.resolveStoragePath(databaseId);
       const key = buildSnapshotKey(this.config, storagePath, snapshotId, timestamp);
 
@@ -222,6 +242,7 @@ export class S3SnapshotStore {
           totalTables++;
         }
       }
+      hooks.afterRead?.();
 
       // Serialize chunks for JSON-safe storage, then compress
       const jsonData = JSON.stringify({
@@ -262,6 +283,9 @@ export class S3SnapshotStore {
       state.changesSinceSnapshot = 0;
 
       return metadata;
+    } catch (err) {
+      state.lastFailureAt = Date.now();
+      throw err;
     } finally {
       state.snapshotInProgress = false;
     }
@@ -275,44 +299,12 @@ export class S3SnapshotStore {
   }
 
   /**
-   * Check if a snapshot exists for a database.
-   */
-  async hasSnapshot(databaseId: string): Promise<boolean> {
-    const storagePath = this.resolveStoragePath(databaseId);
-    const prefix = this.config.keyPrefix ?? '';
-    const listPrefix = `${prefix}${storagePath}/snapshots/`;
-
-    const command = new ListObjectsV2Command({
-      Bucket: this.config.bucket,
-      Prefix: listPrefix,
-      MaxKeys: 1,
-    });
-
-    const response = await this.client.send(command);
-    return (response.KeyCount ?? 0) > 0;
-  }
-
-  /**
    * Download and deserialize the latest snapshot for a database.
    * Returns null if no snapshots exist.
    */
   async downloadLatestSnapshot(databaseId: string): Promise<DownloadedSnapshot | null> {
-    const storagePath = this.resolveStoragePath(databaseId);
-    const prefix = this.config.keyPrefix ?? '';
-    const listPrefix = `${prefix}${storagePath}/snapshots/`;
-
-    const response = await this.client.send(new ListObjectsV2Command({
-      Bucket: this.config.bucket,
-      Prefix: listPrefix,
-    }));
-
-    if (!response.Contents?.length) return null;
-
-    // Keys have timestamp prefix → alphabetical order is chronological
-    const sorted = response.Contents
-      .filter(obj => obj.Key)
-      .sort((a, b) => a.Key!.localeCompare(b.Key!));
-    const latestKey = sorted[sorted.length - 1].Key!;
+    const latestKey = await this.findLatestSnapshotKey(databaseId);
+    if (latestKey === undefined) return null;
 
     serviceLog('Downloading snapshot for %s: %s', databaseId, latestKey);
 
@@ -322,6 +314,29 @@ export class S3SnapshotStore {
       serviceLog('Cannot read snapshot object %s: %O', latestKey, err);
       throw err;
     }
+  }
+
+  /** A listing is split into pages of at most 1000 keys, and the newest key is on the last one. */
+  private async findLatestSnapshotKey(databaseId: string): Promise<string | undefined> {
+    const storagePath = this.resolveStoragePath(databaseId);
+    const prefix = this.config.keyPrefix ?? '';
+    const listPrefix = `${prefix}${storagePath}/snapshots/`;
+
+    let latestKey: string | undefined;
+    let continuationToken: string | undefined;
+    do {
+      const response = await this.client.send(new ListObjectsV2Command({
+        Bucket: this.config.bucket,
+        Prefix: listPrefix,
+        ContinuationToken: continuationToken,
+      }));
+      // Keys start with their timestamp, so the greatest one is the newest.
+      for (const { Key } of response.Contents ?? []) {
+        if (Key && (latestKey === undefined || Key > latestKey)) latestKey = Key;
+      }
+      continuationToken = response.NextContinuationToken;
+    } while (continuationToken);
+    return latestKey;
   }
 
   private async downloadSnapshot(databaseId: string, key: string): Promise<DownloadedSnapshot> {
@@ -389,13 +404,6 @@ export class S3SnapshotStore {
       }
     }
     return result;
-  }
-
-  /**
-   * Force a snapshot for a database (ignoring schedule).
-   */
-  async forceSnapshot(databaseId: string, syncManager: SyncManager): Promise<SnapshotMetadata> {
-    return this.createSnapshot(databaseId, syncManager);
   }
 
   /**

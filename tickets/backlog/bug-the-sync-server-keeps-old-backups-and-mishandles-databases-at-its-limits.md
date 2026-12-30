@@ -12,9 +12,11 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 
 | What goes wrong | Who meets it | Size of the fix |
 |---|---|---|
-| Old backups are never deleted, and beyond 1,000 of them a restore takes an old one. | Running the server for long. | small |
-| The server can delete a database that a client is just opening again. | A short time window. | small |
-| At the limit of open databases, one of two clients that connect at once is refused. A second try works. | A server at its limit. | small |
+| Old backups are never deleted. ~~Beyond 1,000 of them a restore takes an old one.~~ | Running the server for long. | small |
+| ~~The server can delete a database that a client is just opening again.~~ | A short time window. | small |
+| ~~At the limit of open databases, one of two clients that connect at once is refused. A second try works.~~ | A server at its limit. | small |
+
+The parts struck out were fixed on 2026-12-30 by `bug-the-sync-server-deletes-its-copy-although-an-upload-failed`, with tests. What is left is that `maxRetained` is read nowhere.
 
 **Where to look:** packages/sync-coordinator/src/service (s3-snapshot-store.ts: a listing returns at most 1,000 names a page; store-manager.ts). This names the area; the cause was not traced here.
 

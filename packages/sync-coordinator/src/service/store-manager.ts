@@ -114,8 +114,17 @@ export interface StoreManagerConfig {
   onStoreCreated?: (entry: StoreEntry) => Promise<void>;
   /** Idle time (ms) before a closed store's local directory is eligible for disk eviction. 0 = disabled. */
   diskEvictionIdleMs?: number;
-  /** Called to confirm a closed store can be safely evicted from disk. Return true to proceed with deletion. */
+  /**
+   * Called to confirm a closed store can be safely evicted from disk. Return true to proceed with
+   * deletion. The callback may open the store; its folder is then kept, whatever it returns.
+   */
   onEvictStore?: (databaseId: string) => Promise<boolean>;
+}
+
+/** A closed store whose folder is still on disk. */
+interface ClosedStore {
+  storagePath: string;
+  closedAt: number;
 }
 
 /**
@@ -181,13 +190,15 @@ export class StoreManager {
   private readonly isValidDatabaseId: (databaseId: string, context?: StoreContext) => boolean;
   private readonly stores = new Map<string, StoreEntry>();
   private readonly pendingOpens = new Map<string, Promise<StoreEntry>>();
-  /** In-flight closes keyed by databaseId. An acquire awaits this before opening a fresh handle. */
+  /** In-flight closes and folder deletions keyed by databaseId. An acquire awaits this before opening a fresh handle. */
   private readonly pendingCloses = new Map<string, Promise<void>>();
   private readonly onStoreCreated?: (entry: StoreEntry) => Promise<void>;
-  /** Tracks closed stores eligible for disk eviction: databaseId → { storagePath, closedAt } */
-  private readonly closedStores = new Map<string, { storagePath: string; closedAt: number }>();
+  /** Closed stores eligible for disk eviction. Opening one removes its entry, so an entry never describes an open store. */
+  private readonly closedStores = new Map<string, ClosedStore>();
   private readonly diskEvictionIdleMs: number;
   private readonly onEvictStore?: (databaseId: string) => Promise<boolean>;
+  /** The disk eviction pass under way. It can outlast the cleanup interval, and must not run twice. */
+  private evictionPass: Promise<void> | null = null;
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private shutdownPromise: Promise<void> | null = null;
   private _shuttingDown = false;
@@ -213,7 +224,7 @@ export class StoreManager {
   /**
    * Get or open a store for a database. Increments refCount.
    * Uses pendingOpens to prevent concurrent open+restore for the same databaseId,
-   * and awaits pendingCloses so an in-flight close of the same key fully finishes
+   * and awaits pendingCloses so an in-flight close or deletion of the same key fully finishes
    * before we vend or re-open a handle (see closeStore for the serialization invariant).
    * @param databaseId The database identifier
    * @param context Optional auth context for auth-aware path resolution
@@ -230,17 +241,18 @@ export class StoreManager {
       throw new StoreUnavailableError(`Cannot acquire store ${databaseId}: StoreManager is shutting down`);
     }
 
-    // Remove from eviction candidates — store is being (re-)opened
-    this.closedStores.delete(databaseId);
-
     // Serialize against an in-flight close of the SAME key: closeStore synchronously
     // removes the entry from this.stores and registers its close promise here before
     // awaiting close(). Waiting for it guarantees we never observe (and refCount++) a
     // handle mid-teardown; after it resolves we fall through and open a fresh handle.
-    const closing = this.pendingCloses.get(databaseId);
-    if (closing) {
+    // The deletion of its folder is registered the same way.
+    let closing: Promise<void> | undefined;
+    while ((closing = this.pendingCloses.get(databaseId))) {
       await closing;
     }
+
+    // Remove from eviction candidates — store is being (re-)opened. After the wait: a close adds it.
+    this.closedStores.delete(databaseId);
 
     // Check if already open
     let entry = this.stores.get(databaseId);
@@ -261,13 +273,8 @@ export class StoreManager {
       return entry;
     }
 
-    // Check if we need to evict before opening new
-    if (this.stores.size >= this.config.maxOpenStores) {
-      await this.evictLRU();
-    }
-
-    // Open new store with dedup via pendingOpens
-    const openPromise = this.openAndRestore(databaseId, context);
+    // Open new store with dedup via pendingOpens. No await may come between the check above and this.
+    const openPromise = this.makeRoomAndOpen(databaseId, context);
     this.pendingOpens.set(databaseId, openPromise);
     try {
       entry = await openPromise;
@@ -399,13 +406,20 @@ export class StoreManager {
         }
       });
 
-      await Promise.all(closePromises);
+      await Promise.all([...closePromises, ...this.pendingCloses.values()]);
       this.stores.clear();
       this.closedStores.clear();
       serviceLog('StoreManager shutdown complete');
     })();
 
     return this.shutdownPromise;
+  }
+
+  private async makeRoomAndOpen(databaseId: string, context?: StoreContext): Promise<StoreEntry> {
+    if (this.stores.size >= this.config.maxOpenStores) {
+      await this.evictLRU();
+    }
+    return this.openAndRestore(databaseId, context);
   }
 
   /**
@@ -537,7 +551,8 @@ export class StoreManager {
 
     // Disk eviction: delete local directories for closed stores past the eviction threshold
     if (this.diskEvictionIdleMs > 0 && this.onEvictStore) {
-      await this.evictFromDisk(now);
+      this.evictionPass ??= this.evictFromDisk(now).finally(() => { this.evictionPass = null; });
+      await this.evictionPass;
     }
   }
 
@@ -546,39 +561,51 @@ export class StoreManager {
    * and the eviction callback confirms safety (e.g. data is durable in S3).
    */
   private async evictFromDisk(now: number): Promise<void> {
-    const toEvict: string[] = [];
+    const candidates = [...this.closedStores]
+      .filter(([, closed]) => now - closed.closedAt >= this.diskEvictionIdleMs);
+    if (candidates.length === 0) return;
 
-    for (const [databaseId, info] of this.closedStores) {
-      // Skip if store was re-opened since being closed
-      if (this.stores.has(databaseId) || this.pendingOpens.has(databaseId)) {
-        this.closedStores.delete(databaseId);
-        continue;
-      }
-
-      if (now - info.closedAt >= this.diskEvictionIdleMs) {
-        toEvict.push(databaseId);
-      }
+    let evicted = 0;
+    // One after the other: the callback may load a whole database into memory.
+    for (const [databaseId, closed] of candidates) {
+      if (this._shuttingDown) return;
+      if (await this.evictClosedStore(databaseId, closed)) evicted++;
     }
+    serviceLog('Disk eviction: deleted %d of %d candidates', evicted, candidates.length);
+  }
 
-    for (const databaseId of toEvict) {
-      const info = this.closedStores.get(databaseId)!;
-      try {
-        const canEvict = await this.onEvictStore!(databaseId);
-        if (!canEvict) continue;
+  private async evictClosedStore(databaseId: string, closed: ClosedStore): Promise<boolean> {
+    // An open removes the entry, and the close after it adds another one.
+    const stillClosed = () => this.closedStores.get(databaseId) === closed;
+    if (!stillClosed()) return false;
+    try {
+      if (!await this.onEvictStore!(databaseId) || !stillClosed()) return false;
 
-        const fullPath = join(this.config.dataDir, info.storagePath);
-        // CURRENT goes first: if the process stops during the removal, what is left counts as new.
-        await rm(join(fullPath, LEVELDB_CURRENT), { force: true });
-        await rm(fullPath, { recursive: true, force: true });
-        this.closedStores.delete(databaseId);
-        serviceLog('Disk eviction: deleted local directory for %s', databaseId);
-      } catch (err) {
-        serviceLog('Disk eviction failed for %s (non-fatal): %O', databaseId, err);
-      }
+      // No await between the check and this call, which makes an acquire wait for the deletion.
+      await this.runExclusively(databaseId, this.deleteFolder(databaseId, closed));
+      return true;
+    } catch (err) {
+      serviceLog('Disk eviction failed for %s (non-fatal): %O', databaseId, err);
+      return false;
     }
+  }
 
-    if (toEvict.length > 0) {
-      serviceLog('Disk eviction: processed %d candidates', toEvict.length);
+  private async deleteFolder(databaseId: string, closed: ClosedStore): Promise<void> {
+    const fullPath = join(this.config.dataDir, closed.storagePath);
+    // CURRENT goes first: if the process stops during the removal, what is left counts as new.
+    await rm(join(fullPath, LEVELDB_CURRENT), { force: true });
+    await rm(fullPath, { recursive: true, force: true });
+    this.closedStores.delete(databaseId);
+    serviceLog('Disk eviction: deleted local directory for %s', databaseId);
+  }
+
+  /** Make every acquire of this database wait until `work` has ended. Only the caller sees it fail. */
+  private async runExclusively(databaseId: string, work: Promise<void>): Promise<void> {
+    this.pendingCloses.set(databaseId, work.catch(() => {}));
+    try {
+      await work;
+    } finally {
+      this.pendingCloses.delete(databaseId);
     }
   }
 
@@ -646,12 +673,7 @@ export class StoreManager {
       }
     })();
 
-    this.pendingCloses.set(databaseId, closePromise);
-    try {
-      await closePromise;
-    } finally {
-      this.pendingCloses.delete(databaseId);
-    }
+    await this.runExclusively(databaseId, closePromise);
   }
 }
 
