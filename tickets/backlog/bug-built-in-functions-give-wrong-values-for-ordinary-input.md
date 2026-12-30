@@ -40,6 +40,8 @@ The same character class also cuts an emoji in half, because the expression has 
 select hex(trim('😀a', '😎'));    -- today: 'EFBFBD61' (a broken character, then 'a')  expected: 'F09F988061' (unchanged)
 ```
 
+The same expression is also slow (added 2026-12-30, measured on the source after v6.4.0): `[...]+$` is tried again from every character of a long run that does not reach the end of the text. `select rtrim(?, ' a')` over `n` times `a` followed by `b` took 442 ms for 20,000 characters, 1,997 ms for 40,000 and 7,767 ms for 80,000, so four times as long for twice the text. Comparing code points against a set from each end, without a regular expression, removes all three faults.
+
 **Variance and standard deviation**
 
 ```sql
