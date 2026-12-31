@@ -12,6 +12,7 @@ import type { SqlValue } from '../../common/types.js';
 import { effectiveCollationOfTypes } from '../../planner/analysis/comparison-collation.js';
 import { joinOutputRow } from './join-output.js';
 import { closeIterator } from '../async-util.js';
+import { spendWork } from '../work-limit.js';
 
 const log = createLogger('runtime:emit:merge-join');
 
@@ -225,6 +226,7 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 		...residual: SubProgram[]
 	): AsyncIterable<Row> {
 		const residualCallback: SubProgram | undefined = residual[0];
+		const { workBudget } = rctx;
 
 		log('Starting %s merge join: %d equi-pairs', plan.joinType.toUpperCase(), plan.equiPairs.length);
 
@@ -307,6 +309,8 @@ export function emitMergeJoin(plan: MergeJoinNode, ctx: EmissionContext): Instru
 						// per-row microtask hop: `await` only when the sub-program is
 						// genuinely a promise. See resolveMaybe in runtime/async-util.ts.
 						if (residualCallback) {
+							// A rejected pair is never output, so nothing else counts it.
+							if (workBudget) spendWork(workBudget, 1);
 							const raw = residualCallback(rctx);
 							const result = raw instanceof Promise ? await raw : raw;
 							if (!result) continue;

@@ -85,9 +85,9 @@ DEBUG=quereus:optimizer:folding* yarn test
 - ✅ Infrastructure complete with `functional` flag and generic tree walking
 - ✅ Synchronous folding for basic arithmetic/logical operations  
 - ✅ Optimizer rule integration using generic `getProducingExprs()` interface
-- ✅ `MaybePromise<SqlValue>` support for async subquery constant folding
+- ✅ `MaybePromise<SqlValue>` support for folding calls of asynchronous functions
 - ✅ Builder-level utility for immediate expression folding
 - 🔄 Runtime evaluation framework ready for complex expressions
 - 🔄 Advanced expression types (CASE, CAST, functions) need implementation
 
-The implementation provides immediate value through synchronous folding while supporting promise-based values for subquery constants, eliminating the "projection list" specificity through the generic `getProducingExprs()` interface. 
+The implementation provides immediate value through synchronous folding while supporting promise-based values for asynchronous calls, eliminating the "projection list" specificity through the generic `getProducingExprs()` interface.

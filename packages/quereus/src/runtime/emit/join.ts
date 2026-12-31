@@ -10,6 +10,7 @@ import { buildRowDescriptor } from '../../util/row-descriptor.js';
 import { createRowSlot } from '../context-helpers.js';
 import { joinOutputRow } from './join-output.js';
 import { resolveMaybe } from '../async-util.js';
+import { spendWork } from '../work-limit.js';
 
 const log = createLogger('runtime:emit:join');
 
@@ -75,6 +76,7 @@ export function emitLoopJoin(plan: JoinNode, ctx: EmissionContext): Instruction 
 		...condition: SubProgram[]
 	): AsyncIterable<Row> {
 		const conditionCallback: SubProgram | undefined = condition[0];
+		const { workBudget } = rctx;
 
 		const joinType = plan.joinType;
 		const isSemiOrAnti = joinType === 'semi' || joinType === 'anti';
@@ -155,6 +157,8 @@ export function emitLoopJoin(plan: JoinNode, ctx: EmissionContext): Instruction 
 				let rightMatched = false;
 
 				for (let i = 0; i < leftRows.length; i++) {
+					// The left scan counted these rows once; this reads them again per right row.
+					if (workBudget) spendWork(workBudget, 1);
 					const leftRow = leftRows[i];
 					leftSlot.set(leftRow);
 					const rightMet = conditionMet();

@@ -1,4 +1,6 @@
 import { createLogger } from '../common/logger.js';
+import { assertWorkLimit, createWorkBudget } from '../runtime/work-limit.js';
+import { closeFoldedEvaluations } from '../runtime/folded-relation.js';
 import { type SqlValue, StatusCode, type Row, type SqlParameters, type StatementOptions, type DeepReadonly, isSqlValue, describeSqlValueViolation } from '../common/types.js';
 import { MisuseError, QuereusError, throwIfAborted } from '../common/errors.js';
 import type { Database, ExistingRowScanPlanning } from './database.js';
@@ -541,6 +543,8 @@ export class Statement {
 			signal?: AbortSignal;
 			/** Mutex-free committed read — see {@link RuntimeContext.readCommitted}. */
 			readCommitted?: boolean;
+			/** See {@link StatementOptions.workLimit}. */
+			workLimit?: number;
 		}
 	): AsyncIterable<Row> {
 		this.validateStatement("iterate rows for");
@@ -548,6 +552,7 @@ export class Statement {
 
 		// Pre-flight cancellation: reject immediately on an already-aborted signal.
 		throwIfAborted(runtimeOverrides?.signal);
+		if (runtimeOverrides?.workLimit !== undefined) assertWorkLimit(runtimeOverrides.workLimit);
 
 		if (params) this.bindAll(params);
 
@@ -617,6 +622,8 @@ export class Statement {
 				readCommitted: runtimeOverrides?.readCommitted,
 				workCounters: collector,
 				cardinalityObservations,
+				workBudget: createWorkBudget(runtimeOverrides?.workLimit),
+				foldedEvaluations: new Map(),
 			};
 
 			// Validate captured schema objects once per execution — hoisted out of every
@@ -654,6 +661,7 @@ export class Statement {
 			// no-statements early return, where the map is empty anyway.
 			runtimeSignal?.dispose();
 			if (runtimeCtx) {
+				await closeFoldedEvaluations(runtimeCtx);
 				for (const vtab of scanConnections.values()) {
 					await disconnectVTable(runtimeCtx, vtab);
 				}
@@ -725,9 +733,9 @@ export class Statement {
 		};
 	}
 
-	/** @internal Low-level row iteration without overrides. */
-	async *_iterateRowsRaw(params?: SqlParameters | SqlValue[], signal?: AbortSignal): AsyncIterable<Row> {
-		yield* this._iterateRowsRawInternal(params, { signal });
+	/** @internal Low-level row iteration without overrides other than cancellation and a work limit. */
+	async *_iterateRowsRaw(params?: SqlParameters | SqlValue[], signal?: AbortSignal, workLimit?: number): AsyncIterable<Row> {
+		yield* this._iterateRowsRawInternal(params, { signal, workLimit });
 	}
 
 	/**
@@ -774,7 +782,7 @@ export class Statement {
 		if (supportCheck) await supportCheck;
 		this.db._beginCommittedRead(iteration);
 		try {
-			yield* this._iterateRowsRawInternal(params, { signal: options?.signal, readCommitted: true });
+			yield* this._iterateRowsRawInternal(params, { signal: options?.signal, readCommitted: true, workLimit: options?.workLimit });
 		} finally {
 			this.db._endCommittedRead(iteration);
 		}
@@ -795,20 +803,20 @@ export class Statement {
 			// writer owns any open implicit transaction (see _iterateConcurrent).
 			return this._iterateConcurrent(params, options);
 		}
-		return this._iterateRowsSerialized(params, options?.signal);
+		return this._iterateRowsSerialized(params, options);
 	}
 
-	private _iterateRowsSerialized(params?: SqlParameters | SqlValue[], signal?: AbortSignal): AsyncIterableIterator<Row> {
-		return this.db._iterateSerialized(() => this._iterateRowsRaw(params, signal), signal);
+	private _iterateRowsSerialized(params?: SqlParameters | SqlValue[], options?: StatementOptions): AsyncIterableIterator<Row> {
+		return this.db._iterateSerialized(() => this._iterateRowsRaw(params, options?.signal, options?.workLimit), options?.signal);
 	}
 
-	private _iterateObjectsSerialized(params?: SqlParameters | SqlValue[], signal?: AbortSignal): AsyncIterableIterator<Record<string, SqlValue>> {
-		return this.db._iterateSerialized(() => this._iterateObjectsRaw(params, signal), signal);
+	private _iterateObjectsSerialized(params?: SqlParameters | SqlValue[], options?: StatementOptions): AsyncIterableIterator<Record<string, SqlValue>> {
+		return this.db._iterateSerialized(() => this._iterateObjectsRaw(params, options), options?.signal);
 	}
 
-	private async *_iterateObjectsRaw(params?: SqlParameters | SqlValue[], signal?: AbortSignal): AsyncGenerator<Record<string, SqlValue>> {
+	private async *_iterateObjectsRaw(params?: SqlParameters | SqlValue[], options?: StatementOptions): AsyncGenerator<Record<string, SqlValue>> {
 		const names = this.getColumnNames();
-		for await (const row of this._iterateRowsRaw(params, signal)) {
+		for await (const row of this._iterateRowsRaw(params, options?.signal, options?.workLimit)) {
 			yield rowToObject(row, names);
 		}
 	}
@@ -962,7 +970,7 @@ export class Statement {
 			return;
 		}
 
-		for await (const _ of this._iterateRowsSerialized(params, options?.signal)) {
+		for await (const _ of this._iterateRowsSerialized(params, options)) {
 			/* Consume all rows */
 		}
 	}
@@ -993,7 +1001,7 @@ export class Statement {
 		}
 
 		// The early return closes the generator, which commits; a failed commit rejects here.
-		for await (const row of this._iterateObjectsSerialized(params, options?.signal)) {
+		for await (const row of this._iterateObjectsSerialized(params, options)) {
 			return row;
 		}
 		return undefined;
@@ -1017,7 +1025,7 @@ export class Statement {
 			return this._allConcurrentGenerator(params, options);
 		}
 
-		return this._iterateObjectsSerialized(params, options?.signal);
+		return this._iterateObjectsSerialized(params, options);
 	}
 
 	/**

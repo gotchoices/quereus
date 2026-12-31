@@ -84,7 +84,8 @@ const lit  = new LiteralNode(expr.scope, {type: 'literal', value: out});
 ```
 Notes
 - There is **no special row context**.  Column references resolve because they're replaced only when their source attribute is already folded to a literal, thus no `ColumnReferenceNode` survives evaluation.
-- The pass runs synchronously, so when the scheduler returns a Promise the **`LiteralNode` holds a still-pending Promise as its value** (`const-pass.ts`, `replaceBorderNodes`). The emitter awaits it at runtime (`runtime/emit/literal.ts`); an uncorrelated constant scalar subquery such as `(select 1)` is the common case.
+- The pass runs synchronously, so when the scheduler returns a Promise the **`LiteralNode` holds a still-pending Promise as its value** (`const-pass.ts`, `replaceBorderNodes`). The emitter awaits it at runtime (`runtime/emit/literal.ts`). A constant call of an asynchronous function is the case that does this.
+- **A scalar that reads a relation is not folded** (a scalar subquery, `exists`, `in (select …)`; `readsRelation` in `const-pass.ts`), only the relation inside it (§5). Its evaluation is asynchronous, so folding would give the planner no value, and it would start a subquery of any size at plan time, outside the [work limit](runtime.md#work-limit) and even for a statement that is prepared and never run.
 - Consequently a `LiteralNode` is **not** automatically a plan-time constant. Any planner code reading `literalNode.expression.value` must reject a pending Promise. Both shared accessors live in `planner/analysis/predicate-shape.ts`; use whichever matches what you already hold, and never read `expression.value` directly:
   - `planTimeLiteralValue(node: ScalarPlanNode)` — for a scalar plan node of unknown type; also returns `undefined` when the node is not a literal at all.
   - `literalValue(expr: AST.LiteralExpr)` — the primitive, for callers already holding a `LiteralNode` (or its AST expression).
@@ -98,8 +99,8 @@ Notes
 Relational subtrees classified as `const` are replaced with `TableLiteralNode` via **deferred materialization**:
 
 1. The relational subtree is emitted into an instruction tree and a `Scheduler` is created.
-2. A `MaterializingAsyncIterable` wraps execution: on first iteration it runs the scheduler, collects all rows, caches them, and yields. Subsequent iterations yield from the cache.
-3. A `TableLiteralNode` is constructed with the iterable, preserving the original node's `RelationType` and attribute IDs (via `predefinedAttributes`).
+2. A `FoldedRelation` (`runtime/folded-relation.ts`) wraps execution. The first read in an execution starts the scheduler and yields each row as it is produced, keeping a copy; later reads replay the kept rows and continue from there, so a read that stops early (`exists`, `limit`) neither waits for the whole relation nor makes the next read start again. A finished evaluation answers every later read of the plan. An unfinished one is closed when its execution ends (`RuntimeContext.foldedEvaluations`).
+3. A `TableLiteralNode` is constructed over it, preserving the original node's `RelationType` and attribute IDs (via `predefinedAttributes`).
 
 This keeps the optimizer synchronous while deferring actual execution to first runtime access. Attribute ID preservation ensures parent `ColumnReference` nodes continue to resolve correctly.
 
@@ -160,7 +161,7 @@ Builders do not perform folding themselves; they rely on the optimizer pass.
 | Hazard                         | Mitigation                                                       |
 |--------------------------------|------------------------------------------------------------------|
 | Side-effects (`random()`, `now()`, UDF with mutations) | Those nodes have `functional=false`; never folded. |
-| Async evaluation (async UDFs, constant scalar subqueries) | Scheduler returns a Promise; the synchronous pass stores it in the `LiteralNode` and the emitter awaits it at runtime. Plan-time readers must treat such a literal as non-constant (see §4). |
+| Async evaluation (async UDFs) | Scheduler returns a Promise; the synchronous pass stores it in the `LiteralNode` and the emitter awaits it at runtime. Plan-time readers must treat such a literal as non-constant (see §4). |
 | Column references before producer folded | Two-phase (bottom-up + top-down) ensures dependency sets resolved first. |
 
 ---

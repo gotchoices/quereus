@@ -490,7 +490,7 @@ export class LiteralNode extends PlanNode implements ZeroAryScalarNode, Constant
 		// for an integer — and the arithmetic promotion above turned
 		// `9007199254740993 + 1` (bigint + number) into a REAL-announced bigint.
 		const value = this.expression.value;
-		// A folding pass may store a still-pending Promise (async subquery constant);
+		// A folding pass may store a still-pending Promise (a call of an asynchronous function);
 		// its eventual value is unknown here, so ANY — a folder that does know the
 		// type threads `explicitType`. (The deleted mapping let a bare Promise fall
 		// into its `typeof === 'object'` arm and announced JSON.)

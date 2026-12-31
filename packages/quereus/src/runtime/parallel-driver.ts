@@ -105,6 +105,9 @@ export class ParallelDriver {
 	 *   (`cardinalityObservations` is the per-execution cardinality-feedback sink; shared
 	 *   by reference for the same reason as `workCounters` — a full scan completed inside
 	 *   a forked branch reports into the parent's sink, published once at execution end.)
+	 *   (`workBudget` is shared by reference so rows from every branch count against the
+	 *   one limit. `foldedEvaluations` is shared so branches reading one folded relation
+	 *   evaluate it once and the statement teardown closes it.)
 	 *
 	 * The parent is treated as immutable for the lifetime of the forks.
 	 */
@@ -152,6 +155,8 @@ export class ParallelDriver {
 				inSetProbes: rctx.inSetProbes,
 				workCounters: rctx.workCounters,
 				cardinalityObservations: rctx.cardinalityObservations,
+				workBudget: rctx.workBudget,
+				foldedEvaluations: rctx.foldedEvaluations,
 			};
 			if (strict) {
 				markForkOf(childTableContexts, rctx.tableContexts);

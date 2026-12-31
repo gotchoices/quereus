@@ -12,7 +12,7 @@
  * "does this literal have a value I can use at plan time?" — `literalValue` for callers
  * already holding a `LiteralNode` (or its AST expression), `planTimeLiteralValue` for a
  * scalar plan node of unknown type. Both reject a `LiteralNode` whose value is a
- * still-pending Promise (a folded async constant such as `(select 1)`; see
+ * still-pending Promise (a folded call of an asynchronous function; see
  * `docs/optimizer-const.md` §4). Reading `expression.value` directly instead has produced
  * both crashes and wrong results, so new code should route through these rather than
  * open-coding another `instanceof Promise` test or casting the value to plain `SqlValue`
@@ -85,7 +85,7 @@ export function literalValue(expr: AST.Expression): SqlValue | undefined {
 /**
  * The plan-time constant value of an already-unwrapped scalar node, or `undefined`
  * when the node is not a plan-time constant — including a `LiteralNode` holding a
- * still-pending Promise (a folded async subquery constant), whose value is unknown
+ * still-pending Promise (a folded asynchronous call), whose value is unknown
  * until runtime. `undefined` means "not a constant"; SQL `NULL` is a legitimate
  * constant value and is returned as `null`, not `undefined`.
  *

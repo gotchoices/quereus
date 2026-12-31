@@ -179,7 +179,7 @@ function detectBorderNodes(
 	// Check if this node is a border node
 	if (nodeInfo?.kind === 'const') {
 		const typeClass = node.getType().typeClass;
-		if (!node.physical.constant && (typeClass === 'scalar' || typeClass === 'relation')) {
+		if (!node.physical.constant && (typeClass === 'relation' || (typeClass === 'scalar' && !readsRelation(node)))) {
 			// Foldable const border node (scalar or relational)
 			ctx.borderNodes.set(node.id, node);
 			log('Detected const border node: %s (%s)', node.id, node.nodeType);
@@ -190,10 +190,11 @@ function detectBorderNodes(
 			// Already a physical constant (e.g. LiteralNode) - no folding needed
 			return;
 		}
-		// Non-foldable const node (e.g. Block with void type) - recurse to find inner borders
+		// Non-foldable const node (e.g. Block with void type, or a scalar over a subquery) -
+		// recurse to find inner borders
 	} else if (nodeInfo?.kind === 'dep') {
 		// Dep nodes become border nodes if all dependencies are resolved
-		if (isSubsetOf(nodeInfo.deps, knownConstAttrs)) {
+		if (isSubsetOf(nodeInfo.deps, knownConstAttrs) && !(node.getType().typeClass === 'scalar' && readsRelation(node))) {
 			ctx.borderNodes.set(node.id, node);
 			log('Detected resolved dep border node: %s (%s) - deps %s resolved by %s',
 				node.id, node.nodeType,
@@ -233,6 +234,16 @@ function detectBorderNodes(
 	for (const child of node.getChildren()) {
 		detectBorderNodes(child, ctx, updatedKnownAttrs);
 	}
+}
+
+/**
+ * True when evaluating `node` reads a relation, as a scalar subquery, EXISTS or IN (subquery)
+ * does. Such a scalar is not folded, only the relation inside it is: the evaluation is
+ * asynchronous, so its value could not be used at plan time anyway, and starting it here would
+ * run a subquery of any size outside the execution's work limit, or with no execution at all.
+ */
+function readsRelation(node: PlanNode): boolean {
+	return node.getChildren().some(child => child.getType().typeClass === 'relation' || readsRelation(child));
 }
 
 /**

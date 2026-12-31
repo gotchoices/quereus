@@ -5,6 +5,8 @@ import { StatusCode, type MaybePromise, type SqlParameters, type SqlValue, type 
 import type { ScalarType } from '../common/datatype.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import { Statement } from './statement.js';
+import { assertWorkLimit, createWorkBudget } from '../runtime/work-limit.js';
+import { closeFoldedEvaluations } from '../runtime/folded-relation.js';
 import { InterruptibleIteration } from './interruptible-iteration.js';
 import { combineAbortSignals, type CombinedAbortSignal } from '../util/abort-signal.js';
 import { SchemaManager } from '../schema/manager.js';
@@ -1262,12 +1264,13 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * Executes a single AST statement. Does not manage mutex or transactions.
 	 * Used as the innermost execution primitive.
 	 */
-	private async _executeSingleStatement(statementAst: AST.Statement, params?: SqlParameters | SqlValue[], signal?: AbortSignal): Promise<void> {
+	private async _executeSingleStatement(statementAst: AST.Statement, params?: SqlParameters | SqlValue[], signal?: AbortSignal, workLimit?: number): Promise<void> {
 		// The next step of a running `apply schema` or `exec` batch gets here after close()
 		// began: close() waits for the mutex holder to stop rather than stopping it outright.
 		this.checkOpen();
 		// Pre-flight cancellation: reject before building/optimizing the plan.
 		throwIfAborted(signal);
+		if (workLimit !== undefined) assertWorkLimit(workLimit);
 
 		// Normalize once, up front: this is the fifth parameter ingress site alongside
 		// the three in Statement and change-scope's bindParameters. It collapses each
@@ -1302,6 +1305,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			signal: runtimeSignal.signal,
 			scanConnections,
 			cardinalityObservations,
+			workBudget: createWorkBudget(workLimit),
+			foldedEvaluations: new Map(),
 		};
 
 		try {
@@ -1327,6 +1332,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			}
 		} finally {
 			runtimeSignal.dispose();
+			await closeFoldedEvaluations(runtimeCtx);
 			for (const vtab of scanConnections.values()) {
 				await disconnectVTable(runtimeCtx, vtab);
 			}
@@ -1402,7 +1408,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * @param options Optional execution options (e.g. an `AbortSignal` for
 	 *   cooperative cancellation — checked before each statement and at row
 	 *   boundaries during execution; `transaction` for an atomic batch;
-	 *   `outsideTransaction` to wait for an open transaction to end).
+	 *   `outsideTransaction` to wait for an open transaction to end; `workLimit` to bound
+	 *   the rows each statement of the batch may process).
 	 * @returns A Promise resolving when execution completes.
 	 * @throws QuereusError on failure (an `AbortError` if the signal fired, a
 	 *   `TransactionActiveError` if `transaction` is set and a transaction is
@@ -1423,11 +1430,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			// Refused before the mutex is taken, so a rejected batch leaves the
 			// database indistinguishable from never having been called.
 			assertNoTransactionControl(batch);
-			await this._withMutex(() => this._execBatchAsTransaction(batch, params, signal), options.outsideTransaction);
+			await this._withMutex(() => this._execBatchAsTransaction(batch, params, signal, options?.workLimit), options.outsideTransaction);
 			return;
 		}
 
-		await this._withMutex(() => this._execBatchAutocommit(batch, params, signal), options?.outsideTransaction);
+		await this._withMutex(() => this._execBatchAutocommit(batch, params, signal, options?.workLimit), options?.outsideTransaction);
 	}
 
 	/**
@@ -1444,10 +1451,10 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * catch does not roll back a second time. A commit failing under OR FAIL replaces
 	 * the conflict error, as it does on the `Statement` paths.
 	 */
-	private async _execBatchAutocommit(batch: AST.Statement[], params?: SqlParameters, signal?: AbortSignal): Promise<void> {
+	private async _execBatchAutocommit(batch: AST.Statement[], params?: SqlParameters, signal?: AbortSignal, workLimit?: number): Promise<void> {
 		for (const statementAst of batch) {
 			try {
-				await this._executeSingleStatement(statementAst, params, signal);
+				await this._executeSingleStatement(statementAst, params, signal, workLimit);
 				await this._finalizeImplicitTransaction(true);
 			} catch (err) {
 				await this._finalizeImplicitTransaction(false, err);
@@ -1462,7 +1469,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * rollback — so no other caller's statement can run inside the transaction and
 	 * none is ever rolled back by it.
 	 */
-	private async _execBatchAsTransaction(batch: AST.Statement[], params?: SqlParameters, signal?: AbortSignal): Promise<void> {
+	private async _execBatchAsTransaction(batch: AST.Statement[], params?: SqlParameters, signal?: AbortSignal, workLimit?: number): Promise<void> {
 		if (this.transactionManager.isInTransaction()) {
 			// Unconditional, including when the open transaction is one this same
 			// caller began: the batch cannot tell whose it is, and must never commit
@@ -1473,7 +1480,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		await this._beginTransaction('explicit');
 		try {
 			for (const statementAst of batch) {
-				await this._executeSingleStatement(statementAst, params, signal);
+				await this._executeSingleStatement(statementAst, params, signal, workLimit);
 			}
 			// An abort that landed during the last statement's tail must roll the
 			// batch back, not commit it.
@@ -2810,11 +2817,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			// delegating generator, so an unconsumed iterator holds no resources.
 			return this._evalRoutedGenerator(sql, params, options);
 		}
-		return this._evalSerialized(sql, params, options?.signal);
+		return this._evalSerialized(sql, params, options?.signal, options?.workLimit);
 	}
 
-	private _evalSerialized(sql: string, params?: SqlParameters | SqlValue[], signal?: AbortSignal): AsyncIterableIterator<Record<string, SqlValue>> {
-		return this._iterateSerialized(() => this._evalGenerator(sql, params, signal), signal);
+	private _evalSerialized(sql: string, params?: SqlParameters | SqlValue[], signal?: AbortSignal, workLimit?: number): AsyncIterableIterator<Record<string, SqlValue>> {
+		return this._iterateSerialized(() => this._evalGenerator(sql, params, signal, workLimit), signal);
 	}
 
 	/**
@@ -2847,7 +2854,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			}
 			if (!eligible) {
 				await candidate.finalize();
-				yield* this._evalSerialized(sql, params, options?.signal);
+				yield* this._evalSerialized(sql, params, options?.signal, options?.workLimit);
 				return;
 			}
 			stmt = candidate;
@@ -2868,7 +2875,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * rows and finalizes it. Runs inside {@link _iterateSerialized}.
 	 * @internal
 	 */
-	private async *_evalGenerator(sql: string, params?: SqlParameters | SqlValue[], signal?: AbortSignal): AsyncGenerator<Record<string, SqlValue>> {
+	private async *_evalGenerator(sql: string, params?: SqlParameters | SqlValue[], signal?: AbortSignal, workLimit?: number): AsyncGenerator<Record<string, SqlValue>> {
 		// Prepare WITH the parameters so the plan is typed from their values, not
 		// from emptiness: `getColumnNames()` below compiles, and a statement compiled
 		// before its first bind plans every parameter as ANY (see
@@ -2884,7 +2891,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 				// Multi-statement batch: execute all but the last statement,
 				// then yield results from the last statement
 				for (let i = 0; i < stmt.astBatch.length - 1; i++) {
-					await this._executeSingleStatement(stmt.astBatch[i], params, signal);
+					await this._executeSingleStatement(stmt.astBatch[i], params, signal, workLimit);
 				}
 
 				const lastStmt = new Statement(this, [stmt.astBatch[stmt.astBatch.length - 1]], 0, params);
@@ -2894,7 +2901,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 					// don't re-pass them or _iterateRowsRaw would rebind + re-validate every
 					// value. Same reasoning as Database.get.
 					const names = lastStmt.getColumnNames();
-					for await (const row of lastStmt._iterateRowsRaw(undefined, signal)) {
+					for await (const row of lastStmt._iterateRowsRaw(undefined, signal, workLimit)) {
 						yield rowToObject(row, names);
 					}
 				} finally {
@@ -2903,7 +2910,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			} else {
 				// Params were already bound by prepare() above — see Database.get.
 				const names = stmt.getColumnNames();
-				for await (const row of stmt._iterateRowsRaw(undefined, signal)) {
+				for await (const row of stmt._iterateRowsRaw(undefined, signal, workLimit)) {
 					yield rowToObject(row, names);
 				}
 			}

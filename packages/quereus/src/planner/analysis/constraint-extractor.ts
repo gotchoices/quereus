@@ -1208,7 +1208,7 @@ function getColumnReference(node: ScalarPlanNode): ColumnReferenceNode {
 
 /**
  * Check if node is a literal constant (sees through value-preserving CastNodes).
- * A folded-but-still-pending async subquery constant (a `LiteralNode` whose value
+ * A folded-but-still-pending asynchronous call (a `LiteralNode` whose value
  * is a Promise — see `LiteralNode.getType()`) is a `LiteralNode` but not a
  * plan-time constant; {@link planTimeLiteralValue} rejects it, so this returns
  * false and the conjunct falls through to the residual-filter path.
@@ -1224,11 +1224,12 @@ function isLiteralConstant(node: ScalarPlanNode): node is LiteralNode {
  * the caller keeps the cast in `valueExpr` and evaluates it at runtime, so a
  * converting cast is fine here.
  *
- * NOTE: a promise-valued LiteralNode (a folded but not-yet-resolved async
- * scalar subquery constant, e.g. `col = (select 1)`) is neither a literal
- * constant (`isLiteralConstant` rejects it) nor recognized here, so it falls
- * through to "no column-constant pattern" and the conjunct stays a residual
- * filter — correct but conservative. If this shape shows up as seek-worthy,
+ * NOTE: a promise-valued LiteralNode (a folded but not-yet-resolved call of an
+ * asynchronous function) is neither a literal constant (`isLiteralConstant`
+ * rejects it) nor recognized here, and nor is a constant scalar subquery
+ * (`col = (select 1)`), so each falls through to "no column-constant pattern"
+ * and the conjunct stays a residual filter — correct but conservative. If this
+ * shape shows up as seek-worthy,
  * revisit routing it through `valueExpr` / `bindingKind` the way a parameter
  * is: the value resolves before the seek runs, but a `LiteralNode` whose
  * `getValue()` returns a Promise has not been validated through the seek

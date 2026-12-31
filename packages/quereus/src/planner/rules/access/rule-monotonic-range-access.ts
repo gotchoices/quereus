@@ -73,9 +73,9 @@ function extractRangeBounds(
 		const seekKey = seekKeys && entry.argvIndex >= 1 && entry.argvIndex <= seekKeys.length
 			? seekKeys[entry.argvIndex - 1]
 			: undefined;
-		// `planTimeLiteralValue`, not a raw `expression.value` read: a folded constant
-		// scalar subquery is a LiteralNode whose value is a still-pending Promise, which is
-		// not a usable range bound. It returns undefined for that, so the bound stays
+		// `planTimeLiteralValue`, not a raw `expression.value` read: a folded call
+		// of an asynchronous function is a LiteralNode whose value is a still-pending Promise,
+		// which is not a usable range bound. It returns undefined for that, so the bound stays
 		// symbolic (op only) instead of pruning against a Promise object.
 		const valueLiteral = seekKey !== undefined ? planTimeLiteralValue(seekKey) : undefined;
 

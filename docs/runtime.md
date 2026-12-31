@@ -1173,6 +1173,22 @@ respected via `BestAccessPlan`. Column references carry stable attribute IDs tha
 name or position) survives arbitrary plan transformations. See the
 [Optimizer Documentation](optimizer.md).
 
+## Work limit
+
+`StatementOptions.workLimit` bounds one execution by the rows it processes, for a host that runs SQL it did not write and must not let one statement hold the thread or fill memory. No timer is involved: an `AbortSignal` cannot stop a statement that never yields to the event loop, but a count is checked where the rows are processed. At the first row past the limit the execution throws `WorkLimitError` (`StatusCode.INTERRUPT`) from inside the operator, and a write is undone as for any other statement error. Each execution of a prepared statement, and each statement of an `exec` batch, starts with the whole limit. The count follows the plan, so it changes with table sizes, statistics and engine version; leave room above what legitimate statements need.
+
+**Counted:**
+
+- **Every row an operator yields**, each time it yields it: a scan, join, sort, table-valued function, recursive CTE or sub-program. The scheduler wraps each instruction's output in a counting stream while `RuntimeContext.workBudget` is set (`withWorkLimit`, `runtime/scheduler.ts`; `runtime/work-limit.ts`). Sub-programs and parallel branches share the budget by reference. A scalar value does not count, a JSON array included.
+- **Every buffered row an operator visits again without yielding it**, which the operator reports itself (`spendWork`): a pair a hash or merge join tests against the rest of its condition; a left row that a `right` or `full` nested-loop join reads again for each right row; a row a window frame adds up again, or passes while looking for its bounds. An operator whose work can exceed its input and output rows must do the same.
+- **Folded constants.** A constant relation folded at plan time is evaluated when first read, under the reading execution's budget ([Constant Folding § 5](optimizer-const.md#5-folding-relational-constants)).
+
+**Not counted:**
+
+- Work inside a module's own `query()` before it yields a row, and a scalar function's own loop.
+- One-pass work of a schema statement or `analyze` over a table's rows.
+- Statements run on the statement's behalf, each of which runs without a limit: foreign-key actions, assertion checks, filling and maintaining a materialized view, and the SQL text given to `execution_trace()` or `row_trace()`. A host that must bound these has to refuse such statements for now.
+
 ## ParallelDriver (Runtime Primitive)
 
 Moved to [ParallelDriver](runtime-parallel.md#paralleldriver-runtime-primitive), along with

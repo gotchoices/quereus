@@ -11,6 +11,8 @@ import type { CacheState } from './cache/shared-cache.js';
 import type { BTree } from 'inheritree';
 import type { PlanNodeType } from '../planner/nodes/plan-node-type.js';
 import type { WorkCounterCollector } from './work-counters.js';
+import type { WorkBudget } from './work-limit.js';
+import type { FoldedEvaluation, FoldedRelation } from './folded-relation.js';
 import type { CardinalityObservations } from './cardinality-observations.js';
 
 // Re-export types from common/types.js for convenience
@@ -163,6 +165,20 @@ export type RuntimeContext = {
 	 * forks report into the parent's sink by reference (see parallel-driver.ts).
 	 */
 	cardinalityObservations?: CardinalityObservations;
+	/**
+	 * Per-execution work budget (`StatementOptions.workLimit`); present only when the caller
+	 * set one. While present the scheduler counts every row an instruction produces against it
+	 * (runtime/work-limit.ts), and an operator counts rows it visits again (`spendWork`). Fork policy `shared-sink`: forks share the budget by reference,
+	 * so the limit is the execution's, not each branch's (see parallel-driver.ts).
+	 */
+	workBudget?: WorkBudget;
+	/**
+	 * Folded constant relations this execution has begun to read, each with the evaluation its
+	 * reads share (runtime/folded-relation.ts). Set only by an execution site that closes them
+	 * when it ends; without it every read evaluates the relation for itself until one has
+	 * finished. Fork policy `shared-cooperative`: reads in several branches share an evaluation.
+	 */
+	foldedEvaluations?: Map<FoldedRelation, FoldedEvaluation>;
 };
 
 /** The drained right-hand side of one `x IN (subquery)` site; see {@link RuntimeContext.inSetProbes}. */

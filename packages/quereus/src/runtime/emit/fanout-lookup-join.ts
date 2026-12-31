@@ -110,16 +110,18 @@ function resolveBranchFactories(
  * is the caller's responsibility (both drivers assert it before composing);
  * `cross` buffers may carry any number.
  *
- * Returns an empty array when any inner/cross branch dropped the outer row.
+ * Yields nothing when any inner/cross branch dropped the outer row. Lazy, because the
+ * product can be far larger than its inputs: each row is composed only when it is
+ * pulled, so a consumer that stops (a `limit`, a work limit) stops the product too.
  * Shared by {@link runFanOutLookupJoin} and {@link runFanOutLookupJoinBatched}
  * so both compose identically.
  */
-export function composeOuterRows(
+export function* composeOuterRows(
 	outerRow: Row,
 	branchBuf: ReadonlyArray<ReadonlyArray<Row>>,
 	branchDescriptors: ReadonlyArray<FanOutLookupBranchDescriptor>,
 	padLengths: ReadonlyArray<number>,
-): Row[] {
+): Generator<Row> {
 	// Per-branch factor lists. Every factor pushed here has length >= 1, so the
 	// product is empty only via an early inner-drop return below.
 	const factors: ReadonlyArray<Row>[] = [];
@@ -131,7 +133,7 @@ export function composeOuterRows(
 				factors.push([new Array<unknown>(padLengths[i]).fill(null) as Row]);
 			} else {
 				// atMostOne-inner or cross with a zero-row match ⇒ drop the outer row.
-				return [];
+				return;
 			}
 		} else {
 			// cross contributes every row; atMostOne-* contributes its single row.
@@ -141,7 +143,6 @@ export function composeOuterRows(
 
 	// Iterative odometer over the factor arrays — right-most factor varies
 	// fastest, so the outer-most branch is the outer loop (nested-loop order).
-	const result: Row[] = [];
 	const indices = new Array<number>(factors.length).fill(0);
 	for (;;) {
 		const composed: Row = [...outerRow];
@@ -149,16 +150,15 @@ export function composeOuterRows(
 			const slice = factors[i][indices[i]];
 			for (let k = 0; k < slice.length; k++) composed.push(slice[k]);
 		}
-		result.push(composed);
+		yield composed;
 
 		let j = factors.length - 1;
 		for (; j >= 0; j--) {
 			if (++indices[j] < factors[j].length) break;
 			indices[j] = 0;
 		}
-		if (j < 0) break;
+		if (j < 0) return;
 	}
-	return result;
 }
 
 /** True when the branch's mode caps its per-outer-row output at one row. */
@@ -285,7 +285,7 @@ function deriveReadAhead(globalCap: number, branchCount: number, maxOuterReadAhe
  *   always also holds a permit, so a permit-holder blocked on a lock waits on
  *   another permit-holder that will release — no deadlock.
  * - **Reorder buffer + in-order emit.** Each completed row lands in a `seq`-keyed
- *   map as the (possibly empty) list of wide rows it produced; the generator
+ *   map as the (possibly empty) wide rows it produces; the generator
  *   emits all of `seq = emitFrontier`'s rows contiguously as soon as they land,
  *   then advances the frontier (an empty list is a dropped outer row). Window
  *   accounting advances per `seq`, independent of product fan-out. Out-of-order
@@ -329,9 +329,9 @@ export async function* runFanOutLookupJoinBatched(
 	// the (shared) active connection, so resolve once up front.
 	const wrappedFactories = resolveBranchFactories(rctx, branchFactories, branchDescriptors);
 
-	// Completed rows awaiting in-order emit: seq -> the (possibly empty) list of
-	// wide rows the outer row produced. An empty list is a dropped outer row.
-	const reorder = new Map<number, Row[]>();
+	// Completed rows awaiting in-order emit: seq -> the wide rows the outer row
+	// produces, composed as they are emitted. None is a dropped outer row.
+	const reorder = new Map<number, Iterable<Row>>();
 	// Live branch iterators across all in-flight rows; cleanup return()s these.
 	const liveIters = new Set<AsyncIterator<Row>>();
 	// In-flight per-row jobs; cleanup awaits these so every row reaches teardown.

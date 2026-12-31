@@ -1,5 +1,8 @@
 import { expect } from 'chai';
 import { Database } from '../../src/core/database.js';
+import { createTableValuedFunction } from '../../src/func/registration.js';
+import type { Row, SqlValue } from '../../src/common/types.js';
+import { INTEGER_TYPE } from '../../src/types/builtin-types.js';
 
 describe('Relational constant folding', () => {
 	let db: Database;
@@ -80,5 +83,39 @@ describe('Relational constant folding', () => {
 			}
 			expect(rows).to.deep.equal([{ a: 10 }, { a: 20 }, { a: 30 }]);
 		}
+	});
+
+	it('evaluates a relation once when every read stops early, and closes it when the statement ends', async () => {
+		let begun = 0;
+		let closed = 0;
+		db.registerFunction(createTableValuedFunction(
+			{
+				name: 'counted',
+				numArgs: 1,
+				deterministic: true,
+				returnType: {
+					typeClass: 'relation',
+					isReadOnly: true,
+					isSet: false,
+					columns: [{ name: 'value', type: { typeClass: 'scalar', logicalType: INTEGER_TYPE, nullable: false, isReadOnly: true } }],
+					keys: [],
+					rowConstraints: [],
+				},
+			},
+			async function* (count: SqlValue): AsyncIterable<Row> {
+				begun++;
+				try {
+					for (let i = 1; i <= Number(count); i++) yield [i];
+				} finally {
+					closed++;
+				}
+			},
+		));
+		await db.exec('create table t2 (id integer primary key); insert into t2 values (1), (2), (3)');
+		const sql = 'select id from t2 where exists (select 1 from counted(10) where value > 5)';
+		const ids: unknown[] = [];
+		for await (const row of db.eval(sql)) ids.push(row.id);
+		expect(ids).to.deep.equal([1, 2, 3]);
+		expect({ begun, closed }).to.deep.equal({ begun: 1, closed: 1 });
 	});
 });

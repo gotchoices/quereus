@@ -470,6 +470,9 @@ Executes one or more SQL statements separated by semicolons. Primarily intended 
 ### `db.prepare(sql: string): Statement`
 Prepares an SQL statement for execution, returning a `Statement` object. This is the entry point for using the `Statement` API (`run`, `get`, `all`, `bind`, etc.).
 
+### Bounding a statement's work
+Every execution entry point (`Statement.all`, `get`, `run`, `iterateRows`, and `db.eval`, `db.get`, `db.exec`) accepts `{ workLimit }`: the most rows the statement may process, past which it fails with `WorkLimitError`. Use it to run SQL you did not write: unlike an `AbortSignal`, it stops a statement that never returns to the event loop. See [Runtime § Work limit](runtime.md#work-limit) for what is and is not counted.
+
 ### `db.get(sql: string, params?: SqlParameters, options?: StatementOptions): Promise<Record<string, SqlValue> | undefined>`
 Convenience method to execute a query and return the first result row, or undefined if no rows. Equivalent to `db.prepare(sql).get(params, options)`. Accepts an optional `{ signal }` for cooperative cancellation (see [Cancelling an In-Flight Query](#cancelling-an-in-flight-query-abortsignal)).
 

@@ -1,3 +1,4 @@
+import { limitOutput, type WorkBudget } from './work-limit.js';
 import type { Instruction, RuntimeContext, InstructionRuntimeStats } from "./types.js";
 import type { OutputValue, RuntimeValue, Row } from "../common/types.js";
 import { isAsyncIterable } from "./utils.js";
@@ -211,14 +212,14 @@ export class Scheduler {
 		let result: OutputValue;
 
 		if (ctx.enableMetrics) {
-			result = this.runSyncLoop(ctx, this.metricsHooks(ctx));
+			result = this.runSyncLoop(ctx, withWorkLimit(this.metricsHooks(ctx), ctx.workBudget));
 		} else if (!ctx.tracer) {
-			result = this.runSyncLoop(ctx, this.optimizedHooks());
+			result = this.runSyncLoop(ctx, withWorkLimit(this.optimizedHooks(), ctx.workBudget));
 		} else {
 			// Tracing is the only mode whose events are joined against an instruction
 			// listing, so it is the only mode that pays for global addressing.
 			this.ensureAddressesAssigned();
-			result = this.runSyncLoop(ctx, this.tracingHooks(ctx));
+			result = this.runSyncLoop(ctx, withWorkLimit(this.tracingHooks(ctx), ctx.workBudget));
 		}
 
 		// Context-leak diagnostic. A program's result is frequently an unconsumed
@@ -626,4 +627,22 @@ export class Scheduler {
 			executions: 0
 		});
 	}
+}
+
+/**
+ * The hooks of any mode, with every instruction's output counted against the execution's work
+ * budget (runtime/work-limit.ts) when it has one. A promise output is counted when it settles,
+ * by `.then`, so nothing is awaited earlier than the mode would await it.
+ */
+function withWorkLimit(hooks: RunHooks, budget: WorkBudget | undefined): RunHooks {
+	if (!budget) return hooks;
+	return {
+		...hooks,
+		runInstruction: (index, instruction, ctx, args) => {
+			const output = hooks.runInstruction(index, instruction, ctx, args);
+			return output instanceof Promise
+				? output.then((settled) => limitOutput(budget, settled))
+				: limitOutput(budget, output);
+		},
+	};
 }

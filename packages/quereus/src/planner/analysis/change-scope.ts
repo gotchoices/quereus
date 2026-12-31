@@ -731,7 +731,7 @@ export function scopeValueFromExpr(expr: ScalarPlanNode, unboundParams: Set<numb
 		};
 	}
 	// `planTimeLiteralValue`, not a raw `expression.value` read behind a `SqlValue` cast:
-	// a folded constant scalar subquery (`k = (select 1)`) is a LiteralNode whose value is
+	// a folded call of an asynchronous function is a LiteralNode whose value is
 	// a still-pending Promise. `stringifyScopeValue` renders any such value `j:{}`, so two
 	// distinct pinned key values would dedup to one and the watch would miss changes to the
 	// other. `undefined` degrades the caller to a full-table watch, which over-fires rather

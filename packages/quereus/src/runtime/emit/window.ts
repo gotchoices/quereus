@@ -18,6 +18,7 @@ import { RowDescriptor } from '../../planner/nodes/plan-node.js';
 import type * as AST from '../../parser/ast.js';
 import { createRowSlot, type RowSlot, type ContextInstaller } from '../context-helpers.js';
 import { tryExtractNumericLiteral } from '../../util/ast-literal.js';
+import { spendWork, type WorkBudget } from '../work-limit.js';
 
 const log = createLogger('runtime:emit:window');
 
@@ -261,6 +262,7 @@ async function* processPartition(
 		orderByValues,
 		rankings,
 		sign: rangeSign(plan.windowSpec.orderBy),
+		workBudget: rctx.workBudget,
 	};
 	const carriedAggregates = functionSchemas.map((schema, fi) => schema.kind === 'aggregate'
 		? startCarriedAggregate(schema, funcArgCallbackGroups[fi][0], distinctComparators[fi], plan.windowSpec.frame)
@@ -631,6 +633,7 @@ async function computeAggregateFunction(
 		return carried.value;
 	}
 
+	spendWork(rctx.workBudget, bounds.end - carried.end);
 	for (let i = carried.end + 1; i <= bounds.end; i++) {
 		const argValue = await aggregateArgument(carried, sortedRows, i, rctx, sourceSlot);
 		if (carried.seen && !carried.seen.insert(argValue).on) continue;
@@ -681,6 +684,7 @@ interface FrameSource {
 	readonly orderByValues: SqlValue[][];
 	readonly rankings: PrecomputedRankings;
 	readonly sign: RangeSign;
+	readonly workBudget: WorkBudget | undefined;
 }
 
 /** First and last row index of a frame, inclusive; empty when `start > end`. */
@@ -846,7 +850,7 @@ function rangeOffsetStart(
 	currentIndex: number,
 	offset: number // negative for PRECEDING, positive for FOLLOWING
 ): number {
-	const { totalRows, orderByValues, rankings, sign } = source;
+	const { totalRows, orderByValues, rankings, sign, workBudget } = source;
 	const currentVal = rangeOrdinal(orderByValues[currentIndex][0], sign);
 	if (!Number.isFinite(currentVal)) {
 		return rankings.firstPeer[currentIndex];
@@ -855,13 +859,13 @@ function rangeOffsetStart(
 	// First row whose signed ordering value is >= the target. Reads key 0 only: the
 	// builder rejects a numeric RANGE offset over any other key count.
 	const targetVal = currentVal + offset;
-	for (let i = 0; i < totalRows; i++) {
-		const rowVal = rangeOrdinal(orderByValues[i][0], sign);
-		if (Number.isFinite(rowVal) && rowVal >= targetVal) {
-			return i;
-		}
+	let start = 0;
+	for (; start < totalRows; start++) {
+		const rowVal = rangeOrdinal(orderByValues[start][0], sign);
+		if (Number.isFinite(rowVal) && rowVal >= targetVal) break;
 	}
-	return totalRows; // No matching row (empty frame start)
+	spendWork(workBudget, start);
+	return start; // `totalRows` when no row matches (empty frame start)
 }
 
 /** End-bound counterpart of {@link rangeOffsetStart}: last row whose signed
@@ -872,20 +876,20 @@ function rangeOffsetEnd(
 	currentIndex: number,
 	offset: number
 ): number {
-	const { totalRows, orderByValues, rankings, sign } = source;
+	const { totalRows, orderByValues, rankings, sign, workBudget } = source;
 	const currentVal = rangeOrdinal(orderByValues[currentIndex][0], sign);
 	if (!Number.isFinite(currentVal)) {
 		return rankings.lastPeer[currentIndex];
 	}
 
 	const targetVal = currentVal + offset;
-	for (let i = totalRows - 1; i >= 0; i--) {
-		const rowVal = rangeOrdinal(orderByValues[i][0], sign);
-		if (Number.isFinite(rowVal) && rowVal <= targetVal) {
-			return i;
-		}
+	let end = totalRows - 1;
+	for (; end >= 0; end--) {
+		const rowVal = rangeOrdinal(orderByValues[end][0], sign);
+		if (Number.isFinite(rowVal) && rowVal <= targetVal) break;
 	}
-	return -1; // No matching row (empty frame end)
+	spendWork(workBudget, totalRows - 1 - end);
+	return end; // -1 when no row matches (empty frame end)
 }
 
 function getFrameOffset(expr: AST.Expression): number {
@@ -933,6 +937,7 @@ interface StreamingFunctionContext {
 	readonly fi: number;
 	readonly schema: WindowFunctionSchema;
 	readonly args: ReadonlyArray<(ctx: RuntimeContext) => OutputValue>;
+	readonly workBudget: WorkBudget | undefined;
 }
 
 /**
@@ -1102,6 +1107,7 @@ async function* runStreaming(
 		fi,
 		schema: functionSchemas[fi],
 		args: funcArgCallbackGroups[fi],
+		workBudget: rctx.workBudget,
 	}));
 	const funcCount = plan.functions.length;
 
@@ -1558,6 +1564,7 @@ function slidingScanValue(
 		case 'last_value':
 			return lo > hi ? null : buf[hi].argVal;
 		default:
+			spendWork(fc.workBudget, hi - lo + 1);
 			return slidingScanFold(fc.schema, buf, lo, hi);
 	}
 }
@@ -1637,6 +1644,7 @@ function handleSlidingRangeArrival(
 	const pending = fs.slidingRangePending!;
 	pending.push({ entry, v_j: orderByVal0Num, isFinite, rightClosed: false });
 
+	spendWork(fc.workBudget, pending.length);
 	// Mark right-closed for any pending entry whose right edge has now been
 	// strictly exceeded by this arrival. Walking front-to-back: once an
 	// existing entry is right-closed, we can stop (since pending is in
@@ -1716,6 +1724,8 @@ function finalizeSlidingRangeEntry(
 	const pending = fs.slidingRangePending!;
 	const head = pending[0];
 	const buf = fs.slidingBuffer!;
+	// For finding the frame below and trimming the buffer after it.
+	spendWork(fc.workBudget, buf.length);
 	const { lo, hi } = head.isFinite
 		? findRangeWindow(buf, head.v_j, m.preceding, m.following)
 		: findNonFinitePeerSpan(buf);

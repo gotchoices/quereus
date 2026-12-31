@@ -10,6 +10,7 @@ import { createRowSlot } from '../context-helpers.js';
 import { buildJoinKeyExtractor } from './join-key-extractor.js';
 import { joinOutputRow } from './join-output.js';
 import { closeIterator } from '../async-util.js';
+import { spendWork } from '../work-limit.js';
 
 const log = createLogger('runtime:emit:bloom-join');
 
@@ -65,6 +66,7 @@ export function emitBloomJoin(plan: BloomJoinNode, ctx: EmissionContext): Instru
 		...residual: SubProgram[]
 	): AsyncIterable<Row> {
 		const residualCallback: SubProgram | undefined = residual[0];
+		const { workBudget } = rctx;
 
 		log('Starting %s hash join: %d equi-pairs, %d left attrs, %d right attrs',
 			plan.joinType.toUpperCase(), plan.equiPairs.length, leftAttributes.length, rightAttributes.length);
@@ -118,6 +120,8 @@ export function emitBloomJoin(plan: BloomJoinNode, ctx: EmissionContext): Instru
 							// per-row microtask hop: `await` only when the sub-program is
 							// genuinely a promise. See resolveMaybe in runtime/async-util.ts.
 							if (residualCallback) {
+								// A rejected pair is never output, so nothing else counts it.
+								if (workBudget) spendWork(workBudget, 1);
 								const raw = residualCallback(rctx);
 								const result = raw instanceof Promise ? await raw : raw;
 								if (!result) continue;
