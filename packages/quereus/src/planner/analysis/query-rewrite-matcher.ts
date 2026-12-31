@@ -70,6 +70,7 @@ import { getFunctionKey, type AggregateFunctionSchema } from '../../schema/funct
 import type { SqlValue } from '../../common/types.js';
 import type * as AST from '../../parser/ast.js';
 import { recognizeConjunctiveClauses, guardClausesEntail } from './partial-unique-extraction.js';
+import type { ColumnIndexResolver } from './predicate-shape.js';
 import { proveOneToOneJoin, pureJoinEquiAttrPairs } from './coverage-prover.js';
 import { containsNonDeterministicCall } from './check-extraction.js';
 
@@ -99,7 +100,7 @@ export interface RewriteMatch {
 	 * The fragment's own WHERE conjunct plan nodes that are NOT already entailed by
 	 * the MV's WHERE — the residual `Filter` to apply on top of the backing scan.
 	 * Still reference the fragment's base-table attributes; the rule re-binds their
-	 * column references onto the backing scan (via {@link backingColOfBaseCol}).
+	 * column references onto the backing scan (via {@link backingColOfSourceAttrId}).
 	 * Empty ⇒ no residual filter.
 	 */
 	readonly residualConjuncts: readonly ScalarPlanNode[];
@@ -110,21 +111,12 @@ export interface RewriteMatch {
 	 */
 	readonly outputColumnMap: ReadonlyArray<{ attrId: number; backingCol: number }>;
 	/**
-	 * Base-table column index → backing-table column index. The rule uses this to
-	 * re-bind both the residual conjuncts' and the output projections' column
-	 * references onto the backing scan.
+	 * Attribute id of each fragment source column the MV stores → the backing column that
+	 * holds it. The rule re-binds the residual conjuncts with it. A reference's
+	 * `columnIndex` would not do: it is ambiguous across a join, and in a filter pushed
+	 * below a projection it still counts the projection's columns.
 	 */
-	readonly backingColOfBaseCol: ReadonlyMap<number, number>;
-	/**
-	 * Present iff this match answers a **join** fragment from a 1:1-join MV (the
-	 * {@link matchJoinFragmentToMv} arm). The single-source arms key their residual
-	 * re-bind on the base column index, which is ambiguous across a join (the same
-	 * index can name a column of either source). The join arm therefore re-binds the
-	 * residual by **stable source attribute id** instead: this maps each fragment
-	 * `T`/`P` source attribute id to the backing column that stores it. Absent ⇒ use
-	 * {@link backingColOfBaseCol}.
-	 */
-	readonly backingColOfSourceAttrId?: ReadonlyMap<number, number>;
+	readonly backingColOfSourceAttrId: ReadonlyMap<number, number>;
 	/** Present iff this is a {@link matchJoinFragmentToMv} match — carries the cost
 	 *  gate's per-side cardinality inputs. Absent for the single-source arms. */
 	readonly joinInfo?: JoinRewriteInfo;
@@ -328,10 +320,10 @@ function bareBaseColumn(node: ScalarPlanNode, tableRef: TableReferenceNode): num
  * Walk a single-source scan-project-filter source chain `Filter? → {Retrieve|Alias|
  * full SeqScan/IndexScan}* → TableReference`, collecting top-level AND-split WHERE
  * conjuncts (plan-node level). Returns the leaf `TableReferenceNode` and conjuncts,
- * or `undefined` for a `committed.` reference, a conjunct that reads a column of an
- * enclosing query, or any other node (a row-reducing seek / range-bounded scan,
- * Sort/Limit/Distinct/Aggregate/Join/SetOp). Shared by the projection-filter, aggregate
- * and DISTINCT arms so the recognized source shape is identical.
+ * or `undefined` for a `committed.` reference or any other node (a row-reducing seek /
+ * range-bounded scan, Sort/Limit/Distinct/Aggregate/Join/SetOp). Shared by the
+ * projection-filter, aggregate and DISTINCT arms so the recognized source shape is
+ * identical.
  */
 function walkScanFilterChain(
 	start: RelationalPlanNode | undefined,
@@ -368,11 +360,73 @@ function walkScanFilterChain(
 	// `committed.t` has the same schema as `t`, but a view's rows include the open
 	// transaction's changes. The plan is cached, so decline outside a transaction too.
 	if (tableRef.readCommitted) return undefined;
-	// The matcher reads a conjunct from its AST by bare column name, which would take an
-	// enclosing query's `x.k` for this table's `k`.
-	const baseAttrIds = new Set(tableRef.getAttributes().map(attr => attr.id));
-	if (conjuncts.some(c => conjunctColumnAttrIds(c).some(id => !baseAttrIds.has(id)))) return undefined;
 	return { tableRef, conjuncts };
+}
+
+/**
+ * True when the FROM of a single-source MV body is that source table itself. The matcher
+ * takes the body's column names and WHERE from its AST and resolves them against the
+ * table, but a plain view, CTE or subquery between them may rename columns and drop rows,
+ * and a view or CTE may have the table's name.
+ */
+function bodyReadsTableDirectly(mv: MaintainedTableSchema, body: AST.SelectStmt): boolean {
+	return body.from?.length === 1 && body.from[0].type === 'table'
+		&& mv.derivation.sourceViews.length === 0
+		&& body.withClause === undefined;
+}
+
+/** The part of a fragment's WHERE that has to be applied to the MV's rows. */
+interface Residual {
+	readonly conjuncts: readonly ScalarPlanNode[];
+	/** The recognized clauses of {@link conjuncts}, in base-table column-index space. */
+	readonly clauses: readonly GuardClause[];
+}
+
+/**
+ * Decide whether the MV's rows contain every row the fragment's WHERE keeps, i.e. whether
+ * that WHERE entails the MV's, and return what the MV's WHERE does not already guarantee.
+ * Every column the residual reads must be stored (a key of `backingColOfBaseCol`), so
+ * that it can be applied to the backing scan. Shared by the single-source arms.
+ */
+function subsumePredicate(
+	fragment: Pick<FragmentShape, 'tableRef' | 'baseTable' | 'conjuncts'>,
+	mvWhere: AST.Expression | undefined,
+	backingColOfBaseCol: ReadonlyMap<number, number>,
+): { ok: true; residual: Residual } | { ok: false; reason: RewriteFailureReason } {
+	const mvClauses = mvWhere ? recognizeConjunctiveClauses(mvWhere, fragment.baseTable) : [];
+	if (mvClauses === undefined) return { ok: false, reason: 'predicate-not-entailed' };
+
+	const queryClauses: GuardClause[] = [];
+	const residualConjuncts: ScalarPlanNode[] = [];
+	const residualClauses: GuardClause[] = [];
+	for (const conjunct of fragment.conjuncts) {
+		const expr = conjunctExpression(conjunct);
+		const clauses = expr && recognizeConjunctiveClauses(expr, fragment.baseTable, planColumnResolver(conjunct, fragment.tableRef));
+		if (!clauses) return { ok: false, reason: 'predicate-not-entailed' };
+		queryClauses.push(...clauses);
+		if (!guardClausesEntail(mvClauses, clauses)) {
+			residualConjuncts.push(conjunct);
+			residualClauses.push(...clauses);
+		}
+	}
+	if (!guardClausesEntail(queryClauses, mvClauses)) return { ok: false, reason: 'predicate-not-entailed' };
+
+	if (residualClauses.flatMap(clauseColumns).some(col => !backingColOfBaseCol.has(col))) {
+		return { ok: false, reason: 'missing-column' };
+	}
+	return { ok: true, residual: { conjuncts: residualConjuncts, clauses: residualClauses } };
+}
+
+/**
+ * Resolves the column expressions in `conjunct`'s AST to columns of `tableRef` through the
+ * plan nodes built from them. The names alone can mislead: `x.k` may be a column of an
+ * enclosing query, and a filter pushed below `select k as j` still says `j`. Anything that
+ * is not a column of `tableRef` resolves to `undefined`, so its clause is not recognized.
+ */
+function planColumnResolver(conjunct: ScalarPlanNode, tableRef: TableReferenceNode): ColumnIndexResolver {
+	const baseCols = new Map<AST.Expression, number | undefined>(
+		columnRefsOf(conjunct).map(ref => [ref.expression, bareBaseColumn(ref, tableRef)]));
+	return expr => baseCols.get(expr);
 }
 
 /**
@@ -415,7 +469,7 @@ export function matchFragmentToMv(
 		|| sel.union || sel.compound) {
 		return fail('shape');
 	}
-	if (!sel.from || sel.from.length !== 1 || sel.from[0].type !== 'table') return fail('shape');
+	if (!bodyReadsTableDirectly(mv, sel)) return fail('shape');
 
 	// ---- MV projection → base-column mapping (which backing column holds which
 	//      base column). A computed select item leaves that backing column unmapped
@@ -429,30 +483,8 @@ export function matchFragmentToMv(
 		}
 	});
 
-	// ---- Predicate entailment (containment): the fragment's row set must be a
-	//      subset of the MV's, i.e. the MV's WHERE `P_mv` is entailed by the
-	//      fragment's WHERE `P_q` (every MV-required clause is implied by the
-	//      query). The residual is the conjunction of `P_q` clauses not already
-	//      entailed by `P_mv`. ----
-	const mvClauses = sel.where ? recognizeConjunctiveClauses(sel.where, baseTable) : [];
-	if (mvClauses === undefined) return fail('predicate-not-entailed');
-
-	const queryClauses: GuardClause[] = [];
-	const residualConjuncts: ScalarPlanNode[] = [];
-	const residualClauses: GuardClause[] = [];
-	for (const conjunct of shape.conjuncts) {
-		const expr = conjunctExpression(conjunct);
-		const clauses = expr ? recognizeConjunctiveClauses(expr, baseTable) : undefined;
-		if (!clauses) return fail('predicate-not-entailed');
-		queryClauses.push(...clauses);
-		// A conjunct already entailed by `P_mv` holds for every backing row, so it
-		// is dropped from the residual; the rest become the residual filter.
-		if (!guardClausesEntail(mvClauses, clauses)) {
-			residualConjuncts.push(conjunct);
-			residualClauses.push(...clauses);
-		}
-	}
-	if (!guardClausesEntail(queryClauses, mvClauses)) return fail('predicate-not-entailed');
+	const subsumed = subsumePredicate(shape, sel.where, backingColOfBaseCol);
+	if (!subsumed.ok) return fail(subsumed.reason);
 
 	// ---- Projection coverage: every fragment output column must be a base column
 	//      the MV projects. ----
@@ -464,22 +496,14 @@ export function matchFragmentToMv(
 		outputColumnMap.push({ attrId: out.attrId, backingCol });
 	}
 
-	// ---- Residual coverage: every base column the residual references must also be
-	//      a backing column (so the residual filter can be applied on the scan). ----
-	for (const clause of residualClauses) {
-		for (const col of clauseColumns(clause)) {
-			if (!backingColOfBaseCol.has(col)) return fail('missing-column');
-		}
-	}
-
 	return {
 		match: {
 			mv,
 			backing,
-			residualClauses,
-			residualConjuncts,
+			residualClauses: subsumed.residual.clauses,
+			residualConjuncts: subsumed.residual.conjuncts,
 			outputColumnMap,
-			backingColOfBaseCol,
+			backingColOfSourceAttrId: storedAttrIds(attrToBaseCol(shape.tableRef), backingColOfBaseCol),
 		},
 	};
 }
@@ -695,7 +719,7 @@ export function matchAggregateFragmentToMv(
 		|| sel.union || sel.compound) {
 		return fail('aggregate-shape');
 	}
-	if (!sel.from || sel.from.length !== 1 || sel.from[0].type !== 'table') return fail('aggregate-shape');
+	if (!bodyReadsTableDirectly(mv, sel)) return fail('aggregate-shape');
 
 	// ---- MV group key (base columns) — every GROUP BY expr must be a bare column. ----
 	const mvGroupBaseCols: number[] = [];
@@ -742,11 +766,6 @@ export function matchAggregateFragmentToMv(
 		groupKeyBackingCols.push(bc);
 	}
 
-	// `backingColOfBaseCol` exposes only the stored group-key columns. The residual
-	// coverage check (below) then forgoes any residual conjunct on a non-group column
-	// — exactly the columns the MV has already aggregated away.
-	const backingColOfBaseCol = new Map<number, number>(stored.groupBackingOfBaseCol);
-
 	// ---- Function identity: every stored value this match consumes must have been
 	//      produced by the registration its name resolves to NOW. Built once here so the
 	//      recipe helpers take one closure instead of a second registry-shaped parameter. ----
@@ -774,36 +793,13 @@ export function matchAggregateFragmentToMv(
 		}
 	}
 
-	// ---- Predicate alignment (identical containment logic to the foundation), with
-	//      the aggregate-specific gate that every residual conjunct references only
-	//      MV group-key columns (so it partitions whole MV groups and commutes with
-	//      the rollup). A residual on a non-group column resolves to a base column
-	//      absent from `backingColOfBaseCol` ⇒ `missing-column`. ----
-	const mvClauses = sel.where ? recognizeConjunctiveClauses(sel.where, baseTable) : [];
-	if (mvClauses === undefined) return fail('predicate-not-entailed');
+	// ---- Predicate subsumption. Only the MV's group-key columns are offered, so a
+	//      residual on any other column ⇒ `missing-column`, and one that passes
+	//      partitions whole MV groups and commutes with the rollup. ----
+	const subsumed = subsumePredicate(shape, sel.where, stored.groupBackingOfBaseCol);
+	if (!subsumed.ok) return fail(subsumed.reason);
 
-	const queryClauses: GuardClause[] = [];
-	const residualConjuncts: ScalarPlanNode[] = [];
-	const residualClauses: GuardClause[] = [];
-	for (const conjunct of shape.conjuncts) {
-		const expr = conjunctExpression(conjunct);
-		const clauses = expr ? recognizeConjunctiveClauses(expr, baseTable) : undefined;
-		if (!clauses) return fail('predicate-not-entailed');
-		queryClauses.push(...clauses);
-		if (!guardClausesEntail(mvClauses, clauses)) {
-			residualConjuncts.push(conjunct);
-			residualClauses.push(...clauses);
-		}
-	}
-	if (!guardClausesEntail(queryClauses, mvClauses)) return fail('predicate-not-entailed');
-
-	for (const clause of residualClauses) {
-		for (const col of clauseColumns(clause)) {
-			if (!backingColOfBaseCol.has(col)) return fail('missing-column');
-		}
-	}
-
-	// A rollup with a residual is sound: the residual coverage check above admits only
+	// A rollup with a residual is sound: the subsumption check above admits only
 	// conjuncts over MV group-key columns, which partition whole MV groups — so the
 	// residual `Filter` on the backing scan keeps or drops each backing group entire,
 	// and the re-aggregate over the survivors commutes with it (filtering whole groups
@@ -826,10 +822,10 @@ export function matchAggregateFragmentToMv(
 		match: {
 			mv,
 			backing,
-			residualClauses,
-			residualConjuncts,
+			residualClauses: subsumed.residual.clauses,
+			residualConjuncts: subsumed.residual.conjuncts,
 			outputColumnMap,
-			backingColOfBaseCol,
+			backingColOfSourceAttrId: storedAttrIds(attrToBaseCol(shape.tableRef), stored.groupBackingOfBaseCol),
 			rollup,
 		},
 	};
@@ -1020,14 +1016,17 @@ export function matchJoinFragmentToMv(
 	// ---- Residual: the MV body has no WHERE (the row-time gate forbids it), so the
 	//      whole fragment WHERE is residual. Every conjunct must be a subquery-free
 	//      predicate over stored `T`/`P` columns so it re-binds onto the backing. ----
-	const backingColOfSourceAttrId = storedSourceAttrIds(fragDriving, fragLookup, stored);
+	const backingColOfSourceAttrId = new Map([
+		...storedAttrIds(fragDriving, stored.driving),
+		...storedAttrIds(fragLookup, stored.lookup),
+	]);
 	for (const conjunct of shape.conjuncts) {
 		// A subquery-bearing predicate is not re-bindable onto a flat backing scan, so
 		// the join arm forgoes it (matching the foundation's no-subquery invariant that
 		// licenses `sideEffectMode: 'safe'`).
 		if (hasRelationalDescendant(conjunct)) return fail('predicate-not-entailed');
-		for (const attrId of conjunctColumnAttrIds(conjunct)) {
-			if (!backingColOfSourceAttrId.has(attrId)) return fail('missing-column');
+		for (const ref of columnRefsOf(conjunct)) {
+			if (!backingColOfSourceAttrId.has(ref.attributeId)) return fail('missing-column');
 		}
 	}
 
@@ -1038,7 +1037,6 @@ export function matchJoinFragmentToMv(
 			residualClauses: [],
 			residualConjuncts: shape.conjuncts,
 			outputColumnMap,
-			backingColOfBaseCol: new Map(),
 			backingColOfSourceAttrId,
 			joinInfo: { drivingTable: drivingRef.tableSchema, lookupTable: lookupRef.tableSchema },
 		},
@@ -1187,21 +1185,16 @@ function backingColForAttr(
 	return undefined;
 }
 
-/** Fragment source attribute id → backing column, for every `T`/`P` column the MV
- *  stores — the residual re-bind map (`backingColOfSourceAttrId`). */
-function storedSourceAttrIds(
-	fragDriving: ReadonlyMap<number, number>,
-	fragLookup: ReadonlyMap<number, number>,
-	stored: MvStoredJoinColumns,
+/** Attribute id → backing column, for every column of one source that the MV stores —
+ *  the residual re-bind map (`backingColOfSourceAttrId`). */
+function storedAttrIds(
+	baseColOfAttrId: ReadonlyMap<number, number>,
+	backingColOfBaseCol: ReadonlyMap<number, number>,
 ): Map<number, number> {
 	const out = new Map<number, number>();
-	fragDriving.forEach((baseCol, attrId) => {
-		const bc = stored.driving.get(baseCol);
-		if (bc !== undefined) out.set(attrId, bc);
-	});
-	fragLookup.forEach((baseCol, attrId) => {
-		const bc = stored.lookup.get(baseCol);
-		if (bc !== undefined) out.set(attrId, bc);
+	baseColOfAttrId.forEach((baseCol, attrId) => {
+		const backingCol = backingColOfBaseCol.get(baseCol);
+		if (backingCol !== undefined) out.set(attrId, backingCol);
 	});
 	return out;
 }
@@ -1235,15 +1228,14 @@ function findTableRef(node: RelationalPlanNode, qualified: string): TableReferen
 	return undefined;
 }
 
-/** Every `ColumnReferenceNode` attribute id referenced (transitively) by a
- *  subquery-free conjunct. */
-function conjunctColumnAttrIds(node: ScalarPlanNode): number[] {
-	const out: number[] = [];
+/** Every `ColumnReferenceNode` in a subquery-free scalar expression. */
+function columnRefsOf(node: ScalarPlanNode): ColumnReferenceNode[] {
+	const out: ColumnReferenceNode[] = [];
 	const visit = (n: PlanNode): void => {
-		if (n instanceof ColumnReferenceNode) out.push(n.attributeId);
-		for (const child of n.getChildren()) visit(child as PlanNode);
+		if (n instanceof ColumnReferenceNode) out.push(n);
+		for (const child of n.getChildren()) visit(child);
 	};
-	visit(node as PlanNode);
+	visit(node);
 	return out;
 }
 

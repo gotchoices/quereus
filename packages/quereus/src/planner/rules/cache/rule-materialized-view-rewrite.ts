@@ -630,11 +630,8 @@ function colRefOnto(scope: Scope, attr: Attribute, col: number): ColumnReference
 /**
  * Re-bind a residual conjunct's column references onto the backing scan: every
  * `ColumnReferenceNode` is replaced with a reference to the backing column that
- * holds it. The single-source arms key on the column's base-table index
- * (`backingColOfBaseCol`); the join arm keys on the column's stable source
- * attribute id (`backingColOfSourceAttrId`), since a base column index is ambiguous
- * across a join. Other scalar nodes are rebuilt structurally. Returns undefined when
- * a column is not a backing column (the matcher prevents this; the guard is defensive).
+ * holds it. Other scalar nodes are rebuilt structurally. Returns undefined when a
+ * column is not a backing column (the matcher prevents this; the guard is defensive).
  */
 function remapToBacking(
 	node: ScalarPlanNode,
@@ -643,9 +640,7 @@ function remapToBacking(
 	scope: ProjectNode['scope'],
 ): ScalarPlanNode | undefined {
 	if (node instanceof ColumnReferenceNode) {
-		const backingCol = match.backingColOfSourceAttrId
-			? match.backingColOfSourceAttrId.get(node.attributeId)
-			: match.backingColOfBaseCol.get(node.columnIndex);
+		const backingCol = match.backingColOfSourceAttrId.get(node.attributeId);
 		if (backingCol === undefined) return undefined;
 		const bAttr = backingAttrs[backingCol];
 		return new ColumnReferenceNode(scope, node.expression, bAttr.type, bAttr.id, backingCol);

@@ -580,3 +580,52 @@ describe('Materialized-view query rewrite — columns of an enclosing query', ()
 		}
 	});
 });
+
+describe('Materialized-view query rewrite — columns and rows seen through a plain view', () => {
+	const SETUP = `
+		create table t (id integer primary key, k integer not null, j integer not null);
+		insert into t values (1, 5, 1), (2, 1, 5), (3, 2, 5), (4, 5, 5);
+		create view swapped as select id, k as j, j as k from t;
+		create view reordered as select j, k, id from t;
+		create view narrowed as select id, k, j from t where j > 1;
+	`;
+
+	async function expectSameRows(views: string, queries: readonly string[]): Promise<void> {
+		const db = new Database();
+		try {
+			await db.exec(SETUP + views);
+			for (const q of queries) {
+				db.optimizer.updateTuning(DEFAULT_TUNING);
+				const on = await readMultiset(db, q);
+				db.optimizer.updateTuning(REWRITE_OFF);
+				expect(on, q).to.deep.equal(await readMultiset(db, q));
+			}
+		} finally {
+			await db.close();
+		}
+	}
+
+	it('a query filter pushed below a view keeps the columns it names', () => expectSameRows(`
+		create materialized view filter_mv as select id, k, j from t where j = 5;
+		create materialized view group_mv as select k, j, count(*) as c from t group by k, j;
+	`, [
+		'select id, k from swapped where j = 5',
+		'select k, count(*) from swapped where j = 5 group by k',
+		'select distinct k from swapped where j = 5',
+		'select id from reordered where j = 5 and k > 1',
+	]));
+
+	it('a materialized view over a plain view does not stand for the table', () => expectSameRows(`
+		create materialized view filter_mv as select id, k, j from swapped where j = 5;
+		create materialized view group_mv as select k, j, count(*) as c from narrowed group by k, j;
+	`, [
+		'select id from t where j = 5',
+		'select k, count(*) from t group by k',
+		'select distinct k, j from t',
+	]));
+
+	it('nor does one over a CTE with the name of the table', () => expectSameRows(`
+		create materialized view group_mv as
+			with t as (select id, k, j from main.t where j > 1) select k, j, count(*) as c from t group by k, j;
+	`, ['select distinct k, j from t']));
+});

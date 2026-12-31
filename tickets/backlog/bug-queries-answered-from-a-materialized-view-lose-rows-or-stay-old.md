@@ -12,13 +12,13 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 
 | What goes wrong | Who meets it | Size of the fix |
 |---|---|---|
-| A subquery that depends on the outer row returns wrong or missing rows when it is answered from a materialized view. | A filtered materialized view and a column name that both tables share. | small |
+| ~~A subquery that depends on the outer row returns wrong or missing rows when it is answered from a materialized view.~~ Fixed by `distinct-reaches-materialized-view-substitution`; the example below gives the expected rows on 2026-12-31. | A filtered materialized view and a column name that both tables share. | small |
 | After a materialized view with a range filter is made, wider queries can lose rows. | Such a view on a case-insensitive or duration column, or with quoted number limits. | small |
-| A prepared query keeps reading a materialized view after the view is dropped or detached. | Programs that keep queries prepared while the views change. | small |
+| ~~A prepared query keeps reading a materialized view after the view is dropped or detached.~~ No longer fails: both forms of the example below gave the expected rows on 2026-12-31. | Programs that keep queries prepared while the views change. | small |
 
 **Where to look:** packages/quereus/src/planner (materialized-view rewrite), the dependencies a prepared statement records. This names the area; the cause was not traced here.
 
-**Beside it:** `backlog/debt-mv-join-rewrite-ignores-body-where`.
+**Beside it:** `backlog/debt-mv-join-rewrite-ignores-body-where`. The remaining row is the fault of `backlog/bug-a-query-answered-from-a-stored-view-misses-rows-the-view-lacks`, which names the code.
 
 Start with a test that shows each fault on the current version. A row that no longer fails is struck out. The rows are independent of each other, so one can be fixed and the others left.
 
