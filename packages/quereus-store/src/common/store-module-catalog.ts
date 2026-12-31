@@ -11,6 +11,8 @@
 
 import type { CatalogObject, CatalogObjectKind, Database, IntegrityAssertionSchema, MaintainedTableSchema, TableSchema, ViewSchema } from '@quereus/quereus';
 import {
+	QuereusError,
+	StatusCode,
 	BUILTIN_SEMANTICS_EDITION,
 	exposedImplicitIndexes,
 	generateAssertionDDL,
@@ -171,9 +173,23 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 
 	override async whenSchemaPersisted(): Promise<void> {
 		await super.whenSchemaPersisted();
+		// Inside a transaction the commit tries again and stores no row without the record. Failing the
+		// statement here as well would report an error for one whose rows stay pending.
+		// NOTE: a transaction that only changes the schema, or is rolled back, leaves the failure in the log
+		// until the next stored row, schema change or close. If that proves too quiet, report it at the
+		// statement when it wrote no row.
+		if (this.subscribedDb?._isExplicitTransaction()) return;
 		// Not `whenVerificationSaved`: this is called for a module nobody uses too, which must not open
 		// its catalog store. A record that is not loaded has nothing to save.
-		await this.verification.whenSaved();
+		try {
+			await this.verification.whenSaved();
+		} catch (e) {
+			throw new QuereusError(
+				`A schema change is in effect for this session but was not saved completely: ${e instanceof Error ? e.message : String(e)}`,
+				StatusCode.IOERR,
+				e instanceof Error ? e : undefined,
+			);
+		}
 	}
 
 	/**

@@ -110,6 +110,20 @@ describe('unverified constraints across a reopen', () => {
 		await expectOrphanFound(await openCleanly(), 'c');
 	});
 
+	it('in a transaction the commit reports the record that cannot be saved, not the statement whose row is pending', async () => {
+		const db = await openCleanly();
+		await createParentAndChild(db);
+		await refuseRecord(() => true);
+		await db.exec('pragma foreign_keys = false');
+		await db.exec('begin');
+		await db.exec('insert into c values (2, 99)');
+
+		let error: unknown;
+		await db.exec('commit').catch(e => { error = e; });
+		expect(error).to.be.instanceOf(Error).with.property('message').that.matches(/Could not save which constraints/);
+		expect(await rows(await openCleanly(), 'select id from c')).to.deep.equal([{ id: 1 }]);
+	});
+
 	it('a commit makes up for one failed write of the record', async () => {
 		const db = await openCleanly();
 		await createParentAndChild(db);
