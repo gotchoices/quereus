@@ -240,7 +240,7 @@ Drops a table:
 
 Returns `true` if the table was removed. With `ifExists`, returns `false` silently when not found.
 
-When `pragma foreign_keys` is on, the drop is gated by a referencing-child scan (a non-NULL FK row in any *other* table forbids it; self-FK rows go away with the table), routed through the **reverse foreign-key index** rather than a whole-catalog walk — see below.
+When `pragma foreign_keys` is on, the drop is gated by a referencing-child scan (a non-NULL FK row in any *other* table forbids it; self-FK rows go away with the table), routed through the **reverse foreign-key index** rather than a whole-catalog walk — see below. When the scan is skipped because the pragma is off, or the open transaction wrote the child table so a rollback can bring back rows the scan did not see, the drop goes ahead and marks the foreign key unverified ([Module capabilities § Constraint verification state](module-capabilities.md#constraint-verification-state)).
 
 #### Reverse foreign-key index
 

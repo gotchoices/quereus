@@ -371,10 +371,13 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		return this.transactionManager.getChangedBaseTables();
 	}
 
-	/** @internal Whether the open transaction's change log holds `schemaName.tableName`, including
-	 *  a table whose writes all cancelled out. */
+	/** @internal Whether the open transaction wrote the table now named `schemaName.tableName`,
+	 *  counting a table whose writes all cancelled out and writes made before the transaction
+	 *  renamed it. A new table that took a renamed table's old name also answers true for the
+	 *  writes logged under that name, so callers must treat true as "may have been written". */
 	_transactionWroteTable(schemaName: string, tableName: string): boolean {
-		return this.transactionManager.hasChangeLogEntry(`${schemaName}.${tableName}`);
+		return this.transactionManager.changeLogKeysOf(`${schemaName}.${tableName}`.toLowerCase())
+			.some(key => this.transactionManager.hasChangeLogEntry(key));
 	}
 
 	/** Get changed PK tuples for a specific base table */

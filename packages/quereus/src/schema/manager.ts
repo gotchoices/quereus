@@ -1955,6 +1955,26 @@ export class SchemaManager {
 	}
 
 	/**
+	 * Marks unverified the foreign keys of other tables that dropping `parent` can leave without
+	 * their parent rows. Runs after {@link assertNoReferencingChildrenForDrop}, whose answer
+	 * settles the matter except when:
+	 *
+	 *  - `foreign_keys` is off: nothing looked at the child rows;
+	 *  - the open transaction wrote the child table: a rollback can bring back referencing rows
+	 *    the guard did not see, and the drop is not undone with them.
+	 *
+	 * A drop with its guards waived orphans nothing that was not orphaned before it (see
+	 * {@link findChildBlockingDrop}), so it marks nothing.
+	 */
+	private markForeignKeysOrphanedByDrop(parent: TableSchema): void {
+		if (this.db._areDropReferenceGuardsWaived()) return;
+		const checked = this.db.options.getBooleanOption('foreign_keys');
+		this._markForeignKeysUnverified(this.getReferencingForeignKeys(parent.schemaName, parent.name)
+			.filter(({ childTable }) => childTable !== parent
+				&& (!checked || this.db._transactionWroteTable(childTable.schemaName, childTable.name))));
+	}
+
+	/**
 	 * Drops a table from the specified schema
 	 *
 	 * @param schemaName The name of the schema
@@ -1984,6 +2004,9 @@ export class SchemaManager {
 		// with the table). MATCH SIMPLE: a row is "referencing" iff every FK column
 		// is non-NULL.
 		await this.assertNoReferencingChildrenForDrop(schemaName, tableName);
+		// Before destroy, as every mark precedes the storage change it is about. A module that
+		// then vetoes the drop leaves the keys unverified, which costs only an optimization.
+		this.markForeignKeysOrphanedByDrop(tableSchema);
 
 		// Call destroy on the module FIRST, awaiting it and PROPAGATING any rejection,
 		// BEFORE any engine-side teardown. A module may veto the drop (e.g. a

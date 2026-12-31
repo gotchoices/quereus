@@ -835,6 +835,19 @@ describe('ALTER PRIMARY KEY — shadow rebuild preserves the table definition', 
 		await expectConstraint(db, `insert into child values (12, 99)`, 'child FK after parent rebuild');
 	});
 
+	it('leaves a FOREIGN KEY into the rebuilt table verified, with checking off', async () => {
+		db = openRebuildDb();
+		await db.exec(`create table parent (id integer primary key) using noalter`);
+		await db.exec(`create table child (cid integer primary key, pid integer references parent(id))`);
+		await db.exec(`insert into parent values (1)`);
+		await db.exec(`insert into child values (10, 1)`);
+		await db.exec(`pragma foreign_keys = false`);
+		// A user's unchecked DROP marks the key; the rebuild's own DROP puts the rows straight back.
+		await db.exec(`alter table parent alter primary key (id desc)`);
+
+		expect(await rows(db, `select verified from foreign_key_info('child')`)).to.deep.equal([{ verified: 1 }]);
+	});
+
 	it('a row-set that collides under the new key is reported, never resolved by the declared conflict action', async () => {
 		// The shadow declares the table's own `on conflict` action, so the copy has to state
 		// its own: without `insert or abort` a `primary key (a) on conflict replace` re-keyed

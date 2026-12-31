@@ -252,7 +252,7 @@ pragma foreign_keys = on;   -- enable FK enforcement (default)
 pragma foreign_keys = off;  -- parse but don't enforce
 ```
 
-A statement that writes while enforcement is off marks every foreign key it could break as unverified (`foreign_key_info(t).verified` reads 0), so queries keep counting rows that lost their parent; the optimizations that assume a foreign key holds stop for that key. See [module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state).
+A statement that writes while enforcement is off marks every foreign key it could break as unverified (`foreign_key_info(t).verified` reads 0), so queries keep counting rows that lost their parent; the optimizations that assume a foreign key holds stop for that key. Dropping a table while enforcement is off does the same to the foreign keys that reference it. See [module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state).
 
 When no `ON DELETE` or `ON UPDATE` clause is specified, the default action is `RESTRICT`. `NO ACTION` is currently treated as a synonym for `RESTRICT`.
 

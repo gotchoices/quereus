@@ -1,6 +1,8 @@
--- 41.20-fk-written-unchecked-is-unverified.sqllogic - a write made with foreign_keys off marks
--- the foreign keys it could break unverified, so the optimizer stops folding through them and
--- queries count the orphan. See docs/module-capabilities.md § Constraint verification state.
+-- 41.20-fk-written-unchecked-is-unverified.sqllogic - a write or a DROP TABLE made with
+-- foreign_keys off marks the foreign keys it could break unverified, and so does a DROP TABLE
+-- whose check of the child rows a rollback can undo. The optimizer then stops folding through
+-- them and queries count the orphan. See docs/module-capabilities.md § Constraint verification
+-- state.
 
 create table p (id integer primary key);
 create table c (id integer primary key, pid integer references p(id));
@@ -69,3 +71,70 @@ select id from mt3 order by id;
 
 select c3.id from c3 join p3 on p3.id = c3.pid order by c3.id;
 → [{"id":1}]
+
+-- The parent table dropped unchecked: nothing looked at the child rows, and a new table of the
+-- same name does not hold their parents.
+create table p5 (id integer primary key);
+create table c5 (id integer primary key, pid integer references p5(id));
+insert into p5 values (1);
+insert into c5 values (1, 1);
+
+pragma foreign_keys = false;
+drop table p5;
+create table p5 (id integer primary key);
+pragma foreign_keys = true;
+
+select verified from foreign_key_info('c5');
+→ [{"verified":0}]
+
+select count(*) as n from c5 where not exists (select 1 from p5 where p5.id = c5.pid);
+→ [{"n":1}]
+
+-- The parent dropped with checking on, in a transaction that had deleted the child rows: the
+-- rollback brings the rows back and not the table.
+create table p6 (id integer primary key);
+create table c6 (id integer primary key, pid integer references p6(id));
+insert into p6 values (1);
+insert into c6 values (1, 1);
+
+begin;
+delete from c6;
+drop table p6;
+rollback;
+create table p6 (id integer primary key);
+
+select verified from foreign_key_info('c6');
+→ [{"verified":0}]
+
+select count(*) as n from c6 where not exists (select 1 from p6 where p6.id = c6.pid);
+→ [{"n":1}]
+
+-- The same when the transaction renamed the child after deleting its rows.
+create table p7 (id integer primary key);
+create table c7 (id integer primary key, pid integer references p7(id));
+insert into p7 values (1);
+insert into c7 values (1, 1);
+
+begin;
+delete from c7;
+alter table c7 rename to c7_renamed;
+drop table p7;
+rollback;
+create table p7 (id integer primary key);
+
+select verified from foreign_key_info('c7_renamed');
+→ [{"verified":0}]
+
+select count(*) as n from c7_renamed where not exists (select 1 from p7 where p7.id = c7_renamed.pid);
+→ [{"n":1}]
+
+-- Checking on and the child's deletes committed: the check of the child rows stands.
+create table p8 (id integer primary key);
+create table c8 (id integer primary key, pid integer references p8(id));
+insert into p8 values (1);
+insert into c8 values (1, 1);
+delete from c8;
+drop table p8;
+
+select verified from foreign_key_info('c8');
+→ [{"verified":1}]
