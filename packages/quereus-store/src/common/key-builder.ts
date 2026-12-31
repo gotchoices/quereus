@@ -313,7 +313,7 @@ export function buildMetaCatalogKey(name: string): Uint8Array {
  * attests no crash since the last close, which is the trust basis for the
  * materialized-view adopt-without-refill fast path.
  *
- * The marker **value** is a JSON object such as `{"edition":2,"stale":["main.mv"]}`.
+ * The marker **value** is a JSON object such as `{"edition":3,"stale":["main.mv"]}`.
  * `edition` is the `BUILTIN_SEMANTICS_EDITION` of the engine that wrote it. `stale` holds
  * the qualified lowercased `schema.mv` names that were stale-at-close (stale, or marked
  * behind their sources, so the durable backing may lack source changes) — see
