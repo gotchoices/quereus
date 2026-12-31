@@ -1,5 +1,5 @@
 ---
-description: A materialized view can hold wrong counts, or rows that a rollback took back, and does not say that it is out of date. A query on the committed state can show uncommitted rows through one. A maintained table with a unique column is read whole for each changed row.
+description: A materialized view can hold wrong counts, or rows that a rollback took back, and does not say that it is out of date. A maintained table with a unique column is read whole for each changed row.
 architecture: docs/mv-maintenance.md
 difficulty: hard
 repro: each row below was shown by a run on v6.3.0; v6.4.0 has the same code by reading
@@ -12,7 +12,6 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 
 | What goes wrong | Who meets it | Size of the fix |
 |---|---|---|
-| A query on `committed.<table>` that a materialized view can answer shows the open transaction's rows. An assertion that compares the old state with the new lets a forbidden change through. | Rules over `committed`, with a materialized view on the same table. | small |
 | A view that groups by a duration or a JSON column miscounts or loses a group when equal values are spelled differently. | `PT1H` beside `PT60M`; the same JSON object with its keys in another order. | medium |
 | A view with a count and `min` or `max` counts a row twice when one statement moves a parent into the group of its child and a foreign-key action then changes that child. | Grouped views over trees. | medium |
 | A view created inside a transaction keeps the transaction's rows after a rollback. | Creating a view after writes in the same transaction. | medium |
@@ -21,20 +20,9 @@ Filed from the SiteCAD board (SiteCAD ticket `quereus-the-release-with-the-bug-p
 
 `refresh materialized view` repairs the wrong rows. Until then the view is not marked as out of date.
 
+A former first row, a query on `committed.<table>` answered from a view, is now its own ticket: `committed-reads-are-not-answered-from-a-materialized-view`.
+
 # Reproduction
-
-**The committed state shows uncommitted rows**
-
-```sql
-create table tasks (id integer primary key, title text, status text);
-insert into tasks values (1, 'one', 'open'), (2, 'two', 'open'), (3, 'three', 'done'), (4, 'four', 'done'), (5, 'five', 'done'), (6, 'six', 'done'), (7, 'seven', 'done'), (8, 'eight', 'done'), (9, 'nine', 'done'), (10, 'ten', 'done'), (11, 'eleven', 'done'), (12, 'twelve', 'done'), (13, 'thirteen', 'done'), (14, 'fourteen', 'done'), (15, 'fifteen', 'done'), (16, 'sixteen', 'done'), (17, 'seventeen', 'done'), (18, 'eighteen', 'done'), (19, 'nineteen', 'done'), (20, 'twenty', 'done');
-create materialized view open_tasks as select id, title, status from tasks where status = 'open';
-begin;
-insert into tasks values (99, 'uncommitted', 'open');
-select id from committed.tasks where status = 'open';
--- today: 1, 2, 99
--- expected: 1, 2
-```
 
 **Equal values that are spelled differently**
 
@@ -117,7 +105,6 @@ console.log(counted.get('main.mt').iterateEntryCount);
 
 **Where to look** (lines of v6.4.0):
 
-- Committed state: the match compares table names and not `readCommitted`, in packages/quereus/src/planner/analysis/query-rewrite-matcher.ts l.328. Not using the view for such a table is enough.
 - Spelling: `canonKeyValues` compares the stored text and not the value of the type, in packages/quereus/src/core/database-materialized-views-analysis.ts l.148.
 - Counted twice: the nested statement recomputes the group from rows that already include the outer change, in packages/quereus/src/core/database-materialized-views-apply.ts l.1004.
 - Created in a transaction: the first rows are stored as committed, with nothing to undo them, in packages/quereus/src/runtime/emit/materialized-view-helpers.ts l.702.
