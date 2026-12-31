@@ -15,6 +15,7 @@ import {
 	buildMetaCatalogKey,
 	bytesEqual,
 	serializeRow,
+	type KVStore,
 	type KVStoreProvider,
 	type RehydrationResult,
 } from '../src/index.js';
@@ -127,16 +128,101 @@ const DOUBTFUL_CHANGES: DoubtfulChange[] = [
 	},
 ];
 
+/** A child `c` whose one row references the key 1 of `p`, and what a load makes of the two. */
+interface LoadedReference {
+	what: string;
+	/** Creates and fills `p`. */
+	parent: string;
+	/** Creates and fills `c`; by default a stored table. */
+	child?: string;
+	/** On a provider without an atomic commit a session that was not closed leaves every view in doubt. */
+	atomic: boolean;
+	/** Changes the stored rows of `src` between the sessions. */
+	damage?(src: KVStore): Promise<void>;
+	/** Runs before the load. */
+	before?: string;
+	/** Runs after the load. */
+	after?: string;
+}
+
+const EMPTY_PARENT = 'create table p (id integer primary key) using memory';
+const STORED_CHILD = `
+	create table c (id integer primary key, pid integer references p(id)) using store;
+	insert into c values (1, 1);
+`;
+
+/** `p` as a view kept in memory over the stored `src`. */
+function viewInMemory(rule = ''): string {
+	return `
+		create table src (k integer primary key, code integer not null unique) using store;
+		insert into src values (1, 1);
+		create table p (id integer not null primary key${rule}) using memory maintained as select code as id from src;
+	`;
+}
+
+/** The load does not bring back the rows of `p` that `c` was checked against. */
+const PARENT_LOST: LoadedReference[] = [
+	{
+		what: 'a memory table, created again in the store after the load',
+		parent: `${EMPTY_PARENT}; insert into p values (1)`,
+		atomic: true,
+		after: 'create table p (id integer primary key) using store',
+	},
+	{
+		what: 'a memory table, created again before the load',
+		parent: `${EMPTY_PARENT}; insert into p values (1)`,
+		atomic: true,
+		before: EMPTY_PARENT,
+	},
+	{
+		what: 'a view in memory whose rows break its CHECK, created again as a table',
+		parent: viewInMemory(', constraint ck check (id < 5)'),
+		atomic: true,
+		damage: src => src.put(buildDataKey([2]), serializeRow([2, 9])),
+		after: EMPTY_PARENT,
+	},
+	{
+		what: 'a view in memory that cannot be filled and stays empty',
+		parent: viewInMemory(),
+		atomic: true,
+		damage: src => src.put(buildDataKey([2]), serializeRow([2, 1])),
+	},
+	{
+		what: 'a view in memory that was in doubt and has lost a row',
+		parent: viewInMemory(),
+		atomic: false,
+		damage: src => src.delete(buildDataKey([1])),
+	},
+];
+
+/** The load brings those rows back, or checks `c` against the ones there are. */
+const PARENT_KNOWN: LoadedReference[] = [
+	{ what: 'a stored table', parent: 'create table p (id integer primary key) using store; insert into p values (1)', atomic: true },
+	{ what: 'a view in memory that is filled again', parent: viewInMemory(), atomic: true },
+	{
+		what: 'a memory table that the refill of the child, a stored view, was checked against',
+		parent: `${EMPTY_PARENT}; insert into p values (1)`,
+		child: `
+			create table src (k integer primary key, code integer) using store;
+			insert into src values (1, 1);
+			create table c (id integer not null primary key, pid integer references p(id)) using store maintained as select k as id, code as pid from src;
+		`,
+		atomic: false,
+		before: `${EMPTY_PARENT}; insert into p values (1)`,
+	},
+];
+
 describe('unverified constraints across a reopen', () => {
 	let provider: KVStoreProvider;
 
 	beforeEach(() => { provider = createInMemoryProvider(); });
 
-	/** A new database over what is stored. The one before it is never closed, as after a crash. */
-	async function open(wrapped = false): Promise<{ db: Database; result: RehydrationResult }> {
+	/** A new database over what is stored, which runs `before` and then loads. The one before it is never closed, as after a crash. */
+	async function open(wrapped = false, before = ''): Promise<{ db: Database; result: RehydrationResult }> {
 		const db = new Database();
 		const mod = new StoreModule(provider);
 		db.registerModule('store', wrapped ? new IsolationModule({ underlying: mod, overlay: new MemoryTableModule() }) : mod);
+		if (before) await db.exec(before);
 		return { db, result: await mod.rehydrateCatalog(db) };
 	}
 
@@ -169,6 +255,19 @@ describe('unverified constraints across a reopen', () => {
 	async function expectOrphanFound(db: Database, child: string): Promise<void> {
 		expect(await rows(db, `select id from ${child} where not exists (select 1 from p where p.id = ${child}.pid)`)).to.deep.equal([{ id: 2 }]);
 		expect(await rows(db, `select verified from foreign_key_info('${child}')`)).to.deep.equal([{ verified: 0 }]);
+	}
+
+	/** Create `c` and its parent in one session and load them in the next. */
+	async function reopenReference({ parent, child = STORED_CHILD, atomic, damage, before, after }: LoadedReference): Promise<Database> {
+		provider = gatedProvider(new Map(), () => true, atomic);
+		const first = await openCleanly();
+		await first.exec(parent);
+		await first.exec(child);
+		expect(await rows(first, `select verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 1 }]);
+		await damage?.(await provider.getStore('main', 'src'));
+		const { db } = await open(false, before);
+		if (after) await db.exec(after);
+		return db;
 	}
 
 	/** Have the catalog store refuse the record as long as `refuses` says so. */
@@ -275,6 +374,24 @@ describe('unverified constraints across a reopen', () => {
 			}
 			expect(outcomes, 'stops on both sides of the change').to.include(false);
 			expect(outcomes[outcomes.length - 1], 'the change is saved').to.equal(true);
+		});
+	}
+
+	for (const reference of PARENT_LOST) {
+		it(`a foreign key is unverified after a load without its parent: ${reference.what}`, async () => {
+			const db = await reopenReference(reference);
+			expect(await rows(db, `select verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 0 }]);
+			expect(await rows(db, 'select id from c where not exists (select 1 from p where p.id = c.pid)')).to.deep.equal([{ id: 1 }]);
+			// A load that finds the new parent in the store cannot tell it from the old one.
+			const { db: later } = await open();
+			expect(await rows(later, `select verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 0 }]);
+		});
+	}
+
+	for (const reference of PARENT_KNOWN) {
+		it(`a foreign key stays verified after a load with its parent: ${reference.what}`, async () => {
+			const db = await reopenReference(reference);
+			expect(await rows(db, `select verified from foreign_key_info('c')`)).to.deep.equal([{ verified: 1 }]);
 		});
 	}
 

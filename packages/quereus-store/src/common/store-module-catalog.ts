@@ -142,6 +142,11 @@ function indexStatements(table: TableSchema): string[] {
 	return [...created, ...tagged];
 }
 
+/** Every table registered with `db` now, whichever module holds it. */
+export function registeredTables(db: Database): TableSchema[] {
+	return [...db.schemaManager._getAllSchemas()].flatMap(schema => [...schema.getAllTables()]);
+}
+
 export abstract class StoreModuleCatalog extends StoreModuleBase {
 	/** What the stored rows are not known to satisfy. Each subscription starts a new one from the catalog. */
 	protected verification = this.createVerificationRecord();
@@ -155,9 +160,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	}
 
 	private registeredStoreTables(): TableSchema[] {
-		return [...this.subscribedDb?.schemaManager._getAllSchemas() ?? []]
-			.flatMap(schema => [...schema.getAllTables()])
-			.filter(table => this.ownsTableCatalogEntry(table));
+		return this.subscribedDb ? registeredTables(this.subscribedDb).filter(table => this.ownsTableCatalogEntry(table)) : [];
 	}
 
 	/**

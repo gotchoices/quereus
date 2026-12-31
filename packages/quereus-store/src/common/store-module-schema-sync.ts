@@ -38,7 +38,7 @@ import {
 	type StoredDroppedColumnNote,
 } from './dropped-column-note.js';
 import { unverifiedNames, verificationKey } from './constraint-verification-record.js';
-import { StoreModuleCatalog, holdsNoRelations, materializedViewNames, recordsRulesLoaded, type CatalogEntry } from './store-module-catalog.js';
+import { StoreModuleCatalog, holdsNoRelations, materializedViewNames, recordsRulesLoaded, registeredTables, type CatalogEntry } from './store-module-catalog.js';
 import { restoreLostRules } from './lost-rules.js';
 import { effectiveDdlRows, validateUniqueOverExistingRows } from './store-module-index-build.js';
 import { StoredViewReads } from './stored-view-reads.js';
@@ -76,9 +76,14 @@ function sharesDerivation(before: TableSchema, after: TableSchema): boolean {
 	return isMaintainedTable(before) && isMaintainedTable(after) && before.derivation === after.derivation;
 }
 
-/** The name under which the record of stale views and the catalog keys hold a materialized view. */
-function recordName(mv: TableSchema): string {
-	return `${mv.schemaName}.${mv.name}`.toLowerCase();
+/** The name under which the record of stale views and the catalog keys hold a table or materialized view. */
+function recordName(table: TableSchema): string {
+	return `${table.schemaName}.${table.name}`.toLowerCase();
+}
+
+/** Whether a refill that has just ended checked every row against the view's foreign keys, and no rollback can bring back the rows from before it. */
+function refillSettlesForeignKeys(db: Database): boolean {
+	return db.getAutocommit() && db.options.getBooleanOption('foreign_keys');
 }
 
 /** A verification change that puts each of `rules` in the state `verified`. */
@@ -94,6 +99,16 @@ interface StoredView {
 
 /** Records the failure of one catalog entry in the {@link RehydrationResult}. */
 type RecordError = (ddl: string, e: unknown) => void;
+
+/** What a finished load knows about the foreign keys of the tables it loaded. Tables go by {@link recordName}. */
+interface LoadedReferences {
+	/** The tables that were registered before the load, and so are not its own. */
+	registeredBefore: ReadonlySet<string>;
+	/** The tables that hold the rows which the stored rows referencing them were checked against. */
+	vouchedParents: ReadonlySet<string>;
+	/** The views whose rows the load itself has checked against their foreign keys. */
+	checked: ReadonlySet<string>;
+}
 
 /** What `rehydrateCatalog` learned from disk before importing anything. */
 interface LoadedCatalog {
@@ -250,6 +265,9 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * those versions removed from a table entry ({@link restoreLostRules}), and has every such table
 	 * refilled and checked, and its index stores rebuilt ({@link repairMaintainedTables}).
 	 *
+	 * **Foreign keys.** One whose parent did not come back with its child is marked unverified
+	 * between phases 3 and 4 ({@link markKeysWithoutTheirParent}).
+	 *
 	 * **Adopt trust.** Before anything loads, {@link seedStaleMvRecord} fills the record of
 	 * stale MVs from what the last session left on disk, unless an earlier event already had it
 	 * do so. Phase 3 withholds trust from every MV on the record, so those refill (recomputing
@@ -301,6 +319,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			result.errors.push({ ddl, error });
 		};
 		for (const { ddl, error } of unrestored) recordError(ddl, error);
+
+		const registeredBefore = new Set(registeredTables(db).map(recordName));
+		// A copy, because repairing or refilling a view puts its name on the record.
+		const staleBefore = new Set(this.staleMvRecord);
 
 		// Classify every loaded entry by key prefix. The full-range catalog scan returns
 		// table, view, MV and assertion entries intermixed; each must reach the correct phase — a
@@ -363,6 +385,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// docstring). One shared adopt ledger across all rounds: adopted upstream
 		// backings unlock their dependents' adoption in later rounds.
 		const adoptedBackings = new Set<string>();
+		const checked = new Set<string>();
 		let pending = mvEntries;
 		while (pending.length > 0) {
 			const failed: Array<{ entry: StoredView; error: unknown }> = [];
@@ -400,7 +423,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 					});
 					result.materializedViews.push(...imported.materializedViews);
 					result.indexes.push(...imported.indexes);
-					if (!adoptedBackings.has(entry.name)) this.markRefilledRulesVerified(db, entry.name);
+					if (!adoptedBackings.has(entry.name)) {
+						this.markRefilledRulesVerified(db, entry.name);
+						if (refillSettlesForeignKeys(db)) checked.add(entry.name);
+					}
 					progressed = true;
 				} catch (e) {
 					failed.push({ entry, error: e });
@@ -421,7 +447,19 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			this.markRulesUnverified(db, entry.name);
 		}
 
-		this.reconcileLiveTables(db, recordError);
+		for (const name of this.reconcileLiveTables(db, recordError)) unloadedTables.add(name);
+
+		const notImported = new Set(pending.map(entry => entry.name));
+		const vouchedParents = [
+			// A stored view that failed to import is among these: its table kept its rows.
+			...tableEntries.map(entry => entry.name),
+			// A view kept in another module was filled again. If it was behind its sources when its
+			// children were checked, it can hold fewer rows now.
+			...mvEntries.map(entry => entry.name)
+				.filter(name => trustStoredRows && !staleBefore.has(name) && !notImported.has(name)),
+		].filter(name => !registeredBefore.has(name) && !unloadedTables.has(name));
+		this.markKeysWithoutTheirParent(db, { registeredBefore, vouchedParents: new Set(vouchedParents), checked });
+
 		for (const table of [...this.tables.values()]) {
 			const current = table.getSchema();
 			if (!db.schemaManager.getTable(current.schemaName, current.name)) continue;
@@ -593,8 +631,33 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		if (!table || !db.getAutocommit()) return;
 		db.schemaManager.setConstraintVerification(table.schemaName, table.name, {
 			checks: stateByName(table.checkConstraints.filter(checkJudgesDerivedRows), true),
-			foreignKeys: db.options.getBooleanOption('foreign_keys') ? stateByName(table.foreignKeys, true) : {},
+			foreignKeys: refillSettlesForeignKeys(db) ? stateByName(table.foreignKeys, true) : {},
 		});
+	}
+
+	/**
+	 * Mark unverified each foreign key of a table this load brought in unless the load vouches for its
+	 * parent. The key says something about two tables, and only the child is certain to be in the store:
+	 * without its parent, no child row is known to have one. Whether some table of that name is
+	 * registered does not matter, since the host can have created it anew before the load.
+	 *
+	 * The marks are saved. A later load may find a parent created since, and could not tell.
+	 *
+	 * NOTE: accepted tradeoff — a parent that is only missing for now, because its import failed or
+	 * because it is in another store that is loaded later, costs the key its optimizations until
+	 * something verifies it. It could have been changed, or created anew, without this store seeing it.
+	 * Revisit when a constraint can be verified again
+	 * (`tickets/blocked/constraint-trust-how-a-constraint-is-verified-again.md`).
+	 */
+	private markKeysWithoutTheirParent(db: Database, { registeredBefore, vouchedParents, checked }: LoadedReferences): void {
+		for (const child of registeredTables(db)) {
+			const name = recordName(child);
+			if (registeredBefore.has(name) || checked.has(name)) continue;
+			const doubtful = (child.foreignKeys ?? []).filter(
+				fk => !vouchedParents.has(verificationKey(fk.referencedSchema ?? child.schemaName, fk.referencedTable)));
+			if (doubtful.length === 0) continue;
+			db.schemaManager.setConstraintVerification(child.schemaName, child.name, { foreignKeys: stateByName(doubtful, false) });
+		}
 	}
 
 	/** The record the engine holds of the connected table called `name`, a {@link recordName}. */
