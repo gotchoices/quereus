@@ -14,11 +14,13 @@ options:
   - B: Unverified until one validating scan per constraint passes, run at the first open, then recorded.
   - C: Unverified until the user validates explicitly; nothing scans on its own.
 recommend: B — it is the only option that is both correct without user action and fast again afterwards.
-if-nothing: Verification state cannot be persisted, so it is lost at every reopen and the wrong-result bug returns after a restart.
+if-nothing: Databases saved by an older version keep trusting every rule, so rows orphaned in the past can still give wrong answers.
 reversible: yes — the default is one branch at catalog load; a later release can switch it and re-scan or re-trust at next open.
 confidence: low — the scan's cost on a large stored database was not measured, and how many databases ever ran with checking off is unknown.
-checked: 2026-12-01
+checked: 2026-12-30
 ----
+**Update 2026-12-30:** the prerequisites have landed, and the wrong result after a reopen was reproduced at v6.5.0. Saving the state is split off to `bug-reopened-store-forgets-which-rules-are-unverified`, which treats a database without the record as option A does today. Only that default is still asked here.
+
 **Blocked — category (a): the architecture is silent on a question of consequence.** It unblocks when a maintainer picks an option. Answering sends this ticket to `plan/`, where it becomes the plan for the persistence arm of the per-constraint verification work (planned under `constraint-trust-check-and-foreign-key-state`, now split into the tickets in its `prereq:`).
 
 ## Background, for a reader with no context
