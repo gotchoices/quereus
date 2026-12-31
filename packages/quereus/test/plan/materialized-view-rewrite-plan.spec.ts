@@ -154,6 +154,44 @@ describe('Materialized-view query rewrite — aggregate rollup golden plans', ()
 	});
 });
 
+describe('Materialized-view query rewrite — DISTINCT golden plans', () => {
+	const DISTINCT_NODE = /"nodeType": "Distinct"/;
+	const AGGREGATE_NODE = /"nodeType": "\w*Aggregate"/;
+	let db: Database;
+	beforeEach(async () => {
+		db = new Database();
+		await db.exec(`
+			create table e (id integer primary key, ent integer not null, acct integer not null, period integer not null, amt integer null);
+			create materialized view bal as select ent, acct, period, sum(amt) as total from e group by ent, acct, period;
+		`);
+	});
+	afterEach(async () => { await db.close(); });
+
+	it('the whole group key → direct MV-table scan, without the DISTINCT', () => {
+		const plan = serializePlanTree(db.getPlan('select distinct period, ent, acct from e'));
+		expect(plan).to.contain('"name": "bal"');
+		expect(plan).to.not.contain('"name": "e"');
+		expect(plan).to.not.match(DISTINCT_NODE);
+	});
+
+	it('part of the group key → a DISTINCT over the MV table, not an aggregate', () => {
+		const plan = serializePlanTree(db.getPlan('select distinct period from e where ent = 1'));
+		expect(plan).to.contain('"name": "bal"');
+		expect(plan).to.not.contain('"name": "e"');
+		expect(plan).to.match(DISTINCT_NODE);
+		expect(plan).to.not.match(AGGREGATE_NODE);
+	});
+
+	it('leaves the query to a cheaper ungrouped view', async () => {
+		const query = 'select distinct period from e where ent = 1';
+		expect(serializePlanTree(db.getPlan(query)), 'the grouped view answers it alone').to.contain('"name": "bal"');
+		await db.exec('create materialized view first_ent as select id, period from e where ent = 1');
+		const plan = serializePlanTree(db.getPlan(query));
+		expect(plan).to.contain('"name": "first_ent"');
+		expect(plan).to.not.contain('"name": "bal"');
+	});
+});
+
 describe('Materialized-view query rewrite — a cached plan follows the view it reads', () => {
 	const query = 'select g, sum(v) as s from t group by g order by g';
 	let db: Database;

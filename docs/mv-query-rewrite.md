@@ -2,7 +2,7 @@
 
 > **Stability: Beta** — see [Stability Tiers](stability.md#tiers).
 
-How a query reads a [materialized view](materialized-views.md): a reference that names the view reads its stored rows through the ordinary table path, and the optimizer's automatic read-side rewrite answers a query that never names the view from a covering one — by projection + filter subsumption, aggregate rollup, or join subsumption — gated on function identity. A satellite of [Materialized Views](materialized-views.md).
+How a query reads a [materialized view](materialized-views.md): a reference that names the view reads its stored rows through the ordinary table path, and the optimizer's automatic read-side rewrite answers a query that never names the view from a covering one — by projection + filter subsumption, aggregate rollup, DISTINCT over a grouped view, or join subsumption — gated on function identity. A satellite of [Materialized Views](materialized-views.md).
 
 A reference to `mv` in a query resolves through the **ordinary table path** — the table *is* the materialization, so the reference is a plain `TableReferenceNode` against it, not a body expansion. Reads therefore go straight to the stored rows and cost like a table scan, not like re-running the body. The one derivation-specific step is the build-time [`stale`](mv-schema-change.md#schema-change-staleness) re-validation guard, which still runs on a derivation-bearing table reference. The exception is a view a host has [marked behind its sources](mv-ingestion.md#marking-a-view-behind-its-sources): a reference to it plans the body, as a plain view's does, and the rewrite below never chooses it. (An unqualified MV reference resolves against the current schema; a materialized view in a non-current schema must be qualified.)
 
@@ -21,7 +21,7 @@ select customer_id, amt from sales where amt > 0 and customer_id = 7;
 
 The matcher (`planner/analysis/query-rewrite-matcher.ts`) asks **output-relation subsumption**: does the MV's stored rows contain a superset of the rows the fragment produces, keyed so a bounded residual recovers exactly the fragment's output? It reuses the coverage prover's entailment vocabulary (`recognizeConjunctiveClauses` / `guardClausesEntail`), so NULL semantics are identical. Soundness mirrors the prover exactly — **a false NotMatch only forgoes a speedup; a false Match would return wrong rows** — so every check forgoes the rewrite on doubt. The rule (`planner/rules/cache/rule-materialized-view-rewrite.ts`) only ever *replaces* the correct recompute-over-base plan with a provably row-equivalent backing scan, so it is non-regressing (a no-op when nothing matches or the cost gate declines, byte-identical rows when it fires). See [docs/optimizer-rule-families.md](optimizer-rule-families.md#materialized-view-query-rewrite-read-side) for the matcher shape rules, the gates (stale / deterministic / source-schema), the cost gate, and pass placement.
 
-The matcher handles three shapes: **projection + filter subsumption** (above), **aggregate rollup**, and **join subsumption** (both below). The rewrite is **suppressed while planning an MV's own body** to (re)compute or maintain its backing (create / refresh / row-time-maintenance compile), so a body matching a registered MV is never re-pointed at the backing it is populating (`SchemaManager.withSuppressedMaterializedViewRewrite`). A fragment that reads any table through `committed.` is **never answered from a view**, inside a transaction or not: a view's rows include the open transaction's changes.
+The matcher handles four shapes: **projection + filter subsumption** (above), **aggregate rollup**, **DISTINCT over a grouped view**, and **join subsumption** (all below). The rewrite is **suppressed while planning an MV's own body** to (re)compute or maintain its backing (create / refresh / row-time-maintenance compile), so a body matching a registered MV is never re-pointed at the backing it is populating (`SchemaManager.withSuppressedMaterializedViewRewrite`). A fragment that reads any table through `committed.` is **never answered from a view**, inside a transaction or not: a view's rows include the open transaction's changes. A subquery that selects, groups by, aggregates or filters on a column of an **enclosing query** (`(select count(*) from t where x.k = 1)`) is not answered from a single-source view either.
 
 **A cached plan depends on the view it was rewritten to.** The view's name is not in the SQL, so resolving names while the plan is built records no dependency on it. After optimizing, `recordTablesRead` (`planner/analysis/plan-table-dependencies.ts`) adds a `table` dependency for every table the optimized plan reads. A prepared statement therefore re-plans when the view is dropped, marked stale or behind, or otherwise changed, and answers from the source tables if the view no longer qualifies. The compiled constraint checks of a maintained table ([derived-row validation](mv-constraints.md#derived-row-constraint-validation-declared-check--fk--secondary-unique)) use the same function, because a CHECK's subquery can be rewritten to a view too. Compiled assertion plans record no dependencies: they are discarded on every table event, on `materialized_view_removed` / `materialized_view_modified`, the only event `drop maintained` fires, and on `materialized_view_behind`. The end of a view's behind state also re-plans statements over its sources, which could not be answered from the view while it lasted.
 
@@ -55,6 +55,27 @@ One limit remains: object identity cannot cross a process boundary, so across a 
 **Soundness witnesses.** The backing's primary key must equal the MV's group key (`backingPkIsGroupKey`) — the schema-level form of the coverage prover's `proveEffectiveKeyUnique`, certifying the backing is one row per MV group, so the exact-key scan returns one row per query group and the rollup re-aggregates a *set*, not a bag. A residual `Filter` may reference only MV group-key columns (it partitions whole groups, commuting with the rollup); a `where` on a non-group column ⇒ NotMatch (the MV already aggregated those rows away).
 
 A **rollup with a residual** is sound and admitted: the residual references only MV group-key columns (per the soundness witnesses above), so it partitions whole backing groups and the rule builds a residual `Filter` on the backing scan *before* the re-aggregate, commuting with it. That shape — `group by k` re-aggregating a composite-PK backing under `where j = const` on a non-grouped key — is covered by the equivalence harness.
+
+### DISTINCT over a grouped view
+
+`select distinct c₁, …, cₙ` over bare columns asks for the same rows as `group by c₁, …, cₙ` with no aggregates. `analyzeDistinctFragment` therefore describes `Distinct(Project(Filter?(scan(T))))` as such an aggregate fragment, and `matchAggregateFragmentToMv` decides it by the rules above: the columns must be a subset of the view's group key, and a filter may read only group-key columns. A computed column ⇒ forgo.
+
+```sql
+create materialized view balance as
+  select ent, acct, period, sum(amt) as total from entry group by ent, acct, period;
+
+select distinct ent, acct, period from entry;       -- whole key       → scan balance, no DISTINCT
+select distinct period from entry where ent = 1;    -- part of the key → scan balance where ent = 1, DISTINCT on top
+```
+
+- **Whole key** — the view has one row for each group, so the DISTINCT is dropped.
+- **Part of the key** — a DISTINCT stays above the view scan. It is not turned into a re-aggregation, because DISTINCT passes each new row on at once and a `limit` can stop it early. For the same reason a DISTINCT that no view answers is left as it is, not rewritten to a GROUP BY.
+
+The rule leaves the DISTINCT alone when its source is already unique, since `distinct-elimination` then removes it, and when an ungrouped view would answer the projection below it at no higher cost. In both cases the projection + filter shape takes over.
+
+**Which spelling comes back.** Values can be equal and still be spelled differently: `'Bob'` and `'bob'` in a `nocase` column, `PT1H` and `PT60M` in a `timespan` one. DISTINCT and GROUP BY return one of them for each group, and which one may differ between the view and the table. The number of rows does not. Likewise, a `limit` without an `order by` may keep other rows, because the view is read in the order of its own key.
+
+A view whose own body is a `select distinct` answers neither spelling.
 
 ### Join subsumption
 

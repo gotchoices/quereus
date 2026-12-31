@@ -186,6 +186,17 @@ const AGG_MUST_REWRITE: readonly string[] = [
 	'select avg(x) from t',
 ];
 
+/** DISTINCT queries answerable from `amv_kx`, whose key column `x` is nullable. All must rewrite. */
+const DISTINCT_QUERIES: readonly string[] = [
+	// Exact-key (the columns are the MV's whole key).
+	'select distinct x, k from t',
+	'select distinct k, x from t where x >= 0',
+	// Rollup (part of the key).
+	'select distinct x from t',
+	'select distinct x from t where k = 1',
+	'select distinct k from t where x is null',
+];
+
 async function loadAggRows(db: Database, rows: readonly AggRow[]): Promise<void> {
 	await db.exec('delete from t');
 	const byId = new Map<number, AggRow>();
@@ -205,16 +216,17 @@ describe('Materialized-view query rewrite — aggregate-rollup equivalence (rewr
 			create materialized view amv_kj as
 				select k, j, sum(x) as sx, count(*) as c, count(x) as cx, min(x) as mn, max(x) as mx, avg(x) as av
 				from t group by k, j;
+			create materialized view amv_kx as select k, x, max(id) as last from t group by k, x;
 		`);
 	});
 	afterEach(async () => { await db.close(); });
 
-	it('every exact-key / rollup / global query returns identical rows with the rewrite on vs off', async () => {
+	it('every exact-key / rollup / global / distinct query returns identical rows with the rewrite on vs off', async () => {
 		await fc.assert(fc.asyncProperty(
 			fc.array(aggRowArb, { minLength: 0, maxLength: 8 }),
 			async (rows) => {
 				await loadAggRows(db, rows);
-				for (const q of AGG_QUERIES) {
+				for (const q of [...AGG_QUERIES, ...DISTINCT_QUERIES]) {
 					db.optimizer.updateTuning(DEFAULT_TUNING);
 					const on = await readMultiset(db, q);
 					db.optimizer.updateTuning(REWRITE_OFF);
@@ -230,6 +242,10 @@ describe('Materialized-view query rewrite — aggregate-rollup equivalence (rewr
 		for (const q of AGG_MUST_REWRITE) {
 			const plan = serializePlanTree(db.getPlan(q));
 			expect(plan, `expected an MV-table rewrite for: ${q}`).to.contain('"name": "amv_kj"');
+		}
+		for (const q of DISTINCT_QUERIES) {
+			const plan = serializePlanTree(db.getPlan(q));
+			expect(plan, `expected an MV-table rewrite for: ${q}`).to.contain('"name": "amv_kx"');
 		}
 	});
 
@@ -500,6 +516,7 @@ describe('Materialized-view query rewrite — committed. references', () => {
 	const COMMITTED_QUERIES: readonly { sql: string; view: string; expected: readonly string[] }[] = [
 		{ sql: 'select id, a from committed.t where a > 0', view: 'filter_mv', expected: ['[1,1]', '[2,2]'] },
 		{ sql: 'select a from committed.t group by a', view: 'group_mv', expected: ['[1]', '[2]'] },
+		{ sql: 'select distinct a from committed.t', view: 'group_mv', expected: ['[1]', '[2]'] },
 		{ sql: 'select t.id, p.name from committed.t join committed.p on t.pid = p.id', view: 'join_mv', expected: ['[1,"x"]', '[2,"y"]'] },
 		{ sql: 'select t.id, p.name from committed.t as t join p on t.pid = p.id', view: 'join_mv', expected: ['[1,"x"]', '[2,"y"]'] },
 	];
@@ -530,5 +547,36 @@ describe('Materialized-view query rewrite — committed. references', () => {
 			expect(await readMultiset(db, sql), sql).to.deep.equal(expected);
 		}
 		await db.exec('rollback');
+	});
+});
+
+describe('Materialized-view query rewrite — columns of an enclosing query', () => {
+	/** `y.p` and `y.k` sit where `t.k` and `t.j` do, so reading them by position or by bare
+	 *  name finds a column the views store. Rows are per `y` row, for y.k = 5 and y.k = 6. */
+	const OUTER_COLUMN_QUERIES: readonly { sql: string; expected: readonly string[] }[] = [
+		{ sql: 'select (select y.p from t where t.j = 5 limit 1) as r from y', expected: ['[100]', '[101]'] },
+		{ sql: 'select (select distinct y.p from t) as r from y', expected: ['[100]', '[101]'] },
+		{ sql: 'select (select y.p from t group by y.p) as r from y', expected: ['[100]', '[101]'] },
+		{ sql: 'select (select sum(y.k) from t) as r from y', expected: ['[15]', '[18]'] },
+		{ sql: 'select (select sum(t.j) from t where y.k = 5) as r from y', expected: ['[16]', '[null]'] },
+	];
+
+	it('are not taken for the table\'s own', async () => {
+		const db = new Database();
+		try {
+			await db.exec(`
+				create table y (id integer primary key, p integer not null, k integer not null);
+				create table t (id integer primary key, k integer not null, j integer not null);
+				insert into y values (1, 100, 5), (2, 101, 6);
+				insert into t values (1, 1, 5), (2, 1, 6), (3, 2, 5);
+				create materialized view filter_mv as select id, k, j from t where j = 5;
+				create materialized view group_mv as select k, j, sum(j) as total from t group by k, j;
+			`);
+			for (const { sql, expected } of OUTER_COLUMN_QUERIES) {
+				expect(await readMultiset(db, sql), sql).to.deep.equal(expected);
+			}
+		} finally {
+			await db.close();
+		}
 	});
 });

@@ -54,4 +54,6 @@ The rewrite compares two filters as the engine compares them for that column. Wh
 
 `recognizeConjunctiveClauses` also reads the filter of a partial unique index, for the coverage prover and for facts about uniqueness. Such a filter is evaluated by `compilePredicate` (`vtab/memory/utils/predicate.ts`), which does not convert literals and ignores the collation. The recorded clause has to match that, so converting inside the shared function is right for an index only together with `bug-a-partial-unique-index-accepts-duplicates-or-refuses-a-column-change`. The coverage prover compares a view's filter with an index's filter and so reads both kinds.
 
+A `select distinct` can now be answered from a grouped view (`distinct-reaches-materialized-view-substitution`). It goes through the same comparison of filters as a `group by`, so it reaches this fault too when the grouped view has a filter.
+
 `debt-mv-join-rewrite-ignores-body-where` asks the join half of the same file to compare the view's filter. It proposes these two functions for that and would take over this fault.

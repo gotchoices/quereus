@@ -14,6 +14,9 @@
  *     select customer_id, amt from sales where amt > 0 and customer_id = 7;
  *     --   → scan recent, residual filter (customer_id = 7), residual project
  *
+ * That is the projection-filter arm. Three more answer an aggregate from a grouped MV,
+ * a `select distinct` from a grouped MV, and a 1:1 join from an MV that stores it.
+ *
  * **Placement.** Logical→logical, in the Structural `rewrite` pass, registered
  * before `grow-retrieve` / `predicate-pushdown` so the fragment is still the
  * pristine `Project(Filter?(Retrieve(TableReference)))` when the matcher reads its
@@ -23,7 +26,7 @@
  * shows an ordinary scan of the MV's own table for free.
  *
  * **`sideEffectMode: 'safe'`.** The matcher admits only a read-only
- * `Project(Filter?(scan(TableReference)))` fragment (recognized conjunctive
+ * fragment, such as `Project(Filter?(scan(TableReference)))` (recognized conjunctive
  * predicates, no subqueries), so the dropped base-scan subtree is provably pure.
  * The replacement re-emits the fragment's identical output attribute ids, so the
  * parent splice that references them stays valid — mirroring the
@@ -39,6 +42,7 @@ import type { PlanNode, RelationalPlanNode, ScalarPlanNode, Attribute } from '..
 import type { OptContext } from '../../framework/context.js';
 import type { Scope } from '../../scopes/scope.js';
 import { ProjectNode } from '../../nodes/project-node.js';
+import { DistinctNode } from '../../nodes/distinct-node.js';
 import { FilterNode } from '../../nodes/filter.js';
 import { RetrieveNode } from '../../nodes/retrieve-node.js';
 import { AggregateNode } from '../../nodes/aggregate-node.js';
@@ -52,15 +56,18 @@ import { bindAggregateSchema, createAggregateFunction, createScalarFunction, typ
 import type { CollationResolver, LogicalType } from '../../../types/logical-type.js';
 import { permissiveDeterminismProbe } from '../../../schema/declaration-calls.js';
 import type { SqlValue } from '../../../common/types.js';
-import { seqScanCost, filterCost, projectCost, aggregateCost, hashJoinCost } from '../../cost/index.js';
+import { seqScanCost, filterCost, projectCost, aggregateCost, distinctCost, hashJoinCost } from '../../cost/index.js';
+import { keysOf } from '../../util/fd-utils.js';
 import {
 	analyzeQueryFragment,
 	matchFragmentToMv,
 	analyzeAggregateFragment,
+	analyzeDistinctFragment,
 	matchAggregateFragmentToMv,
 	analyzeJoinQueryFragment,
 	matchJoinFragmentToMv,
 	type RewriteMatch,
+	type AggregateFragmentShape,
 	type AggregateRecipe,
 	type MergeReagg,
 	type DeterminismProbe,
@@ -71,10 +78,11 @@ import type * as AST from '../../../parser/ast.js';
 
 const log = createLogger('optimizer:rule:materialized-view-rewrite');
 
-/** Canonical rule id. The aggregate arm registers under a distinct id
- *  (`materialized-view-rewrite-aggregate`) but honors this switch so a single
- *  `disabledRules` entry (or the existing equivalence-harness controls) turns off
- *  both arms at once. See `optimizer.ts` § registerRulesToPasses. */
+/** Canonical rule id. The aggregate and DISTINCT arms register under ids of their own
+ *  (`materialized-view-rewrite-aggregate`, `materialized-view-rewrite-distinct`) but
+ *  honor this switch, so a single `disabledRules` entry (or the existing
+ *  equivalence-harness controls) turns off every arm at once. See `optimizer.ts`
+ *  § RULE_MANIFEST. */
 const RULE_ID = 'materialized-view-rewrite';
 
 /** Nominal cardinality when stats report nothing (memory tables expose no row
@@ -85,10 +93,8 @@ const DEFAULT_ROWS = 1000;
 const MV_WHERE_SELECTIVITY = 0.5;
 
 export function ruleMaterializedViewRewrite(node: PlanNode, context: OptContext): PlanNode | null {
-	// Honor the canonical disable switch for BOTH arms. The aggregate arm is a
-	// second registration under a distinct id (the pass dedups rules by id within a
-	// pass and only id-checks the registration that fired), so this catches the
-	// aggregate arm whenever the canonical `materialized-view-rewrite` id is disabled.
+	// The pass checks only the id of the registration that fired, so the arms registered
+	// under other ids must look for the canonical one themselves.
 	if (context.tuning.disabledRules?.has(RULE_ID)) return null;
 
 	const sm = context.db.schemaManager;
@@ -112,12 +118,41 @@ export function ruleMaterializedViewRewrite(node: PlanNode, context: OptContext)
 			?? rewriteJoinFragment(node, context, mvs, isDeterministic);
 	}
 	if (node instanceof AggregateNode) return rewriteAggregate(node, context, mvs, isDeterministic);
+	if (node instanceof DistinctNode) return rewriteDistinct(node, context, mvs, isDeterministic);
 	return null;
 }
 
 /** Materialized views are looked up by qualified source; this typed alias keeps the
- *  two arms' enumeration readable. */
+ *  arms' enumeration readable. */
 type MvList = ReturnType<OptContext['db']['schemaManager']['getAllMaintainedTables']>;
+
+/** A match that beats recomputing its fragment, with the estimated cost of reading it. */
+interface CostedMatch {
+	readonly match: RewriteMatch;
+	readonly cost: number;
+}
+
+/**
+ * The cost gate every arm shares: the cheapest match that is strictly cheaper than
+ * recomputing the fragment, if there is one. Equal costs go to the lower view name, so
+ * plans are deterministic when several MVs match.
+ */
+function cheapestMatch(
+	matches: readonly RewriteMatch[],
+	estimate: (match: RewriteMatch) => { fromView: number; recompute: number },
+): CostedMatch | undefined {
+	let best: CostedMatch | undefined;
+	for (const match of matches) {
+		const { fromView: cost, recompute } = estimate(match);
+		if (cost >= recompute) continue;
+		if (!best
+			|| cost < best.cost
+			|| (cost === best.cost && match.mv.name.toLowerCase() < best.match.mv.name.toLowerCase())) {
+			best = { match, cost };
+		}
+	}
+	return best;
+}
 
 /** The projection-filter arm (the foundation): rewrite `Project(Filter?(scan))`. */
 function rewriteProjectionFilter(
@@ -126,11 +161,28 @@ function rewriteProjectionFilter(
 	mvs: MvList,
 	isDeterministic: DeterminismProbe,
 ): PlanNode | null {
+	const best = bestProjectionFilterMatch(node, context, mvs, isDeterministic);
+	if (!best) return null;
+
+	const replacement = buildReplacement(node, best.match, context);
+	if (replacement) {
+		log('Rewrote scan-project-filter over %s to backing %s', best.match.mv.derivation.sourceTables[0], best.match.backing.name);
+	}
+	return replacement;
+}
+
+/** The MV the projection-filter arm answers `node` from, and the rows it reads there. */
+function bestProjectionFilterMatch(
+	node: ProjectNode,
+	context: OptContext,
+	mvs: MvList,
+	isDeterministic: DeterminismProbe,
+): (CostedMatch & { readonly backingRows: number }) | undefined {
 	const sm = context.db.schemaManager;
 	const frag = analyzeQueryFragment(node);
-	if (!frag.ok) return null;
+	if (!frag.ok) return undefined;
 	const shape = frag.shape;
-	const baseQualified = `${shape.baseTable.schemaName}.${shape.baseTable.name}`.toLowerCase();
+	const baseQualified = qualifiedName(shape.baseTable);
 
 	// Enumerate candidate MVs single-sourced over this base table, then match.
 	// The maintained table IS its own backing in the unified model.
@@ -141,32 +193,18 @@ function rewriteProjectionFilter(
 		const res = matchFragmentToMv(shape, mv, backing, isDeterministic);
 		if (res.match) matches.push(res.match);
 	}
-	if (matches.length === 0) return null;
 
-	// Cost gate: keep only strictly-cheaper matches; cheapest wins, stable name
-	// tiebreak so plans are deterministic when several MVs match.
 	const baseRows = estRows(context.stats.tableRows(shape.baseTable));
-	const baseCost = recomputeCost(baseRows, shape.conjuncts.length > 0, shape.outputs.length);
-
-	let best: { match: RewriteMatch; cost: number } | undefined;
-	for (const m of matches) {
+	const recompute = recomputeCost(baseRows, shape.conjuncts.length > 0, shape.outputs.length);
+	const backingRowsOf = (m: RewriteMatch): number => {
 		const mvHasWhere = m.mv.derivation.selectAst.type === 'select' && m.mv.derivation.selectAst.where !== undefined;
-		const backingRows = backingCardinality(context.stats.tableRows(m.backing), baseRows, mvHasWhere);
-		const cost = scanCost(backingRows, m.residualConjuncts.length > 0, m.outputColumnMap.length);
-		if (cost >= baseCost) continue; // not strictly cheaper → decline this match
-		if (!best
-			|| cost < best.cost
-			|| (cost === best.cost && m.mv.name.toLowerCase() < best.match.mv.name.toLowerCase())) {
-			best = { match: m, cost };
-		}
-	}
-	if (!best) return null;
-
-	const replacement = buildReplacement(node, best.match, context);
-	if (replacement) {
-		log('Rewrote scan-project-filter over %s to backing %s', baseQualified, best.match.backing.name);
-	}
-	return replacement;
+		return backingCardinality(context.stats.tableRows(m.backing), baseRows, mvHasWhere);
+	};
+	const best = cheapestMatch(matches, m => ({
+		fromView: scanCost(backingRowsOf(m), m.residualConjuncts.length > 0, m.outputColumnMap.length),
+		recompute,
+	}));
+	return best && { ...best, backingRows: backingRowsOf(best.match) };
 }
 
 /**
@@ -180,11 +218,102 @@ function rewriteAggregate(
 	mvs: MvList,
 	isDeterministic: DeterminismProbe,
 ): PlanNode | null {
-	const sm = context.db.schemaManager;
 	const frag = analyzeAggregateFragment(node);
 	if (!frag.ok) return null;
 	const shape = frag.shape;
-	const baseQualified = `${shape.baseTable.schemaName}.${shape.baseTable.name}`.toLowerCase();
+	const matches = matchGroupedMvs(shape, context, mvs, isDeterministic);
+	if (matches.length === 0) return null;
+
+	// Recompute-over-base is a base scan + pre-aggregation filter + the aggregation
+	// itself; the MV path skips the base scan (exact-key also skips the aggregation).
+	// `mvGroups ≪ baseRows` for a grouped MV, so the MV path usually wins — but the
+	// comparison stays honest on a tiny base.
+	const baseRows = estRows(context.stats.tableRows(shape.baseTable));
+	const queryGroups = estimateGroups(baseRows, shape.groupBaseCols.length);
+	const recompute = recomputeAggCost(baseRows, shape.conjuncts.length > 0, queryGroups);
+	const best = cheapestMatch(matches, m => {
+		const rollup = m.rollup!;
+		const mvGroups = aggregateBackingCardinality(context.stats.tableRows(m.backing), baseRows, mvGroupKeyCount(m));
+		return {
+			fromView: rollup.exact
+				? exactAggCost(mvGroups, m.residualConjuncts.length > 0, m.outputColumnMap.length)
+				: rollupAggCost(mvGroups, m.residualConjuncts.length > 0, queryGroups, rollup.groupKeyBackingCols.length + rollup.aggregates.length),
+			recompute,
+		};
+	});
+	if (!best) return null;
+
+	const replacement = best.match.rollup!.exact
+		? buildReplacement(node, best.match, context)        // exact-key: scan + residual filter + project
+		: buildRollupReplacement(node, best.match, context); // rollup: re-aggregate the backing
+	if (replacement) {
+		const kind = best.match.rollup!.exact ? 'exact-key' : 'rollup';
+		log('Rewrote %s aggregate over %s to backing %s', kind, qualifiedName(shape.baseTable), best.match.backing.name);
+	}
+	return replacement;
+}
+
+/**
+ * The DISTINCT arm: rewrite `Distinct(Project(Filter?(scan)))` answered from a grouped
+ * MV. When the columns are the MV's whole group key, its rows are already distinct and
+ * the DISTINCT goes away. When they are part of the key, a DISTINCT stays on top of the
+ * MV scan rather than a re-aggregation, because it passes rows on as it finds them and a
+ * `limit` above can stop it early.
+ */
+function rewriteDistinct(
+	node: DistinctNode,
+	context: OptContext,
+	mvs: MvList,
+	isDeterministic: DeterminismProbe,
+): PlanNode | null {
+	const frag = analyzeDistinctFragment(node);
+	if (!frag.ok) return null;
+	const shape = frag.shape;
+	const matches = matchGroupedMvs(shape, context, mvs, isDeterministic);
+	if (matches.length === 0) return null;
+	// `distinct-elimination` removes this DISTINCT, and the projection arm takes the rest.
+	if (keysOf(node.source).length > 0) return null;
+
+	const baseRows = estRows(context.stats.tableRows(shape.baseTable));
+	const recompute = recomputeCost(baseRows, shape.conjuncts.length > 0, shape.groupBaseCols.length)
+		+ distinctCost(baseRows);
+	// NOTE: a `limit` above is not visible here. A scan of the base table may find its few
+	// distinct values sooner than a scan of the MV in key order does; the loss is at most
+	// one scan of the MV. If that shows up, look at the parent or pass the limit in.
+	const best = cheapestMatch(matches, m => {
+		const mvGroups = aggregateBackingCardinality(context.stats.tableRows(m.backing), baseRows, mvGroupKeyCount(m));
+		const hasResidual = m.residualConjuncts.length > 0;
+		return {
+			fromView: m.rollup!.exact
+				? exactAggCost(mvGroups, hasResidual, m.outputColumnMap.length)
+				: scanCost(mvGroups, hasResidual, m.outputColumnMap.length) + distinctCost(mvGroups),
+			recompute,
+		};
+	});
+	if (!best) return null;
+
+	// The pass is top-down, so rewriting here would hide the Project below from the
+	// projection arm. Leave it alone when that arm has an MV at least as cheap.
+	const ungrouped = node.source instanceof ProjectNode
+		? bestProjectionFilterMatch(node.source, context, mvs, isDeterministic)
+		: undefined;
+	if (ungrouped && ungrouped.cost + distinctCost(ungrouped.backingRows) <= best.cost) return null;
+
+	const scan = buildReplacement(node, best.match, context);
+	if (!scan) return null;
+	log('Rewrote distinct over %s to backing %s', qualifiedName(shape.baseTable), best.match.backing.name);
+	return best.match.rollup!.exact ? scan : new DistinctNode(node.scope, scan);
+}
+
+/** Every grouped MV over the fragment's base table that answers `shape`. */
+function matchGroupedMvs(
+	shape: AggregateFragmentShape,
+	context: OptContext,
+	mvs: MvList,
+	isDeterministic: DeterminismProbe,
+): RewriteMatch[] {
+	const sm = context.db.schemaManager;
+	const baseQualified = qualifiedName(shape.baseTable);
 
 	// Resolve a fragment/partial aggregate's schema (its declared algebra) by (name, argc)
 	// off the live function registry — the source of truth for rollup decomposability.
@@ -200,40 +329,7 @@ function rewriteAggregate(
 		const res = matchAggregateFragmentToMv(shape, mv, backing, isDeterministic, resolveAggregate);
 		if (res.match) matches.push(res.match);
 	}
-	if (matches.length === 0) return null;
-
-	// Cost gate. Recompute-over-base is a base scan + pre-aggregation filter + the
-	// aggregation itself; the MV path skips the base scan (exact-key also skips the
-	// aggregation). `mvGroups ≪ baseRows` for a grouped MV, so the MV path usually
-	// wins — but the comparison stays honest on a tiny base.
-	const baseRows = estRows(context.stats.tableRows(shape.baseTable));
-	const queryGroups = estimateGroups(baseRows, shape.groupBaseCols.length);
-	const baseCost = recomputeAggCost(baseRows, shape.conjuncts.length > 0, queryGroups);
-
-	let best: { match: RewriteMatch; cost: number } | undefined;
-	for (const m of matches) {
-		const rollup = m.rollup!;
-		const mvGroups = aggregateBackingCardinality(context.stats.tableRows(m.backing), baseRows, mvGroupKeyCount(m));
-		const cost = rollup.exact
-			? exactAggCost(mvGroups, m.residualConjuncts.length > 0, m.outputColumnMap.length)
-			: rollupAggCost(mvGroups, m.residualConjuncts.length > 0, queryGroups, rollup.groupKeyBackingCols.length + rollup.aggregates.length);
-		if (cost >= baseCost) continue; // not strictly cheaper → decline this match
-		if (!best
-			|| cost < best.cost
-			|| (cost === best.cost && m.mv.name.toLowerCase() < best.match.mv.name.toLowerCase())) {
-			best = { match: m, cost };
-		}
-	}
-	if (!best) return null;
-
-	const replacement = best.match.rollup!.exact
-		? buildReplacement(node, best.match, context)        // exact-key: scan + residual filter + project
-		: buildRollupReplacement(node, best.match, context); // rollup: re-aggregate the backing
-	if (replacement) {
-		const kind = best.match.rollup!.exact ? 'exact-key' : 'rollup';
-		log('Rewrote %s aggregate over %s to backing %s', kind, baseQualified, best.match.backing.name);
-	}
-	return replacement;
+	return matches;
 }
 
 /**
@@ -268,23 +364,17 @@ function rewriteJoinFragment(
 	}
 	if (matches.length === 0) return null;
 
-	// Cost gate: the recompute side now pays both base scans + the join, so the
-	// backing scan wins decisively. Same cheapest-wins + stable-name tiebreak.
-	let best: { match: RewriteMatch; cost: number } | undefined;
-	for (const m of matches) {
+	// The recompute side pays both base scans + the join, so the backing scan wins decisively.
+	const best = cheapestMatch(matches, m => {
 		const info = m.joinInfo!;
 		const tRows = estRows(context.stats.tableRows(info.drivingTable));
 		const pRows = estRows(context.stats.tableRows(info.lookupTable));
 		const backingRows = backingCardinality(context.stats.tableRows(m.backing), tRows, false);
-		const baseCost = recomputeJoinCost(tRows, pRows, shape.conjuncts.length > 0, m.outputColumnMap.length);
-		const cost = scanCost(backingRows, m.residualConjuncts.length > 0, m.outputColumnMap.length);
-		if (cost >= baseCost) continue; // not strictly cheaper → decline this match
-		if (!best
-			|| cost < best.cost
-			|| (cost === best.cost && m.mv.name.toLowerCase() < best.match.mv.name.toLowerCase())) {
-			best = { match: m, cost };
-		}
-	}
+		return {
+			fromView: scanCost(backingRows, m.residualConjuncts.length > 0, m.outputColumnMap.length),
+			recompute: recomputeJoinCost(tRows, pRows, shape.conjuncts.length > 0, m.outputColumnMap.length),
+		};
+	});
 	if (!best) return null;
 
 	const replacement = buildReplacement(node, best.match, context);
@@ -464,13 +554,14 @@ function rollupAggCost(mvGroups: number, hasResidual: boolean, queryGroups: numb
  * columns. Returns null if any residual conjunct cannot be re-bound (defensive —
  * the matcher already proved every residual column is a backing column).
  *
- * Shared by the projection-filter arm (fragment root = `Project`) and the
- * aggregate **exact-key** arm (fragment root = `Aggregate`): both answer from a
- * direct backing scan whose every output column is a passthrough — `outputColumnMap`
- * and `residualConjuncts` fully describe the rewrite, so the same builder serves
- * both. `fragmentRoot` only supplies its `scope` and output attributes.
+ * Shared by the projection-filter arm (fragment root = `Project`), the join arm (also
+ * `Project`), the aggregate **exact-key** arm (`Aggregate`) and the DISTINCT arm
+ * (`Distinct`): each answers from a direct backing scan whose every output column is a
+ * passthrough — `outputColumnMap` and `residualConjuncts` fully describe the rewrite, so
+ * the same builder serves all. `fragmentRoot` only supplies its `scope` and output
+ * attributes.
  */
-function buildReplacement(fragmentRoot: RelationalPlanNode, match: RewriteMatch, context: OptContext): PlanNode | null {
+function buildReplacement(fragmentRoot: RelationalPlanNode, match: RewriteMatch, context: OptContext): ProjectNode | null {
 	const scope = fragmentRoot.scope;
 	const built = buildBackingSource(scope, match, context);
 	if (!built) return null;

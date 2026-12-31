@@ -267,7 +267,7 @@ See [Materialized-View Maintenance](mv-maintenance.md#maintenance-strategy) for 
 
 A reference to `mv` resolves through the ordinary table path and reads the stored rows directly. The optimizer also answers a query that never names the view from a covering view, rewriting it to scan the maintained table with a residual filter and projection.
 
-See [Query resolution](mv-query-rewrite.md) for the named read path, the automatic rewrite's three shapes (projection + filter subsumption, aggregate rollup, join subsumption), its soundness witnesses, and function-identity gating.
+See [Query resolution](mv-query-rewrite.md) for the named read path, the automatic rewrite's four shapes (projection + filter subsumption, aggregate rollup, DISTINCT over a grouped view, join subsumption), its soundness witnesses, and function-identity gating.
 
 ## Write boundary (write-through)
 

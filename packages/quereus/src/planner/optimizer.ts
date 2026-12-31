@@ -180,12 +180,23 @@ export const RULE_MANIFEST: readonly RuleManifestEntry[] = [
 	// deduped by id — so the aggregate arm needs the `Aggregate` node type and a
 	// distinct id. It honors the canonical `materialized-view-rewrite` disable
 	// switch internally (see the rule), so existing rule-disable controls turn off
-	// both arms. Registered immediately after the Project arm so it likewise fires
+	// every arm. Registered immediately after the Project arm so it likewise fires
 	// on the pristine fragment, before grow-retrieve / predicate-pushdown.
 	{
 		pass: PassId.Structural,
 		id: 'materialized-view-rewrite-aggregate',
 		nodeType: PlanNodeType.Aggregate,
+		phase: 'rewrite',
+		fn: ruleMaterializedViewRewrite,
+		sideEffectMode: 'safe',
+	},
+	// DISTINCT arm: `Distinct(Project(Filter?(scan)))` answered from a grouped MV. A third
+	// handle for the same reason as the second. It must also come before
+	// distinct-elimination, which it defers to by declining when the source is unique.
+	{
+		pass: PassId.Structural,
+		id: 'materialized-view-rewrite-distinct',
+		nodeType: PlanNodeType.Distinct,
 		phase: 'rewrite',
 		fn: ruleMaterializedViewRewrite,
 		sideEffectMode: 'safe',

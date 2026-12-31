@@ -52,6 +52,7 @@
 import type { RelationalPlanNode, ScalarPlanNode, GuardClause, Attribute, PlanNode } from '../nodes/plan-node.js';
 import { hasRelationalDescendant } from './scalar-subqueries.js';
 import { ProjectNode } from '../nodes/project-node.js';
+import { DistinctNode } from '../nodes/distinct-node.js';
 import { FilterNode } from '../nodes/filter.js';
 import { RetrieveNode } from '../nodes/retrieve-node.js';
 import { AliasNode } from '../nodes/alias-node.js';
@@ -105,6 +106,7 @@ export interface RewriteMatch {
 	/**
 	 * For each fragment output attribute (in output order), the backing-table column
 	 * index that supplies it (a bare passthrough) — drives the residual `Project`.
+	 * Partial for a rollup, whose aggregates are not passthroughs: see {@link rollup}.
 	 */
 	readonly outputColumnMap: ReadonlyArray<{ attrId: number; backingCol: number }>;
 	/**
@@ -139,7 +141,8 @@ export interface RewriteMatch {
 	 *  - `exact === false` (query group key ⊊ MV group key, incl. the empty global key)
 	 *    — the rule re-aggregates the backing rows down to {@link groupKeyBackingCols}
 	 *    using the per-aggregate {@link aggregates} recipes. {@link outputColumnMap}
-	 *    is unused in this case.
+	 *    then holds the group columns only: all a DISTINCT fragment outputs, and not
+	 *    read for an aggregate one.
 	 */
 	readonly rollup?: AggregateRollup;
 }
@@ -301,7 +304,7 @@ export function analyzeQueryFragment(root: RelationalPlanNode): FragmentResult {
 	// computed output is unrecoverable from the backing in v1 (missing-column).
 	const outputs = root.projections.map((proj, i) => ({
 		attrId: root.getAttributes()[i].id,
-		baseCol: proj.node instanceof ColumnReferenceNode ? proj.node.columnIndex : undefined,
+		baseCol: bareBaseColumn(proj.node, tableRef),
 	}));
 
 	return {
@@ -311,12 +314,24 @@ export function analyzeQueryFragment(root: RelationalPlanNode): FragmentResult {
 }
 
 /**
+ * The column of `tableRef` that `node` passes through, or `undefined` when it computes
+ * something or names a column of an enclosing query. The latter is also a
+ * `ColumnReferenceNode`, but its `columnIndex` counts that query's columns.
+ */
+function bareBaseColumn(node: ScalarPlanNode, tableRef: TableReferenceNode): number | undefined {
+	if (!(node instanceof ColumnReferenceNode)) return undefined;
+	const index = tableRef.getAttributes().findIndex(attr => attr.id === node.attributeId);
+	return index === -1 ? undefined : index;
+}
+
+/**
  * Walk a single-source scan-project-filter source chain `Filter? → {Retrieve|Alias|
  * full SeqScan/IndexScan}* → TableReference`, collecting top-level AND-split WHERE
  * conjuncts (plan-node level). Returns the leaf `TableReferenceNode` and conjuncts,
- * or `undefined` for a `committed.` reference or any other node (a row-reducing seek /
- * range-bounded scan, Sort/Limit/Distinct/Aggregate/Join/SetOp). Shared by the projection-filter and
- * aggregate arms so the recognized source shape is identical.
+ * or `undefined` for a `committed.` reference, a conjunct that reads a column of an
+ * enclosing query, or any other node (a row-reducing seek / range-bounded scan,
+ * Sort/Limit/Distinct/Aggregate/Join/SetOp). Shared by the projection-filter, aggregate
+ * and DISTINCT arms so the recognized source shape is identical.
  */
 function walkScanFilterChain(
 	start: RelationalPlanNode | undefined,
@@ -353,6 +368,10 @@ function walkScanFilterChain(
 	// `committed.t` has the same schema as `t`, but a view's rows include the open
 	// transaction's changes. The plan is cached, so decline outside a transaction too.
 	if (tableRef.readCommitted) return undefined;
+	// The matcher reads a conjunct from its AST by bare column name, which would take an
+	// enclosing query's `x.k` for this table's `k`.
+	const baseAttrIds = new Set(tableRef.getAttributes().map(attr => attr.id));
+	if (conjuncts.some(c => conjunctColumnAttrIds(c).some(id => !baseAttrIds.has(id)))) return undefined;
 	return { tableRef, conjuncts };
 }
 
@@ -515,9 +534,10 @@ export interface FragmentAggregate {
 /**
  * The recognized shape of an aggregate query fragment: its single base table, the
  * bare-column GROUP BY key, the aggregates, and the pre-aggregation WHERE conjuncts.
+ * Also the shape of a DISTINCT fragment, which is a GROUP BY of its columns with no
+ * aggregates ({@link analyzeDistinctFragment}).
  */
 export interface AggregateFragmentShape {
-	readonly aggregateNode: AggregateNode;
 	readonly tableRef: TableReferenceNode;
 	readonly baseTable: TableSchema;
 	/** Query GROUP BY key as base-table column indices, in group order (`[]` for the global scalar). */
@@ -555,8 +575,9 @@ export function analyzeAggregateFragment(root: RelationalPlanNode): AggregateFra
 	// GROUP BY key: every expression must be a bare column reference into the base table.
 	const groupBaseCols: number[] = [];
 	for (const gb of root.groupBy) {
-		if (!(gb instanceof ColumnReferenceNode)) return { ok: false, reason: 'aggregate-shape' };
-		groupBaseCols.push(gb.columnIndex);
+		const baseCol = bareBaseColumn(gb, tableRef);
+		if (baseCol === undefined) return { ok: false, reason: 'aggregate-shape' };
+		groupBaseCols.push(baseCol);
 	}
 
 	// Aggregates: each must be an aggregate function over `count(*)` (no arg) or a
@@ -565,13 +586,10 @@ export function analyzeAggregateFragment(root: RelationalPlanNode): AggregateFra
 	for (let i = 0; i < root.aggregates.length; i++) {
 		const expr = root.aggregates[i].expression;
 		if (!(expr instanceof AggregateFunctionCallNode)) return { ok: false, reason: 'aggregate-shape' };
-		let argBaseCol: number | undefined;
-		if (expr.args.length === 0) {
-			argBaseCol = undefined; // count(*)
-		} else if (expr.args.length === 1 && expr.args[0] instanceof ColumnReferenceNode) {
-			argBaseCol = (expr.args[0] as ColumnReferenceNode).columnIndex;
-		} else {
-			return { ok: false, reason: 'aggregate-shape' }; // computed / multi-arg argument
+		let argBaseCol: number | undefined; // stays undefined for count(*)
+		if (expr.args.length > 0) {
+			argBaseCol = expr.args.length === 1 ? bareBaseColumn(expr.args[0], tableRef) : undefined;
+			if (argBaseCol === undefined) return { ok: false, reason: 'aggregate-shape' }; // computed / multi-arg argument
 		}
 		aggregates.push({
 			funcName: expr.functionName.toLowerCase(),
@@ -584,12 +602,46 @@ export function analyzeAggregateFragment(root: RelationalPlanNode): AggregateFra
 	return {
 		ok: true,
 		shape: {
-			aggregateNode: root,
 			tableRef,
 			baseTable: tableRef.tableSchema,
 			groupBaseCols,
 			groupOutAttrs: attrs.slice(0, groupCount),
 			aggregates,
+			conjuncts,
+		},
+	};
+}
+
+/**
+ * Recognize `Distinct(Project(Filter?(scan)))` over bare columns as the aggregate
+ * fragment that groups by those columns and computes nothing: both ask for the same
+ * set of rows, so {@link matchAggregateFragmentToMv} decides both. A computed column
+ * ⇒ `aggregate-shape`, as for a computed group key.
+ */
+export function analyzeDistinctFragment(root: RelationalPlanNode): AggregateFragmentResult {
+	if (!(root instanceof DistinctNode) || !(root.source instanceof ProjectNode)) {
+		return { ok: false, reason: 'aggregate-shape' };
+	}
+
+	const walk = walkScanFilterChain(root.source.source);
+	if (!walk) return { ok: false, reason: 'aggregate-shape' };
+	const { tableRef, conjuncts } = walk;
+
+	const groupBaseCols: number[] = [];
+	for (const proj of root.source.projections) {
+		const baseCol = bareBaseColumn(proj.node, tableRef);
+		if (baseCol === undefined) return { ok: false, reason: 'aggregate-shape' };
+		groupBaseCols.push(baseCol);
+	}
+
+	return {
+		ok: true,
+		shape: {
+			tableRef,
+			baseTable: tableRef.tableSchema,
+			groupBaseCols,
+			groupOutAttrs: root.getAttributes(),
+			aggregates: [],
 			conjuncts,
 		},
 	};
@@ -704,9 +756,10 @@ export function matchAggregateFragmentToMv(
 		return captured !== undefined && captured === resolveAggregate(name, argc);
 	};
 
-	// ---- Aggregate decomposition: a recipe per fragment aggregate. ----
+	// ---- Aggregate decomposition: a recipe per fragment aggregate.
+	//      The output map follows the fragment's [group…, aggregate…] output order. ----
 	const recipes: AggregateRecipe[] = [];
-	const outputColumnMap: { attrId: number; backingCol: number }[] = [];
+	const outputColumnMap = groupKeyBackingCols.map((backingCol, i) => ({ attrId: shape.groupOutAttrs[i].id, backingCol }));
 	for (const qa of shape.aggregates) {
 		const recipe = exact
 			? recipeForExact(qa, stored.storedAggs, identityOk)
@@ -761,18 +814,6 @@ export function matchAggregateFragmentToMv(
 	// tripped a base streaming-aggregate filter-drop bug, which is now fixed
 	// (`streaming-aggregate-stale-group-context-shadows-child-filter`); the equivalence
 	// harness covers the rollup+residual shapes as the soundness backstop.
-
-	// ---- Exact-key: assemble the output column map for the group-key passthroughs so
-	//      the foundation's `buildReplacement` can re-emit the whole row directly. ----
-	if (exact) {
-		const groupOut: { attrId: number; backingCol: number }[] = [];
-		shape.groupBaseCols.forEach((_gc, i) => {
-			groupOut.push({ attrId: shape.groupOutAttrs[i].id, backingCol: groupKeyBackingCols[i] });
-		});
-		// outputColumnMap currently holds the aggregate outputs; prepend the group outputs
-		// so the order matches the fragment's [group…, aggregate…] output order.
-		outputColumnMap.unshift(...groupOut);
-	}
 
 	const rollup: AggregateRollup = {
 		exact,
