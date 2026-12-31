@@ -1,12 +1,13 @@
-description: A statement whose "with" clause contains an insert, update or delete that the main statement does not read from can fail in its main part inside an open transaction and still leave the "with" clause's changes in place, so a later commit stores half of the statement; the statement should apply completely or not at all, as it does outside a transaction.
+description: Inside an open transaction, a statement that fails can leave part of its changes in place, so a later commit stores half of it. It happens when a "with" clause writes and the main statement then fails, or when computing the rows a write returns fails. The statement should apply completely or not at all, as it does outside a transaction.
 files:
   - packages/quereus/src/runtime/emit/sequence.ts            # `emitSequence`: runs each side-effect child to completion, then the main child, with no savepoint spanning them
   - packages/quereus/src/planner/nodes/sequence-node.ts      # `SequenceNode`: the plan shape for a `with` clause whose data-modifying member is not referenced
   - packages/quereus/src/runtime/emit/dml-executor.ts        # `runWithStatementSavepoints`: each executor's own statement savepoint, released when that executor finishes
+  - packages/quereus/src/core/statement.ts, packages/quereus/src/core/database.ts   # the two statement runners, where `_openWorkLimitSavepoint` already spans a whole statement
   - docs/runtime-dml.md                                      # § Statement-Level Atomicity
 repro: verified
 severity: wrong-result
-likelihood: contrived
+likelihood: unusual
 tradeoffs: Writing an insert in a "with" clause and then not reading its result is rare, and outside a transaction the statement is already undone as a whole; a fix has to cover a main statement whose rows are pulled lazily after the node returns, so it is not a one-line savepoint.
 ----
 
@@ -57,3 +58,21 @@ A statement is atomic: when it raises, none of its writes remain, whether it run
 - Each write executor opens and releases its own statement savepoint; the node that sequences the `with` member and the main statement opens none, so the member's savepoint is already released when the main statement starts. The referenced case is atomic because the member is then pulled from inside the main executor's savepoint.
 - The sequencing node returns the main statement's result without draining it, so that a main `select` still streams. A savepoint around the node's `run` would be released before a lazily pulled main statement has done its writes. That is why the view-write ticket's wrapper does not carry over as is.
 - Not checked: a `with` member that is an update or delete (only insert was run), more than one unreferenced member, and whether a main `select` that fails mid-stream leaves the member's rows.
+
+## Second case: an error in `returning`
+
+Found while reviewing `feat-work-limit-counts-engine-issued-statements`; run 2026-12-31 on the memory module. Same cause: the savepoint belongs to the write executor, not to the statement.
+
+```sql
+create table d (id integer primary key);
+begin;
+insert into d select value from generate_series(1, 20) returning boom(id);   -- boom: a registered function that throws for 5
+-- error: Function boom failed
+select count(*) from d;   -- observed: 5, expected: 0
+```
+
+The error is raised after the executor yielded the row, so the executor is closed with `return()`. It cannot tell that from a consumer that stopped reading, where keeping the rows is right (docs/runtime-dml.md § Statement-Level Atomicity), so it releases its savepoint. In autocommit the statement is undone. Only `insert` was run; `update` and `delete` share the code.
+
+## A savepoint that spans the statement now exists
+
+Under a work limit, both statement runners open one savepoint around a writing statement, lazily pulled rows included, and roll it back when the limit was passed (`Database._openWorkLimitSavepoint`). Sweeping every limit over both shapes above leaves no rows. A fix here could open that savepoint for every writing statement in an explicit transaction and also roll it back on any error except the one that `or fail` lets keep rows. What it costs per statement without a limit was not measured.

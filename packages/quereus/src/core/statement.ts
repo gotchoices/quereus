@@ -641,16 +641,23 @@ export class Statement {
 
 			if (this.schedulerWrites) await this.beginWriteTransaction(runtimeOverrides?.readCommitted);
 
-			const results = await scheduler.run(runtimeCtx);
-			if (results) {
-				if (Array.isArray(results) && results.length) {
-					const lastStatementOutput = results[results.length - 1];
-					if (isAsyncIterable(lastStatementOutput)) {
-						yield* this._iterateWithSignal(lastStatementOutput as AsyncIterable<Row>, signal);
+			const closeWorkLimitSavepoint = this.schedulerWrites
+				? await this.db._openWorkLimitSavepoint(runtimeCtx.workBudget)
+				: undefined;
+			try {
+				const results = await scheduler.run(runtimeCtx);
+				if (results) {
+					if (Array.isArray(results) && results.length) {
+						const lastStatementOutput = results[results.length - 1];
+						if (isAsyncIterable(lastStatementOutput)) {
+							yield* this._iterateWithSignal(lastStatementOutput as AsyncIterable<Row>, signal);
+						}
+					} else if (isAsyncIterable(results)) {
+						yield* this._iterateWithSignal(results as AsyncIterable<Row>, signal);
 					}
-				} else if (isAsyncIterable(results)) {
-					yield* this._iterateWithSignal(results as AsyncIterable<Row>, signal);
 				}
+			} finally {
+				await closeWorkLimitSavepoint?.();
 			}
 		} catch (e) {
 			errorLog('Runtime execution failed in iterateRows for current statement: %O', e);

@@ -11,6 +11,8 @@ import { isAsyncIterable } from './utils.js';
 export interface WorkBudget {
 	readonly limit: number;
 	spent: number;
+	/** A savepoint that undoes the statement's writes is open: see `Database._openWorkLimitSavepoint`. */
+	undoable?: boolean;
 }
 
 /** A statement processed more rows than its `workLimit` allows. For `cause`, see {@link asOverrun}. */
@@ -39,6 +41,11 @@ export function createWorkBudget(limit: number | undefined): WorkBudget | undefi
 	return limit === undefined ? undefined : { limit, spent: 0 };
 }
 
+/** Whether the statement has passed its limit, and so has to fail whatever error it reports. */
+export function isOverspent(budget: WorkBudget): boolean {
+	return budget.spent > budget.limit;
+}
+
 /**
  * What a statement run under `budget` reports for `error`. Once the budget is overspent that is
  * always a {@link WorkLimitError}: a step that wraps the errors of the SQL it runs (`apply schema`)
@@ -46,7 +53,7 @@ export function createWorkBudget(limit: number | undefined): WorkBudget | undefi
  * more than the overrun does (that a schema could not be restored).
  */
 export function asOverrun(budget: WorkBudget | undefined, error: unknown): unknown {
-	if (!budget || budget.spent <= budget.limit || error instanceof WorkLimitError) return error;
+	if (!budget || !isOverspent(budget) || error instanceof WorkLimitError) return error;
 	return new WorkLimitError(budget.limit, error instanceof Error ? error : new Error(String(error)));
 }
 
@@ -62,7 +69,7 @@ export function asOverrun(budget: WorkBudget | undefined, error: unknown): unkno
 export function spendWork(budget: WorkBudget | undefined, rows: number): void {
 	if (!budget) return;
 	budget.spent += rows;
-	if (budget.spent > budget.limit) throw new WorkLimitError(budget.limit);
+	if (isOverspent(budget)) throw new WorkLimitError(budget.limit);
 }
 
 const LIMITED_ITERABLE = Symbol('quereus.workLimited');

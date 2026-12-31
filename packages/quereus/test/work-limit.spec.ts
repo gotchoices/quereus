@@ -268,12 +268,34 @@ describe('work limit on statements the engine issues', () => {
 		expect(await all('select count(*) as n from C')).to.deep.equal([{ n: 0 }]);
 	});
 
-	it('keeps no rows of an `or fail` statement it stops', async () => {
-		const body = 'select v, count(*) as n from B group by v order by v';
-		await db.exec(`create materialized view Counts as ${body}; begin`);
-		await expectStopped('insert or fail into B select value + 1000, value % 7 from generate_series(1, 1000)', 100);
-		expect(await all(countB)).to.deep.equal([{ n: 300 }]);
-		expect(await all('select v, n from Counts order by v')).to.deep.equal(await all(body));
-		await db.exec('rollback');
-	});
+	// Inside a transaction, so that only the statement's own undo can take the rows back. Every limit
+	// up to the statement's cost, because the limit can pass at any point: in the write, on a row the
+	// write has just yielded, or in what reads its `returning` after it has finished.
+	for (const [title, sql] of [
+		['insert', 'insert into D select value from generate_series(1, 10)'],
+		['insert or fail', 'insert or fail into D select value from generate_series(1, 10)'],
+		['insert … returning through a view', 'insert into V select value from generate_series(1, 10) returning id'],
+		['with clause that writes', `with w as (insert into D select value from generate_series(1, 10) returning id)
+			select count(*) from w cross join generate_series(1, 3) g`],
+	]) {
+		it(`undoes a stopped ${title} wherever the limit passes`, async () => {
+			await db.exec(`
+				create table D (id integer primary key);
+				create view V as select id from D;
+				create materialized view Counts as select count(*) as n from D where id > 0;
+				begin;
+			`);
+			const rows = 'select (select count(*) from D) as d, (select n from Counts) as counted';
+			let limit = 0;
+			let error: unknown;
+			do {
+				error = await db.exec(sql, undefined, { workLimit: ++limit }).then(() => undefined, (e: unknown) => e);
+				if (error) expect(error, String(error)).to.be.instanceOf(WorkLimitError);
+				const written = error ? 0 : 10;
+				expect(await all(rows), `limit ${limit}`).to.deep.equal([{ d: written, counted: written }]);
+			} while (error);
+			expect(limit).to.be.greaterThan(10);
+			await db.exec('rollback');
+		});
+	}
 });

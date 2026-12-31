@@ -5,7 +5,7 @@ import { StatusCode, type MaybePromise, type SqlParameters, type SqlValue, type 
 import type { ScalarType } from '../common/datatype.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import { Statement } from './statement.js';
-import { asOverrun, assertWorkLimit, createWorkBudget, type WorkBudget } from '../runtime/work-limit.js';
+import { asOverrun, assertWorkLimit, createWorkBudget, isOverspent, WorkLimitError, type WorkBudget } from '../runtime/work-limit.js';
 import { closeFoldedEvaluations } from '../runtime/folded-relation.js';
 import { InterruptibleIteration } from './interruptible-iteration.js';
 import { combineAbortSignals, type CombinedAbortSignal } from '../util/abort-signal.js';
@@ -1126,6 +1126,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	/** See {@link _statementWorkBudget}. */
 	private statementWorkBudget: WorkBudget | undefined;
 
+	private workLimitSavepointCounter = 0;
+
 	/**
 	 * @internal The work budget of the statement holding the execution mutex, if it has one.
 	 * Every run nested in that statement counts against it, so whoever builds a
@@ -1165,6 +1167,34 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		} finally {
 			this.statementWorkBudget = undefined;
 		}
+	}
+
+	/**
+	 * @internal Opens the savepoint that undoes a writing statement stopped by its work limit, and
+	 * returns what closes it once the statement's rows have ended, however they ended. Undefined
+	 * without a limit, and for a run nested in a statement that has one open.
+	 *
+	 * The savepoints a write executor keeps cannot do this. The limit can pass on a row the
+	 * executor has yielded, which closes it like a consumer that stopped reading and so keeps its
+	 * rows, or after it has finished, in the statement that reads its `returning`. `or fail` keeps
+	 * rows too.
+	 */
+	async _openWorkLimitSavepoint(budget: WorkBudget | undefined): Promise<(() => Promise<void>) | undefined> {
+		if (!budget || budget.undoable) return undefined;
+		const name = `__work_limit_${this.workLimitSavepointCounter++}`;
+		await this._createSavepointBroadcast(name);
+		budget.undoable = true;
+		return async () => {
+			budget.undoable = false;
+			if (!isOverspent(budget)) {
+				await this._releaseSavepointBroadcast(name);
+				return;
+			}
+			await this._rollbackAndReleaseSavepointBroadcast(name);
+			// Replaces whatever the statement raised: the implicit transaction commits after a
+			// FailConflictError, and nothing of this statement is left to commit.
+			throw new WorkLimitError(budget.limit);
+		};
 	}
 
 	/** Gives the next statement of a multi-statement `eval` the whole limit again. */
@@ -1379,15 +1409,20 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			// in an untaken `case` branch) still opens and commits an empty transaction;
 			// harmless, so the plan-level test was kept over tracking reachability.
 			if (writes) await this._ensureTransaction();
-			const result = await scheduler.run(runtimeCtx);
-			// A row-returning statement does its work only as its rows are pulled. `exec` wants
-			// none of them, but it does want the work — an un-drained stream means the statement
-			// never ran at all. Drain and discard, checking the abort signal at row boundaries the
-			// way Statement._iterateWithSignal does.
-			if (isAsyncIterable<Row>(result)) {
-				for await (const _row of result) {
-					throwIfAborted(runtimeSignal.signal);
+			const closeWorkLimitSavepoint = writes ? await this._openWorkLimitSavepoint(runtimeCtx.workBudget) : undefined;
+			try {
+				const result = await scheduler.run(runtimeCtx);
+				// A row-returning statement does its work only as its rows are pulled. `exec` wants
+				// none of them, but it does want the work — an un-drained stream means the statement
+				// never ran at all. Drain and discard, checking the abort signal at row boundaries the
+				// way Statement._iterateWithSignal does.
+				if (isAsyncIterable<Row>(result)) {
+					for await (const _row of result) {
+						throwIfAborted(runtimeSignal.signal);
+					}
 				}
+			} finally {
+				await closeWorkLimitSavepoint?.();
 			}
 		} finally {
 			runtimeSignal.dispose();

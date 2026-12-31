@@ -22,7 +22,15 @@ A satellite of [Quereus Runtime](runtime.md).
 - Undo. What a stopped statement did is taken back whatever it has spent: the undo steps of a failed `apply schema`, the drop of a table that could not be filled. Likewise the last steps of an `alter primary key` that rebuilds the table, once the copied rows are committed.
 - The engine's own background work, and calls that are not statements: automatic `analyze`, `refreshAllMaterializedViews`, `ingestExternalRowChanges`, catalog import.
 
-One kind of stopped statement is not undone completely: a `refresh materialized view` or `set maintained as` that also changes the stored columns can commit its new rows part-way. Stopped after that, it keeps them and marks the view stale, as for any other error at that point.
+## Undoing a stopped write
+
+A writing statement under a limit runs inside a savepoint of its own (`Database._openWorkLimitSavepoint`), opened by whichever runner executes the statement and closed when its rows have ended. If the limit was passed, closing it rolls the writes back and raises `WorkLimitError` in place of any other error. The savepoints of the [DML executor](runtime-dml.md#statement-level-atomicity) are not enough: the limit can pass on a row the executor has just yielded, which closes it like a consumer that stopped reading and so keeps its rows, or later, in the statement that reads its `returning`. A statement nested in one that has the savepoint open does not add another.
+
+Some stopped statements are not undone completely:
+
+- `apply schema` stopped while it writes seed rows, or by the checks of its commit, keeps the migrated schema and loses the seed rows, as for any other error there ([Failure and restoration](schema-declarative.md#failure-and-restoration)).
+- A `refresh materialized view` or `set maintained as` that also changes the stored columns can commit its new rows part-way. Stopped after that, it keeps them and marks the view stale, as for any other error at that point.
+- In an explicit transaction, a write run through `execution_trace()` or `row_trace()` stays if it finished within the limit and the tracing statement passed it afterwards.
 
 ## How it reaches nested runs
 

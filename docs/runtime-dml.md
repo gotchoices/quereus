@@ -35,10 +35,7 @@ operation-specific body. It runs in one of three modes (`DmlSavepointMode`):
   rows) and instead opens a per-row savepoint (`__or_fail_N`), released on success
   and rolled back on throw, so only the failing row's partial work (including a
   row-time MV backing write that landed before a later maintenance throw) is
-  undone. Under a [work limit](runtime-work-limit.md) it opens the statement
-  savepoint as well, and passing the limit rolls that back: FAIL is about constraint
-  violations, and kept rows would still owe their deferred MV maintenance, which a
-  spent limit cannot pay for.
+  undone.
 - **`statementAndRow`** (no `or` clause, and the table declares `on conflict fail`
   on any constraint): opens both, because another constraint on the table may
   resolve to ABORT and which action applies is only known when a row fails. A
@@ -75,8 +72,8 @@ marked it dirty, and the flush maintains each such MV once.
 Inside the statement savepoint, a failed flush rolls the whole statement back, and
 a statement that aborts mid-loop never reaches the flush (so a dirtied-then-aborted
 MV leaves its backing untouched). FAIL mode still runs the flush after the loop, but
-having no statement savepoint (unless there is a work limit), a flush failure there does
-not unwind the already-applied rows — consistent with FAIL's keep-prior-rows semantics. When a FAIL
+having no statement savepoint, a flush failure there does not unwind the
+already-applied rows — consistent with FAIL's keep-prior-rows semantics. When a FAIL
 stops the loop, `row` and `statementAndRow` both run the flush before raising the
 error, so an MV does not lag the surviving rows. `statementAndRow` still has its
 statement savepoint at that point, so a flush failure there rolls the whole statement
@@ -102,6 +99,10 @@ backing connection, which registers lazily on the first maintenance call:
 `Database.registerConnection` replays the active savepoint depth (already including
 the statement savepoint) onto it, so the backing write participates in the same
 rollback/release.
+
+**Under a [work limit](runtime-work-limit.md#undoing-a-stopped-write)** a writing statement
+gets one more savepoint, around everything above, opened where the statement is run rather
+than here: passing the limit undoes the whole statement in every mode, FAIL included.
 
 **A view write that fans out over several base tables** gets a second savepoint, one
 layer up. A write through a view can plan more than one base operation: an insert,
