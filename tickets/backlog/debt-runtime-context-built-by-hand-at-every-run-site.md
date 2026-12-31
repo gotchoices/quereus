@@ -77,3 +77,5 @@ Counted with:
 grep -rn "RuntimeContext = {" packages/quereus/src/    # 7 hand-built literals + the type decl
 grep -rn "scheduler.run(" packages/quereus/src/        # 8 call sites (7 outside scheduler.ts)
 ```
+
+A second field needed the same sweep (2026-12-31): `feat-work-limit-counts-engine-issued-statements` sets `workBudget` by hand at the four sites that can run a query (assertions, materialized-view apply, deferred constraints, derived-row validator), because each had silently left it out.
