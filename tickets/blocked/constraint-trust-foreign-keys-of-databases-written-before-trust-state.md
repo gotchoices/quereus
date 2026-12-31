@@ -21,6 +21,8 @@ checked: 2026-12-30
 ----
 **Update 2026-12-30:** the prerequisites have landed, and the wrong result after a reopen was reproduced at v6.5.0. Saving the state is split off to `bug-reopened-store-forgets-which-rules-are-unverified`, which treats a database without the record as option A does today. Only that default is still asked here.
 
+**Update 2026-12-31:** that ticket is planned. An entry this version writes into a database that had none carries `startedLate: true`, so options B and C can still recognise such a database later; the choice is one function, called where the entry is found absent. The arm about detaching a maintained table moved to `detached-table-keeps-its-not-null-doubt`.
+
 **Blocked — category (a): the architecture is silent on a question of consequence.** It unblocks when a maintainer picks an option. Answering sends this ticket to `plan/`, where it becomes the plan for the persistence arm of the per-constraint verification work (planned under `constraint-trust-check-and-foreign-key-state`, now split into the tickets in its `prereq:`).
 
 ## Background, for a reader with no context
@@ -50,7 +52,3 @@ The state can be built but not saved. A reopened database would trust every cons
 ## How reversible is this
 
 Fully. The choice is one branch taken when a catalog without the record is loaded. Switching from A to B later runs the scan at the next open; switching from B or C to A later re-trusts at the next open.
-
-## Arm: detaching a maintained table with unverified NOT NULL columns (appended 2026-12-02 by the planner of `constraint-trust-check-and-foreign-key-state`)
-
-`alter table … drop maintained` still refuses while a maintained table holds a NULL in a column whose NOT NULL its body does not verify (`assertDetachKeepsNotNullTrue`, `runtime/emit/materialized-view-helpers.ts` ~:1599). Once the state is persisted, detach should instead copy `derivation.unverifiedNotNull` onto the detached record's columns as `notNullUnverified` and drop the refusal. It waits on persistence because a store-hosted detached table would otherwise read as verified after a reopen. FK and CHECK state already ride on the record (`constraint-trust-alter-carries-and-marks-state`). Whichever option is chosen, the record proposed above must hold NOT NULL column state as well as CHECK and FK state, and be written before or with the rows that caused a change (the engine marks before the first unchecked row reaches the module).
