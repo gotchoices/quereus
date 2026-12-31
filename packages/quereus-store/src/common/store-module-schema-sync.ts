@@ -3,7 +3,7 @@
  * directions: reading the catalog back at open (rehydration), lazily reconnecting a
  * table the engine already knows about, and reacting to the engine's schema-change
  * notifications (catalog-only tag swaps, view/materialized-view/assertion DDL upkeep, and
- * the stale-materialized-view set that survives a restart).
+ * the stale-materialized-view set and the unverified constraints, which survive a restart).
  *
  * Third layer of the store-module chain:
  *   StoreModuleBase -> StoreModuleCatalog -> StoreModuleSchemaSync -> StoreModuleIndex
@@ -20,6 +20,7 @@ import type {
 import {
 	QuereusError,
 	StatusCode,
+	checkJudgesDerivedRows,
 	declaresConstraintOrIndex,
 	isMaintainedTable,
 	maintainedTableUniqueViolationError,
@@ -36,6 +37,7 @@ import {
 	type DroppedColumnNote,
 	type StoredDroppedColumnNote,
 } from './dropped-column-note.js';
+import { unverifiedNames, verificationKey } from './constraint-verification-record.js';
 import { StoreModuleCatalog, holdsNoRelations, materializedViewNames, recordsRulesLoaded, type CatalogEntry } from './store-module-catalog.js';
 import { restoreLostRules } from './lost-rules.js';
 import { effectiveDdlRows, validateUniqueOverExistingRows } from './store-module-index-build.js';
@@ -77,6 +79,11 @@ function sharesDerivation(before: TableSchema, after: TableSchema): boolean {
 /** The name under which the record of stale views and the catalog keys hold a materialized view. */
 function recordName(mv: TableSchema): string {
 	return `${mv.schemaName}.${mv.name}`.toLowerCase();
+}
+
+/** A verification change that puts each of `rules` in the state `verified`. */
+function stateByName(rules: readonly { name?: string }[] = [], verified: boolean): Record<string, boolean> {
+	return Object.fromEntries(rules.flatMap(({ name }) => name === undefined ? [] : [[name, verified]]));
 }
 
 /** A persisted materialized view: its {@link recordName} and its DDL. */
@@ -165,6 +172,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			beforeWrite: async () => {
 				await this.nameReadersOfPendingWrites();
 				await this.persistAwaitingMvsFirst();
+				// A transaction that writes nothing need not fail over a record that cannot be saved.
+				if (coordinator.hasPendingOps()) await this.whenVerificationSaved();
 			},
 			onCommit: () => this.releaseCommittedStaleMvs(),
 			onRollback: () => { /* see staleMvsAwaitingCommit */ },
@@ -274,6 +283,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// never registered on (tests, embedders driving rehydration directly), and because
 		// the subscription must exist before phase 3 can observe MV staleness.
 		this.ensureSchemaSubscription(db);
+		await this.verification.ensureLoaded();
 
 		// In the queue, behind the catalog writes and the names of earlier events.
 		const asOf = this.storedViewReadsForgotten;
@@ -390,6 +400,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 					});
 					result.materializedViews.push(...imported.materializedViews);
 					result.indexes.push(...imported.indexes);
+					if (!adoptedBackings.has(entry.name)) this.markRefilledRulesVerified(db, entry.name);
 					progressed = true;
 				} catch (e) {
 					failed.push({ entry, error: e });
@@ -551,23 +562,43 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	}
 
 	/**
-	 * Mark every CHECK and foreign key of the table kept for a view that did not import as unverified
-	 * for this session. Its rows may break them, and a query plan takes a verified one as proven: a
-	 * search for the rows the import error is about would find none.
+	 * Mark every CHECK and foreign key of the table kept for a view that did not import as unverified.
+	 * Its rows may break them, and a query plan takes a verified one as proven: a search for the rows
+	 * the import error is about would find none. The marks are saved, and last until a later session
+	 * imports the view ({@link markRefilledRulesVerified}).
 	 *
 	 * NOTE: UNIQUE has no unverified state, so `select distinct` over such a table can repeat a
 	 * value; if the engine gains one, set it here too.
 	 */
 	private markRulesUnverified(db: Database, name: string): void {
-		const connected = this.tables.get(name)?.getSchema();
-		const table = connected && db.schemaManager.getTable(connected.schemaName, connected.name);
+		const table = this.registeredTable(db, name);
 		if (!table) return;
-		const unverified = (rules: readonly { name?: string }[] = []): Record<string, boolean> =>
-			Object.fromEntries(rules.flatMap(rule => rule.name === undefined ? [] : [[rule.name, false]]));
 		db.schemaManager.setConstraintVerification(table.schemaName, table.name, {
-			checks: unverified(table.checkConstraints),
-			foreignKeys: unverified(table.foreignKeys),
+			checks: stateByName(table.checkConstraints, false),
+			foreignKeys: stateByName(table.foreignKeys, false),
 		});
+	}
+
+	/**
+	 * Mark verified what the refill of a stored view has just checked over every row, if it was still
+	 * marked: each CHECK that judges derived rows and, while `foreign_keys` is on, each foreign key. To
+	 * be called before the next view is imported, whose body may read this one.
+	 *
+	 * Not inside a transaction, whose rollback would bring back the rows from before the refill.
+	 */
+	private markRefilledRulesVerified(db: Database, name: string): void {
+		const table = this.registeredTable(db, name);
+		if (!table || !db.getAutocommit()) return;
+		db.schemaManager.setConstraintVerification(table.schemaName, table.name, {
+			checks: stateByName(table.checkConstraints.filter(checkJudgesDerivedRows), true),
+			foreignKeys: db.options.getBooleanOption('foreign_keys') ? stateByName(table.foreignKeys, true) : {},
+		});
+	}
+
+	/** The record the engine holds of the connected table called `name`, a {@link recordName}. */
+	private registeredTable(db: Database, name: string): TableSchema | undefined {
+		const connected = this.tables.get(name)?.getSchema();
+		return connected && db.schemaManager.getTable(connected.schemaName, connected.name);
 	}
 
 	/** Rebuild every index store of `table`, the hidden `_uc_*` ones included, from its stored rows. */
@@ -645,6 +676,7 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		this.staleMvRecord.clear();
 		this.staleMvsAwaitingCommit.clear();
 		this.staleMvRecordSeeded = false;
+		this.verification = this.createVerificationRecord();
 		this.unfinishedDrops.clear();
 		this.narrowedIndexNotes.clear();
 		this.forgetStoredViewReads();
@@ -687,6 +719,13 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * rides `persistQueue`, which the engine waits for before the statement returns
 	 * (`StoreModuleBase.whenSchemaPersisted`).
 	 *
+	 * Around the dispatch, the listener brings the record of unverified constraints up to date with
+	 * the table the event is about. Added doubt is queued ahead of the event's own catalog writes and
+	 * removed doubt behind them, so that a stop at any point leaves no table saved with less doubt
+	 * than it has. A table that is not registered keeps what the record says: its import failed, or its
+	 * schema was detached. One that was dropped or renamed away leaves with its catalog entry
+	 * ({@link StoreModuleCatalog.removeTableDDL}).
+	 *
 	 * After dispatching the event's own catalog persistence, the listener updates the
 	 * record of stale MVs and compare-writes it (see {@link persistStaleMvSetIfChanged}).
 	 * Because the engine's MV manager subscribes to the same notifier in the `Database`
@@ -700,7 +739,11 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// Ahead of this event's own catalog writes: when nothing on disk vouches for the stored
 		// rows, the seed names every MV in the catalog, and one this event adds is not among them.
 		if (!this.staleMvRecordSeeded) this.enqueuePersist(async () => { await this.seedStaleMvRecord(); });
+		const table = this.announcedStoreTable(event);
+		const key = table && verificationKey(table.schemaName, table.name);
+		if (key) this.verification.add(key, unverifiedNames(table));
 		this.dispatchSchemaChange(event);
+		if (key) this.verification.set(key, unverifiedNames(table));
 		// Every staleness SET transition is bracketed by an event observed here (a source
 		// `table_modified`/`table_removed`, or the synthetic backing-invalidation
 		// `table_modified` for an MV-over-MV cascade), and every CLEAR but the no-event
@@ -712,6 +755,23 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// adopt soundness argument relies on — see `docs/mv-backing-host.md` § Cross-module atomicity).
 		this.persistStaleMvSetIfChanged();
 	};
+
+	/** The store table `event` is about as it is registered now, which can be later than the event's own record. */
+	private announcedStoreTable(event: EngineSchemaChangeEvent): TableSchema | undefined {
+		switch (event.type) {
+			case 'table_added':
+			case 'table_modified':
+			case 'materialized_view_added':
+			case 'materialized_view_modified':
+			case 'materialized_view_refreshed':
+			case 'materialized_view_removed': {
+				const table = this.subscribedDb?.schemaManager.getTable(event.schemaName, event.objectName);
+				return table && this.ownsTableCatalogEntry(table) ? table : undefined;
+			}
+			default:
+				return undefined;
+		}
+	}
 
 	/**
 	 * Dispatch a single engine schema-change event to its catalog-persistence arm.
@@ -1005,6 +1065,10 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		const trustStoredRows = this.atomicProvider || !this.rehydrated;
 		this.rehydrated = true;
 		const loaded = seedEntries ?? await this.loadCatalogEntries();
+		// NOTE: an earlier version ignores the record of unverified constraints. What it writes with
+		// `foreign_keys` off is not on it, and a table it renames is on it under the old name, so after going
+		// back to one and forward again such a constraint reads verified. The same revisit condition as below.
+		this.forgetTablesWithoutEntry(loaded);
 		// NOTE: accepted tradeoff — rows an earlier version writes after the repair are not repaired
 		// again, because the entry is already there. Revisit if going back to a version from before
 		// the entry and then forward again becomes a supported path.
@@ -1019,6 +1083,15 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		// which until then is the only place that has these constraints.
 		for (const { key, ddl } of changed) await this.replaceCatalogEntryIfChanged(key, () => ddl);
 		return { entries, trustStoredRows, repairAll, unrestored };
+	}
+
+	/**
+	 * Take off the record of unverified constraints the tables that are not in the catalog, as after a
+	 * drop that was cut short. One created since `entries` were read is connected.
+	 */
+	private forgetTablesWithoutEntry(entries: readonly CatalogEntry[]): void {
+		const stored = new Set(entries.filter(({ key }) => classifyCatalogKey(key) === 'table').map(({ key }) => parseTableCatalogKey(key)));
+		this.verification.retain(table => stored.has(table) || this.tables.has(table));
 	}
 
 	/**

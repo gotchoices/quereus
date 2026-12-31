@@ -346,7 +346,8 @@ export interface VirtualTableModule<
 	 * @param tableName The name of the virtual table to connect to
 	 * @param options Module-specific configuration options from the original CREATE VIRTUAL TABLE
 	 * @param tableSchema Optional table schema when connecting during import (columns, PK, etc.)
-	 * @returns Promise resolving to the connection-specific VirtualTable instance
+	 * @returns Promise resolving to the connection-specific VirtualTable instance. During an import,
+	 *   the constraints its `tableSchema` marks unverified are registered as such.
 	 * @throws QuereusError on failure
 	 */
 	connect(

@@ -32,7 +32,7 @@ import { traverseAst } from '../parser/visitor.js';
 import { findUnbuildableCall, isQueryBoundary, registeredCallIsDeterministic } from './declaration-calls.js';
 import { type ConflictResolution } from '../common/constants.js';
 import { assertAnnouncedTableIsRegistered, SchemaChangeNotifier } from './change-events.js';
-import { foreignKeyMarkPending, tableAfterMarkingUnverified, tableAfterVerificationChange, type ConstraintVerificationChange, type UnverifiedConstraintTargets } from './constraint-verification.js';
+import { carryConstraintVerification, foreignKeyMarkPending, tableAfterMarkingUnverified, tableAfterVerificationChange, type ConstraintVerificationChange, type UnverifiedConstraintTargets } from './constraint-verification.js';
 import { checkDeterministic } from '../planner/validation/determinism-validator.js';
 import { buildExpression } from '../planner/building/expression.js';
 import { rejectDeclaredColumnBodyWrites, rejectStoredBodyWrites } from '../planner/building/reject-stored-body-writes.js';
@@ -4244,6 +4244,10 @@ export class SchemaManager {
 	/**
 	 * Import a table schema without calling module.create().
 	 * Uses module.connect() to bind to existing storage.
+	 *
+	 * What is registered is the parsed declaration, with the constraints marked unverified that
+	 * the connected instance's own `tableSchema` marks: DDL text cannot say what is known about the
+	 * stored rows, and the module can. Nothing else is taken from the instance.
 	 */
 	private async importTable(stmt: AST.CreateTableStmt): Promise<{ type: 'table'; name: string }> {
 		const targetSchemaName = stmt.table.schema || this.getCurrentSchemaName();
@@ -4254,12 +4258,13 @@ export class SchemaManager {
 		// so an omitted COLLATE is canonical BINARY regardless of the live session default.
 		const tableSchema = this.buildTableSchemaFromAST(stmt, moduleName, effectiveModuleArgs, moduleInfo, 'BINARY');
 
+		let connected: VirtualTable;
 		try {
 			// Module-facing stored-name contract (see canonicalSchemaName): the
 			// rehydrated connect receives `tableSchema`'s canonical schemaName and
 			// stored display casing, never the raw persisted-DDL spelling — a module
 			// keying storage by the args addresses the same physical store it created.
-			await moduleInfo.module.connect(
+			connected = await moduleInfo.module.connect(
 				this.db,
 				moduleInfo.auxData,
 				moduleName,
@@ -4275,7 +4280,7 @@ export class SchemaManager {
 
 		const schema = this.getOrCreateSchema(tableSchema.schemaName);
 
-		schema.addTable(tableSchema);
+		schema.addTable(connected.tableSchema ? carryConstraintVerification(connected.tableSchema, tableSchema) : tableSchema);
 		// Catalog rehydration registers FK-bearing tables silently (no `table_added`
 		// fires) and via `getOrCreateSchema`, which only resets when it *creates* a
 		// schema — so importing a child into an existing schema (e.g. `main`) would

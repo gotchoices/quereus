@@ -187,6 +187,30 @@ If the recovery of one table fails, or its note cannot be read, that table is re
 
 **A short row is refused, on every provider.** `ADD COLUMN` and `DROP COLUMN` rewrite rows by position (`StoreTable.migratedEntries`). A row with fewer values than the catalog declares columns is what a `DROP COLUMN` interrupted under a version without the note left behind, and dropping the column again would destroy a different one. Either statement then fails with `CORRUPT` and writes nothing: `'main.t' declares 4 columns but stores a row of 3 values: an earlier schema change was interrupted`. Every row is checked, because rows written after the interruption have the full length. Which column is missing is not recorded, so the store cannot repair such a table by itself. A *longer* row is accepted: an interrupted `ADD COLUMN` leaves those, and running it again repairs the table.
 
+## Unverified constraints
+
+The engine marks a NOT NULL, CHECK or foreign key *unverified* when the stored rows are not known to satisfy it, and then concludes nothing from it ([module-capabilities.md § Constraint verification state](module-capabilities.md#constraint-verification-state)). The table's catalog entry has no place for the mark, and must not get one: that text is compared, hashed and sent to sync peers. So the marks have one entry of their own for the whole store, `\x00meta\x00constraint_verification`, which `ConstraintVerificationRecord` (`constraint-verification-record.ts`) reads and writes. Its value is JSON:
+
+```json
+{ "startedLate": true, "tables": { "main.c": { "notNull": ["n"], "checks": ["ck"], "foreignKeys": ["fk"] } } }
+```
+
+A table is named by its lowercased `schema.table`, a constraint by its stored name. A table or constraint that is not named is verified. A name the table does not have is ignored.
+
+**Loading.** The entry is read once per session, before the first table is created or loaded. `connect`, when it is given a parsed table, and `create` then put the marks on the schema they open the table with, and the engine takes them over from there.
+
+- *Unreadable entry:* nothing says which constraints hold, so every constraint of every table in the catalog is unverified (`"main.c": "all"`), with a warning in the log. The load reports no error.
+- *No entry in a store without tables or views:* a new store. An empty entry is written at once.
+- *No entry in a store with tables:* an earlier version wrote it, and may have stored rows nobody checked. Every constraint is taken as verified, as that version did. Whether that is right is open (`tickets/blocked/constraint-trust-foreign-keys-of-databases-written-before-trust-state.md`). `startedLate` marks the first entry written into such a store, so that a later release can still recognise one. Nothing reads it yet.
+
+**Keeping it current.** At each schema-change event about a table of this store, the names are taken from the table as registered now. Names that are new are queued *ahead* of the event's own catalog writes, and names that are gone *behind* them, so a stop between two writes leaves too much doubt and never too little. A dropped or renamed table's old name goes after its catalog entry has been removed (`removeTableDDL`); a name left over by a stop in between goes at the next `rehydrateCatalog` or `create`. A detached schema keeps its names, and so does a table that failed to load.
+
+**Never a row before its mark.** The engine marks a foreign key before the first unchecked row reaches the module, but the write is only queued. So everything that stores rows waits for it first (`whenVerificationSaved`): the coordinator's commit, each write outside a transaction, and the teardown of a dropped table, whose referencing keys were marked just before. A write of the entry that failed is tried once more there. If that fails too, the commit fails and stores no row. This order makes the entry correct on a provider without `beginAtomicBatch` too. The mark is not transactional: after a rollback the key stays unverified, in memory and in the store.
+
+**Materialized views at a load.** A stored view that is adopted keeps its marks. One that is refilled had every row checked against each CHECK that applies to an insert or update and, while `foreign_keys` is on, against each foreign key, so those are marked verified again. That ends the marks set on a view that could not be imported (`markRulesUnverified`).
+
+**Not covered.** A stop inside an `ALTER TABLE`, between the module's own catalog write and the mark the engine sets after it, loses the mark (`store-saves-doubt-before-a-schema-change-writes`). An earlier version that opens the store ignores the entry: its unchecked writes are not recorded, and a table it renames stays recorded under the old name.
+
 ## Per-column PK key collation
 
 The store enforces PRIMARY KEY uniqueness/ordering

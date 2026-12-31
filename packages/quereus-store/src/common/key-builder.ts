@@ -297,7 +297,8 @@ export function parseTableCatalogKey(key: Uint8Array): string {
  * `\x00meta`/`\x00mview` byte sequences diverge at the second character.
  * The meta entries are the clean-shutdown marker ({@link CLEAN_SHUTDOWN_META_NAME}),
  * the durable stale-MV set ({@link STALE_MVS_META_NAME}), the record that maintained
- * tables load with their rules ({@link MV_RULES_LOADED_META_NAME}) and the notes of columns
+ * tables load with their rules ({@link MV_RULES_LOADED_META_NAME}), the record of unverified
+ * constraints ({@link CONSTRAINT_VERIFICATION_META_NAME}) and the notes of columns
  * being dropped ({@link buildDroppedColumnNoteKey}).
  */
 export function buildMetaCatalogKey(name: string): Uint8Array {
@@ -352,6 +353,14 @@ export const STALE_MVS_META_NAME = 'stale_mvs';
  * deleted. Only its presence matters.
  */
 export const MV_RULES_LOADED_META_NAME = 'mv_rules_loaded';
+
+/**
+ * Reserved meta-entry name for the record of the constraints that the stored rows are not known to
+ * satisfy, such as a foreign key after rows were written with `foreign_keys` off. Its format and its
+ * rules are in `constraint-verification-record.ts`. Never deleted: a store that holds tables but not
+ * this entry was written by a version from before it.
+ */
+export const CONSTRAINT_VERIFICATION_META_NAME = 'constraint_verification';
 
 /** Reserved start of the meta-entry names under which `dropped-column-note.ts` keeps its notes, one per table. */
 const DROPPED_COLUMN_META_PREFIX = 'dropping_column\x00';

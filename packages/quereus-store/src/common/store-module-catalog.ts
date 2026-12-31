@@ -1,8 +1,8 @@
 /**
  * The catalog store: how a table / view / materialized view / assertion's DDL text is turned
- * into a persisted entry, written, compared, reloaded and removed, plus the two
- * pieces of durable open/close bookkeeping that live beside it (the clean-shutdown
- * marker and the stale-materialized-view set).
+ * into a persisted entry, written, compared, reloaded and removed, plus the
+ * durable bookkeeping that lives beside it (the clean-shutdown marker, the
+ * stale-materialized-view set and the record of unverified constraints).
  *
  * Second layer of the store-module chain:
  *   StoreModuleBase -> StoreModuleCatalog -> StoreModuleSchemaSync -> StoreModuleIndex
@@ -39,6 +39,7 @@ import {
 } from './key-builder.js';
 import { bytesEqual } from './bytes.js';
 import { assertNoUnpairedSurrogate } from './encoding.js';
+import { ConstraintVerificationRecord, verificationKey } from './constraint-verification-record.js';
 import type { WriteOptions } from './kv-store.js';
 import { StoreModuleBase } from './store-module-base.js';
 
@@ -140,6 +141,41 @@ function indexStatements(table: TableSchema): string[] {
 }
 
 export abstract class StoreModuleCatalog extends StoreModuleBase {
+	/** What the stored rows are not known to satisfy. Each subscription starts a new one from the catalog. */
+	protected verification = this.createVerificationRecord();
+
+	protected createVerificationRecord(): ConstraintVerificationRecord {
+		return new ConstraintVerificationRecord({
+			getCatalogStore: () => this.provider.getCatalogStore(),
+			enqueue: work => this.runOnPersistQueue(work),
+			registeredTables: () => this.registeredStoreTables(),
+		});
+	}
+
+	private registeredStoreTables(): TableSchema[] {
+		return [...this.subscribedDb?.schemaManager._getAllSchemas() ?? []]
+			.flatMap(schema => [...schema.getAllTables()])
+			.filter(table => this.ownsTableCatalogEntry(table));
+	}
+
+	/**
+	 * To be awaited before rows are stored: resolves once the catalog says of every constraint the
+	 * engine has marked so far that the rows may break it, and rejects if that cannot be saved. A crash
+	 * then never leaves an unchecked row under a constraint the next session trusts. A task on the
+	 * `persistQueue` must never await it, because it waits for that queue.
+	 */
+	async whenVerificationSaved(): Promise<void> {
+		await this.verification.ensureLoaded();
+		await this.verification.whenSaved();
+	}
+
+	override async whenSchemaPersisted(): Promise<void> {
+		await super.whenSchemaPersisted();
+		// Not `whenVerificationSaved`: this is called for a module nobody uses too, which must not open
+		// its catalog store. A record that is not loaded has nothing to save.
+		await this.verification.whenSaved();
+	}
+
 	/**
 	 * Build the catalog entry for a table: its CREATE TABLE DDL, one
 	 * `CREATE [UNIQUE] INDEX` statement per persistable secondary index, and one
@@ -264,8 +300,10 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	}
 
 	/**
-	 * Remove DDL from the catalog store when a table is dropped, and with it the note of an unfinished
-	 * `drop column`, which must not be applied to a later table of the same name.
+	 * Remove DDL from the catalog store when a table is dropped or renamed away, and with it the note of
+	 * an unfinished `drop column`, which must not be applied to a later table of the same name. What the
+	 * record of unverified constraints says of the table goes afterwards: in the other order, a stop in
+	 * between would leave the table in the catalog with its constraints trusted.
 	 */
 	async removeTableDDL(schemaName: string, tableName: string): Promise<void> {
 		const catalogStore = await this.provider.getCatalogStore();
@@ -274,6 +312,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		batch.delete(buildDroppedColumnNoteKey(schemaName, tableName));
 		await batch.write();
 		this.unfinishedDrops.delete(`${schemaName}.${tableName}`.toLowerCase());
+		this.verification.set(verificationKey(schemaName, tableName), undefined);
 	}
 
 	/**
@@ -454,6 +493,22 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		const stored = await this.readCatalogDDL(buildCatalogKey(table.schemaName, table.name));
 		// `buildCatalogEntry` puts the table's own statement first and a line break after it.
 		return stored !== undefined && `${stored}\n`.startsWith(`${generateTableDDL(table)}\n`);
+	}
+
+	/**
+	 * `table`, which is about to be created, with what the record doubts of it: a session that declares
+	 * its tables again instead of loading the catalog opens the rows stored under that name. If the
+	 * catalog has no such table, a drop was cut short before it could update the record, and the name is
+	 * forgotten.
+	 */
+	protected async withRecordedDoubt(table: TableSchema): Promise<TableSchema> {
+		await this.verification.ensureLoaded();
+		const key = verificationKey(table.schemaName, table.name);
+		if (this.verification.doubts(key) && !this.tables.has(key)
+			&& await this.readCatalogDDL(buildCatalogKey(table.schemaName, table.name)) === undefined) {
+			this.verification.set(key, undefined);
+		}
+		return this.verification.applyTo(table);
 	}
 
 	/** Whether the catalog already holds `view` as defined here. */

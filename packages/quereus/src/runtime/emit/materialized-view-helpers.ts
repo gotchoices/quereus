@@ -12,7 +12,7 @@ import { keysOf } from '../../planner/util/fd-utils.js';
 import { proveCoverage } from '../../planner/analysis/coverage-prover.js';
 import { deriveCoarsenedBackingKey, type CoarsenedBackingKey } from '../../planner/analysis/coarsened-key.js';
 import type { ColumnSchema } from '../../schema/column.js';
-import { type TableSchema, type PrimaryKeyColumnDefinition, type RowConstraintSchema, buildColumnIndexMap, columnSchemaToColumnDef, requireVtabModule, RowOpFlag } from '../../schema/table.js';
+import { type TableSchema, type PrimaryKeyColumnDefinition, type RowConstraintSchema, buildColumnIndexMap, columnSchemaToColumnDef, requireVtabModule, checkJudgesDerivedRows } from '../../schema/table.js';
 import {
 	validateChecksOverExistingRows,
 	validateForeignKeyOverExistingRows,
@@ -1141,9 +1141,7 @@ function assertRefreshRowsAreSet(
  * always scanned regardless of the pragma.
  */
 function hasApplicableConstraints(db: Database, mt: TableSchema): boolean {
-	const hasCheck = mt.checkConstraints.some(
-		c => (c.operations & (RowOpFlag.INSERT | RowOpFlag.UPDATE)) !== 0);
-	if (hasCheck) return true;
+	if (mt.checkConstraints.some(checkJudgesDerivedRows)) return true;
 	const fks = mt.foreignKeys ?? [];
 	return fks.length > 0 && db.options.getBooleanOption('foreign_keys');
 }
@@ -1246,8 +1244,7 @@ async function validateDeclaredConstraintsOverContents(
 	// any insert-OR-update CHECK — deliberately wider than the ALTER paths' row-invariant
 	// gate (`validateRowInvariantChecksOverExistingRows`), which is why this caller
 	// filters itself and takes the raw scan.
-	const applicableChecks = mt.checkConstraints.filter(
-		c => (c.operations & (RowOpFlag.INSERT | RowOpFlag.UPDATE)) !== 0);
+	const applicableChecks = mt.checkConstraints.filter(checkJudgesDerivedRows);
 	await scanDeclaredConstraintsOverContents(db, mt, applicableChecks, validationColumns);
 }
 

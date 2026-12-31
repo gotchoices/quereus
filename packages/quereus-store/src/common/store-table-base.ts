@@ -107,6 +107,12 @@ export interface StoreTableModule {
 	 * await it first (see `StoreModuleSchemaSync.nameUnloadedReaders`).
 	 */
 	nameUnloadedReaders(tableNames: Iterable<string>): Promise<void>;
+	/**
+	 * Durably record the constraints the engine has marked unverified. Awaited by the coordinator's
+	 * commit and by every other write to a data store, for the same reason
+	 * (see `StoreModuleCatalog.whenVerificationSaved`).
+	 */
+	whenVerificationSaved(): Promise<void>;
 	/** Throw if a `drop column` left the table's stored rows between two layouts in this session. */
 	assertNoUnfinishedDrop(schemaName: string, tableName: string): void;
 }
@@ -541,6 +547,7 @@ export abstract class StoreTableBase extends VirtualTable {
 	/** To be awaited before a write to the data store that does not go through the coordinator. */
 	async beforeDirectWrite(): Promise<void> {
 		await this.storeModule.nameUnloadedReaders([this.tableName]);
+		await this.storeModule.whenVerificationSaved();
 	}
 
 	/**

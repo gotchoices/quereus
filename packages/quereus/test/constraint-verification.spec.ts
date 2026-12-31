@@ -8,7 +8,7 @@
  */
 
 import { expect } from 'chai';
-import { Database, type Statement } from '../src/index.js';
+import { Database, generateTableDDL, type Statement } from '../src/index.js';
 import type { TableSchema } from '../src/schema/table.js';
 import type { SqlValue } from '../src/common/types.js';
 import { StatusCode } from '../src/common/types.js';
@@ -196,6 +196,16 @@ describe('Constraint verification state', () => {
 		expect(await rows(`select name, verified from foreign_key_info('c')`)).to.deep.equal([{ name: 'fk_parent', verified: 0 }]);
 		expect(await rows(`select name, notnull_verified from table_info('c') where name in ('parent_id', 'n') order by name`))
 			.to.deep.equal([{ name: 'n', notnull_verified: 1 }, { name: 'parent_id', notnull_verified: 0 }]);
+	});
+
+	it('takes over, for a table imported from its DDL, the doubt of the table its module returns', async () => {
+		await db.exec('create table c (id integer primary key, n integer not null, m integer not null, constraint ck check (n > 0), constraint cm check (m > 0))');
+		const ddl = generateTableDDL(db.schemaManager.setConstraintVerification('main', 'c', { notNull: { n: false }, checks: { ck: false } }));
+		await db.schemaManager.importCatalog([ddl]);
+		expect(await rows(`select name, notnull_verified from table_info('c') where name in ('n', 'm') order by name`))
+			.to.deep.equal([{ name: 'm', notnull_verified: 1 }, { name: 'n', notnull_verified: 0 }]);
+		expect(await rows(`select name, verified from check_constraint_info('c') order by name`))
+			.to.deep.equal([{ name: 'ck', verified: 0 }, { name: 'cm', verified: 1 }]);
 	});
 
 	it('registers the state a module returns from alterTable', async () => {

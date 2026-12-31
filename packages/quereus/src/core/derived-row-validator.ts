@@ -58,7 +58,7 @@
  */
 
 import type { Database } from './database.js';
-import { type TableSchema, type RowConstraintSchema, RowOpFlag, type RowOpMask } from '../schema/table.js';
+import { type TableSchema, type RowConstraintSchema, RowOpFlag, type RowOpMask, checkJudgesDerivedRows } from '../schema/table.js';
 import type { MaintainedTableSchema } from '../schema/derivation.js';
 import type { ReferencingForeignKey } from '../schema/manager.js';
 import { maintainedTableCheckViolationError, maintainedTableFkViolationError } from '../schema/constraint-builder.js';
@@ -218,7 +218,7 @@ export function buildDerivedRowValidator(db: Database, mv: MaintainedTableSchema
 	// row image; a delete-only CHECK never fires (a delete writes no image).
 	const declaredChecks: Array<{ constraint: RowConstraintSchema; origIndex: number }> = [];
 	mv.checkConstraints.forEach((constraint, origIndex) => {
-		if ((constraint.operations & (RowOpFlag.INSERT | RowOpFlag.UPDATE)) !== 0) {
+		if (checkJudgesDerivedRows(constraint)) {
 			// A derived row image has no OLD section (it is always all-NULL) and its
 			// NEW section is just the row — an `old.`/`new.`-qualified CHECK is
 			// either vacuous or expressible unqualified, and the bulk SQL-scan

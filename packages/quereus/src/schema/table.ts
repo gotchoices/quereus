@@ -1205,6 +1205,15 @@ export interface RowConstraintSchema {
 }
 
 /**
+ * Whether a row that maintenance or a refill derives is judged by `check`. Such a row is neither a
+ * user INSERT nor an UPDATE, so a CHECK on either applies and one on DELETE alone does not
+ * (docs/mv-constraints.md).
+ */
+export function checkJudgesDerivedRows(check: RowConstraintSchema): boolean {
+	return (check.operations & (RowOpFlag.INSERT | RowOpFlag.UPDATE)) !== 0;
+}
+
+/**
  * Marks a check that is evaluated only at COMMIT, under every conflict action: it reads
  * the relation the write itself lands in, so evaluated at row time — before the row is
  * written — it sees the relation without that row and passes a violating one. The

@@ -14,7 +14,7 @@
  *
  * The class is layered across eight files, each adding one job to the one below:
  *   `store-module-base.ts`         - module state, store handles, coordinator, name collisions
- *   `store-module-catalog.ts`      - the catalog store: DDL entries, shutdown marker, stale-MV set
+ *   `store-module-catalog.ts`      - the catalog store: DDL entries, shutdown marker, stale-MV set, unverified constraints
  *   `store-module-schema-sync.ts`  - rehydration, lazy reconnect, engine schema-change subscription
  *   `store-module-index.ts`        - CREATE / DROP INDEX and the implicit `_uc_*` store reconcile
  *   `store-module-alter-column.ts` - ALTER TABLE ... ALTER COLUMN
@@ -22,12 +22,13 @@
  *   `store-module-rename.ts`       - ALTER TABLE ... RENAME TO (two-phase)
  *   `store-module.ts`              - this file: module lifecycle, capabilities, backing host
  *
- * Five groups read no module state and stand beside the layers:
+ * Six groups read no module state and stand beside the layers:
  *   `store-module-access-plan.ts`    - which access path this module advertises
  *   `store-module-index-build.ts`    - index population + UNIQUE validation over a row stream
  *   `store-module-schema-rewrite.ts` - pure schema-to-schema rewrites around DDL
  *   `stored-view-reads.ts`           - which tables and views each stored materialized view reads
  *   `dropped-column-note.ts`         - the record of a DROP COLUMN in progress, and finishing it
+ *   `constraint-verification-record.ts` - the saved record of unverified constraints
  *
  * A layer may call downward, never upward. Nothing enforces that explicitly — it holds
  * because a base class cannot name a subclass member, so an upward call fails to compile.
@@ -424,6 +425,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// nothing for a view over it; with another collation, say, the view can yield other rows.
 		// Ahead of the checks, so that nothing they rely on changes while this waits.
 		await this.nameUnloadedReaders([tableSchema.name], () => this.holdsTableDefinition(reconciledSchema));
+		const openedSchema = await this.withRecordedDoubt(reconciledSchema);
 		this.assertNoUnfinishedDrop(tableSchema.schemaName, tableSchema.name);
 
 		if (this.tables.has(tableKey)) {
@@ -457,7 +459,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		const table = new StoreTable(
 			db,
 			this,
-			reconciledSchema,
+			openedSchema,
 			config,
 			this.eventEmitter
 			// isConnected defaults to false for newly created tables
@@ -492,6 +494,8 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 	): Promise<StoreTable> {
 		this.ensureSchemaSubscription(db);
 		const tableKey = `${schemaName}.${tableName}`.toLowerCase();
+		// Ahead of the check, so that nothing it relies on changes while this waits.
+		if (importedTableSchema) await this.verification.ensureLoaded();
 
 		// Check if we already have this table connected
 		const existing = this.tables.get(tableKey);
@@ -515,7 +519,9 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		// 3. Fall back to minimal schema (only for cases where table doesn't exist yet)
 		let tableSchema: TableSchema;
 		if (importedTableSchema) {
-			tableSchema = importedTableSchema;
+			// Parsed from DDL text, which cannot say what the stored rows are not known to satisfy. The
+			// engine takes that over from the table returned here.
+			tableSchema = this.verification.applyTo(importedTableSchema);
 		} else {
 			// Try to look up the schema from schemaManager - this is the common runtime case
 			const registeredSchema = db.schemaManager.getTable(schemaName, tableName);
@@ -657,6 +663,8 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		tableName: string,
 		indexNames: readonly string[],
 	): Promise<void> {
+		// The foreign keys that referenced a dropped table were marked before this was called.
+		await this.whenVerificationSaved();
 		await this.nameUnloadedReaders([tableName]);
 		const tableKey = `${schemaName}.${tableName}`.toLowerCase();
 
@@ -840,6 +848,7 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		for (const table of this.tables.values()) {
 			await table.disconnect();
 		}
+		await this.whenVerificationSaved();
 
 		// Every batch has flushed (persist queue drained, tables disconnected):
 		// attest the clean shutdown so the next open may take the materialized-view
