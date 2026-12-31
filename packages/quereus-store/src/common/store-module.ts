@@ -848,6 +848,8 @@ export class StoreModule extends StoreModuleRename implements VirtualTableModule
 		for (const table of this.tables.values()) {
 			await table.disconnect();
 		}
+		// Left by a schema change that failed before the engine announced anything.
+		this.verification.dropAhead();
 		await this.whenVerificationSaved();
 
 		// Every batch has flushed (persist queue drained, tables disconnected):

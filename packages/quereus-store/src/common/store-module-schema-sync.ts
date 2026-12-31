@@ -476,6 +476,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 		this.persistStaleMvSetIfChanged();
 		if (!recordsRulesLoaded(entries)) this.recordRulesLoaded();
 		if (pending.length > 0) await this.persistQueue;
+		// A refill can reshape its table through `alterTable`, with no statement whose end would do this.
+		this.verification.dropAhead();
 
 		return result;
 	}

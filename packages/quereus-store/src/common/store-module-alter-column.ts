@@ -32,6 +32,7 @@ import {
 import { StoreTable } from './store-table.js';
 import { storeSemanticKeyTransform } from './pk-key-resolution.js';
 import { withImplicitUniqueIndexes } from './implicit-unique-index.js';
+import { constraintNames, verificationKey, type DoubtEntry } from './constraint-verification-record.js';
 import { StoreModuleIndex } from './store-module-index.js';
 import {
 	effectiveDdlRows,
@@ -246,6 +247,10 @@ export abstract class StoreModuleAlterColumn extends StoreModuleIndex {
 			);
 		}
 
+		if (change.setDataType !== undefined || change.setCollation !== undefined) {
+			await this.saveDoubtAhead(this.doubtOfRecomparedColumn(db, updatedSchema));
+		}
+
 		// Deferred value rewrite (SET DATA TYPE physical conversion / SET NOT NULL DEFAULT
 		// backfill): every throw-only check above has passed, so the store mutation is now
 		// safe — a rejected ALTER never reaches this point, leaving values, DDL and the
@@ -335,6 +340,25 @@ export abstract class StoreModuleAlterColumn extends StoreModuleIndex {
 		// No emit here: the dispatcher (`StoreModuleAlter.alterTable`) raises the ONE
 		// event per statement after every arm, gated on `change.ddl`.
 		return updatedSchema;
+	}
+
+	/**
+	 * What can be in doubt once a column of `table` has another type or collation, because nothing
+	 * checks the stored rows again. It names every CHECK and foreign key of the table and every foreign
+	 * key that references it, not only those over the column: which ones those are is the engine's to
+	 * decide, and the rest matter only after a crash.
+	 */
+	private doubtOfRecomparedColumn(db: Database, table: TableSchema): DoubtEntry[] {
+		const referencing = db.schemaManager.getReferencingForeignKeys(table.schemaName, table.name)
+			.filter(({ childTable }) => this.ownsTableCatalogEntry(childTable));
+		return [
+			[verificationKey(table.schemaName, table.name), {
+				checks: constraintNames(table.checkConstraints),
+				foreignKeys: constraintNames(table.foreignKeys),
+			}],
+			...referencing.map(({ childTable, fk }): DoubtEntry =>
+				[verificationKey(childTable.schemaName, childTable.name), { foreignKeys: constraintNames([fk]) }]),
+		];
 	}
 }
 

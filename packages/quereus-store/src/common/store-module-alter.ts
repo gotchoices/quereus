@@ -48,6 +48,7 @@ import type { AtomicBatch } from './kv-store.js';
 import { completeDroppedColumn, deleteDroppedColumnNote, writeDroppedColumnNote, type DroppedColumnNote } from './dropped-column-note.js';
 import { StoreTable } from './store-table.js';
 import { withImplicitUniqueIndexes } from './implicit-unique-index.js';
+import { constraintNames, verificationKey, type UnverifiedNames } from './constraint-verification-record.js';
 import { StoreModuleAlterColumn } from './store-module-alter-column.js';
 import { effectiveDdlRows, judgeRollbackStates, validateUniqueOverExistingRows } from './store-module-index-build.js';
 import { buildColumnRemap, renameColumnInSelfForeignKeys } from './store-module-schema-rewrite.js';
@@ -589,6 +590,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			renameColumnInColumnExpressions(
 				updatedColumns, tableName, from, to, resolveRef, tableKey, contextVariables, resolveColumnInSource);
 		};
+		await this.saveRenamedDoubtAhead(verificationKey(schemaName, tableName), 'notNull', change.oldName, change.newName);
 		try {
 			rewriteColumn(change.oldName, change.newName);
 
@@ -680,6 +682,8 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 	): Promise<TableSchema> {
 		const constraint = change.constraint;
 		let updatedSchema: TableSchema;
+		// What the engine will mark unverified because nobody checks the stored rows against it.
+		let unchecked: UnverifiedNames | undefined;
 
 		if (constraint.type === 'unique') {
 			// Validate the existing rows against the new UNIQUE before persisting. The
@@ -724,6 +728,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			// Pragma-gated existing-row validation, over every state a rollback could leave
 			// as well; throws before persistence on an orphan.
 			if (!change.restoring) await validateAddedForeignKeyOverExistingRows(db, updatedSchema, fk, describeAddForeignKey(constraint.name));
+			if (change.restoring || !db.options.getBooleanOption('foreign_keys')) unchecked = { foreignKeys: constraintNames([fk]) };
 		} else if (constraint.type === 'check') {
 			// Schema-only HERE: a CHECK has no physical structure, and the existing-row
 			// scan is the engine's, run pre-dispatch for every module
@@ -742,6 +747,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 				...oldSchema,
 				checkConstraints: Object.freeze([...oldSchema.checkConstraints, check]),
 			};
+			if (change.restoring) unchecked = { checks: constraintNames([check]) };
 		} else {
 			throw new QuereusError(
 				`Store table ADD CONSTRAINT does not support constraint type '${constraint.type}'`,
@@ -749,6 +755,7 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			);
 		}
 
+		if (unchecked) await this.saveDoubtAhead([[verificationKey(oldSchema.schemaName, oldSchema.name), unchecked]]);
 		await this.adoptAndPersistSchema(db, table, updatedSchema);
 
 		return updatedSchema;
@@ -828,6 +835,13 @@ export abstract class StoreModuleAlter extends StoreModuleAlterColumn {
 			};
 		}
 
+		// A UNIQUE is never in doubt.
+		if (constraintClass !== 'unique') {
+			await this.saveRenamedDoubtAhead(
+				verificationKey(oldSchema.schemaName, oldSchema.name),
+				constraintClass === 'check' ? 'checks' : 'foreignKeys',
+				change.oldName, change.newName);
+		}
 		await this.adoptAndPersistSchema(db, table, updatedSchema);
 
 		return updatedSchema;

@@ -41,7 +41,7 @@ import {
 } from './key-builder.js';
 import { bytesEqual } from './bytes.js';
 import { assertNoUnpairedSurrogate } from './encoding.js';
-import { ConstraintVerificationRecord, verificationKey } from './constraint-verification-record.js';
+import { ConstraintVerificationRecord, verificationKey, type DoubtEntry, type UnverifiedNames } from './constraint-verification-record.js';
 import type { WriteOptions } from './kv-store.js';
 import { StoreModuleBase } from './store-module-base.js';
 
@@ -171,7 +171,30 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 		await this.verification.whenSaved();
 	}
 
+	/**
+	 * To be awaited before the first write of a schema change after which the engine may mark
+	 * constraints unverified: it marks them only once the change is made, and a stop before that would
+	 * leave the change stored and the doubt lost. `doubts` may name more than the engine will mark, and
+	 * names that do not exist yet. They stay in the saved record until the change has been announced
+	 * ({@link whenSchemaPersisted}).
+	 */
+	protected async saveDoubtAhead(doubts: readonly DoubtEntry[]): Promise<void> {
+		await this.verification.ensureLoaded();
+		this.verification.addAhead(doubts);
+		await this.verification.whenSaved();
+	}
+
+	/** {@link saveDoubtAhead} for a rename within `table`: the new name, if the old one is in doubt. */
+	protected async saveRenamedDoubtAhead(table: string, kind: keyof UnverifiedNames, oldName: string, newName: string): Promise<void> {
+		await this.verification.ensureLoaded();
+		if (this.verification.doubts(table, kind, oldName)) await this.saveDoubtAhead([[table, { [kind]: [newName] }]]);
+	}
+
 	override async whenSchemaPersisted(): Promise<void> {
+		// Not at the first event of the statement: `set data type` announces the table, and only then marks
+		// the tables that reference it.
+		await this.persistQueue;
+		this.verification.dropAhead();
 		await super.whenSchemaPersisted();
 		// Inside a transaction the commit tries again and stores no row without the record. Failing the
 		// statement here as well would report an error for one whose rows stay pending.
@@ -520,7 +543,7 @@ export abstract class StoreModuleCatalog extends StoreModuleBase {
 	protected async withRecordedDoubt(table: TableSchema): Promise<TableSchema> {
 		await this.verification.ensureLoaded();
 		const key = verificationKey(table.schemaName, table.name);
-		if (this.verification.doubts(key) && !this.tables.has(key)
+		if (this.verification.doubtOf(key) && !this.tables.has(key)
 			&& await this.readCatalogDDL(buildCatalogKey(table.schemaName, table.name)) === undefined) {
 			this.verification.set(key, undefined);
 		}

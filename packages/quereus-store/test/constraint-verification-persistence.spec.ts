@@ -6,7 +6,7 @@
 
 import { describe, it, beforeEach } from 'mocha';
 import { expect } from 'chai';
-import { Database, MemoryTableModule, asyncIterableToArray } from '@quereus/quereus';
+import { Database, MemoryTableModule, asyncIterableToArray, type TableSchema } from '@quereus/quereus';
 import { IsolationModule } from '@quereus/isolation';
 import {
 	CONSTRAINT_VERIFICATION_META_NAME,
@@ -19,8 +19,113 @@ import {
 	type RehydrationResult,
 } from '../src/index.js';
 import { createInMemoryProvider } from '../src/testing/index.js';
+import { copyOf, gatedProvider, type Disk } from './gated-provider.js';
 
 const ENTRY_KEY = buildMetaCatalogKey(CONSTRAINT_VERIFICATION_META_NAME);
+
+/** A schema change that leaves constraints in doubt. */
+interface DoubtfulChange {
+	what: string;
+	setup(db: Database): Promise<void>;
+	change(db: Database): Promise<unknown>;
+	/** Whether the catalog `db` has loaded shows the change. */
+	applied(db: Database): boolean;
+	/** For each constraint in doubt from then on, a query for its `verified`. */
+	doubted: string[];
+}
+
+function tableOf(db: Database, name: string): TableSchema | undefined {
+	return db.schemaManager.getTable('main', name);
+}
+
+/** `p.code` is read by a CHECK and a foreign key of `p` and referenced by one of `c`. */
+async function createKeyedByCode(db: Database): Promise<void> {
+	await db.exec(`
+		create table g (id integer primary key, code text, unique (code)) using store;
+		create table p (id integer primary key, code text references g(code), unique (code), check (code <> '')) using store;
+		create table c (id integer primary key, pcode text references p(code)) using store;
+		insert into g values (1, '1');
+		insert into p values (1, '1');
+		insert into c values (1, '1');
+	`);
+}
+
+const KEYED_BY_CODE = [
+	`select verified from check_constraint_info('p')`,
+	`select verified from foreign_key_info('p')`,
+	`select verified from foreign_key_info('c')`,
+];
+
+/** `t.n` is taken to hold a NULL and a value that breaks its CHECK. */
+async function createDoubted(db: Database): Promise<void> {
+	await db.exec('create table t (id integer primary key, n integer not null, constraint ck check (n > 0)) using store');
+	db.schemaManager.setConstraintVerification('main', 't', { notNull: { n: false }, checks: { ck: false } });
+	await db.exec('insert into t values (1, 1)');
+}
+
+const DOUBTFUL_CHANGES: DoubtfulChange[] = [
+	{
+		what: 'adding a foreign key with foreign_keys off',
+		setup: db => db.exec(`
+			create table p (id integer primary key) using store;
+			create table c (id integer primary key, pid integer) using store;
+			insert into c values (1, 99);
+			pragma foreign_keys = false;
+		`),
+		change: db => db.exec('alter table c add constraint fk foreign key (pid) references p(id)'),
+		applied: db => tableOf(db, 'c')?.foreignKeys?.length === 1,
+		doubted: [`select verified from foreign_key_info('c')`],
+	},
+	{
+		what: 'a failed apply putting back the CHECK it dropped',
+		setup: db => db.exec(`
+			create table t (id integer primary key, v integer, constraint ck check (v > 0)) using store;
+			insert into t values (1, 5);
+			declare schema main { table t { id integer primary key, v integer, constraint ck check (v > 10) } using store }
+		`),
+		change: db => db.exec('apply schema main').then(() => { throw new Error('the apply should fail'); }, () => undefined),
+		applied: db => tableOf(db, 't')?.checkConstraints.length === 1,
+		doubted: [`select verified from check_constraint_info('t')`],
+	},
+	{
+		what: 'set data type',
+		setup: createKeyedByCode,
+		change: db => db.exec('alter table p alter column code set data type integer'),
+		applied: db => tableOf(db, 'p')?.columns[1].logicalType.name === 'INTEGER',
+		doubted: KEYED_BY_CODE,
+	},
+	{
+		what: 'set collate',
+		setup: createKeyedByCode,
+		change: db => db.exec('alter table p alter column code set collate nocase'),
+		applied: db => tableOf(db, 'p')?.columns[1].collation === 'NOCASE',
+		doubted: KEYED_BY_CODE,
+	},
+	{
+		what: 'renaming a column whose NOT NULL is unverified',
+		setup: createDoubted,
+		change: db => db.exec('alter table t rename column n to m'),
+		applied: db => tableOf(db, 't')?.columnIndexMap.has('m') === true,
+		doubted: [`select notnull_verified as verified from table_info('t') where name = 'm'`],
+	},
+	{
+		what: 'renaming an unverified constraint',
+		setup: createDoubted,
+		change: db => db.exec('alter table t rename constraint ck to ck2'),
+		applied: db => tableOf(db, 't')?.checkConstraints[0].name === 'ck2',
+		doubted: [`select verified from check_constraint_info('t')`],
+	},
+	{
+		what: 'renaming a table with unverified constraints',
+		setup: createDoubted,
+		change: db => db.exec('alter table t rename to u'),
+		applied: db => tableOf(db, 'u') !== undefined,
+		doubted: [
+			`select verified from check_constraint_info('u')`,
+			`select notnull_verified as verified from table_info('u') where name = 'n'`,
+		],
+	},
+];
 
 describe('unverified constraints across a reopen', () => {
 	let provider: KVStoreProvider;
@@ -141,6 +246,37 @@ describe('unverified constraints across a reopen', () => {
 		expect(await rows(db, `select name, notnull_verified from table_info('c') order by name`))
 			.to.deep.equal([{ name: 'id', notnull_verified: 0 }, { name: 'pid', notnull_verified: 0 }]);
 	});
+
+	for (const { what, setup, change, applied, doubted } of DOUBTFUL_CHANGES) {
+		it(`${what}: no stop leaves the change without the doubt`, async () => {
+			const disk: Disk = new Map();
+			const stops: Disk[] = [];
+			let recording = false;
+			provider = gatedProvider(disk, async () => {
+				if (recording) stops.push(await copyOf(disk));
+				return true;
+			}, true);
+			const db = await openCleanly();
+			await setup(db);
+			recording = true;
+			await change(db);
+			stops.push(await copyOf(disk));
+
+			// The apply starts from a verified CHECK of the same name, and drops it first.
+			const outcomes: boolean[] = [];
+			for (const [index, stop] of stops.entries()) {
+				provider = gatedProvider(stop, () => true, true);
+				const reopened = await openCleanly();
+				outcomes.push(applied(reopened));
+				if (!outcomes[index] || !outcomes.includes(false)) continue;
+				for (const query of doubted) {
+					expect(await rows(reopened, query), `stop ${index} of ${stops.length}: ${query}`).to.deep.equal([{ verified: 0 }]);
+				}
+			}
+			expect(outcomes, 'stops on both sides of the change').to.include(false);
+			expect(outcomes[outcomes.length - 1], 'the change is saved').to.equal(true);
+		});
+	}
 
 	it('the CHECK of a view that could not be imported is trusted again once the view is refilled', async () => {
 		const checkVerified = (db: Database): Promise<unknown[]> => rows(db, `select verified from check_constraint_info('mt')`);

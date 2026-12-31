@@ -207,9 +207,20 @@ A table is named by its lowercased `schema.table`, a constraint by its stored na
 
 **Never a row before its mark.** The engine marks a foreign key before the first unchecked row reaches the module, but the write is only queued. So everything that stores rows waits for it first (`whenVerificationSaved`): the coordinator's commit, each write outside a transaction, and the teardown of a dropped table, whose referencing keys were marked just before. A write of the entry that failed is tried once more there. If that fails too, the commit fails and stores no row. Within an explicit transaction only the commit reports this: the statement that set the mark succeeds, because its rows are pending. A schema change outside one reports it at its end, like any other catalog write that failed. This order makes the entry correct on a provider without `beginAtomicBatch` too. The mark is not transactional: after a rollback the key stays unverified, in memory and in the store.
 
+**Never a change before its mark.** For an `ALTER` the engine marks last: the module writes the rows and the catalog entry and returns, and only then does the engine register and announce the result. So the module saves the names the engine may be about to mark before the first of those writes (`saveDoubtAhead`), and waits until they are stored:
+
+| Change | Names saved ahead |
+| --- | --- |
+| add a foreign key while `foreign_keys` is off, or put a foreign key or CHECK back after a failed `apply schema` | the constraint |
+| `set data type`, `set collate` | every CHECK and foreign key of the table, and every foreign key that references it |
+| rename a column or constraint that is unverified | the new name |
+| rename a table that has unverified constraints | its names, under the new table name |
+
+These *ahead* names are only in the saved text, never in the state the session works with. They can be too many, and can name a constraint that does not exist yet or, after a stop, never will; that is ignored at the next load. They are dropped at the end of the statement (`whenSchemaPersisted`), when everything has been announced, and the exact state is written. `apply schema` counts as one statement. A `rehydrateCatalog` drops them at its end, because a refill can alter its table, and `closeAll` drops what a failed change left. If the names cannot be saved, the change is refused and nothing has been written. A change that brings no doubt costs no extra write; the others cost at most two.
+
 **Materialized views at a load.** A stored view that is adopted keeps its marks. One that is refilled had every row checked against each CHECK that applies to an insert or update and, while `foreign_keys` is on, against each foreign key, so those are marked verified again. That ends the marks set on a view that could not be imported (`markRulesUnverified`).
 
-**Not covered.** A stop inside an `ALTER TABLE`, between the module's own catalog write and the mark the engine sets after it, loses the mark (`store-saves-doubt-before-a-schema-change-writes`). An earlier version that opens the store ignores the entry: its unchecked writes are not recorded, and a table it renames stays recorded under the old name.
+**Not covered.** A failed write, unlike a stop, can leave the rows or the catalog entry of an `ALTER` changed while the session goes on under the old definition. The names saved ahead are then dropped at the next schema change or close, so the next session trusts constraints over the changed rows or under the new name (`bug-store-change-cut-short-is-trusted-at-reopen`). An earlier version that opens the store ignores the entry: its unchecked writes are not recorded, and a table it renames stays recorded under the old name.
 
 ## Per-column PK key collation
 

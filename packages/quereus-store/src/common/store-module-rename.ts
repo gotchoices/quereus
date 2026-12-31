@@ -107,6 +107,10 @@ export abstract class StoreModuleRename extends StoreModuleAlter {
 		// A view can read either name: the rename takes the rows from one and gives them to the other.
 		await this.nameUnloadedReaders([oldName, newName]);
 
+		// The engine announces the table under its new name only after everything below.
+		await this.verification.ensureLoaded();
+		await this.saveDoubtAhead([[newKey, this.verification.doubtOf(oldKey)]]);
+
 		// Flush buffered writes before the old store's handle is closed: once the
 		// on-disk directory moves, prior buffered ops address stores that no longer
 		// exist under those names. See `StoreModuleBase.ddlCommitPendingOps`.

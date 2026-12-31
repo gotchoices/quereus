@@ -7,7 +7,8 @@
  * store. See docs/store-catalog-persistence.md § Unverified constraints.
  *
  * This file knows the entry's format, the state it holds and when that state is stored. Which schema
- * change adds or removes what is decided in `StoreModuleSchemaSync`.
+ * change adds or removes what is decided in `StoreModuleSchemaSync`, and what has to be stored before a
+ * change is made (`StoreModuleCatalog.saveDoubtAhead`) in the method that makes it.
  */
 
 import type { TableSchema } from '@quereus/quereus';
@@ -30,6 +31,9 @@ export interface UnverifiedNames {
 
 /** `'all'` is every declared NOT NULL, CHECK and foreign key: written only after the entry was unreadable. */
 export type TableDoubt = UnverifiedNames | 'all';
+
+/** What is doubted of the table recorded as `table` ({@link verificationKey}). */
+export type DoubtEntry = readonly [table: string, doubt: TableDoubt | undefined];
 
 /** The JSON content of the catalog entry. */
 interface VerificationEntry {
@@ -62,13 +66,18 @@ export function verificationKey(schemaName: string, tableName: string): string {
 export function unverifiedNames(table: TableSchema): UnverifiedNames | undefined {
 	return normalizedNames({
 		notNull: table.columns.filter(column => column.notNull && column.notNullUnverified).map(column => column.name),
-		checks: unverifiedConstraintNames(table.checkConstraints),
-		foreignKeys: unverifiedConstraintNames(table.foreignKeys),
+		checks: constraintNames(table.checkConstraints.filter(constraint => constraint.unverified)),
+		foreignKeys: constraintNames(table.foreignKeys?.filter(constraint => constraint.unverified)),
 	});
 }
 
-function unverifiedConstraintNames(constraints: ReadonlyArray<{ name?: string; unverified?: true }> = []): string[] {
-	return constraints.flatMap(({ name, unverified }) => unverified && name !== undefined ? [name] : []);
+/** The names of `constraints`, which are CHECKs or foreign keys. */
+export function constraintNames(constraints: ReadonlyArray<{ name?: string }> = []): string[] {
+	return constraints.flatMap(({ name }) => name !== undefined ? [name] : []);
+}
+
+function normalized(doubt: TableDoubt | undefined): TableDoubt | undefined {
+	return doubt === undefined || doubt === 'all' ? doubt : normalizedNames(doubt);
 }
 
 /** `names` sorted, without duplicates and empty kinds, or `undefined` if nothing is left. */
@@ -87,12 +96,7 @@ function normalizedNames(names: UnverifiedNames): UnverifiedNames | undefined {
  */
 export function withDoubt(table: TableSchema, doubt: TableDoubt | undefined): TableSchema {
 	if (!doubt) return table;
-	const isDoubted = (kind: keyof UnverifiedNames): (name: string | undefined) => boolean => {
-		if (doubt === 'all') return () => true;
-		const names = new Set(doubt[kind]?.map(name => name.toLowerCase()));
-		return name => name !== undefined && names.has(name.toLowerCase());
-	};
-	const [notNull, check, foreignKey] = KINDS.map(isDoubted);
+	const [notNull, check, foreignKey] = KINDS.map(kind => doubtTest(doubt, kind));
 	const columns = replaceWhere(table.columns,
 		column => column.notNull && !column.notNullUnverified && notNull(column.name),
 		column => ({ ...column, notNullUnverified: true }));
@@ -106,15 +110,27 @@ export function withDoubt(table: TableSchema, doubt: TableDoubt | undefined): Ta
 	return { ...table, columns, checkConstraints, ...(foreignKeys && { foreignKeys }) };
 }
 
+/** Tells of a name whether `doubt` has it among the constraints of `kind`. */
+function doubtTest(doubt: TableDoubt, kind: keyof UnverifiedNames): (name: string | undefined) => boolean {
+	if (doubt === 'all') return () => true;
+	const names = new Set(doubt[kind]?.map(name => name.toLowerCase()));
+	return name => name !== undefined && names.has(name.toLowerCase());
+}
+
 /** `items` with those that match replaced; `items` itself if none does. */
 function replaceWhere<T>(items: ReadonlyArray<T>, matches: (item: T) => boolean, replace: (item: T) => T): ReadonlyArray<T> {
 	return items.some(matches) ? Object.freeze(items.map(item => matches(item) ? replace(item) : item)) : items;
 }
 
-function union(a: TableDoubt | undefined, b: UnverifiedNames | undefined): TableDoubt | undefined {
+function union(a: TableDoubt | undefined, b: TableDoubt | undefined): TableDoubt | undefined {
 	if (!a || !b) return a ?? b;
-	if (a === 'all') return a;
+	if (a === 'all' || b === 'all') return 'all';
 	return normalizedNames(Object.fromEntries(KINDS.map(kind => [kind, [...a[kind] ?? [], ...b[kind] ?? []]])));
+}
+
+function setOrDelete(tables: Map<string, TableDoubt>, table: string, doubt: TableDoubt | undefined): void {
+	if (doubt) tables.set(table, doubt);
+	else tables.delete(table);
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -201,9 +217,14 @@ interface QueuedText {
  *
  * The state in memory is never behind the engine's. The one in the store can be, until
  * {@link whenSaved}, which everything that stores rows awaits.
+ *
+ * The stored text can also doubt more than that state: what {@link addAhead} was given is part of it
+ * until {@link dropAhead}, and counts for nothing in this session.
  */
 export class ConstraintVerificationRecord {
 	private readonly tables = new Map<string, TableDoubt>();
+	/** Doubt that the schema changes now running may be about to create. */
+	private readonly ahead = new Map<string, TableDoubt>();
 	private startedLate = false;
 	private loaded = false;
 	/** The text the store will hold once the queue has drained, if no write fails. */
@@ -225,14 +246,14 @@ export class ConstraintVerificationRecord {
 		const { entry, asStored } = await this.readEntry(catalog);
 		this.startedLate = entry.startedLate === true;
 		for (const [table, doubt] of Object.entries(entry.tables)) {
-			this.replace(table, doubt === 'all' ? doubt : normalizedNames(doubt));
+			setOrDelete(this.tables, table, normalized(doubt));
 		}
 		this.loaded = true;
 		if (asStored) this.lastQueued = this.lastStored = { text: this.text() };
 		// An event that came before this could not add its doubt. By now the engine has registered it.
 		for (const table of this.host.registeredTables()) {
 			const key = verificationKey(table.schemaName, table.name);
-			this.replace(key, union(this.tables.get(key), unverifiedNames(table)));
+			setOrDelete(this.tables, key, union(this.tables.get(key), unverifiedNames(table)));
 		}
 		const changed = this.nextText();
 		// Here and not in a task of its own, to precede the catalog writes that are already queued.
@@ -254,9 +275,15 @@ export class ConstraintVerificationRecord {
 		return { entry: { startedLate: true, tables: doubtOfStoreWithoutEntry() }, asStored: true };
 	}
 
-	/** Whether the record doubts anything of `table`. */
-	doubts(table: string): boolean {
-		return this.tables.has(table);
+	/** What the record doubts of `table`. */
+	doubtOf(table: string): TableDoubt | undefined {
+		return this.tables.get(table);
+	}
+
+	/** Whether the record doubts the constraint `name` of `table`. */
+	doubts(table: string, kind: keyof UnverifiedNames, name: string): boolean {
+		const doubt = this.tables.get(table);
+		return doubt !== undefined && doubtTest(doubt, kind)(name);
 	}
 
 	/** `table` with what the record says about it. */
@@ -276,6 +303,22 @@ export class ConstraintVerificationRecord {
 		this.change(table, names);
 	}
 
+	/**
+	 * Add what a schema change may be about to put in doubt, to the stored text only. Call it once the
+	 * record is loaded, and await {@link whenSaved} before the change writes anything.
+	 */
+	addAhead(doubts: readonly DoubtEntry[]): void {
+		for (const [table, doubt] of doubts) setOrDelete(this.ahead, table, union(this.ahead.get(table), normalized(doubt)));
+		this.queueIfChanged();
+	}
+
+	/** Forget what {@link addAhead} was given. Call it once the engine has announced what the changes did. */
+	dropAhead(): void {
+		if (this.ahead.size === 0) return;
+		this.ahead.clear();
+		this.queueIfChanged();
+	}
+
 	/** Forget the tables that are not to be kept, whose catalog entries are gone. */
 	retain(keep: (table: string) => boolean): void {
 		for (const table of [...this.tables.keys()]) {
@@ -287,13 +330,8 @@ export class ConstraintVerificationRecord {
 	private change(table: string, doubt: TableDoubt | undefined): void {
 		// Until it is loaded there is nothing to change: `load` takes in what is registered by then.
 		if (!this.loaded || JSON.stringify(this.tables.get(table)) === JSON.stringify(doubt)) return;
-		this.replace(table, doubt);
+		setOrDelete(this.tables, table, doubt);
 		this.queueIfChanged();
-	}
-
-	private replace(table: string, doubt: TableDoubt | undefined): void {
-		if (doubt) this.tables.set(table, doubt);
-		else this.tables.delete(table);
 	}
 
 	/**
@@ -332,9 +370,11 @@ export class ConstraintVerificationRecord {
 	}
 
 	private text(): string {
+		const tables = new Map(this.tables);
+		for (const [table, doubt] of this.ahead) setOrDelete(tables, table, union(tables.get(table), doubt));
 		const entry: VerificationEntry = {
 			...(this.startedLate ? { startedLate: true } : {}),
-			tables: Object.fromEntries([...this.tables].sort(([a], [b]) => a < b ? -1 : 1)),
+			tables: Object.fromEntries([...tables].sort(([a], [b]) => a < b ? -1 : 1)),
 		};
 		return JSON.stringify(entry);
 	}
