@@ -395,6 +395,22 @@ describe('unverified constraints across a reopen', () => {
 		});
 	}
 
+	it('a view that the load fills keeps its join to a parent that did not come back', async () => {
+		const first = await openCleanly();
+		await first.exec(`
+			${EMPTY_PARENT};
+			insert into p values (1);
+			create table c (id integer primary key, pid integer not null references p(id)) using store;
+			insert into c values (1, 1);
+			create materialized view v using store as select c.id from c join p on p.id = c.pid;
+		`);
+		const { db, result } = await open(false, EMPTY_PARENT);
+		expect(result.errors).to.deep.equal([]);
+		expect(await rows(db, 'select id from v')).to.deep.equal([]);
+		await db.exec('insert into p values (1); insert into c values (2, 1)');
+		expect(await rows(db, 'select id from v order by id')).to.deep.equal([{ id: 1 }, { id: 2 }]);
+	});
+
 	it('the CHECK of a view that could not be imported is trusted again once the view is refilled', async () => {
 		const checkVerified = (db: Database): Promise<unknown[]> => rows(db, `select verified from check_constraint_info('mt')`);
 		const first = await openCleanly();

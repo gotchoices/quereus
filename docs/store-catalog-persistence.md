@@ -220,7 +220,7 @@ These *ahead* names are only in the saved text, never in the state the session w
 
 **Materialized views at a load.** A stored view that is adopted keeps its marks. One that is refilled had every row checked against each CHECK that applies to an insert or update and, while `foreign_keys` is on, against each foreign key, so those are marked verified again. That ends the marks set on a view that could not be imported (`markRulesUnverified`).
 
-**A parent that was not loaded.** A foreign key says something about two tables, and only the child is certain to be in the store. So once `rehydrateCatalog` has loaded the tables and materialized views, and before it loads the assertions, it marks each foreign key of a table it loaded as unverified unless it can vouch for the parent (`markKeysWithoutTheirParent`). It scans no rows. It vouches for:
+**A parent that was not loaded.** A foreign key says something about two tables, and only the child is certain to be in the store. So `rehydrateCatalog` marks each foreign key of a table it loaded as unverified unless it can vouch for the parent (`markKeysWithoutTheirParent`). It does so twice: before it loads the materialized views, whose bodies are planned from these keys, and again after it, for the parents and children among the views themselves. The assertions are loaded last. It scans no rows. It vouches for:
 
 - a stored table that the same call loaded. A stored view that failed to import counts, because its table kept the rows the children were checked against. A table whose instance was refused, for an unregistered collation for example, does not;
 - a materialized view kept in another module that the same call filled again, unless its name was on the [record of stale views](mv-backing-host.md#the-record-of-stale-views) when the load began, or the provider has no atomic commit and this is not the session's first load. Such a view may now hold fewer rows than the children were checked against.
@@ -229,7 +229,9 @@ Every other parent is not vouched for: one that is missing, one that failed to l
 
 The marks are saved like any other, because a later load may find a parent that was created since and could not tell it from the old one. They cost optimizations and never a correct answer, but they stay until something verifies the key again (`tickets/blocked/constraint-trust-how-a-constraint-is-verified-again.md`), even if the parent was missing only for one session. A host that keeps its tables in several stores, or in a store and another durable module, should expect this for every foreign key that crosses them.
 
-A materialized view that the same load filled while such a key still read as verified may have left out the join to the parent. The mark then makes it stale, so it serves those rows until it is refreshed or the store is opened again.
+One order remains uncovered. If the parent is itself a view kept in another module, the load expects to fill it, so its keys still read as verified while other views are planned. If filling it then fails, a view that left out the join to it has the wrong rows. The mark makes that view stale, so it serves those rows until it is refreshed or the store is opened again.
+
+The opposite case, a parent that is written while its child is not loaded, is not covered (`bug-stored-parent-written-while-its-child-is-not-loaded`).
 
 **Not covered.** A failed write, unlike a stop, can leave the rows or the catalog entry of an `ALTER` changed while the session goes on under the old definition. The names saved ahead are then dropped at the next schema change or close, so the next session trusts constraints over the changed rows or under the new name (`bug-store-change-cut-short-is-trusted-at-reopen`). An earlier version that opens the store ignores the entry: its unchecked writes are not recorded, and a table it renames stays recorded under the old name.
 

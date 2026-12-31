@@ -100,7 +100,7 @@ interface StoredView {
 /** Records the failure of one catalog entry in the {@link RehydrationResult}. */
 type RecordError = (ddl: string, e: unknown) => void;
 
-/** What a finished load knows about the foreign keys of the tables it loaded. Tables go by {@link recordName}. */
+/** What a load knows about the foreign keys of the tables it loaded. Tables go by {@link recordName}. */
 interface LoadedReferences {
 	/** The tables that were registered before the load, and so are not its own. */
 	registeredBefore: ReadonlySet<string>;
@@ -266,7 +266,8 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 	 * refilled and checked, and its index stores rebuilt ({@link repairMaintainedTables}).
 	 *
 	 * **Foreign keys.** One whose parent did not come back with its child is marked unverified
-	 * between phases 3 and 4 ({@link markKeysWithoutTheirParent}).
+	 * before phase 3, whose view bodies are planned from it, and again after it, for the parents and
+	 * children that phase 3 loads or fails to load ({@link markKeysWithoutTheirParent}).
 	 *
 	 * **Adopt trust.** Before anything loads, {@link seedStaleMvRecord} fills the record of
 	 * stale MVs from what the last session left on disk, unless an earlier event already had it
@@ -381,11 +382,19 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			.filter(name => !unloadedTables.has(name) && (repairAll || this.staleMvRecord.has(name)));
 		for (const name of await this.repairMaintainedTables(db, repairable, recordError)) unloadedTables.add(name);
 
+		const vouchedParents = new Set([
+			...tableEntries.map(entry => entry.name),
+			// A view kept in another module is filled again. If it was behind its sources when its
+			// children were checked, it can hold fewer rows then.
+			...mvEntries.map(entry => entry.name).filter(name => trustStoredRows && !staleBefore.has(name)),
+		].filter(name => !registeredBefore.has(name) && !unloadedTables.has(name)));
+		const checked = new Set<string>();
+		this.markKeysWithoutTheirParent(db, { registeredBefore, vouchedParents, checked });
+
 		// Phase 3 — materialized views, dependency-ordered via fixpoint retry (see
 		// docstring). One shared adopt ledger across all rounds: adopted upstream
 		// backings unlock their dependents' adoption in later rounds.
 		const adoptedBackings = new Set<string>();
-		const checked = new Set<string>();
 		let pending = mvEntries;
 		while (pending.length > 0) {
 			const failed: Array<{ entry: StoredView; error: unknown }> = [];
@@ -447,18 +456,11 @@ export abstract class StoreModuleSchemaSync extends StoreModuleCatalog {
 			this.markRulesUnverified(db, entry.name);
 		}
 
-		for (const name of this.reconcileLiveTables(db, recordError)) unloadedTables.add(name);
-
-		const notImported = new Set(pending.map(entry => entry.name));
-		const vouchedParents = [
-			// A stored view that failed to import is among these: its table kept its rows.
-			...tableEntries.map(entry => entry.name),
-			// A view kept in another module was filled again. If it was behind its sources when its
-			// children were checked, it can hold fewer rows now.
-			...mvEntries.map(entry => entry.name)
-				.filter(name => trustStoredRows && !staleBefore.has(name) && !notImported.has(name)),
-		].filter(name => !registeredBefore.has(name) && !unloadedTables.has(name));
-		this.markKeysWithoutTheirParent(db, { registeredBefore, vouchedParents: new Set(vouchedParents), checked });
+		// A stored view that failed to import still vouches: its table kept its rows.
+		const storedTables = new Set(tableEntries.map(entry => entry.name));
+		const lostParents = pending.map(entry => entry.name).filter(name => !storedTables.has(name));
+		for (const name of [...lostParents, ...this.reconcileLiveTables(db, recordError)]) vouchedParents.delete(name);
+		this.markKeysWithoutTheirParent(db, { registeredBefore, vouchedParents, checked });
 
 		for (const table of [...this.tables.values()]) {
 			const current = table.getSchema();
