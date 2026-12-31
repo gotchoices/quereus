@@ -33,7 +33,7 @@ import { createLogger } from '../../common/logger.js';
 import { keepsDerivationStamps, type BackingHost, type BackingRowChange } from '../../vtab/backing-host.js';
 import { computeDerivationStamp } from '../../schema/derivation-stamp.js';
 import type { AnyVirtualTableModule, SchemaChangeInfo } from '../../vtab/module.js';
-import { carryConstraintVerification } from '../../schema/constraint-verification.js';
+import { carryConstraintVerification, tableWithUnverifiedNotNull } from '../../schema/constraint-verification.js';
 import { compareSqlValuesFast, resolveCollationFunctions } from '../../util/comparison.js';
 import type { CollationResolver, LogicalType } from '../../types/logical-type.js';
 import { getBackingConnection } from '../../core/database-materialized-views-apply.js';
@@ -1575,6 +1575,8 @@ export async function attachMaintainedDerivation(
 	const attachesBody = !db._isSchemaUnwinding();
 	const derivation = buildTableDerivation(def, shape, behind);
 	if (reshapePlan && attachesBody) assertReshapedBodyMaintainable(db, schema, prior, shape, derivation);
+	// NOTE: a column marked `notNullUnverified` keeps the mark even when the new body verifies it.
+	// Deliberate: if the attach is rolled back, the earlier rows are back. It only costs optimizations.
 	const maintained = sm.attachDerivation(schemaName, name, derivation);
 	try {
 		// The create-time gates (determinism, keyed-or-coarsened body, relational
@@ -1851,7 +1853,9 @@ async function linkAndPropagateAttach(
  * auto-index), and the registered record swapped for the same table minus the
  * derivation — rows, indexes, module identity, and tags all stay; staleness
  * state lives on the derivation and leaves with it. The table becomes ordinary
- * and user-writable.
+ * and user-writable. The NOT NULL of the columns at `notNullsInDoubt`
+ * ({@link notNullsInDoubtAfterDetach}) is marked unverified on the plain record,
+ * since the doubt the derivation carried leaves with it.
  *
  * Fires `materialized_view_removed` ONLY: the maintenance manager releases any
  * remaining plan, store catalogs delete the persisted maintained entry (a
@@ -1862,7 +1866,7 @@ async function linkAndPropagateAttach(
  * maintained tables reading it stay live — subsequent user writes drive their
  * maintenance exactly like any source write.
  */
-export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSchema): TableSchema {
+export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSchema, notNullsInDoubt: readonly number[]): TableSchema {
 	const sm = db.schemaManager;
 	const schema = sm.getSchemaOrFail(mv.schemaName);
 
@@ -1872,7 +1876,7 @@ export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSche
 	const live = schema.getTable(mv.name);
 	const source = live && isMaintainedTable(live) ? live : mv;
 	const { derivation: _derivation, ...plain } = source;
-	const registered = schema.addTable(plain);
+	const registered = schema.addTable(tableWithUnverifiedNotNull(plain, notNullsInDoubt));
 
 	sm.getChangeNotifier().notifyChange({
 		type: 'materialized_view_removed',
@@ -1884,10 +1888,10 @@ export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSche
 }
 
 /**
- * Refuses `drop maintained` while a column whose NOT NULL the body declares but does not
- * verify (`TableDerivation.unverifiedNotNull`) holds a NULL. Detaching makes the table
- * ordinary, and the planner trusts an ordinary table's NOT NULL as a fact about every stored
- * row: such a row would be folded out of `is null` and counted as a value. Scans only the
+ * The positions of the columns whose NOT NULL a detach must leave unverified: of those the body
+ * declares but does not verify (`TableDerivation.unverifiedNotNull`), the ones that hold a NULL.
+ * The planner trusts an ordinary table's NOT NULL as a fact about every stored row, so without
+ * the mark such a row would be folded out of `is null` and counted as a value. Scans only the
  * listed columns, so a table over verified sources pays nothing. The caller runs this before
  * {@link detachMaintainedDerivation}, which stays synchronous.
  *
@@ -1896,23 +1900,18 @@ export function detachMaintainedDerivation(db: Database, mv: MaintainedTableSche
  * sources (`Statement._storedRowsOf`). Detaching either is allowed, even when a stale body no
  * longer plans.
  *
- * Stands down during a schema unwind, which returns to a state that already existed
- * (docs/schema-undo-plan.md § Guards during an unwind).
+ * Every listed column stays in doubt, unscanned, in two cases: during a schema unwind
+ * (docs/schema-undo-plan.md § Guards during an unwind), and inside an explicit transaction, whose
+ * rollback can bring back a NULL it removed but does not bring back the derivation.
  */
-export async function assertDetachKeepsNotNullTrue(db: Database, mv: MaintainedTableSchema): Promise<void> {
-	const unverified = mv.derivation.unverifiedNotNull;
-	if (!unverified || unverified.length === 0 || db._isSchemaUnwinding()) return;
+export async function notNullsInDoubtAfterDetach(db: Database, mv: MaintainedTableSchema): Promise<readonly number[]> {
+	const unverified = mv.derivation.unverifiedNotNull ?? [];
+	if (db._isSchemaUnwinding() || db._isExplicitTransaction()) return unverified;
+	const holdingNull: number[] = [];
 	for (const i of unverified) {
-		const column = mv.columns[i];
-		if (await storedColumnHoldsNull(db, mv, column.name)) {
-			throw new QuereusError(
-				`cannot drop maintained on '${mv.name}': column '${column.name}' is declared not null but holds rows `
-					+ `with no value, copied from a source whose NOT NULL is not verified; remove those rows from `
-					+ `the source, or filter them out in the body, before detaching`,
-				StatusCode.CONSTRAINT,
-			);
-		}
+		if (await storedColumnHoldsNull(db, mv, mv.columns[i].name)) holdingNull.push(i);
 	}
+	return holdingNull;
 }
 
 /** Whether any stored row of `table` holds NULL in `columnName`. */

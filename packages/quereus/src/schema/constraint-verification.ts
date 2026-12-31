@@ -101,6 +101,11 @@ export function tableAfterMarkingUnverified(table: TableSchema, targets: Unverif
 	return applyPositionalChange(table, { checks, foreignKeys });
 }
 
+/** `table` with the NOT NULL of the columns at `positions` marked unverified; `table` itself when all are already. */
+export function tableWithUnverifiedNotNull(table: TableSchema, positions: readonly number[]): TableSchema {
+	return applyPositionalChange(table, { notNull: positions.map((index): StateEdit => [index, false]) }) ?? table;
+}
+
 /**
  * Whether marking `fk` unverified on `table` (the live record) would change anything: it resolves
  * (as {@link tableAfterMarkingUnverified} resolves it) to a constraint that is verified now. The

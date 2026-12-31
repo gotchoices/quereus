@@ -126,6 +126,22 @@ const DOUBTFUL_CHANGES: DoubtfulChange[] = [
 			`select notnull_verified as verified from table_info('u') where name = 'n'`,
 		],
 	},
+	{
+		what: 'detaching a maintained table that holds a NULL its body does not rule out',
+		setup: async db => {
+			await db.exec('create table src (id integer primary key, v text not null) using store');
+			db.schemaManager.setConstraintVerification('main', 'src', { notNull: { v: false } });
+			await db.exec('create table mt (id integer primary key, v text not null) using store maintained as select id, v from src');
+			await db.ingestExternalRowChanges([{ tableName: 'src', change: { op: 'insert', newRow: [1, null] } }]);
+		},
+		change: db => db.exec('alter table mt drop maintained'),
+		applied: db => tableOf(db, 'mt')?.derivation === undefined,
+		doubted: [
+			`select notnull_verified as verified from table_info('mt') where name = 'v'`,
+			// The row is found: a trusted NOT NULL would make this return nothing.
+			`select 0 as verified from mt where v is null`,
+		],
+	},
 ];
 
 /** A child `c` whose one row references the key 1 of `p`, and what a load makes of the two. */

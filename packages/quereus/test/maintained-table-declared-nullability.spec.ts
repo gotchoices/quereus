@@ -88,30 +88,53 @@ describe('Maintained table over an unverified NOT NULL source', () => {
 		expect(await announced('select v from mt4')).to.deep.equal([[false, undefined]]);
 	});
 
-	it('drop maintained refuses while a stored row breaks the declaration', async () => {
+	/** `mt` is an ordinary table that holds the violating row and does not trust its NOT NULL. */
+	async function expectDetachedInDoubt(): Promise<void> {
+		expect(db.schemaManager.getTable('main', 'mt')).to.not.have.property('derivation');
+		expect(await rows('select id from mt where v is null')).to.deep.equal([{ id: 2 }]);
+		expect(await announced('select id, v from mt')).to.deep.equal([[false, undefined], [true, true]]);
+	}
+
+	it('drop maintained keeps the doubt of the column a stored row breaks', async () => {
 		await db.exec('create table mt (id integer primary key, v text) maintained as select id, v from src');
 		await reportViolator();
-		let error: unknown;
-		try {
-			await db.exec('alter table mt drop maintained');
-		} catch (e) {
-			error = e;
-		}
-		expect(String(error)).to.match(/column 'v' .*holds rows with no value/);
-		expect(await announced('select v from mt')).to.deep.equal([[true, true]]);
+		await db.exec('alter table mt drop maintained');
+		await expectDetachedInDoubt();
 	});
 
-	it('drop maintained on a stale table whose body no longer plans still finds the violating row', async () => {
+	it('drop maintained on a stale table whose body no longer plans keeps the doubt', async () => {
 		await db.exec('create table mt (id integer primary key, v text) maintained as select id, v from src');
 		await reportViolator();
 		await db.exec('alter table src drop column v');
+		await db.exec('alter table mt drop maintained');
+		await expectDetachedInDoubt();
+	});
+
+	it('drop maintained in a transaction keeps the doubt, since a rollback brings the violating row back', async () => {
+		await db.exec('create table mt (id integer primary key, v text) maintained as select id, v from src');
+		await reportViolator();
+		await db.exec('begin');
+		await db.ingestExternalRowChanges([{ tableName: 'src', change: { op: 'delete', oldRow: [2, null] } }]);
+		await db.exec('alter table mt drop maintained');
+		await db.exec('rollback');
+		expect(await rows('select id from mt where v is null')).to.deep.equal([{ id: 2 }]);
+	});
+
+	it('the undo of a failed apply detaches without a scan and keeps the doubt', async () => {
+		await db.exec(`
+			create table mt (id integer primary key, v text);
+			create table zz (id integer primary key, v text, constraint ck check (id > 5));
+			declare schema main {
+				table src { id integer primary key, v text } using fmem
+				table mt { id integer primary key, v text } maintained as select id, v from src
+				table zz { id integer primary key, v text, constraint ck check (id > 5) } maintained as select id, v from src
+			}
+		`);
 		let error: unknown;
-		try {
-			await db.exec('alter table mt drop maintained');
-		} catch (e) {
-			error = e;
-		}
-		expect(String(error)).to.match(/column 'v' .*holds rows with no value/);
+		await db.exec('apply schema main').catch(e => { error = e; });
+		expect(String(error)).to.match(/CHECK constraint failed: ck/);
+		expect(db.schemaManager.getTable('main', 'mt')).to.not.have.property('derivation');
+		expect(await announced('select id, v from mt')).to.deep.equal(unverified);
 	});
 
 	it('drop maintained over rows that keep the declaration leaves a verified table', async () => {

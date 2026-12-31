@@ -568,7 +568,9 @@ export interface VirtualTableModule<
 	 * storage here and drops the store, so subsequent reads/writes route through
 	 * the ordinary table surface.
 	 *
-	 * `plainSchema` is the detached (derivation-less) schema. A module whose
+	 * `plainSchema` is the detached (derivation-less) schema. It can carry columns
+	 * marked `notNullUnverified`; a module that saves its own catalog saves that too.
+	 * A module whose
 	 * derivation writes left ordinary storage incomplete repairs it here too.
 	 * Modules with nothing to migrate or repair (memory, and the store module,
 	 * whose backing host writes the table's ordinary data and index stores) omit

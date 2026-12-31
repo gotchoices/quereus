@@ -40,7 +40,7 @@ import {
 	restoreUnaffectedMaterializedViews,
 	attachMaintainedDerivation,
 	detachMaintainedDerivation,
-	assertDetachKeepsNotNullTrue,
+	notNullsInDoubtAfterDetach,
 	assertNoMutationContextOnMaintainedTable,
 } from './materialized-view-helpers.js';
 import {
@@ -2376,8 +2376,8 @@ async function runSetMaintained(
  * {@link detachMaintainedDerivation}: catalog-only, rows intact, maintenance
  * stops, the table becomes ordinary and user-writable). Allowed on a STALE
  * maintained table too — the flag leaves with the derivation. Resolved against
- * the LIVE table. Refused while a column whose NOT NULL the body does not verify
- * holds a NULL ({@link assertDetachKeepsNotNullTrue}), and refused when the table
+ * the LIVE table. A column whose NOT NULL the body does not verify and which holds
+ * a NULL stays unverified ({@link notNullsInDoubtAfterDetach}). Refused when the table
  * holds a reference column its module has no content store for — the table is about
  * to become one a user writes to ({@link assertContentStoreForReferenceColumns}).
  */
@@ -2407,8 +2407,8 @@ async function runDropMaintained(
 	// a table ever has to be detachable, the fix is to record on the derivation that the table was
 	// ordinary before the attach, and skip this check for that case.
 	assertContentStoreForReferenceColumns(live, live.columns, `drop maintained on '${live.name}'`);
-	await assertDetachKeepsNotNullTrue(rctx.db, live);
-	const plain = detachMaintainedDerivation(rctx.db, live);
+	const notNullsInDoubt = await notNullsInDoubtAfterDetach(rctx.db, live);
+	const plain = detachMaintainedDerivation(rctx.db, live, notNullsInDoubt);
 	// Retire the durable backing store the attach materialized, migrating its
 	// rows back into ordinary storage so the detached table stays readable and
 	// user-writable. `detachMaintainedDerivation` stays SYNC (catalog-only); the
