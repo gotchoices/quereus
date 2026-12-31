@@ -380,7 +380,7 @@ export function resolveAdvertisement<T>(
  * operand values (e.g. `generate_series(1, 100)` advertising `estimatedRows: 100`).
  *
  * Delegates to {@link planTimeLiteralValue} rather than reading `expression.value`
- * directly: a folded constant scalar subquery (`generate_series(1, (select 100))`) is
+ * directly: a folded call of an asynchronous function is
  * a literal whose value is a still-pending Promise, which is not a number an
  * advertisement can reason about. `undefined` means "not available at plan time";
  * SQL `NULL` still comes back as `null`.

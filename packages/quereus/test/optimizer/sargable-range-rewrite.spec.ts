@@ -43,7 +43,7 @@ function lit(value: SqlValue): LiteralNode {
 
 /**
  * A LiteralNode whose value is a still-pending Promise — the shape constant
- * folding produces for an uncorrelated async scalar subquery
+ * folding produces for a constant call of an asynchronous function
  * (`planner/analysis/const-pass.ts`). Not a plan-time constant.
  */
 function litPromise(value: SqlValue): LiteralNode {
@@ -198,7 +198,7 @@ describe('rule-sargable-range-rewrite (unit)', () => {
 	});
 
 	it('declines date(ts) = <promise literal> instead of throwing (bug-constant-subquery-literal-crashes-predicate-rewrite)', () => {
-		// A folded-but-still-pending async scalar subquery constant (`(select 1)`)
+		// A folded-but-still-pending call of an asynchronous function
 		// is not a plan-time constant; the rule must decline the conjunct, not
 		// call getSyncLiteral on it.
 		const col = colRef(1, DATETIME_TYPE);

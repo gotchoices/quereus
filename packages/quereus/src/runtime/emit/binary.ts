@@ -587,8 +587,8 @@ function emitShortCircuitLogicalOp(plan: BinaryOpNode, ctx: EmissionContext): In
 /**
  * If `node` is a literal-constant, non-NULL pattern, return the exact string the
  * per-row path would derive from it ({@link valueToText}), otherwise undefined.
- * A NULL literal, a literal with no plan-time value (a folded constant scalar
- * subquery, whose value is a still-pending Promise), or any non-literal node
+ * A NULL literal, a literal with no plan-time value (a folded call of an
+ * asynchronous function, whose value is a still-pending Promise), or any non-literal node
  * falls through to the dynamic (memoized) per-row path so semantics are
  * unchanged. Cast/collate-wrapped literals are intentionally NOT unwrapped —
  * emitLikeOp ignores collation, and peeling could silently diverge.

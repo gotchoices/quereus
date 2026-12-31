@@ -3,6 +3,7 @@ import { Database } from '../../src/core/database.js';
 import { createTableValuedFunction } from '../../src/func/registration.js';
 import type { Row, SqlValue } from '../../src/common/types.js';
 import { INTEGER_TYPE } from '../../src/types/builtin-types.js';
+import { closeFoldedEvaluations, FoldedRelation, type FoldedReader } from '../../src/runtime/folded-relation.js';
 
 describe('Relational constant folding', () => {
 	let db: Database;
@@ -117,5 +118,18 @@ describe('Relational constant folding', () => {
 		for await (const row of db.eval(sql)) ids.push(row.id);
 		expect(ids).to.deep.equal([1, 2, 3]);
 		expect({ begun, closed }).to.deep.equal({ begun: 1, closed: 1 });
+	});
+
+	it('does not take the end of a closed evaluation for the end of the relation', async () => {
+		const relation = new FoldedRelation(() => (async function* (): AsyncIterable<Row> { yield [1]; yield [2]; })());
+		const first: FoldedReader = { foldedEvaluations: new Map() };
+		const abandoned = relation.read(first);
+		await abandoned.next();
+		await closeFoldedEvaluations(first);
+		await abandoned.next();
+
+		const rows: Row[] = [];
+		for await (const row of relation.read({ foldedEvaluations: new Map() })) rows.push(row);
+		expect(rows).to.deep.equal([[1], [2]]);
 	});
 });

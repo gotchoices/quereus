@@ -518,11 +518,11 @@ describe('Expression fingerprinting', () => {
 		});
 
 		// Constant folding is a synchronous pass, but the value it folds may be async, so
-		// an uncorrelated constant scalar subquery — `(select 1)` — becomes a LiteralNode
+		// a constant call of an asynchronous function becomes a LiteralNode
 		// whose `expression.value` is a still-pending Promise that only the emitter awaits.
 		// Fingerprinting such a literal BY VALUE dropped every one of them into the
 		// JSON-document branch, where they all canonicalized to `LI:j{}`; CSE then collapsed
-		// `x + (select 1)` and `x + (select 2)` into one computation
+		// `x + f(1)` and `x + f(2)` into one computation
 		// (bug-constant-subquery-literals-collide-in-cse).
 		//
 		// The property below is the general statement of the class: a literal with no

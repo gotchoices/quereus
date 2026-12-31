@@ -174,9 +174,8 @@ SELECT id FROM sq_in_t WHERE val NOT IN (10, 30) ORDER BY id;
 DROP TABLE sq_in_t;
 
 -- ===== CONSTANT SCALAR SUBQUERY AS A PREDICATE VALUE =====
--- Constant folding replaces an uncorrelated constant scalar subquery with a
--- LiteralNode whose value is a still-pending Promise; that must not be treated
--- as a plan-time constant by the sargable-range-rewrite rule or the
+-- An uncorrelated constant scalar subquery has no value at plan time; it must not
+-- be treated as a plan-time constant by the sargable-range-rewrite rule or the
 -- constraint extractor (bug-constant-subquery-literal-crashes-predicate-rewrite).
 
 CREATE TABLE sq_const_t (id INTEGER PRIMARY KEY, v INTEGER, status TEXT);
@@ -224,9 +223,8 @@ SELECT id FROM sq_const_t WHERE status = (SELECT max(status) FROM sq_const_t);
 DROP TABLE sq_const_t;
 
 -- ===== TWO DIFFERENT CONSTANT SCALAR SUBQUERIES IN ONE STATEMENT =====
--- Each uncorrelated constant scalar subquery folds to a LiteralNode whose value is a
--- still-pending Promise. The expression fingerprinter used to canonicalize every such
--- literal to the same string, so common-subexpression elimination collapsed two
+-- The expression fingerprinter used to give every uncorrelated constant scalar
+-- subquery the same string, so common-subexpression elimination collapsed two
 -- expressions that differ only in which subquery they contain into one shared
 -- computation (bug-constant-subquery-literals-collide-in-cse).
 

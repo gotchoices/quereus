@@ -168,8 +168,9 @@ export type RuntimeContext = {
 	/**
 	 * Per-execution work budget (`StatementOptions.workLimit`); present only when the caller
 	 * set one. While present the scheduler counts every row an instruction produces against it
-	 * (runtime/work-limit.ts), and an operator counts rows it visits again (`spendWork`). Fork policy `shared-sink`: forks share the budget by reference,
-	 * so the limit is the execution's, not each branch's (see parallel-driver.ts).
+	 * (runtime/work-limit.ts), and an operator counts rows it visits again (`spendWork`).
+	 * Fork policy `shared-sink`: forks share the budget by reference, so the limit is the
+	 * execution's, not each branch's (see parallel-driver.ts).
 	 */
 	workBudget?: WorkBudget;
 	/**

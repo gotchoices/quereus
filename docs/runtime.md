@@ -1175,7 +1175,7 @@ name or position) survives arbitrary plan transformations. See the
 
 ## Work limit
 
-`StatementOptions.workLimit` bounds one execution by the rows it processes, for a host that runs SQL it did not write and must not let one statement hold the thread or fill memory. No timer is involved: an `AbortSignal` cannot stop a statement that never yields to the event loop, but a count is checked where the rows are processed. At the first row past the limit the execution throws `WorkLimitError` (`StatusCode.INTERRUPT`) from inside the operator, and a write is undone as for any other statement error. Each execution of a prepared statement, and each statement of an `exec` batch, starts with the whole limit. The count follows the plan, so it changes with table sizes, statistics and engine version; leave room above what legitimate statements need.
+`StatementOptions.workLimit` bounds one execution by the rows it processes, for a host that runs SQL it did not write and must not let one statement hold the thread or fill memory. No timer is involved: an `AbortSignal` cannot stop a statement that never yields to the event loop, but a count is checked where the rows are processed. At the first row past the limit the execution throws `WorkLimitError` (`StatusCode.INTERRUPT`) from inside the operator, and a write is undone as for any other statement error. Each execution of a prepared statement, and each statement of an `exec` batch, starts with the whole limit. The count follows the plan, so it changes with table sizes, statistics and engine version, and a prepared statement's first execution can cost more than later ones, which reuse its folded constants; leave room above what legitimate statements need.
 
 **Counted:**
 

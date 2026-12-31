@@ -241,6 +241,10 @@ function detectBorderNodes(
  * does. Such a scalar is not folded, only the relation inside it is: the evaluation is
  * asynchronous, so its value could not be used at plan time anyway, and starting it here would
  * run a subquery of any size outside the execution's work limit, or with no execution at all.
+ *
+ * NOTE: a constant subquery projected per row is therefore read once per row: `(select 1)` over
+ * 100,000 rows took 636 ms against 435 ms when it folded to a literal. If that shape shows up in
+ * profiles, evaluate such a scalar once per execution at run time; do not fold it here again.
  */
 function readsRelation(node: PlanNode): boolean {
 	return node.getChildren().some(child => child.getType().typeClass === 'relation' || readsRelation(child));

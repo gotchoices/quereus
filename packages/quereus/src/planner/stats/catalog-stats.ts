@@ -578,7 +578,7 @@ function extractConstantValue(predicate: ScalarPlanNode): SqlValue | undefined {
 	const children = predicate.getChildren();
 	for (const child of children) {
 		if (child.nodeType === 'Literal') {
-			// A folded constant scalar subquery is a literal with no plan-time value;
+			// A folded call of an asynchronous function is a literal with no plan-time value;
 			// `literalValue` returns undefined for it, which reads as "no estimate".
 			return literalValue((child as unknown as LiteralNode).expression);
 		}

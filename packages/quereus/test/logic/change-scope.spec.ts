@@ -105,10 +105,9 @@ describe('Statement.getChangeScope (integration)', () => {
 	});
 
 	it('a key pinned by a constant scalar subquery degrades to a full watch, never a bogus row value', async () => {
-		// `k = (select 1)` const-folds to a literal holding a still-pending Promise. A
-		// row-scope built from that value would serialize as `j:{}` for every such
-		// subquery, so two distinct pinned keys would dedup to one and the watch would
-		// miss changes to the other. The analysis must bail to `{kind:'full'}` instead.
+		// `(select 1)` has no value at plan time, so the analysis must bail to
+		// `{kind:'full'}`: a row-scope built from a stand-in value would dedup two
+		// distinct pinned keys to one, and the watch would miss changes to the other.
 		await db.exec('CREATE TABLE t (k INTEGER PRIMARY KEY, v INTEGER) USING memory');
 		for (const sql of [
 			'select * from t where k = (select 1)',

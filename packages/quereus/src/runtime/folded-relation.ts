@@ -13,7 +13,8 @@ export type FoldedReader = Pick<RuntimeContext, 'workBudget' | 'foldedEvaluation
  * finish answer every later read, in this execution or another.
  */
 export class FoldedRelation implements AsyncIterable<Row> {
-	private finished: FoldedEvaluation | undefined;
+	/** Only the rows: the evaluation itself would hold the context of the execution that ran it. */
+	private finished: readonly Row[] | undefined;
 
 	constructor(private readonly evaluate: (reader: FoldedReader) => OutputValue) {}
 
@@ -23,7 +24,7 @@ export class FoldedRelation implements AsyncIterable<Row> {
 
 	/** The rows, any evaluation they still need counting against the reader's work budget. */
 	read(reader: FoldedReader): AsyncIterableIterator<Row> {
-		if (this.finished) return this.finished.read();
+		if (this.finished) return replay(this.finished);
 		const shared = reader.foldedEvaluations;
 		if (!shared) return this.readAlone(reader);
 		let evaluation = shared.get(this);
@@ -45,8 +46,19 @@ export class FoldedRelation implements AsyncIterable<Row> {
 	}
 
 	private begin(reader: FoldedReader): FoldedEvaluation {
-		return new FoldedEvaluation(() => this.evaluate(reader), evaluation => { this.finished ??= evaluation; });
+		return new FoldedEvaluation(() => this.evaluate(reader), rows => { this.finished ??= rows; });
 	}
+}
+
+/** An iterator rather than a generator: a folded relation is often read once per outer row. */
+function replay(rows: readonly Row[]): AsyncIterableIterator<Row> {
+	let index = 0;
+	return {
+		next: async () => index < rows.length
+			? { value: rows[index++], done: false }
+			: { value: undefined, done: true },
+		[Symbol.asyncIterator]() { return this; },
+	};
 }
 
 /**
@@ -62,10 +74,10 @@ export class FoldedEvaluation {
 
 	constructor(
 		private readonly evaluate: () => OutputValue,
-		private readonly onFinished: (evaluation: FoldedEvaluation) => void,
+		private readonly onFinished: (rows: readonly Row[]) => void,
 	) {}
 
-	/** An iterator rather than a generator: a folded relation is often read once per outer row. */
+	/** An iterator rather than a generator, as in {@link replay}. */
 	read(): AsyncIterableIterator<Row> {
 		let index = 0;
 		return {
@@ -82,7 +94,13 @@ export class FoldedEvaluation {
 
 	/** Releases what the evaluation holds, a table-valued function's statement for example. */
 	async close(): Promise<void> {
-		if (this.source && !this.finished) await closeIterator(this.source, 'folded relation');
+		if (this.finished) return;
+		// Set first, so that no read pulls again: a closed source reports an end, which would pass
+		// for the relation's own and leave later executions with only the rows read so far.
+		this.finished = true;
+		// A pull its reader abandoned may still be opening the source. An error went to that reader.
+		await this.pulling?.catch(() => undefined);
+		if (this.source) await closeIterator(this.source, 'folded relation');
 	}
 
 	private async pull(): Promise<void> {
@@ -90,7 +108,7 @@ export class FoldedEvaluation {
 		const next = await this.source.next();
 		if (next.done) {
 			this.finished = true;
-			this.onFinished(this);
+			this.onFinished(this.rows);
 		} else {
 			this.rows.push(next.value);
 		}

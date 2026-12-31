@@ -111,20 +111,18 @@ export function fingerprintExpression(node: ScalarPlanNode): string {
 }
 
 function fingerprintLiteral(node: LiteralNode): string {
-	// Not `node.expression.value`: a folded async constant — `(select 1)` — is a literal
+	// Not `node.expression.value`: a folded call of an asynchronous function is a literal
 	// holding a still-pending Promise (docs/optimizer-const.md §4). Fingerprinted by value
 	// it lands in the JSON-document branch below, canonicalizing every one of them to
-	// `LI:j{}` so CSE collapses `(select 1)` and `(select 2)` into one computation.
+	// `LI:j{}` so CSE collapses two different calls into one computation.
 	const value = literalValue(node.expression);
 	if (value === undefined) {
 		// No plan-time value ⇒ node-unique, never deduplicated against anything. Correct,
 		// but it silently disables CSE for this literal, so say so.
 		//
-		// NOTE: two *textually identical* constant subqueries no longer share one
-		// computation either. Cheap today — each occurrence folds separately anyway, so the
-		// subqueries already ran once each and CSE only ever saved the enclosing arithmetic.
-		// If repeating an expensive constant subquery in one statement ever matters, key
-		// these on the folded subquery's identity rather than the node id.
+		// NOTE: two *textually identical* calls do not share one computation either. Cheap
+		// today — each occurrence folds separately, so each call already ran once and CSE
+		// would only save the enclosing arithmetic.
 		log('literal has no plan-time value (pending folded constant), fingerprinting node %d uniquely', node.id);
 		return `LI:?${node.id}`;
 	}

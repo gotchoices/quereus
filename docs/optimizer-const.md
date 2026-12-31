@@ -90,7 +90,7 @@ Notes
   - `planTimeLiteralValue(node: ScalarPlanNode)` — for a scalar plan node of unknown type; also returns `undefined` when the node is not a literal at all.
   - `literalValue(expr: AST.LiteralExpr)` — the primitive, for callers already holding a `LiteralNode` (or its AST expression).
   - Both return `undefined` for "not usable at plan time". SQL `NULL` comes back as `null`, so the two stay distinguishable.
-- Treating a promise-valued literal as a constant has produced both crashes (`bug-constant-subquery-literal-crashes-predicate-rewrite`) and wrong results (`bug-constant-subquery-literals-collide-in-cse`, where the expression fingerprinter canonicalized every promise-valued literal to the same string and common-subexpression elimination collapsed `(select 1)` and `(select 2)` into one computation). The fingerprinter's rule is the general one: a literal with no plan-time value gets a per-node-unique fingerprint, disabling CSE for it rather than guessing.
+- Treating a promise-valued literal as a constant has produced both crashes (`bug-constant-subquery-literal-crashes-predicate-rewrite`) and wrong results (`bug-constant-subquery-literals-collide-in-cse`, where the expression fingerprinter canonicalized every promise-valued literal to the same string and common-subexpression elimination collapsed `(select 1)` and `(select 2)`, which were folded to such literals at the time, into one computation). The fingerprinter's rule is the general one: a literal with no plan-time value gets a per-node-unique fingerprint, disabling CSE for it rather than guessing.
 - Any exception aborts folding and leaves the original node untouched.
 
 ---
