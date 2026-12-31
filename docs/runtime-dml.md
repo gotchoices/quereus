@@ -35,7 +35,10 @@ operation-specific body. It runs in one of three modes (`DmlSavepointMode`):
   rows) and instead opens a per-row savepoint (`__or_fail_N`), released on success
   and rolled back on throw, so only the failing row's partial work (including a
   row-time MV backing write that landed before a later maintenance throw) is
-  undone.
+  undone. Under a [work limit](runtime-work-limit.md) it opens the statement
+  savepoint as well, and passing the limit rolls that back: FAIL is about constraint
+  violations, and kept rows would still owe their deferred MV maintenance, which a
+  spent limit cannot pay for.
 - **`statementAndRow`** (no `or` clause, and the table declares `on conflict fail`
   on any constraint): opens both, because another constraint on the table may
   resolve to ABORT and which action applies is only known when a row fails. A
@@ -72,8 +75,8 @@ marked it dirty, and the flush maintains each such MV once.
 Inside the statement savepoint, a failed flush rolls the whole statement back, and
 a statement that aborts mid-loop never reaches the flush (so a dirtied-then-aborted
 MV leaves its backing untouched). FAIL mode still runs the flush after the loop, but
-having no statement savepoint, a flush failure there does not unwind the
-already-applied rows — consistent with FAIL's keep-prior-rows semantics. When a FAIL
+having no statement savepoint (unless there is a work limit), a flush failure there does
+not unwind the already-applied rows — consistent with FAIL's keep-prior-rows semantics. When a FAIL
 stops the loop, `row` and `statementAndRow` both run the flush before raising the
 error, so an MV does not lag the surviving rows. `statementAndRow` still has its
 statement savepoint at that point, so a flush failure there rolls the whole statement

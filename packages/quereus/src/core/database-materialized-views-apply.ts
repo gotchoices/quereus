@@ -367,6 +367,7 @@ export async function runScheduler(ctx: MaterializedViewManagerContext, schedule
 		context: createStrictRowContextMap(),
 		tableContexts: wrapTableContextsStrict(new Map()),
 		enableMetrics: false,
+		workBudget: ctx._statementWorkBudget(),
 	};
 	const result = await scheduler.run(rctx);
 	const rows: Row[] = [];

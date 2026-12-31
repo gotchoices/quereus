@@ -5,6 +5,7 @@ import { emitPlanNode, emitCallFromPlan } from '../emitters.js';
 import { QuereusError, ConstraintError, FailConflictError, RollbackConflictError, constraintErrorForAction, throwIfAborted } from '../../common/errors.js';
 import { StatusCode, type Row, type SqlValue, type SubProgram, type UpdateResult, isConstraintViolation } from '../../common/types.js';
 import { getVTable, disconnectVTable } from '../utils.js';
+import { WorkLimitError } from '../work-limit.js';
 import { ConflictResolution } from '../../common/constants.js';
 import type { EmissionContext } from '../emission-context.js';
 import { extractOldRowFromFlat, extractNewRowFromFlat } from '../../util/row-descriptor.js';
@@ -63,7 +64,8 @@ let stmtSavepointCounter = 0;
  *
  * - `statement`: one statement-wide savepoint. Any failure undoes every row.
  * - `row`: `OR FAIL`. One savepoint per row and none for the statement, so a failure
- *   undoes only the failing row.
+ *   undoes only the failing row. Under a work limit it has the statement savepoint too:
+ *   passing the limit undoes every row (see {@link keepsEarlierRows}).
  * - `statementAndRow`: no OR clause on a table that declares FAIL. Both savepoints,
  *   because the action is only known once a row fails: a violation that resolved to
  *   FAIL undoes the failing row, and any other failure undoes every row.
@@ -94,8 +96,13 @@ interface StatementFkBatches {
 	readonly flush?: () => Promise<void>;
 }
 
-/** Whether the rows applied before `error` survive it. */
+/**
+ * Whether the rows applied before `error` survive it. Passing the work limit keeps none, even
+ * under `OR FAIL`, which is about constraint violations: rows that stay still owe their deferred
+ * view maintenance, and a spent budget cannot pay for it.
+ */
 function keepsEarlierRows(mode: DmlSavepointMode, error: unknown): boolean {
+	if (error instanceof WorkLimitError) return false;
 	return mode === 'row' || (mode === 'statementAndRow' && error instanceof FailConflictError);
 }
 
@@ -1022,7 +1029,8 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 	 * - `row` (OR FAIL): per-row savepoint, released on success, rolled back on
 	 *   throw, so the failing row's partial work (incl. a row-time backing write
 	 *   that lands before a later maintenance throw) is undone while earlier rows
-	 *   survive. It deliberately skips the statement-scope wrap.
+	 *   survive. It deliberately skips the statement-scope wrap, except under a work
+	 *   limit, where passing the limit has to undo the earlier rows as well.
 	 * - `statementAndRow` (declared FAIL): both. A FailConflictError takes the
 	 *   `row` outcome and releases the statement savepoint; any other failure
 	 *   takes the `statement` outcome. A violation raised by the source iterator
@@ -1052,10 +1060,10 @@ export function emitDmlExecutor(plan: DmlExecutorNode, ctx: EmissionContext): In
 	): AsyncIterable<Row> {
 		// Wrap the whole statement so a mid-statement failure unwinds partial writes
 		// from earlier rows; `row` mode keeps prior rows, so it relies on the per-row
-		// savepoint (opened inside the loop) alone. Both names share the module-scope
-		// counter so a cascade-nested savepoint name (e.g. an FK cascade UPDATE during
-		// a parent UPDATE) can't collide with the parent's.
-		const stmtSavepointName = savepointMode !== 'row'
+		// savepoint (opened inside the loop) alone unless a work limit can stop it. Both
+		// names share the module-scope counter so a cascade-nested savepoint name (e.g. an
+		// FK cascade UPDATE during a parent UPDATE) can't collide with the parent's.
+		const stmtSavepointName = savepointMode !== 'row' || ctx.workBudget
 			? `__stmt_atomic_${stmtSavepointCounter++}`
 			: undefined;
 		if (stmtSavepointName) {

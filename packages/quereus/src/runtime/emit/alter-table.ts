@@ -2607,56 +2607,60 @@ async function rebuildViaShadowTable(
 				// rows; revisit if such a module appears behind a syncing peer.
 				await rctx.db._commitTransaction();
 			});
-			await rctx.db._ensureTransaction();
-			// The DROP is scaffolding: the shadow's rows ARE the table's rows, moments from being
-			// renamed back over it, so no reference to the table is ever broken. The guards that
-			// protect a user's drop from breaking one would otherwise refuse it:
-			//  - a foreign key into this table with rows present — another table's (matching the
-			//    in-place re-key path, which never breaks such children) or this table's own;
-			//  - an assertion whose body reads this table;
-			//  - a CHECK / DEFAULT / generated body whose subquery reads it — another table's or
-			//    this table's own.
-			// "This table's own" refuses because the shadow carries the same definition, which names
-			// the ORIGINAL (correct for the copy, whose checks ran against the intact original), so
-			// the guards see the shadow as a dependent; the rename below rewrites those references
-			// onto the restored name. Waived for exactly this statement; restored in the finally so
-			// a failing drop cannot latch it.
-			const priorInternalDrop = rctx.db._setInternalDrop(true);
-			try {
-				await rctx.db._execWithinTransaction(
-					`drop table ${qualifiedTable}`
-				);
-			} finally {
-				rctx.db._setInternalDrop(priorInternalDrop);
-			}
-			shadowHoldsTheRows = true;
-			// The rename's propagate pass rewrites the shadow's dangling references to the
-			// dropped original (e.g. a self-referencing FK) onto the restored name.
-			await rctx.db._execWithinTransaction(
-				`alter table ${qualifiedShadow} rename to ${quoteIdentifier(tableName)}`
-			);
-			shadowHoldsTheRows = false;
-			// Re-create the table's user indexes on the rebuilt table (see
-			// rebuildUserIndexes for what is included and why). AFTER the rename so the
-			// index names — unique per schema — never coexist with the original's, and
-			// rendered from the ORIGINAL schema, whose name/schema/column order the rebuilt
-			// table shares. `runAlterPrimaryKey` refused up front if the module cannot
-			// createIndex, so a failure here is exceptional; it propagates rather than
-			// silently dropping the index.
-			const indexes = rebuildUserIndexes(tableSchema);
-			for (const [position, idx] of indexes.entries()) {
+			// Past the point of no return: between the DROP and the RENAME only the shadow holds
+			// the rows, so these steps finish whatever the copy has spent of a work limit.
+			await rctx.db._withoutWorkLimit(async () => {
+				await rctx.db._ensureTransaction();
+				// The DROP is scaffolding: the shadow's rows ARE the table's rows, moments from being
+				// renamed back over it, so no reference to the table is ever broken. The guards that
+				// protect a user's drop from breaking one would otherwise refuse it:
+				//  - a foreign key into this table with rows present — another table's (matching the
+				//    in-place re-key path, which never breaks such children) or this table's own;
+				//  - an assertion whose body reads this table;
+				//  - a CHECK / DEFAULT / generated body whose subquery reads it — another table's or
+				//    this table's own.
+				// "This table's own" refuses because the shadow carries the same definition, which names
+				// the ORIGINAL (correct for the copy, whose checks ran against the intact original), so
+				// the guards see the shadow as a dependent; the rename below rewrites those references
+				// onto the restored name. Waived for exactly this statement; restored in the finally so
+				// a failing drop cannot latch it.
+				const priorInternalDrop = rctx.db._setInternalDrop(true);
 				try {
-					await rctx.db._execWithinTransaction(generateIndexDDL(idx, tableSchema));
-				} catch (e) {
-					throw indexesMissingError(tableSchema, indexes.slice(position), e);
+					await rctx.db._execWithinTransaction(
+						`drop table ${qualifiedTable}`
+					);
+				} finally {
+					rctx.db._setInternalDrop(priorInternalDrop);
 				}
-			}
+				shadowHoldsTheRows = true;
+				// The rename's propagate pass rewrites the shadow's dangling references to the
+				// dropped original (e.g. a self-referencing FK) onto the restored name.
+				await rctx.db._execWithinTransaction(
+					`alter table ${qualifiedShadow} rename to ${quoteIdentifier(tableName)}`
+				);
+				shadowHoldsTheRows = false;
+				// Re-create the table's user indexes on the rebuilt table (see
+				// rebuildUserIndexes for what is included and why). AFTER the rename so the
+				// index names — unique per schema — never coexist with the original's, and
+				// rendered from the ORIGINAL schema, whose name/schema/column order the rebuilt
+				// table shares. `runAlterPrimaryKey` refused up front if the module cannot
+				// createIndex, so a failure here is exceptional; it propagates rather than
+				// silently dropping the index.
+				const indexes = rebuildUserIndexes(tableSchema);
+				for (const [position, idx] of indexes.entries()) {
+					try {
+						await rctx.db._execWithinTransaction(generateIndexDDL(idx, tableSchema));
+					} catch (e) {
+						throw indexesMissingError(tableSchema, indexes.slice(position), e);
+					}
+				}
+			});
 		} catch (e) {
 			if (shadowHoldsTheRows) throw shadowHoldsRowsError(tableSchema, qualifiedShadow, e);
 			try {
-				await rctx.db._execWithinTransaction(
+				await rctx.db._withoutWorkLimit(() => rctx.db._execWithinTransaction(
 					`drop table if exists ${qualifiedShadow}`
-				);
+				));
 			} catch (cleanupError) {
 				// Never masks the original failure (rethrown just below), but a shadow table the
 				// engine could not clean up outlives the statement under a machine-generated name

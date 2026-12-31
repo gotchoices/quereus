@@ -240,7 +240,7 @@ export {
 } from './types/validation.js';
 export type { RetypeConversion } from './types/validation.js';
 
-// Per-execution work limit (StatementOptions.workLimit, docs/runtime.md § Work limit)
+// Per-execution work limit (StatementOptions.workLimit, docs/runtime-work-limit.md)
 export { WorkLimitError } from './runtime/work-limit.js';
 
 // SQL Parser and Compiler

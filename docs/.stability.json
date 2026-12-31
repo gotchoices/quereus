@@ -52,6 +52,7 @@
 		"docs/runtime-dml.md": "Internal",
 		"docs/runtime-parallel.md": "Experimental",
 		"docs/runtime-work-counters.md": "Internal",
+		"docs/runtime-work-limit.md": "Internal",
 		"docs/runtime.md": "Internal",
 		"docs/schema-declarative.md": "Beta",
 		"docs/schema-rename-detection.md": "Beta",

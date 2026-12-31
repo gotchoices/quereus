@@ -694,9 +694,7 @@ export async function materializeView(
 		await host.replaceContents(rows, () => materializedViewNotASetError(def.schemaName, def.viewName));
 	} catch (e) {
 		// Roll back: drop the table, do not attach a derivation.
-		try {
-			await sm.dropTable(def.schemaName, def.viewName, /*ifExists*/ true);
-		} catch { /* best-effort cleanup */ }
+		await dropUnfinishedTable(db, def.schemaName, def.viewName);
 		throw e;
 	}
 
@@ -721,9 +719,7 @@ export async function materializeView(
 		db.registerMaterializedView(maintained, { attachesBody });
 	} catch (e) {
 		unlinkCoveredUniqueConstraints(db, maintained);
-		try {
-			await sm.dropTable(def.schemaName, def.viewName, /*ifExists*/ true);
-		} catch { /* best-effort cleanup */ }
+		await dropUnfinishedTable(db, def.schemaName, def.viewName);
 		throw e;
 	}
 
@@ -734,6 +730,20 @@ export async function materializeView(
 	}
 
 	return maintained;
+}
+
+/**
+ * Drops a table its create statement registered and could not finish. Best effort: a failure is
+ * logged, and the caller throws the error that stopped the create. Without the work limit,
+ * because the foreign-key guard of a drop reads the referencing tables.
+ */
+async function dropUnfinishedTable(db: Database, schemaName: string, name: string): Promise<void> {
+	try {
+		await db._withoutWorkLimit(() => db.schemaManager.dropTable(schemaName, name, /*ifExists*/ true));
+	} catch (e) {
+		warnLog('failed to drop table %s.%s after its create failed: %s', schemaName, name,
+			e instanceof Error ? e.message : String(e));
+	}
 }
 
 /**
@@ -2054,9 +2064,7 @@ export async function createMaintainedTable(db: Database, stmt: AST.CreateTableS
 			: await attachMaintainedDerivation(db, table, stmt.maintained!.select, columns, explicit);
 		return uncheckedStoredRows ? markForeignKeysUncheckedWhileOff(db, created) : created;
 	} catch (e) {
-		try {
-			await sm.dropTable(schemaName, name, /*ifExists*/ true);
-		} catch { /* best-effort cleanup */ }
+		await dropUnfinishedTable(db, schemaName, name);
 		throw e;
 	}
 }

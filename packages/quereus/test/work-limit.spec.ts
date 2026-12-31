@@ -1,7 +1,8 @@
 /**
  * Tests for the per-execution work limit (`StatementOptions.workLimit`, runtime/work-limit.ts,
- * docs/runtime.md § Work limit): a statement that processes more rows than the limit fails at that
+ * docs/runtime-work-limit.md): a statement that processes more rows than the limit fails at that
  * row, wherever the rows are processed, without needing a timer or a result row to be pulled.
+ * Statements the engine runs on its behalf count too.
  */
 
 import { expect } from 'chai';
@@ -125,5 +126,154 @@ describe('statement work limit', () => {
 			expect(error, String(workLimit)).to.be.instanceOf(QuereusError);
 			expect(error).not.to.be.instanceOf(WorkLimitError);
 		}
+	});
+
+	it('does not count a committed read against the statement it runs beside', async () => {
+		// Reading the 200 rows costs 400, so the parked statement has no room for the other's rows.
+		const parked = db.eval('select id from T', undefined, { workLimit: 450 });
+		let rows = (await parked.next()).done ? 0 : 1;
+		const read = await db.get('select count(*) as n from T', undefined, { readConcurrency: 'committed' });
+		expect(read).to.deep.equal({ n: 200 });
+		for await (const _row of parked) rows++;
+		expect(rows).to.equal(200);
+	});
+
+	it('does not limit the statement that follows a stopped one', async () => {
+		await stopped('select count(*) from T', 50);
+		expect(await db.get('select count(*) as n from T')).to.deep.equal({ n: 200 });
+	});
+});
+
+describe('work limit on statements the engine issues', () => {
+	const pairsView = 'create materialized view M as select a.id as aid, b.id as bid from A a cross join B b';
+	const pairsAssertion = 'create assertion pairs check (not exists (select 1 from B x cross join B y where x.v + y.v < 0))';
+	const cascadeSetup = `
+		create table P (id integer primary key);
+		create table C (id integer primary key, p integer references P(id) on delete cascade);
+		insert into P values (1);
+		insert into C select value, 1 from generate_series(1, 20000);
+	`;
+	const countB = 'select count(*) as n from B';
+	const userObjects = `select name from schema() where type <> 'function' order by name`;
+
+	let db: Database;
+
+	beforeEach(async () => {
+		db = new Database();
+		await db.exec(`
+			create table A (id integer primary key);
+			create table B (id integer primary key, v integer);
+			insert into A select value from generate_series(1, 300);
+			insert into B select value, value % 7 from generate_series(1, 300);
+		`);
+	});
+
+	afterEach(async () => {
+		await db.close();
+	});
+
+	async function all(sql: string): Promise<Record<string, SqlValue>[]> {
+		const rows: Record<string, SqlValue>[] = [];
+		for await (const row of db.eval(sql)) rows.push(row);
+		return rows;
+	}
+
+	async function expectStopped(sql: string, workLimit: number): Promise<void> {
+		const error = await db.exec(sql, undefined, { workLimit }).then(() => undefined, (e: unknown) => e);
+		expect(error, `${sql}: ${String(error)}`).to.be.instanceOf(WorkLimitError);
+		expect((error as WorkLimitError).limit).to.equal(workLimit);
+	}
+
+	// `state` is read after the statement was stopped, and shows that it left nothing behind.
+	for (const { title, setup, sql, workLimit, state, expected } of [
+		{
+			title: 'a cascading delete', setup: cascadeSetup, workLimit: 100,
+			sql: 'delete from P where id = 1',
+			state: 'select (select count(*) from P) as p, (select count(*) from C) as c', expected: [{ p: 1, c: 20_000 }],
+		},
+		{
+			title: 'the fill of a new materialized view', setup: '', workLimit: 1_000,
+			sql: pairsView,
+			state: userObjects, expected: [{ name: 'A' }, { name: 'B' }],
+		},
+		{
+			title: 'the check of existing rows by alter table', setup: '', workLimit: 100,
+			sql: 'alter table B add constraint nonneg check (v >= 0)',
+			state: `select count(*) as n from check_constraint_info('B')`, expected: [{ n: 0 }],
+		},
+		{
+			title: 'an assertion checked by the implicit commit', setup: pairsAssertion, workLimit: 1_000,
+			sql: 'insert into B values (1001, 1)',
+			state: countB, expected: [{ n: 300 }],
+		},
+		{
+			title: 'an assertion checked by an explicit commit', workLimit: 1_000,
+			setup: `${pairsAssertion}; begin; insert into B values (1001, 1)`,
+			sql: 'commit',
+			state: countB, expected: [{ n: 300 }],
+		},
+		{
+			title: 'the upkeep of a materialized view', setup: pairsView, workLimit: 100,
+			sql: 'insert into B values (1001, 1)',
+			state: 'select (select count(*) from B) as b, (select count(*) from M) as m', expected: [{ b: 300, m: 90_000 }],
+		},
+		{
+			title: 'the SQL given to execution_trace()', setup: '', workLimit: 1_000,
+			sql: `select count(*) from execution_trace('select count(*) from generate_series(1, 400000)')`,
+			state: countB, expected: [{ n: 300 }],
+		},
+		{
+			title: 'a step of apply schema', workLimit: 1_000,
+			setup: `declare schema main {
+				table A (id integer primary key);
+				table B (id integer primary key, v integer);
+				table Extra (id integer primary key);
+				materialized view M as select a.id as aid, b.id as bid from A a cross join B b;
+			}`,
+			sql: 'apply schema main',
+			state: userObjects, expected: [{ name: 'A' }, { name: 'B' }],
+		},
+	]) {
+		it(`stops and undoes ${title}`, async () => {
+			await db.exec(setup);
+			await expectStopped(sql, workLimit);
+			expect(await all(state)).to.deep.equal(expected);
+			expect(db.getAutocommit()).to.equal(true);
+		});
+	}
+
+	it('restores the schema whatever apply schema has spent', async () => {
+		// The second view passes the limit; taking the first back re-derives its 300 rows.
+		await db.exec(`
+			create materialized view V as select id, v from B;
+			create materialized view W as select id, v from B;
+			declare schema main {
+				table A (id integer primary key);
+				table B (id integer primary key, v integer);
+				materialized view V as select id, v + 1 as v from B;
+				materialized view W as select id, v from B where (select count(*) from A x cross join B y) > 0;
+			}
+		`);
+		const definitions = `select name, sql from schema() where type <> 'function' order by name`;
+		const before = await all(definitions);
+		await expectStopped('apply schema main', 5_000);
+		expect(await all(definitions)).to.deep.equal(before);
+		expect(await all('select id, v from V order by id')).to.deep.equal(await all('select id, v from B order by id'));
+	});
+
+	it('completes a cascade the limit has room for', async () => {
+		await db.exec(cascadeSetup);
+		// Measured at 100,004 rows: five for each of the 20,000 children.
+		await db.exec('delete from P where id = 1', undefined, { workLimit: 150_000 });
+		expect(await all('select count(*) as n from C')).to.deep.equal([{ n: 0 }]);
+	});
+
+	it('keeps no rows of an `or fail` statement it stops', async () => {
+		const body = 'select v, count(*) as n from B group by v order by v';
+		await db.exec(`create materialized view Counts as ${body}; begin`);
+		await expectStopped('insert or fail into B select value + 1000, value % 7 from generate_series(1, 1000)', 100);
+		expect(await all(countB)).to.deep.equal([{ n: 300 }]);
+		expect(await all('select v, n from Counts order by v')).to.deep.equal(await all(body));
+		await db.exec('rollback');
 	});
 });

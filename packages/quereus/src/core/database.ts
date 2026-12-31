@@ -5,7 +5,7 @@ import { StatusCode, type MaybePromise, type SqlParameters, type SqlValue, type 
 import type { ScalarType } from '../common/datatype.js';
 import type { AnyVirtualTableModule } from '../vtab/module.js';
 import { Statement } from './statement.js';
-import { assertWorkLimit, createWorkBudget } from '../runtime/work-limit.js';
+import { asOverrun, assertWorkLimit, createWorkBudget, type WorkBudget } from '../runtime/work-limit.js';
 import { closeFoldedEvaluations } from '../runtime/folded-relation.js';
 import { InterruptibleIteration } from './interruptible-iteration.js';
 import { combineAbortSignals, type CombinedAbortSignal } from '../util/abort-signal.js';
@@ -1056,15 +1056,17 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * database or an aborted signal is refused before the mutex is taken, and a generator
 	 * that is never started runs none of this, so neither case can touch a transaction.
 	 * {@link close} can stop the iteration while it holds the mutex (see
-	 * {@link InterruptibleIteration}).
+	 * {@link InterruptibleIteration}). `workLimit` bounds everything up to and including
+	 * that commit.
 	 */
-	_iterateSerialized<T>(body: () => AsyncIterable<T>, signal?: AbortSignal): AsyncIterableIterator<T> {
-		return new InterruptibleIteration<T>(iteration => this.serializedIteration(body, signal, iteration));
+	_iterateSerialized<T>(body: () => AsyncIterable<T>, signal?: AbortSignal, workLimit?: number): AsyncIterableIterator<T> {
+		return new InterruptibleIteration<T>(iteration => this.serializedIteration(body, signal, workLimit, iteration));
 	}
 
-	private async *serializedIteration<T>(body: () => AsyncIterable<T>, signal: AbortSignal | undefined, iteration: InterruptibleIteration<T>): AsyncGenerator<T> {
+	private async *serializedIteration<T>(body: () => AsyncIterable<T>, signal: AbortSignal | undefined, workLimit: number | undefined, iteration: InterruptibleIteration<T>): AsyncGenerator<T> {
 		this.checkOpen();
 		throwIfAborted(signal);
+		assertWorkLimit(workLimit);
 		const releaseMutex = await this._acquireExecMutex();
 		let failed = false;
 		try {
@@ -1072,11 +1074,13 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			// acquire's own check missed this iteration, so it must stop here instead.
 			this.serializedIterations.add(iteration);
 			this.checkOpen();
+			this.statementWorkBudget = createWorkBudget(workLimit);
 			yield* this._iterateFinalizing(body);
 		} catch (e) {
 			failed = true;
-			throw e;
+			throw asOverrun(this.statementWorkBudget, e);
 		} finally {
+			this.statementWorkBudget = undefined;
 			this.serializedIterations.delete(iteration);
 			// NOTE: this release follows awaits in `finally` blocks, so it relies on
 			// spec-conformant return() handling; hosts that drop it are refused by
@@ -1113,6 +1117,59 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		} finally {
 			await this._finalizeImplicitTransaction(!failed, failure);
 		}
+	}
+
+	// ============================================================================
+	// Work Limit - docs/runtime-work-limit.md
+	// ============================================================================
+
+	/** See {@link _statementWorkBudget}. */
+	private statementWorkBudget: WorkBudget | undefined;
+
+	/**
+	 * @internal The work budget of the statement holding the execution mutex, if it has one.
+	 * Every run nested in that statement counts against it, so whoever builds a
+	 * {@link RuntimeContext} for one takes it from here. Work with a mutex hold of its own
+	 * finds none and is not limited. A committed read holds no mutex and must not ask: the
+	 * budget here is another statement's.
+	 */
+	_statementWorkBudget(): WorkBudget | undefined {
+		return this.statementWorkBudget;
+	}
+
+	/**
+	 * @internal Runs work that must finish whatever the statement has spent: an undo, or the
+	 * steps past a point of no return. Stopping it would leave the damage in place.
+	 */
+	async _withoutWorkLimit<T>(work: () => Promise<T>): Promise<T> {
+		const budget = this.statementWorkBudget;
+		this.statementWorkBudget = undefined;
+		try {
+			return await work();
+		} finally {
+			this.statementWorkBudget = budget;
+		}
+	}
+
+	/**
+	 * Runs one statement of an `exec` batch, with the commit that ends it, under a budget of
+	 * its own. {@link serializedIteration} does the same for a row iteration. Caller holds the
+	 * execution mutex.
+	 */
+	private async underWorkLimit<T>(limit: number | undefined, work: () => Promise<T>): Promise<T> {
+		this.statementWorkBudget = createWorkBudget(limit);
+		try {
+			return await work();
+		} catch (e) {
+			throw asOverrun(this.statementWorkBudget, e);
+		} finally {
+			this.statementWorkBudget = undefined;
+		}
+	}
+
+	/** Gives the next statement of a multi-statement `eval` the whole limit again. */
+	private renewWorkBudget(): void {
+		this.statementWorkBudget = createWorkBudget(this.statementWorkBudget?.limit);
 	}
 
 	// ============================================================================
@@ -1267,13 +1324,12 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * Executes a single AST statement. Does not manage mutex or transactions.
 	 * Used as the innermost execution primitive.
 	 */
-	private async _executeSingleStatement(statementAst: AST.Statement, params?: SqlParameters | SqlValue[], signal?: AbortSignal, workLimit?: number): Promise<void> {
+	private async _executeSingleStatement(statementAst: AST.Statement, params?: SqlParameters | SqlValue[], signal?: AbortSignal): Promise<void> {
 		// The next step of a running `apply schema` or `exec` batch gets here after close()
 		// began: close() waits for the mutex holder to stop rather than stopping it outright.
 		this.checkOpen();
 		// Pre-flight cancellation: reject before building/optimizing the plan.
 		throwIfAborted(signal);
-		if (workLimit !== undefined) assertWorkLimit(workLimit);
 
 		// Normalize once, up front: this is the fifth parameter ingress site alongside
 		// the three in Statement and change-scope's bindParameters. It collapses each
@@ -1308,7 +1364,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			signal: runtimeSignal.signal,
 			scanConnections,
 			cardinalityObservations,
-			workBudget: createWorkBudget(workLimit),
+			workBudget: this.statementWorkBudget,
 			foldedEvaluations: new Map(),
 		};
 
@@ -1425,6 +1481,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		const signal = options?.signal;
 		// Pre-flight cancellation before acquiring the mutex / parsing.
 		throwIfAborted(signal);
+		assertWorkLimit(options?.workLimit);
 
 		const batch = this._parseSql(sql);
 		if (batch.length === 0) return;
@@ -1453,16 +1510,21 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * A commit that fails has already cleared the transaction manager's state, so the
 	 * catch does not roll back a second time. A commit failing under OR FAIL replaces
 	 * the conflict error, as it does on the `Statement` paths.
+	 *
+	 * `workLimit` bounds each statement together with its commit, whose checks are work the
+	 * statement caused.
 	 */
 	private async _execBatchAutocommit(batch: AST.Statement[], params?: SqlParameters, signal?: AbortSignal, workLimit?: number): Promise<void> {
 		for (const statementAst of batch) {
-			try {
-				await this._executeSingleStatement(statementAst, params, signal, workLimit);
-				await this._finalizeImplicitTransaction(true);
-			} catch (err) {
-				await this._finalizeImplicitTransaction(false, err);
-				throw err;
-			}
+			await this.underWorkLimit(workLimit, async () => {
+				try {
+					await this._executeSingleStatement(statementAst, params, signal);
+					await this._finalizeImplicitTransaction(true);
+				} catch (err) {
+					await this._finalizeImplicitTransaction(false, err);
+					throw err;
+				}
+			});
 		}
 	}
 
@@ -1470,7 +1532,8 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * Runs the whole batch as one explicit transaction, with no per-statement
 	 * commit. Caller holds the execution mutex for the entire call — including the
 	 * rollback — so no other caller's statement can run inside the transaction and
-	 * none is ever rolled back by it.
+	 * none is ever rolled back by it. `workLimit` bounds each statement, and the commit
+	 * separately, as if the SQL had spelled it.
 	 */
 	private async _execBatchAsTransaction(batch: AST.Statement[], params?: SqlParameters, signal?: AbortSignal, workLimit?: number): Promise<void> {
 		if (this.transactionManager.isInTransaction()) {
@@ -1483,7 +1546,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 		await this._beginTransaction('explicit');
 		try {
 			for (const statementAst of batch) {
-				await this._executeSingleStatement(statementAst, params, signal, workLimit);
+				await this.underWorkLimit(workLimit, () => this._executeSingleStatement(statementAst, params, signal));
 			}
 			// An abort that landed during the last statement's tail must roll the
 			// batch back, not commit it.
@@ -1495,7 +1558,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 				// report a success that was not atomic.
 				throw new QuereusError('Atomic exec batch lost its transaction mid-flight', StatusCode.INTERNAL);
 			}
-			await this._commitTransaction();
+			await this.underWorkLimit(workLimit, () => this._commitTransaction());
 		} catch (err) {
 			// Guarded: commitTransaction already rolls every connection back and clears
 			// its own state when a deferred constraint or global assertion fails, so an
@@ -2824,7 +2887,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	}
 
 	private _evalSerialized(sql: string, params?: SqlParameters | SqlValue[], signal?: AbortSignal, workLimit?: number): AsyncIterableIterator<Record<string, SqlValue>> {
-		return this._iterateSerialized(() => this._evalGenerator(sql, params, signal, workLimit), signal);
+		return this._iterateSerialized(() => this._evalGenerator(sql, params, signal), signal, workLimit);
 	}
 
 	/**
@@ -2878,7 +2941,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 	 * rows and finalizes it. Runs inside {@link _iterateSerialized}.
 	 * @internal
 	 */
-	private async *_evalGenerator(sql: string, params?: SqlParameters | SqlValue[], signal?: AbortSignal, workLimit?: number): AsyncGenerator<Record<string, SqlValue>> {
+	private async *_evalGenerator(sql: string, params?: SqlParameters | SqlValue[], signal?: AbortSignal): AsyncGenerator<Record<string, SqlValue>> {
 		// Prepare WITH the parameters so the plan is typed from their values, not
 		// from emptiness: `getColumnNames()` below compiles, and a statement compiled
 		// before its first bind plans every parameter as ANY (see
@@ -2892,9 +2955,11 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 
 			if (stmt.astBatch.length > 1) {
 				// Multi-statement batch: execute all but the last statement,
-				// then yield results from the last statement
+				// then yield results from the last statement. The one commit comes after
+				// that, so what it checks counts against the last statement's work limit.
 				for (let i = 0; i < stmt.astBatch.length - 1; i++) {
-					await this._executeSingleStatement(stmt.astBatch[i], params, signal, workLimit);
+					await this._executeSingleStatement(stmt.astBatch[i], params, signal);
+					this.renewWorkBudget();
 				}
 
 				const lastStmt = new Statement(this, [stmt.astBatch[stmt.astBatch.length - 1]], 0, params);
@@ -2904,7 +2969,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 					// don't re-pass them or _iterateRowsRaw would rebind + re-validate every
 					// value. Same reasoning as Database.get.
 					const names = lastStmt.getColumnNames();
-					for await (const row of lastStmt._iterateRowsRaw(undefined, signal, workLimit)) {
+					for await (const row of lastStmt._iterateRowsRaw(undefined, signal)) {
 						yield rowToObject(row, names);
 					}
 				} finally {
@@ -2913,7 +2978,7 @@ export class Database implements TransactionManagerContext, AssertionEvaluatorCo
 			} else {
 				// Params were already bound by prepare() above — see Database.get.
 				const names = stmt.getColumnNames();
-				for await (const row of stmt._iterateRowsRaw(undefined, signal, workLimit)) {
+				for await (const row of stmt._iterateRowsRaw(undefined, signal)) {
 					yield rowToObject(row, names);
 				}
 			}

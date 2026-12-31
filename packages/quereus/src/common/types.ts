@@ -62,12 +62,14 @@ export interface StatementOptions {
 	 */
 	signal?: AbortSignal;
 	/**
-	 * The most rows this execution may process: every row an operator yields counts, and so
-	 * does every buffered row a join or window frame visits again. Past it the execution fails
-	 * with a `WorkLimitError` (`StatusCode.INTERRUPT`) at that row, mid-scan if need be, and a
-	 * write is undone as for any other error. Unlike `signal`, it needs no timer, so it stops a
-	 * statement that never yields to the event loop. Absent: no limit. See docs/runtime.md
-	 * § Work limit, which also lists the work that is not counted.
+	 * The most rows this statement may process: every row an operator yields counts, and so
+	 * does every buffered row a join or window frame visits again, in the statement itself and
+	 * in the SQL the engine runs because of it (foreign-key actions, materialized views, checks
+	 * made at commit). Past it the statement fails with a `WorkLimitError`
+	 * (`StatusCode.INTERRUPT`) at that row, mid-scan if need be, and a write is undone, `or fail`
+	 * included. Unlike `signal`, it needs no timer, so it stops a statement that never yields to
+	 * the event loop. Absent: no limit. See docs/runtime-work-limit.md, which also lists the
+	 * work that is not counted.
 	 */
 	workLimit?: number;
 	/**

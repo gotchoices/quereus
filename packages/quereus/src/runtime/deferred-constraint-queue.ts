@@ -427,6 +427,7 @@ export class DeferredConstraintQueue {
 			tableContexts: wrapTableContextsStrict(new Map()),
 			tracer: this.db.getInstructionTracer(),
 			enableMetrics: this.db.options.getBooleanOption('runtime_stats'),
+			workBudget: this.db._statementWorkBudget(),
 		};
 		const store = this.cloneAll();
 		for (const [table, constraints] of store) {

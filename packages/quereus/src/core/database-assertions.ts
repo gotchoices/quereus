@@ -93,6 +93,8 @@ export interface AssertionEvaluatorContext {
 	_homeSchemaPath(schemaName: string): string[];
 	prepare(sql: string): ReturnType<Database['prepare']>;
 	getInstructionTracer(): ReturnType<Database['getInstructionTracer']>;
+	/** See `Database._statementWorkBudget`. */
+	_statementWorkBudget: Database['_statementWorkBudget'];
 
 	/** Get the set of changed base tables (lowercase qualified names) */
 	getChangedBaseTables(): Set<string>;
@@ -548,6 +550,7 @@ export class AssertionEvaluator {
 				tableContexts: wrapTableContextsStrict(new Map()),
 				tracer: this.ctx.getInstructionTracer(),
 				enableMetrics: this.ctx.options.getBooleanOption('runtime_stats'),
+				workBudget: this.ctx._statementWorkBudget(),
 			};
 
 			const result = await selectResidualVariant(schedulers, tuple).run(runtimeCtx);

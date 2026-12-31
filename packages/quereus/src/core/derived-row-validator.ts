@@ -442,6 +442,7 @@ export async function validateDerivedRowImage(
 					context: createStrictRowContextMap(),
 					tableContexts: wrapTableContextsStrict(new Map()),
 					enableMetrics: false,
+					workBudget: db._statementWorkBudget(),
 				};
 				slot = createRowSlot(rctx, validator.flatRowDescriptor);
 				slot.set(flatRow);

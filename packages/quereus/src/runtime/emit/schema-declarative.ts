@@ -1110,7 +1110,7 @@ async function unwindJournal(
 	preApplyFingerprint: string,
 	pace: EventLoopPacer,
 ): Promise<string | undefined> {
-	const undoFailure = await runJournalInReverse(db, journal, pace);
+	const undoFailure = await db._withoutWorkLimit(() => runJournalInReverse(db, journal, pace));
 	if (undoFailure !== undefined) return undoFailure;
 	let afterUnwind: string;
 	try {

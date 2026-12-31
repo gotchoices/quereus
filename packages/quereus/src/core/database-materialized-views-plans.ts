@@ -57,6 +57,8 @@ export interface MaterializedViewManagerContext {
 	/** Backing-connection resolution for row-time write-through (see {@link MaterializedViewManager.getBackingConnection}). */
 	getConnectionsForTable(tableName: string): VirtualTableConnection[];
 	registerConnection(connection: VirtualTableConnection): Promise<void>;
+	/** See `Database._statementWorkBudget`. */
+	_statementWorkBudget: Database['_statementWorkBudget'];
 	/** See `TransactionManager.openTransactionId`. */
 	_openTransactionId(): number | undefined;
 	/** See `TransactionManager.onUndo`. */

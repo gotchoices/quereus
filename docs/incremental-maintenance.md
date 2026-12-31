@@ -292,7 +292,7 @@ covering structure answers it.
 > (so a failed rebuild rolls the whole statement back, and an `ABORT`-class statement that only
 > *dirtied* an MV before aborting unwinds with the whole statement — its dirtied MVs revert, no flush
 > needed). A bare autocommit write flushes and commits the rebuild in lockstep with the source write.
-> **`OR FAIL` is the exception:** it runs with *no* statement-scope savepoint (prior rows survive), so
+> **`OR FAIL` is the exception:** without a work limit it has *no* statement-scope savepoint (prior rows survive), so
 > the generator also drains the deferred set on the FAIL throw path — before re-raising the conflict
 > error — so the floor backing reflects the surviving rows instead of lagging them (the failing row's
 > own per-row savepoint already reverted its writes, so the rebuild re-evaluates over just the
