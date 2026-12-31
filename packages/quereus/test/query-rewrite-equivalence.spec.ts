@@ -492,3 +492,43 @@ describe('Materialized-view query rewrite — join-subsumption equivalence (rewr
 		}
 	});
 });
+
+describe('Materialized-view query rewrite — committed. references', () => {
+	let db: Database;
+
+	/** Each query, the view that answers its live form, and its rows as of the last commit. */
+	const COMMITTED_QUERIES: readonly { sql: string; view: string; expected: readonly string[] }[] = [
+		{ sql: 'select id, a from committed.t where a > 0', view: 'filter_mv', expected: ['[1,1]', '[2,2]'] },
+		{ sql: 'select a from committed.t group by a', view: 'group_mv', expected: ['[1]', '[2]'] },
+		{ sql: 'select t.id, p.name from committed.t join committed.p on t.pid = p.id', view: 'join_mv', expected: ['[1,"x"]', '[2,"y"]'] },
+		{ sql: 'select t.id, p.name from committed.t as t join p on t.pid = p.id', view: 'join_mv', expected: ['[1,"x"]', '[2,"y"]'] },
+	];
+
+	beforeEach(async () => {
+		db = new Database();
+		// A recorded row count makes `join_mv`'s body plan as an index-seek join, which the join
+		// arm does not match (debt-mv-shape-analysis-blind-to-pushed-predicates).
+		db.setOption('cardinality_feedback', false);
+		await db.exec(`
+			create table p (id integer primary key, name text not null);
+			create table t (id integer primary key, pid integer not null references p(id), a integer not null, b integer not null);
+			insert into p values (1, 'x'), (2, 'y');
+			insert into t values (1, 1, 1, 1), (2, 2, 2, 1);
+			create materialized view filter_mv as select id, a from t where a > 0;
+			create materialized view group_mv as select a, b, count(*) as n from t group by a, b;
+			create materialized view join_mv as select t.id, t.a, p.name from t join p on t.pid = p.id;
+		`);
+	});
+	afterEach(async () => { await db.close(); });
+
+	it('are answered from the table, without the open transaction\'s rows', async () => {
+		await db.exec('begin; insert into t values (3, 1, 9, 1)');
+		for (const { sql, view, expected } of COMMITTED_QUERIES) {
+			// The live form is rewritten, so only the `committed.` reference stops the rewrite.
+			const livePlan = serializePlanTree(db.getPlan(sql.replaceAll('committed.', '')));
+			expect(livePlan, `expected the live form to read ${view}: ${sql}`).to.contain(`"name": "${view}"`);
+			expect(await readMultiset(db, sql), sql).to.deep.equal(expected);
+		}
+		await db.exec('rollback');
+	});
+});

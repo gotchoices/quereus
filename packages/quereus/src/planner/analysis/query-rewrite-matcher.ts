@@ -314,8 +314,8 @@ export function analyzeQueryFragment(root: RelationalPlanNode): FragmentResult {
  * Walk a single-source scan-project-filter source chain `Filter? → {Retrieve|Alias|
  * full SeqScan/IndexScan}* → TableReference`, collecting top-level AND-split WHERE
  * conjuncts (plan-node level). Returns the leaf `TableReferenceNode` and conjuncts,
- * or `undefined` for any other node (a row-reducing seek / range-bounded scan,
- * Sort/Limit/Distinct/Aggregate/Join/SetOp). Shared by the projection-filter and
+ * or `undefined` for a `committed.` reference or any other node (a row-reducing seek /
+ * range-bounded scan, Sort/Limit/Distinct/Aggregate/Join/SetOp). Shared by the projection-filter and
  * aggregate arms so the recognized source shape is identical.
  */
 function walkScanFilterChain(
@@ -350,6 +350,9 @@ function walkScanFilterChain(
 		return undefined;
 	}
 	if (!tableRef) return undefined;
+	// `committed.t` has the same schema as `t`, but a view's rows include the open
+	// transaction's changes. The plan is cached, so decline outside a transaction too.
+	if (tableRef.readCommitted) return undefined;
 	return { tableRef, conjuncts };
 }
 
@@ -871,6 +874,8 @@ export function analyzeJoinQueryFragment(root: RelationalPlanNode): JoinFragment
 	if (qualifiedOf(tableRefs[0].tableSchema) === qualifiedOf(tableRefs[1].tableSchema)) {
 		return { ok: false, reason: 'shape' }; // self-join
 	}
+	// One `committed.` side is enough to decline: see `walkScanFilterChain`.
+	if (tableRefs.some(ref => ref.readCommitted)) return { ok: false, reason: 'shape' };
 
 	return { ok: true, shape: { project: root, joinNode, tableRefs: [tableRefs[0], tableRefs[1]], conjuncts } };
 }
